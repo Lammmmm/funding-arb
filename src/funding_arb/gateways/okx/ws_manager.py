@@ -1,39 +1,416 @@
-"""OKX V5 WebSocket Manager skeleton (Public + Private channels)."""
+"""OKX V5 WebSocket Manager (Public `books5` + Private `orders` channels)."""
+
+import asyncio
+from collections.abc import Callable
+from contextlib import suppress
+import json
+import time
+from typing import Any
+
+from loguru import logger
+
+try:
+    from websockets.asyncio.client import connect as default_ws_connect
+except ImportError:  # pragma: no cover - fallback for older websockets versions
+    from websockets import connect as default_ws_connect  # type: ignore[assignment]
 
 from funding_arb.config.loader import ExchangeCredentials
-from funding_arb.core.enums import InstrumentType
+from funding_arb.core.enums import InstrumentType, LegRole, LegType, OrderType
 from funding_arb.core.events import AsyncEventBus
+from funding_arb.core.exceptions import GatewayError
+from funding_arb.core.types import InstrumentMeta
+from funding_arb.gateways.okx.constants import (
+    OKX_DEMO_WS_PRIVATE_URL,
+    OKX_DEMO_WS_PUBLIC_URL,
+    OKX_WS_PRIVATE_URL,
+    OKX_WS_PUBLIC_URL,
+)
+from funding_arb.gateways.okx.http_client import sign_okx_request
+from funding_arb.gateways.okx.mapper import (
+    OKX_INST_TYPE_REVERSE_MAP,
+    parse_okx_fill_event,
+    parse_okx_order_state,
+    parse_okx_orderbook,
+)
 
 
 class OkxWsManager:
     """
     Manages OKX V5 Public (`books5`) and Private (`orders`) WebSocket connections.
 
-    Implementation Checklist for Agent (WP-02):
-    - Authenticate private socket with HMAC-SHA256 signature (`timestamp + 'GET' + '/users/self/verify'`).
-    - Maintain 20s heartbeat (`ping` -> `pong` string frame).
-    - Auto-reconnect with exponential backoff and replay channel subscriptions.
-    - Convert `books5` pushes -> `OrderBookSnapshot` -> `event_bus.publish(...)`.
-    - Convert `orders` pushes -> `OrderState` AND `FillEvent` (using `fillId` / `tradeId` when
-      `fillSz > 0`, converting `SWAP` contracts to `qty_base = fillSz * ctVal`) -> `event_bus.publish(...)`.
+    Features:
+    - Automatic live vs. demo endpoint selection based on `credentials.simulated`.
+    - Private WS HMAC-SHA256 authentication (`/users/self/verify`).
+    - 20-second idle `"ping"` / `"pong"` application-level heartbeat.
+    - Exponential backoff reconnection with automatic subscription replay.
+    - Normalization of `books5` -> `OrderBookSnapshot` and `orders` -> `FillEvent` + `OrderState`.
     """
 
-    def __init__(self, credentials: ExchangeCredentials, event_bus: AsyncEventBus) -> None:
+    def __init__(
+        self,
+        credentials: ExchangeCredentials,
+        event_bus: AsyncEventBus,
+        *,
+        connect_fn: Callable[..., Any] | None = None,
+        heartbeat_interval_sec: float = 20.0,
+        pong_timeout_sec: float = 10.0,
+        reconnect_base_delay_sec: float = 1.0,
+        reconnect_max_delay_sec: float = 30.0,
+        meta_registry: dict[tuple[str, InstrumentType], InstrumentMeta] | None = None,
+    ) -> None:
         self.credentials = credentials
         self.event_bus = event_bus
+        self._connect_fn = connect_fn or default_ws_connect
+        self.heartbeat_interval_sec = heartbeat_interval_sec
+        self.pong_timeout_sec = pong_timeout_sec
+        self.reconnect_base_delay_sec = reconnect_base_delay_sec
+        self.reconnect_max_delay_sec = reconnect_max_delay_sec
+
         self._running = False
+        self._public_task: asyncio.Task[None] | None = None
+        self._private_task: asyncio.Task[None] | None = None
+        self._public_ws: Any = None
+        self._private_ws: Any = None
+        self._private_authed = False
+
+        self._public_subs: list[dict[str, str]] = []
+        self._private_subs: list[dict[str, str]] = []
+
+        self._meta_by_key: dict[tuple[str, InstrumentType], InstrumentMeta] = {}
+        self._meta_by_symbol: dict[str, InstrumentMeta] = {}
+        if meta_registry:
+            for meta in meta_registry.values():
+                self.register_instrument_meta(meta)
+
+        self._order_roles: dict[str, LegRole] = {}
+        self._instrument_roles: dict[tuple[str, InstrumentType], LegRole] = {}
+
+    @property
+    def public_url(self) -> str:
+        return OKX_DEMO_WS_PUBLIC_URL if self.credentials.simulated else OKX_WS_PUBLIC_URL
+
+    @property
+    def private_url(self) -> str:
+        return OKX_DEMO_WS_PRIVATE_URL if self.credentials.simulated else OKX_WS_PRIVATE_URL
+
+    def register_instrument_meta(self, meta: InstrumentMeta) -> None:
+        """Register normalized instrument metadata for WS message decoding."""
+        self._meta_by_key[(meta.symbol, meta.inst_type)] = meta
+        self._meta_by_symbol[meta.symbol] = meta
+
+    def register_order_role(self, client_order_id: str, role: LegRole) -> None:
+        """Associate a `client_order_id` with `MAKER` or `TAKER` for `FillEvent` tagging."""
+        if client_order_id:
+            self._order_roles[client_order_id] = role
+
+    def register_instrument_role(
+        self, symbol: str, inst_type: InstrumentType, role: LegRole
+    ) -> None:
+        """Register default `LegRole` for an instrument when `clOrdId` is not pre-registered."""
+        self._instrument_roles[(symbol, inst_type)] = role
+
+    def build_ws_login_payload(self, timestamp: str | None = None) -> dict[str, Any]:
+        """Build OKX V5 Private WS HMAC-SHA256 login frame."""
+        ts = timestamp or str(int(time.time()))
+        sign = sign_okx_request(
+            timestamp=ts,
+            method="GET",
+            request_path="/users/self/verify",
+            body="",
+            api_secret=self.credentials.api_secret,
+        )
+        return {
+            "op": "login",
+            "args": [
+                {
+                    "apiKey": self.credentials.api_key,
+                    "passphrase": self.credentials.passphrase,
+                    "timestamp": ts,
+                    "sign": sign,
+                }
+            ],
+        }
 
     async def start(self) -> None:
-        # TODO(WP-02): Establish public & private WebSocket tasks
-        raise NotImplementedError("TODO(WP-02): Implement OKX V5 WebSocket connection lifecycle")
+        """Start background Public and Private WS connection loops."""
+        self._running = True
+        self._ensure_public_task()
+        self._ensure_private_task()
 
     async def stop(self) -> None:
+        """Stop WS loops and close active sockets gracefully."""
         self._running = False
+        self._private_authed = False
+
+        for ws in (self._public_ws, self._private_ws):
+            if ws is not None:
+                with suppress(Exception):
+                    await ws.close()
+
+        for task in (self._public_task, self._private_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+
+        self._public_task = None
+        self._private_task = None
+        self._public_ws = None
+        self._private_ws = None
 
     async def subscribe_books(self, instruments: list[tuple[str, InstrumentType]]) -> None:
-        # TODO(WP-02): Subscribe to `books5` or `bbo-tbt` channel
-        raise NotImplementedError("TODO(WP-02): Implement OKX orderbook subscription")
+        """Subscribe to `books5` channel for the given instruments."""
+        new_args: list[dict[str, str]] = []
+        for symbol, _ in instruments:
+            arg = {"channel": "books5", "instId": symbol}
+            if arg not in self._public_subs:
+                self._public_subs.append(arg)
+                new_args.append(arg)
+
+        self._running = True
+        self._ensure_public_task()
+        if new_args and self._public_ws is not None:
+            with suppress(Exception):
+                await self._public_ws.send(json.dumps({"op": "subscribe", "args": new_args}))
 
     async def subscribe_orders(self, instruments: list[tuple[str, InstrumentType]]) -> None:
-        # TODO(WP-02): Subscribe to private `orders` channel for SPOT, MARGIN, SWAP
-        raise NotImplementedError("TODO(WP-02): Implement OKX private orders/fills subscription")
+        """Subscribe to private `orders` channel for the given instruments."""
+        new_args: list[dict[str, str]] = []
+        for symbol, inst_type in instruments:
+            okx_inst_type = (
+                "SPOT"
+                if inst_type == InstrumentType.SPOT
+                else "MARGIN"
+                if inst_type == InstrumentType.MARGIN
+                else "SWAP"
+            )
+            arg = {"channel": "orders", "instType": okx_inst_type, "instId": symbol}
+            if arg not in self._private_subs:
+                self._private_subs.append(arg)
+                new_args.append(arg)
+
+        self._running = True
+        self._ensure_private_task()
+        if new_args and self._private_ws is not None and self._private_authed:
+            with suppress(Exception):
+                await self._private_ws.send(json.dumps({"op": "subscribe", "args": new_args}))
+
+    def _ensure_public_task(self) -> None:
+        if self._public_task is None or self._public_task.done():
+            self._public_task = asyncio.create_task(
+                self._run_ws_loop(is_private=False), name="okx-ws-public"
+            )
+
+    def _ensure_private_task(self) -> None:
+        if self._private_task is None or self._private_task.done():
+            self._private_task = asyncio.create_task(
+                self._run_ws_loop(is_private=True), name="okx-ws-private"
+            )
+
+    async def _run_ws_loop(self, *, is_private: bool) -> None:
+        url = self.private_url if is_private else self.public_url
+        label = "private" if is_private else "public"
+        attempt = 0
+
+        while self._running:
+            try:
+                async with self._connect_fn(url, ping_interval=None) as ws:
+                    if is_private:
+                        self._private_ws = ws
+                        self._private_authed = False
+                        await self._authenticate_private(ws)
+                        self._private_authed = True
+                        if self._private_subs:
+                            await ws.send(
+                                json.dumps({"op": "subscribe", "args": list(self._private_subs)})
+                            )
+                    else:
+                        self._public_ws = ws
+                        if self._public_subs:
+                            await ws.send(
+                                json.dumps({"op": "subscribe", "args": list(self._public_subs)})
+                            )
+
+                    attempt = 0
+                    await self._recv_loop(ws, is_private=is_private)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if not self._running:
+                    break
+                delay = min(
+                    self.reconnect_base_delay_sec * (2**attempt),
+                    self.reconnect_max_delay_sec,
+                )
+                attempt += 1
+                logger.warning(
+                    f"OKX {label} WS disconnected ({exc}); reconnecting in {delay:.2f}s"
+                )
+                await asyncio.sleep(delay)
+            finally:
+                if is_private:
+                    self._private_ws = None
+                    self._private_authed = False
+                else:
+                    self._public_ws = None
+
+    async def _authenticate_private(self, ws: Any) -> None:
+        await ws.send(json.dumps(self.build_ws_login_payload()))
+        deadline = time.monotonic() + self.pong_timeout_sec
+        while self._running:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise GatewayError("OKX Private WS login timed out")
+            raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+            text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+            if text == "pong":
+                continue
+            payload = json.loads(text)
+            if payload.get("event") == "login":
+                if str(payload.get("code", "")) != "0":
+                    raise GatewayError(
+                        f"OKX Private WS login failed: {payload.get('msg', '')}",
+                        code=str(payload.get("code", "")),
+                    )
+                return
+
+    async def _recv_loop(self, ws: Any, *, is_private: bool) -> None:
+        handler = self.handle_private_message if is_private else self.handle_public_message
+        while self._running:
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=self.heartbeat_interval_sec)
+            except asyncio.TimeoutError:
+                await ws.send("ping")
+                await self._await_pong(ws, handler)
+                continue
+
+            text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+            if text == "pong":
+                continue
+            await handler(text)
+
+    async def _await_pong(
+        self, ws: Any, handler: Callable[[str], Any]
+    ) -> None:
+        deadline = time.monotonic() + self.pong_timeout_sec
+        while self._running:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise GatewayError("OKX WS heartbeat pong timeout")
+            raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+            text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+            if text == "pong":
+                return
+            await handler(text)
+
+    async def handle_public_message(self, raw_message: str) -> None:
+        """Parse an OKX public WS frame and publish `OrderBookSnapshot` to `event_bus`."""
+        if raw_message == "pong":
+            return
+        payload = json.loads(raw_message)
+        event = payload.get("event")
+        if event:
+            if event == "error":
+                logger.warning(f"OKX public WS error event: {payload}")
+            return
+
+        arg = payload.get("arg") or {}
+        channel = arg.get("channel")
+        if channel != "books5":
+            return
+
+        symbol = str(arg.get("instId") or "")
+        meta = self._resolve_meta(symbol, None)
+        if meta is None:
+            logger.warning(f"Ignoring books5 push for unregistered symbol {symbol}")
+            return
+
+        for item in payload.get("data", []):
+            snapshot = parse_okx_orderbook(item, meta)
+            await self.event_bus.publish(snapshot)
+
+    async def handle_private_message(self, raw_message: str) -> None:
+        """
+        Parse an OKX private WS `orders` frame and publish `FillEvent` (first!) and `OrderState`.
+        """
+        if raw_message == "pong":
+            return
+        payload = json.loads(raw_message)
+        event = payload.get("event")
+        if event:
+            if event == "error":
+                logger.warning(f"OKX private WS error event: {payload}")
+            return
+
+        arg = payload.get("arg") or {}
+        if arg.get("channel") != "orders":
+            return
+
+        for item in payload.get("data", []):
+            symbol = str(item.get("instId") or arg.get("instId") or "")
+            raw_inst_type = str(item.get("instType") or arg.get("instType") or "").upper()
+            inst_type = OKX_INST_TYPE_REVERSE_MAP.get(raw_inst_type)
+            meta = self._resolve_meta(symbol, inst_type)
+            if meta is None:
+                logger.warning(
+                    f"Ignoring private order push for unregistered {symbol} ({raw_inst_type})"
+                )
+                continue
+
+            order_state = parse_okx_order_state(item, meta)
+            leg_type = (
+                LegType.PERP if meta.inst_type == InstrumentType.PERP else LegType.SPOT
+            )
+            leg_role = self._resolve_leg_role(item, order_state.client_order_id, meta, order_state.order_type)
+            fill_event = parse_okx_fill_event(
+                item,
+                meta,
+                leg_type=leg_type,
+                leg_role=leg_role,
+            )
+            # CRITICAL ORDERING: Emit FillEvent BEFORE OrderState so ExposureAccumulator updates
+            # before terminal OrderState releases any in-flight hedge lock.
+            if fill_event is not None:
+                await self.event_bus.publish(fill_event)
+            await self.event_bus.publish(order_state)
+
+    def _resolve_meta(
+        self, symbol: str, inst_type: InstrumentType | None
+    ) -> InstrumentMeta | None:
+        if inst_type is not None:
+            meta = self._meta_by_key.get((symbol, inst_type))
+            if meta is not None:
+                return meta
+        return self._meta_by_symbol.get(symbol)
+
+    def _resolve_leg_role(
+        self,
+        raw_item: dict[str, Any],
+        client_order_id: str,
+        meta: InstrumentMeta,
+        order_type: OrderType,
+    ) -> LegRole:
+        if client_order_id and client_order_id in self._order_roles:
+            return self._order_roles[client_order_id]
+
+        tag = str(raw_item.get("tag") or "")
+        if tag == "arb_taker":
+            return LegRole.TAKER
+        if tag == "arb_maker":
+            return LegRole.MAKER
+
+        if client_order_id.startswith("hdg"):
+            return LegRole.TAKER
+        if client_order_id.startswith("mkr"):
+            return LegRole.MAKER
+
+        inst_role = self._instrument_roles.get((meta.symbol, meta.inst_type))
+        if inst_role is not None:
+            return inst_role
+
+        exec_type = str(raw_item.get("execType") or "")
+        if exec_type == "M" or order_type == OrderType.POST_ONLY:
+            return LegRole.MAKER
+        if exec_type == "T" or order_type in {OrderType.MARKET, OrderType.IOC, OrderType.FOK}:
+            return LegRole.TAKER
+        return LegRole.MAKER

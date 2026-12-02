@@ -11,6 +11,7 @@ from funding_arb.config.schema import ExchangeConfig
 from funding_arb.core.enums import (
     AccountMode,
     InstrumentType,
+    LegRole,
     MarginMode,
     OrderSide,
     OrderStatus,
@@ -126,6 +127,7 @@ class OkxExchangeGateway(BaseExchangeGateway):
 
         meta = parse_okx_instrument_meta(data[0], inst_type)
         self._meta_cache[cache_key] = meta
+        self.ws.register_instrument_meta(meta)
         return meta
 
     async def get_account_health(self) -> AccountHealth:
@@ -303,6 +305,10 @@ class OkxExchangeGateway(BaseExchangeGateway):
         _, actual_base_qty = base_qty_to_exchange_size(
             req.qty_base, meta, strict_min_check=True, ref_price=req.price
         )
+        if req.tag == "arb_taker":
+            self.ws.register_order_role(req.client_order_id, LegRole.TAKER)
+        elif req.tag == "arb_maker":
+            self.ws.register_order_role(req.client_order_id, LegRole.MAKER)
 
         data = await self.http.post("/api/v5/trade/order", body=payload, auth=True)
         item = self._ensure_okx_item_ok(data, "place_order")
@@ -465,11 +471,17 @@ class OkxExchangeGateway(BaseExchangeGateway):
     async def subscribe_market_data(
         self, instruments: list[tuple[str, InstrumentType]]
     ) -> None:
+        for symbol, inst_type in instruments:
+            meta = await self.get_instrument_meta(symbol, inst_type)
+            self.ws.register_instrument_meta(meta)
         await self.ws.subscribe_books(instruments)
 
     async def subscribe_private_streams(
         self, instruments: list[tuple[str, InstrumentType]]
     ) -> None:
+        for symbol, inst_type in instruments:
+            meta = await self.get_instrument_meta(symbol, inst_type)
+            self.ws.register_instrument_meta(meta)
         await self.ws.subscribe_orders(instruments)
 
     def _cache_order(self, state: OrderState) -> None:
