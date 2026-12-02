@@ -108,9 +108,17 @@ def run_cmd(config_path: str) -> None:
         try:
             await engine.start()
         finally:
-            await store.close()
+            close_task = asyncio.ensure_future(store.close())
+            while not close_task.done():
+                try:
+                    await asyncio.shield(close_task)
+                except asyncio.CancelledError:
+                    pass
 
-    asyncio.run(_run())
+    try:
+        asyncio.run(_run())
+    except KeyboardInterrupt:
+        click.echo("Engine stopped gracefully by user interrupt (Ctrl+C).")
 
 
 @main.command("scan")

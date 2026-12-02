@@ -56,7 +56,12 @@ class EmergencyUnwinder:
             )
             return None
 
-        reduce_only = maker_leg.inst_type in {InstrumentType.PERP, InstrumentType.MARGIN}
+        # For OPEN legs (`maker_leg.reduce_only=False`), unwinding reduces the just-opened exposure
+        # (`reduce_only=True` on PERP/MARGIN). For CLOSE legs (`maker_leg.reduce_only=True`),
+        # unwinding re-establishes hedge neutrality and MUST NOT set `reduce_only=True`.
+        reduce_only = (not maker_leg.reduce_only) and (
+            maker_leg.inst_type in {InstrumentType.PERP, InstrumentType.MARGIN}
+        )
         req = OrderRequest(
             client_order_id=f"unw{uuid.uuid4().hex[:20]}",
             venue=self.gateway.capabilities.venue,

@@ -20,15 +20,16 @@ import uuid
 from loguru import logger
 
 from funding_arb.config.schema import AppConfig
-from funding_arb.core.enums import LegRole, OrderType, TaskState
+from funding_arb.core.enums import LegRole, LegType, OrderType, TaskState
 from funding_arb.core.events import AsyncEventBus
 from funding_arb.core.exceptions import (
     GatewayError,
     LeggingEmergencyError,
     OrderNotFoundError,
     PostOnlyRejectedError,
+    PreTradeCheckError,
 )
-from funding_arb.core.precision import base_qty_to_exchange_size
+from funding_arb.core.precision import base_qty_to_exchange_size, compute_net_fill_delta
 from funding_arb.core.types import (
     AmendOrderRequest,
     FillEvent,
@@ -98,6 +99,7 @@ class ArbitrageExecutionEngine:
             notifier=self.notifier,
             state_store=state_store,
             task_id=config.task.task_id,
+            event_bus=event_bus,
         )
         self.hedger: TakerHedger | None = None
 
@@ -117,6 +119,7 @@ class ArbitrageExecutionEngine:
         self._done_event = asyncio.Event()
         self._tail_sweep_started = False
         self._emergency_triggered = False
+        self._graceful_shutdown_done = False
         self._risk_recovery_attempts = 0
         self._next_risk_recovery_ts_ms = 0
         self._last_periodic_check_ts_ms = 0
@@ -130,8 +133,16 @@ class ArbitrageExecutionEngine:
         """
         Run the complete arbitrage execution loop until target notional/base is filled & hedged.
         """
+        saved_state: tuple[TaskState, str] | None = None
         if self.state_store is not None:
             await self.state_store.initialize()
+            load_state_fn = getattr(self.state_store, "load_task_state", None)
+            if callable(load_state_fn):
+                saved_state = await load_state_fn(self.config.task.task_id)
+                if saved_state is not None and saved_state[0] == TaskState.COMPLETED:
+                    raise PreTradeCheckError(
+                        f"Task {self.config.task.task_id!r} is already COMPLETED; refusing to re-run."
+                    )
 
         await self._transition_to(TaskState.PRE_CHECKING, "start_pre_check")
         try:
@@ -173,8 +184,24 @@ class ArbitrageExecutionEngine:
                 raise RuntimeError("Initial order books are empty; cannot derive reference price")
 
             await self.pre_trade_checker.verify_all(ref_price=ref_price)
-            await self.reconciler.capture_baseline()
+
+            recovered_spot_delta, recovered_perp_delta, has_history = (
+                await self._restore_persisted_fills()
+            )
+            await self.reconciler.capture_baseline(
+                recovered_spot_delta=recovered_spot_delta,
+                recovered_perp_delta=recovered_perp_delta,
+            )
             self._last_periodic_check_ts_ms = self._clock_ms()
+
+            if saved_state is not None or has_history:
+                logger.info(
+                    f"Resuming task {self.config.task.task_id}: canceling any orphan Maker orders "
+                    f"(recovered_maker_notional={self._maker_filled_notional_usdt})"
+                )
+                await self.gateway.cancel_all_orders(
+                    self.leg_plan.maker_leg.symbol, self.leg_plan.maker_leg.inst_type
+                )
 
             assert self._taker_meta is not None
             self.hedger = TakerHedger(
@@ -191,6 +218,10 @@ class ArbitrageExecutionEngine:
             ]
             await self.gateway.subscribe_market_data(instruments)
             await self.gateway.subscribe_private_streams(instruments)
+        except asyncio.CancelledError:
+            await self._run_shielded(self._shutdown_gracefully_core(reason="cancelled"))
+            await self._run_shielded(self.gateway.close())
+            raise
         except Exception as exc:
             logger.exception(f"Pre-trade check failed for task {self.config.task.task_id}: {exc}")
             if not self.fsm.is_terminal:
@@ -238,13 +269,26 @@ class ArbitrageExecutionEngine:
 
                 with suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(self._done_event.wait(), timeout=self.tick_interval_sec)
+        except asyncio.CancelledError:
+            await self._run_shielded(self._shutdown_gracefully_core(reason="cancelled"))
+            raise
         finally:
-            await self.gateway.close()
+            await self._run_shielded(self.gateway.close())
 
     async def stop_gracefully(self, reason: str = "manual_stop") -> None:
         """Cancel open Maker orders, hedge any remaining orderable exposure, and close gateway."""
+        await self._shutdown_gracefully_core(reason=reason)
+        await self.gateway.close()
+
+    async def _shutdown_gracefully_core(self, reason: str) -> None:
+        """Idempotent shutdown sequence: cancel Maker orders, sweep orderable exposure, mark HALTED."""
+        if self._graceful_shutdown_done:
+            return
+        self._graceful_shutdown_done = True
+
         async with self._quote_lock:
-            await self._cancel_active_maker_order()
+            with suppress(Exception):
+                await self._cancel_active_maker_order()
             with suppress(Exception):
                 maker_leg = self.leg_plan.maker_leg
                 await self.gateway.cancel_all_orders(maker_leg.symbol, maker_leg.inst_type)
@@ -252,12 +296,61 @@ class ArbitrageExecutionEngine:
         if not self.fsm.is_terminal and self.hedger is not None:
             with suppress(Exception):
                 await self._await_in_flight_hedges(timeout_sec=2.0)
-                await self._evaluate_and_hedge(is_tail_sweep=True)
+                dispatched = await self._evaluate_and_hedge(is_tail_sweep=True)
+                if dispatched:
+                    await self._await_in_flight_hedges(timeout_sec=2.0)
 
         if not self.fsm.is_terminal:
             await self._transition_to(TaskState.HALTED, reason=reason)
         self._done_event.set()
-        await self.gateway.close()
+
+    async def _restore_persisted_fills(self) -> tuple[Decimal, Decimal, bool]:
+        """Replay historical fills from `state_store` into `accumulator` and `reconciler`."""
+        if self.state_store is None:
+            return Decimal("0"), Decimal("0"), False
+
+        historical_fills = await self.state_store.load_task_fills(self.config.task.task_id)
+        if not historical_fills:
+            return Decimal("0"), Decimal("0"), False
+
+        recovered_spot_delta = Decimal("0")
+        recovered_perp_delta = Decimal("0")
+        for fill in historical_fills:
+            if not self.accumulator.record_fill(fill):
+                continue
+            self.reconciler.record_known_fill(fill)
+            if fill.leg_role == LegRole.MAKER:
+                self._maker_filled_notional_usdt += fill.fill_qty_base * fill.fill_price
+
+            delta = compute_net_fill_delta(
+                fill,
+                self.config.task.symbol_base,
+                compensate_base_fee=self.config.hedging.compensate_base_fee,
+            )
+            if fill.leg_type == LegType.PERP:
+                recovered_perp_delta += delta
+            else:
+                recovered_spot_delta += delta
+
+        logger.info(
+            f"Restored {len(historical_fills)} fills for {self.config.task.task_id}: "
+            f"maker_filled={self.accumulator.gross_maker_filled_base}, "
+            f"net_delta={self.accumulator.raw_net_delta_base}"
+        )
+        return recovered_spot_delta, recovered_perp_delta, True
+
+    @staticmethod
+    async def _run_shielded(coro: object) -> None:
+        task = asyncio.ensure_future(coro)  # type: ignore[arg-type]
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+        task.result()
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def _on_orderbook(self, snapshot: OrderBookSnapshot) -> None:
         self._books[snapshot.symbol] = snapshot

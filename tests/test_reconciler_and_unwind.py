@@ -338,7 +338,8 @@ def test_emergency_unwinder_flattens_or_skips_correctly(
         assert gw.placed[-1].tag == "arbunwind"
         assert not gw.placed[-1].reduce_only
 
-        # 2. Naked short (-0.03 BTC on MARGIN) -> reverse BUY Market order with reduce_only & auto_borrow_repay
+        # 2. Naked short (-0.03 BTC on MARGIN, OPEN maker_leg reduce_only=False)
+        #    -> reverse BUY Market order with reduce_only=True & auto_borrow_repay=True
         res2 = await unwinder.flatten_unhedged_delta(
             margin_leg, Decimal("-0.03"), auto_unwind=True, ref_price=Decimal("60000")
         )
@@ -347,14 +348,49 @@ def test_emergency_unwinder_flattens_or_skips_correctly(
         assert gw.placed[-1].reduce_only
         assert gw.placed[-1].auto_borrow_repay
 
-        # 3. auto_unwind=False -> cancels orders only, places no reverse order
+        # 3. CLOSE mode legs (`maker_leg.reduce_only=True` on PERP/MARGIN)
+        #    -> emergency unwind restores hedge neutrality, so MUST set `reduce_only=False`!
+        close_perp_leg = LegSpec(
+            LegType.PERP,
+            LegRole.MAKER,
+            InstrumentType.PERP,
+            "BTC-USDT-SWAP",
+            OrderSide.BUY,
+            MarginMode.CROSS,
+            reduce_only=True,
+        )
+        res_close_perp = await unwinder.flatten_unhedged_delta(
+            close_perp_leg, Decimal("0.03"), auto_unwind=True, ref_price=Decimal("60000")
+        )
+        assert res_close_perp is not None
+        assert res_close_perp.side == OrderSide.SELL
+        assert not gw.placed[-1].reduce_only
+
+        close_margin_leg = LegSpec(
+            LegType.SPOT,
+            LegRole.MAKER,
+            InstrumentType.MARGIN,
+            "BTC-USDT",
+            OrderSide.BUY,
+            MarginMode.CROSS,
+            reduce_only=True,
+            auto_borrow_repay=True,
+        )
+        res_close_margin = await unwinder.flatten_unhedged_delta(
+            close_margin_leg, Decimal("0.02"), auto_unwind=True, ref_price=Decimal("60000")
+        )
+        assert res_close_margin is not None
+        assert res_close_margin.side == OrderSide.SELL
+        assert not gw.placed[-1].reduce_only
+
+        # 4. auto_unwind=False -> cancels orders only, places no reverse order
         prev_count = len(gw.placed)
         res3 = await unwinder.flatten_unhedged_delta(
             spot_leg, Decimal("0.05"), auto_unwind=False
         )
         assert res3 is None
         assert len(gw.placed) == prev_count
-        assert len(gw.canceled_all_calls) == 3
+        assert len(gw.canceled_all_calls) == 5
 
     asyncio.run(_run())
 
@@ -476,3 +512,89 @@ def test_engine_integrates_unwinder_on_taker_fail_and_margin_guard_halt(
     asyncio.run(_drive_margin_breach())
     assert eng2.fsm.state == TaskState.HALTED
     assert TaskState.EMERGENCY_UNWIND in [r.to_state for r in eng2.fsm.history]
+
+
+def test_reconciler_recovers_missed_fill_via_event_bus_and_syncs_notional_and_hedge(
+    okx_btc_spot_meta: InstrumentMeta,
+    okx_btc_perp_meta: InstrumentMeta,
+) -> None:
+    """
+    Simulate WS dropping a Maker fill on a running ArbitrageExecutionEngine:
+    Reconciler publishes synthetic FillEvent onto event_bus -> engine._on_fill updates
+    `_maker_filled_notional_usdt` AND immediately triggers Taker hedge!
+    """
+    gw = ReconcileMockGateway(okx_btc_spot_meta, okx_btc_perp_meta)
+    cfg = AppConfig(
+        system=SystemConfig(reconcile_interval_sec=0.6),
+        exchange=ExchangeConfig(venue=VenueId.OKX, margin_mode=MarginMode.CROSS, leverage=3),
+        task=TaskTargetConfig(
+            task_id="rec-sync-notional",
+            symbol_base="BTC",
+            spot_symbol="BTC-USDT",
+            perp_symbol="BTC-USDT-SWAP",
+            direction=ArbDirection.POSITIVE,
+            action=ArbAction.OPEN,
+            target_notional_usdt=Decimal("5000"),
+            maker_leg=LegType.SPOT,
+        ),
+        quoting=QuotingConfig(single_slice_usdt=Decimal("1000")),
+        hedging=HedgingConfig(
+            hedge_threshold_usdt=Decimal("500"),
+            taker_order_type=TakerOrderMode.MARKET,
+            compensate_base_fee=True,
+        ),
+        risk=RiskConfig(hard_max_unhedged_usdt=Decimal("2500"), min_margin_ratio=Decimal("1.50")),
+    )
+    clock = [1_000_000]
+    eng = ArbitrageExecutionEngine(
+        cfg, gw, gw.event_bus, tick_interval_sec=0.02, clock_ms=lambda: clock[0]
+    )
+
+    async def _run() -> None:
+        task = asyncio.create_task(eng.start())
+        for _ in range(40):
+            if eng.fsm.state == TaskState.RUNNING and any(
+                r.tag == "arbmaker" for r in gw.placed
+            ):
+                break
+            await asyncio.sleep(0.01)
+
+        maker_req = next(r for r in gw.placed if r.tag == "arbmaker")
+        maker_state = gw.orders[maker_req.client_order_id]
+
+        # Exchange executed 0.015 BTC @ 60000 ($900) on Maker order, WS dropped the push
+        gw.spot_pos = Decimal("1.015")
+        gw.orders[maker_req.client_order_id] = OrderState(
+            client_order_id=maker_req.client_order_id,
+            exchange_order_id=maker_state.exchange_order_id,
+            venue=VenueId.OKX,
+            symbol="BTC-USDT",
+            inst_type=InstrumentType.SPOT,
+            side=OrderSide.BUY,
+            order_type=OrderType.POST_ONLY,
+            price=Decimal("60000.0"),
+            qty_base=maker_req.qty_base,
+            filled_qty_base=Decimal("0.015"),
+            avg_fill_price=Decimal("60000.0"),
+            fee_paid=Decimal("0"),
+            fee_ccy="USDT",
+            status=OrderStatus.FILLED,
+        )
+
+        # Advance virtual clock to trigger periodic reconcile_once()
+        clock[0] += 700
+        for _ in range(50):
+            if any(r.tag == "arbtaker" for r in gw.placed):
+                break
+            await asyncio.sleep(0.015)
+
+        assert eng._maker_filled_notional_usdt == Decimal("900.0")
+        taker_orders = [r for r in gw.placed if r.tag == "arbtaker"]
+        assert len(taker_orders) == 1
+        assert taker_orders[0].qty_base == Decimal("0.01")
+
+        await eng.stop_gracefully("test_done")
+        await task
+
+    asyncio.run(_run())
+

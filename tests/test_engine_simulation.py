@@ -1,7 +1,10 @@
 """Simulation tests for WP-03: ArbitrageExecutionEngine closed-loop execution."""
 
 import asyncio
+from contextlib import suppress
 from decimal import Decimal
+from pathlib import Path
+from typing import Any
 import pytest
 
 from funding_arb.config.loader import ExchangeCredentials
@@ -957,4 +960,264 @@ def test_engine_amend_preserves_ws_fill_and_paused_risk_recovery_or_halt(
         await asyncio.wait_for(task, timeout=2.0)
 
     asyncio.run(_run_case2())
+
+
+def test_engine_crash_recovery_prevents_rerun_and_resumes_with_baseline_calibration(
+    okx_btc_spot_meta: InstrumentMeta,
+    okx_btc_perp_meta: InstrumentMeta,
+    tmp_path: Path,
+) -> None:
+    """
+    Verify WP-05 <-> Engine crash recovery integration:
+    1. Refuses to re-run a task already saved as `COMPLETED`.
+    2. On resuming an interrupted task: cancels orphan Maker orders, replays historical
+       fills into `accumulator` + `_maker_filled_notional_usdt` + `reconciler`, calibrates
+       baseline so pre-crash unhedged delta is preserved, and finishes remaining target cleanly.
+    """
+    from funding_arb.storage.state_store import SqliteStateStore
+
+    class PositionTrackingSimGateway(SimulatedExchangeGateway):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.spot_net_pos = Decimal("0")
+            self.perp_net_pos = Decimal("0")
+
+        async def get_net_position_base(
+            self, symbol: str, inst_type: InstrumentType
+        ) -> Decimal:
+            return self.perp_net_pos if inst_type == InstrumentType.PERP else self.spot_net_pos
+
+    db_path = tmp_path / "recovery.sqlite3"
+    cfg = _make_config(direction=ArbDirection.POSITIVE, target_notional_usdt=Decimal("2000"))
+
+    # 1. Completed task guard
+    async def _test_completed_guard() -> None:
+        store = SqliteStateStore(db_path)
+        await store.initialize()
+        await store.save_task_state(cfg.task.task_id, TaskState.COMPLETED, "{}")
+
+        bus = AsyncEventBus()
+        gw = PositionTrackingSimGateway(
+            cfg.exchange,
+            ExchangeCredentials("k", "s", "p", simulated=True),
+            bus,
+            spot_meta=okx_btc_spot_meta,
+            perp_meta=okx_btc_perp_meta,
+            initial_spot_book=_book("BTC-USDT", "60000.0", "60002.0"),
+            initial_perp_book=_book("BTC-USDT-SWAP", "60010.0", "60012.0"),
+        )
+        eng = ArbitrageExecutionEngine(cfg, gw, bus, state_store=store, tick_interval_sec=0.02)
+        with pytest.raises(PreTradeCheckError, match="already COMPLETED"):
+            await eng.start()
+        assert len(gw.placed_orders) == 0
+        assert await store.load_task_state(cfg.task.task_id) == (TaskState.COMPLETED, "{}")
+        await store.close()
+
+    asyncio.run(_test_completed_guard())
+
+    # 2. Resume interrupted task with pre-crash fills + orphan Maker order
+    db_resume = tmp_path / "resume.sqlite3"
+
+    async def _test_resume() -> None:
+        store = SqliteStateStore(db_resume)
+        await store.initialize()
+        await store.save_task_state(cfg.task.task_id, TaskState.RUNNING, "{}")
+        # Pre-crash: Maker bought 0.015 BTC @ 60000 ($900), fee=0.000015 BTC -> net +0.014985
+        # Taker hedged 0.01 BTC -> perp -0.01 -> pre-crash unhedged = +0.004985 BTC
+        await store.save_fill(
+            cfg.task.task_id,
+            FillEvent(
+                fill_id="pre_mkr_1",
+                client_order_id="old_mkr_1",
+                exchange_order_id="old_ex_1",
+                venue=VenueId.OKX,
+                symbol="BTC-USDT",
+                inst_type=InstrumentType.SPOT,
+                leg_type=LegType.SPOT,
+                leg_role=LegRole.MAKER,
+                side=OrderSide.BUY,
+                fill_price=Decimal("60000"),
+                fill_qty_base=Decimal("0.015"),
+                fee=Decimal("0.000015"),
+                fee_ccy="BTC",
+                is_maker=True,
+                ts_ms=1000,
+            ),
+        )
+        await store.save_fill(
+            cfg.task.task_id,
+            FillEvent(
+                fill_id="pre_tkr_1",
+                client_order_id="old_tkr_1",
+                exchange_order_id="old_ex_2",
+                venue=VenueId.OKX,
+                symbol="BTC-USDT-SWAP",
+                inst_type=InstrumentType.PERP,
+                leg_type=LegType.PERP,
+                leg_role=LegRole.TAKER,
+                side=OrderSide.SELL,
+                fill_price=Decimal("60010"),
+                fill_qty_base=Decimal("0.01"),
+                fee=Decimal("0.3"),
+                fee_ccy="USDT",
+                is_maker=False,
+                ts_ms=1100,
+            ),
+        )
+
+        bus = AsyncEventBus()
+        gw = PositionTrackingSimGateway(
+            cfg.exchange,
+            ExchangeCredentials("k", "s", "p", simulated=True),
+            bus,
+            spot_meta=okx_btc_spot_meta,
+            perp_meta=okx_btc_perp_meta,
+            initial_spot_book=_book("BTC-USDT", "60000.0", "60002.0"),
+            initial_perp_book=_book("BTC-USDT-SWAP", "60010.0", "60012.0"),
+        )
+        # Pre-existing exchange balances & orphan Maker order from before crash
+        gw.spot_net_pos = Decimal("0.014985")
+        gw.perp_net_pos = Decimal("-0.01")
+        gw.open_orders["orphan_mkr_1"] = OrderState(
+            client_order_id="orphan_mkr_1",
+            exchange_order_id="orphan_ex_1",
+            venue=VenueId.OKX,
+            symbol="BTC-USDT",
+            inst_type=InstrumentType.SPOT,
+            side=OrderSide.BUY,
+            order_type=OrderType.POST_ONLY,
+            price=Decimal("59990.0"),
+            qty_base=Decimal("0.01"),
+            status=OrderStatus.OPEN,
+        )
+
+        eng = ArbitrageExecutionEngine(cfg, gw, bus, state_store=store, tick_interval_sec=0.02)
+
+        async def _drive() -> None:
+            for _ in range(50):
+                if eng.fsm.state == TaskState.RUNNING and gw.open_orders:
+                    break
+                await asyncio.sleep(0.01)
+
+            assert "orphan_mkr_1" in gw.canceled_order_ids
+            assert eng._maker_filled_notional_usdt == Decimal("900")
+            assert eng.accumulator.raw_net_delta_base == Decimal("0.004985")
+            # Reconciler baseline calibrated so report matches with zero drift
+            report = await eng.reconciler.reconcile_once()
+            assert not report.has_unresolved_drift
+            assert report.discrepancy_base == Decimal("0")
+
+            # Finish remaining $1100 notional (~0.0184 BTC)
+            steps = 0
+            while not eng.fsm.is_terminal and steps < 40:
+                steps += 1
+                await gw.fill_open_maker_order(Decimal("0.01"), ts_ms=2000 + steps * 50)
+                await asyncio.sleep(0.015)
+
+        await asyncio.wait_for(asyncio.gather(eng.start(), _drive()), timeout=5.0)
+        assert eng.fsm.state == TaskState.COMPLETED
+        assert abs(eng.accumulator.raw_net_delta_base) < okx_btc_perp_meta.contract_val
+        assert await store.load_task_state(cfg.task.task_id) is not None
+        loaded = await store.load_task_state(cfg.task.task_id)
+        assert loaded is not None and loaded[0] == TaskState.COMPLETED
+        await store.close()
+
+    asyncio.run(_test_resume())
+
+
+def test_engine_cancelled_error_triggers_shielded_graceful_cancel_and_hedge(
+    okx_btc_spot_meta: InstrumentMeta,
+    okx_btc_perp_meta: InstrumentMeta,
+) -> None:
+    """
+    Verify Ctrl+C / `asyncio.CancelledError` during execution:
+    - Cancels resting Maker order (`open_orders` emptied)
+    - Hedges remaining orderable exposure (`>= 1 contract`) before closing
+    - Transitions FSM to `HALTED` and closes gateway cleanly
+    """
+    cfg = _make_config(
+        direction=ArbDirection.POSITIVE,
+        target_notional_usdt=Decimal("10000"),
+        hedge_threshold_usdt=Decimal("2000"),  # Keep 0.015 BTC unhedged until shutdown
+    )
+    bus = AsyncEventBus()
+    gw = SimulatedExchangeGateway(
+        cfg.exchange,
+        ExchangeCredentials("k", "s", "p", simulated=True),
+        bus,
+        spot_meta=okx_btc_spot_meta,
+        perp_meta=okx_btc_perp_meta,
+        initial_spot_book=_book("BTC-USDT", "60000.0", "60002.0"),
+        initial_perp_book=_book("BTC-USDT-SWAP", "60010.0", "60012.0"),
+    )
+    eng = ArbitrageExecutionEngine(
+        cfg, gw, bus, tick_interval_sec=0.05, clock_ms=lambda: 1000
+    )
+
+    async def _run() -> None:
+        task = asyncio.create_task(eng.start())
+        for _ in range(40):
+            if eng.fsm.state == TaskState.RUNNING and gw.open_orders:
+                break
+            await asyncio.sleep(0.01)
+
+        # Partially fill 0.015 BTC ($900 < $2000 threshold, leaving rest of slice open on book)
+        await gw.fill_open_maker_order(Decimal("0.015"), ts_ms=1000)
+        assert len(gw.open_orders) == 1
+        assert not any(r.tag == "arbtaker" for r in gw.placed_orders)
+
+        # Simulate Ctrl+C cancellation
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_run())
+
+    assert eng.fsm.state == TaskState.HALTED
+    assert gw.closed
+    assert len(gw.open_orders) == 0
+    assert len(gw.canceled_order_ids) >= 1
+    assert any(r.tag == "arbtaker" for r in gw.placed_orders)
+    assert abs(eng.accumulator.raw_net_delta_base) < okx_btc_perp_meta.contract_val
+
+
+def test_cli_run_handles_keyboard_interrupt_gracefully(monkeypatch: Any) -> None:
+    from click.testing import CliRunner
+    import funding_arb.cli as cli_mod
+
+    class FakeStore:
+        def __init__(self, _path: str) -> None:
+            self.closed = False
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class InterruptEngine:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def start(self) -> None:
+            raise KeyboardInterrupt
+
+    fake_store_holder: list[FakeStore] = []
+
+    def _make_store(path: str) -> FakeStore:
+        st = FakeStore(path)
+        fake_store_holder.append(st)
+        return st
+
+    monkeypatch.setattr(cli_mod, "SqliteStateStore", _make_store)
+    monkeypatch.setattr(cli_mod, "ArbitrageExecutionEngine", InterruptEngine)
+    monkeypatch.setattr(cli_mod, "create_gateway", lambda *_a, **_kw: object())
+
+    root = Path(__file__).resolve().parents[1]
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_mod.main,
+        ["run", "-c", str(root / "configs" / "okx_arb.example.yaml")],
+    )
+    assert res.exit_code == 0, res.output
+    assert "stopped gracefully" in res.output.lower()
+    assert fake_store_holder and fake_store_holder[0].closed
+
 

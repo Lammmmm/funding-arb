@@ -7,6 +7,7 @@ from decimal import Decimal
 from loguru import logger
 
 from funding_arb.core.enums import InstrumentType, LegRole, LegType
+from funding_arb.core.events import AsyncEventBus
 from funding_arb.core.exceptions import OrderNotFoundError
 from funding_arb.core.types import FillEvent, LegSpec
 from funding_arb.execution.accumulator import ExposureAccumulator
@@ -36,6 +37,7 @@ class ReconcileReport:
     repaired_fills: int = 0
     has_unresolved_drift: bool = False
     message: str = "ok"
+    recovered_fills: tuple[FillEvent, ...] = ()
 
 
 class PositionReconciler:
@@ -55,6 +57,7 @@ class PositionReconciler:
         notifier: BaseNotifier | None = None,
         state_store: BaseStateStore | None = None,
         task_id: str = "",
+        event_bus: AsyncEventBus | None = None,
     ) -> None:
         self.gateway = gateway
         self.accumulator = accumulator
@@ -64,6 +67,7 @@ class PositionReconciler:
         self.notifier: BaseNotifier = notifier or NoopNotifier()
         self.state_store = state_store
         self.task_id = task_id
+        self.event_bus = event_bus
 
         self._baseline_captured = False
         self._baseline_spot_base = Decimal("0")
@@ -78,16 +82,27 @@ class PositionReconciler:
         self.spot_leg = spot_leg
         self.perp_leg = perp_leg
 
-    async def capture_baseline(self) -> tuple[Decimal, Decimal]:
-        """Record starting REST positions on Spot/Margin and Perp legs before trading begins."""
+    async def capture_baseline(
+        self,
+        *,
+        recovered_spot_delta: Decimal = Decimal("0"),
+        recovered_perp_delta: Decimal = Decimal("0"),
+    ) -> tuple[Decimal, Decimal]:
+        """
+        Record starting REST positions on Spot/Margin and Perp legs before trading begins.
+        When resuming after crash recovery, subtracts `recovered_*_delta` so pre-crash
+        unhedged exposure remains visible to reconciliation.
+        """
         if self.spot_leg is None or self.perp_leg is None:
             raise ValueError("spot_leg and perp_leg must be set before capture_baseline()")
-        self._baseline_spot_base = await self.gateway.get_net_position_base(
+        cur_spot = await self.gateway.get_net_position_base(
             self.spot_leg.symbol, self.spot_leg.inst_type
         )
-        self._baseline_perp_base = await self.gateway.get_net_position_base(
+        cur_perp = await self.gateway.get_net_position_base(
             self.perp_leg.symbol, self.perp_leg.inst_type
         )
+        self._baseline_spot_base = cur_spot - recovered_spot_delta
+        self._baseline_perp_base = cur_perp - recovered_perp_delta
         self._baseline_captured = True
         return self._baseline_spot_base, self._baseline_perp_base
 
@@ -174,7 +189,20 @@ class PositionReconciler:
                 message="matched",
             )
 
-        repaired = await self._recover_missed_order_fills()
+        recovered_fills = await self._recover_missed_order_fills()
+        repaired = len(recovered_fills)
+        if repaired > 0 and self.event_bus is not None:
+            # Re-query REST positions in case publishing recovered fills triggered immediate hedging
+            spot_pos = await self.gateway.get_net_position_base(
+                self.spot_leg.symbol, self.spot_leg.inst_type
+            )
+            perp_pos = await self.gateway.get_net_position_base(
+                self.perp_leg.symbol, self.perp_leg.inst_type
+            )
+            exchange_net_delta = (spot_pos - self._baseline_spot_base) + (
+                perp_pos - self._baseline_perp_base
+            )
+
         acc_after = self.accumulator.raw_net_delta_base
         discrepancy_after = exchange_net_delta - acc_after
         has_drift = abs(discrepancy_after) >= tolerance
@@ -204,10 +232,11 @@ class PositionReconciler:
             repaired_fills=repaired,
             has_unresolved_drift=has_drift,
             message=msg,
+            recovered_fills=tuple(recovered_fills),
         )
 
-    async def _recover_missed_order_fills(self) -> int:
-        repaired = 0
+    async def _recover_missed_order_fills(self) -> list[FillEvent]:
+        recovered: list[FillEvent] = []
         for cid, ref in list(self._tracked_orders.items()):
             if cid in self._settled_order_ids:
                 continue
@@ -254,14 +283,19 @@ class PositionReconciler:
                     is_maker=(ref.leg_role == LegRole.MAKER),
                     ts_ms=order.updated_ts_ms,
                 )
-                if self.accumulator.record_fill(synthetic_fill):
+                if self.event_bus is not None:
+                    prev_qty = self._recorded_fill_qty.get(cid, Decimal("0"))
+                    await self.event_bus.publish(synthetic_fill)
+                    if self._recorded_fill_qty.get(cid, Decimal("0")) > prev_qty:
+                        recovered.append(synthetic_fill)
+                elif self.accumulator.record_fill(synthetic_fill):
                     self.record_known_fill(synthetic_fill)
                     if self.state_store is not None and self.task_id:
                         with suppress(Exception):
                             await self.state_store.save_fill(self.task_id, synthetic_fill)
-                    repaired += 1
+                    recovered.append(synthetic_fill)
 
             if order.status.is_terminal:
                 self._settled_order_ids.add(cid)
 
-        return repaired
+        return recovered
