@@ -1,0 +1,210 @@
+"""Unit tests for WP-06: OKX funding rate scanner & `funding-arb scan` CLI command."""
+
+import asyncio
+from decimal import Decimal
+from typing import Any
+
+from click.testing import CliRunner
+import httpx
+
+from funding_arb.cli import main as cli_main
+from funding_arb.config.loader import ExchangeCredentials
+from funding_arb.config.schema import ExchangeConfig
+from funding_arb.core.enums import ArbDirection, VenueId
+from funding_arb.core.events import AsyncEventBus
+from funding_arb.gateways.okx.gateway import OkxExchangeGateway
+from funding_arb.strategy.scanner import (
+    format_opportunities_table,
+    scan_okx_funding_opportunities,
+)
+
+
+def _mock_okx_scan_handler(request: httpx.Request) -> httpx.Response:
+    path = request.url.path
+    q = request.url.params
+
+    if path == "/api/v5/public/instruments" and q.get("instType") == "SWAP":
+        return httpx.Response(
+            200,
+            json={
+                "code": "0",
+                "data": [
+                    {"instId": "BTC-USDT-SWAP", "ctValCcy": "BTC", "settleCcy": "USDT", "state": "live"},
+                    {"instId": "SOL-USDT-SWAP", "ctValCcy": "SOL", "settleCcy": "USDT", "state": "live"},
+                    {"instId": "DOGE-USDT-SWAP", "ctValCcy": "DOGE", "settleCcy": "USDT", "state": "live"},
+                    {"instId": "TINY-USDT-SWAP", "ctValCcy": "TINY", "settleCcy": "USDT", "state": "live"},
+                    {"instId": "BTC-USD-SWAP", "ctValCcy": "USD", "settleCcy": "BTC", "state": "live"},
+                ],
+            },
+        )
+
+    if path == "/api/v5/market/tickers" and q.get("instType") == "SWAP":
+        return httpx.Response(
+            200,
+            json={
+                "code": "0",
+                "data": [
+                    {"instId": "BTC-USDT-SWAP", "last": "60000", "volCcy24h": "2000"},   # 120M
+                    {"instId": "SOL-USDT-SWAP", "last": "150", "volCcy24h": "400000"},   # 60M
+                    {"instId": "DOGE-USDT-SWAP", "last": "0.2", "volCcy24h": "50000000"},  # 10M
+                    {"instId": "TINY-USDT-SWAP", "last": "1", "volCcy24h": "500000"},    # 0.5M (filtered!)
+                ],
+            },
+        )
+
+    if path == "/api/v5/public/funding-rate":
+        inst_id = q.get("instId")
+        rates: dict[str, dict[str, Any]] = {
+            "BTC-USDT-SWAP": {
+                "instId": "BTC-USDT-SWAP",
+                "fundingRate": "0.0002",   # +21.90% gross APR
+                "nextFundingRate": "0.00022",
+                "fundingTime": "1700028800000",
+                "nextFundingTime": "1700057600000",  # 8h
+            },
+            "SOL-USDT-SWAP": {
+                "instId": "SOL-USDT-SWAP",
+                "fundingRate": "-0.0005",  # 54.75% gross APR (negative arb)
+                "nextFundingRate": "-0.00045",
+                "fundingTime": "1700028800000",
+                "nextFundingTime": "1700057600000",  # 8h
+            },
+            "DOGE-USDT-SWAP": {
+                "instId": "DOGE-USDT-SWAP",
+                "fundingRate": "-0.0003",  # 32.85% gross APR, but high borrow cost!
+                "nextFundingRate": "-0.0003",
+                "fundingTime": "1700028800000",
+                "nextFundingTime": "1700057600000",
+            },
+        }
+        if inst_id == "ANY":
+            return httpx.Response(200, json={"code": "0", "data": list(rates.values())})
+        if inst_id in rates:
+            return httpx.Response(200, json={"code": "0", "data": [rates[inst_id]]})
+        return httpx.Response(200, json={"code": "0", "data": []})
+
+    if path == "/api/v5/account/interest-limits":
+        return httpx.Response(
+            200,
+            json={
+                "code": "0",
+                "data": [
+                    {
+                        "records": [
+                            {"ccy": "SOL", "rate": "0.00001", "availLoan": "1000"},   # 8.76% APR
+                            {"ccy": "DOGE", "rate": "0.00003", "availLoan": "50000"},  # 26.28% APR
+                        ]
+                    }
+                ],
+            },
+        )
+
+    if path == "/api/v5/public/interest-rate-loan-quota":
+        return httpx.Response(
+            200,
+            json={
+                "code": "0",
+                "data": [
+                    {
+                        "basic": [
+                            {"ccy": "SOL", "rate": "0.00024", "quota": "500"},   # 0.00001/hr = 8.76% APR
+                            {"ccy": "DOGE", "rate": "0.00072", "quota": "50000"},  # 0.00003/hr = 26.28% APR
+                        ]
+                    }
+                ],
+            },
+        )
+
+    raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+
+def test_scan_okx_funding_opportunities_filters_ranks_and_falls_back_to_public_borrow() -> None:
+    transport = httpx.MockTransport(_mock_okx_scan_handler)
+
+    async def _run() -> None:
+        # 1. Authenticated scan
+        gw_auth = OkxExchangeGateway(
+            ExchangeConfig(venue=VenueId.OKX),
+            ExchangeCredentials("ak", "sec", "pass", simulated=True),
+            AsyncEventBus(),
+            http_transport=transport,
+        )
+        await gw_auth.connect()
+        items = await scan_okx_funding_opportunities(
+            gw_auth,
+            min_volume_24h_usdt=Decimal("5000000"),
+            direction_filter="all",
+            top_n=10,
+            round_trip_fee_bps=Decimal("12"),
+            holding_days_assumption=Decimal("7"),
+        )
+        await gw_auth.close()
+
+        # TINY-USDT-SWAP (0.5M) and BTC-USD-SWAP (coin-margined) excluded -> 3 items
+        assert [i.symbol for i in items] == [
+            "SOL-USDT-SWAP",
+            "BTC-USDT-SWAP",
+            "DOGE-USDT-SWAP",
+        ]
+        sol, btc, doge = items
+        assert sol.score.recommended_direction == ArbDirection.NEGATIVE
+        assert sol.score.gross_funding_apr_pct == Decimal("54.75")
+        assert sol.score.borrow_cost_apr_pct == Decimal("8.76")
+        assert btc.score.recommended_direction == ArbDirection.POSITIVE
+        assert btc.score.borrow_cost_apr_pct == Decimal("0")
+        assert doge.score.borrow_cost_apr_pct == Decimal("26.28")
+        assert sol.score.net_apr_pct > btc.score.net_apr_pct > doge.score.net_apr_pct
+
+        # Table formatting check
+        table = format_opportunities_table(items)
+        assert "SOL-USDT-SWAP" in table
+        assert "BTC-USDT-SWAP" in table
+
+        # 2. Unauthenticated scan falls back cleanly to public interest-rate-loan-quota
+        gw_pub = OkxExchangeGateway(
+            ExchangeConfig(venue=VenueId.OKX),
+            ExchangeCredentials("", "", "", simulated=False),
+            AsyncEventBus(),
+            http_transport=transport,
+        )
+        await gw_pub.connect()
+        neg_only = await scan_okx_funding_opportunities(
+            gw_pub,
+            min_volume_24h_usdt=Decimal("5000000"),
+            direction_filter="negative",
+            top_n=1,
+        )
+        await gw_pub.close()
+        assert len(neg_only) == 1
+        assert neg_only[0].symbol == "SOL-USDT-SWAP"
+        assert neg_only[0].score.borrow_cost_apr_pct == Decimal("8.76")
+
+    asyncio.run(_run())
+
+
+def test_cli_scan_command_renders_table(monkeypatch: Any) -> None:
+    import funding_arb.cli as cli_mod
+
+    transport = httpx.MockTransport(_mock_okx_scan_handler)
+
+    def _patched_gateway(
+        config: ExchangeConfig, creds: ExchangeCredentials, bus: AsyncEventBus
+    ) -> OkxExchangeGateway:
+        return OkxExchangeGateway(config, creds, bus, http_transport=transport)
+
+    monkeypatch.setattr(cli_mod, "OkxExchangeGateway", _patched_gateway)
+    monkeypatch.setattr(
+        cli_mod,
+        "load_credentials",
+        lambda _venue: ExchangeCredentials("", "", "", simulated=True),
+    )
+
+    runner = CliRunner()
+    result = runner.invoke(
+        cli_main,
+        ["scan", "--venue", "okx", "--top", "5", "--min-volume", "5000000"],
+    )
+    assert result.exit_code == 0, result.output
+    assert "SOL-USDT-SWAP" in result.output
+    assert "BTC-USDT-SWAP" in result.output
+    assert "NetAPR%" in result.output

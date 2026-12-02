@@ -1,5 +1,6 @@
 """OKX V5 Unified Account Exchange Gateway implementation (Phase 1 primary target)."""
 
+import asyncio
 from contextlib import suppress
 from decimal import Decimal
 from typing import Any
@@ -324,6 +325,117 @@ class OkxExchangeGateway(BaseExchangeGateway):
         if not data:
             raise GatewayError(f"OKX interest-limits returned empty data for {ccy}")
         return parse_okx_borrow_rate(data[0], ccy)
+
+    async def list_usdt_swap_markets(self) -> list[dict[str, Any]]:
+        """Fetch all live USDT-margined perpetual swap instruments on OKX."""
+        data = await self.http.get(
+            "/api/v5/public/instruments",
+            params={"instType": "SWAP"},
+            auth=False,
+        )
+        return [
+            item
+            for item in data
+            if str(item.get("settleCcy", "")).upper() == "USDT"
+            and str(item.get("state", "live")).lower() == "live"
+        ]
+
+    async def get_swap_tickers_volume_usdt(self) -> dict[str, Decimal]:
+        """Fetch 24h USDT quote volume for all OKX SWAP pairs using exact Decimal math."""
+        data = await self.http.get(
+            "/api/v5/market/tickers",
+            params={"instType": "SWAP"},
+            auth=False,
+        )
+        volumes: dict[str, Decimal] = {}
+        for item in data:
+            inst_id = str(item.get("instId") or "")
+            if not inst_id:
+                continue
+            vol_ccy_raw = item.get("volCcy24h")
+            last_raw = item.get("last")
+            if vol_ccy_raw not in (None, "") and last_raw not in (None, ""):
+                volumes[inst_id] = Decimal(str(vol_ccy_raw)) * Decimal(str(last_raw))
+            else:
+                volumes[inst_id] = Decimal("0")
+        return volumes
+
+    async def get_all_funding_snapshots(
+        self, symbols: list[str] | None = None
+    ) -> dict[str, FundingSnapshot]:
+        """Batch-fetch funding rate snapshots, falling back to bounded per-symbol queries."""
+        snapshots: dict[str, FundingSnapshot] = {}
+        with suppress(GatewayError):
+            data = await self.http.get(
+                "/api/v5/public/funding-rate",
+                params={"instId": "ANY"},
+                auth=False,
+            )
+            for item in data:
+                inst_id = str(item.get("instId") or "")
+                if inst_id:
+                    snapshots[inst_id] = parse_okx_funding_snapshot(item)
+
+        if symbols:
+            missing = [sym for sym in symbols if sym not in snapshots]
+            if missing:
+                sem = asyncio.Semaphore(10)
+
+                async def _fetch_one(sym: str) -> None:
+                    async with sem:
+                        with suppress(GatewayError):
+                            snapshots[sym] = await self.get_funding_snapshot(sym)
+
+                await asyncio.gather(*(_fetch_one(sym) for sym in missing))
+
+        return snapshots
+
+    async def get_all_borrow_rates(self) -> dict[str, BorrowRateSnapshot]:
+        """
+        Fetch hourly borrow rates for all marginable currencies.
+        Uses authenticated `/api/v5/account/interest-limits` when credentials are provided,
+        and falls back to public `/api/v5/public/interest-rate-loan-quota`.
+        """
+        rates: dict[str, BorrowRateSnapshot] = {}
+        if (
+            self.credentials.api_key
+            and self.credentials.api_secret
+            and self.credentials.passphrase
+        ):
+            with suppress(Exception):
+                data = await self.http.get("/api/v5/account/interest-limits", auth=True)
+                if data:
+                    for rec in data[0].get("records", []):
+                        ccy = str(rec.get("ccy") or "").upper()
+                        if ccy:
+                            rates[ccy] = parse_okx_borrow_rate(rec, ccy)
+                if rates:
+                    return rates
+
+        pub_data = await self.http.get(
+            "/api/v5/public/interest-rate-loan-quota", auth=False
+        )
+        if not pub_data:
+            return rates
+        for rec in pub_data[0].get("basic", []):
+            ccy = str(rec.get("ccy") or "").upper()
+            raw_rate = rec.get("rate")
+            if not ccy or raw_rate in (None, ""):
+                continue
+            # OKX public basic `rate` is daily interest rate -> divide by 24 for hourly rate
+            hourly = Decimal(str(raw_rate)) / Decimal("24")
+            quota = (
+                Decimal(str(rec["quota"]))
+                if rec.get("quota") not in (None, "")
+                else Decimal("0")
+            )
+            rates[ccy] = BorrowRateSnapshot(
+                venue=VenueId.OKX,
+                ccy=ccy,
+                hourly_rate=hourly,
+                max_borrowable=quota,
+            )
+        return rates
 
     @staticmethod
     def _ensure_okx_item_ok(data: list[dict[str, Any]], context: str) -> dict[str, Any]:

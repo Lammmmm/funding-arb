@@ -1,16 +1,24 @@
 """Command-line interface for the Funding Rate Arbitrage Execution Engine."""
 
 import asyncio
+from decimal import Decimal
 import click
 
-from funding_arb.config.loader import load_app_config, load_credentials
+from funding_arb.config.loader import ExchangeCredentials, load_app_config, load_credentials
+from funding_arb.config.schema import ExchangeConfig
+from funding_arb.core.enums import VenueId
 from funding_arb.core.events import AsyncEventBus
 from funding_arb.execution.engine import ArbitrageExecutionEngine
+from funding_arb.gateways.okx.gateway import OkxExchangeGateway
 from funding_arb.gateways.registry import create_gateway
 from funding_arb.monitor.logger import setup_logging
 from funding_arb.monitor.notifier import build_notifier_from_env
 from funding_arb.storage.state_store import SqliteStateStore
 from funding_arb.strategy.leg_planner import build_leg_plan
+from funding_arb.strategy.scanner import (
+    format_opportunities_table,
+    scan_okx_funding_opportunities,
+)
 
 
 @click.group()
@@ -103,6 +111,76 @@ def run_cmd(config_path: str) -> None:
             await store.close()
 
     asyncio.run(_run())
+
+
+@main.command("scan")
+@click.option(
+    "--venue",
+    default="okx",
+    type=click.Choice(["okx"], case_sensitive=False),
+    help="Target exchange venue to scan.",
+)
+@click.option("--top", default=15, show_default=True, type=int, help="Top N opportunities.")
+@click.option(
+    "--min-volume",
+    default="5000000",
+    show_default=True,
+    type=str,
+    help="Minimum 24h quote volume in USDT.",
+)
+@click.option(
+    "--direction",
+    default="all",
+    show_default=True,
+    type=click.Choice(["all", "positive", "negative"], case_sensitive=False),
+    help="Filter by arbitrage direction.",
+)
+@click.option(
+    "--fee-bps",
+    default="12",
+    show_default=True,
+    type=str,
+    help="Round-trip trading fee assumption in bps.",
+)
+@click.option(
+    "--holding-days",
+    default="7",
+    show_default=True,
+    type=str,
+    help="Assumed holding days for fee amortization.",
+)
+def scan_cmd(
+    venue: str,
+    top: int,
+    min_volume: str,
+    direction: str,
+    fee_bps: str,
+    holding_days: str,
+) -> None:
+    """Scan USDT perpetual funding rates and rank net APR opportunities."""
+    venue_id = VenueId(venue.lower())
+    creds = load_credentials(venue_id)
+    exch_cfg = ExchangeConfig(venue=venue_id)
+    bus = AsyncEventBus()
+    gateway = OkxExchangeGateway(exch_cfg, creds, bus)
+
+    async def _scan() -> str:
+        await gateway.connect()
+        try:
+            items = await scan_okx_funding_opportunities(
+                gateway,
+                min_volume_24h_usdt=Decimal(min_volume),
+                direction_filter=direction,
+                top_n=top,
+                round_trip_fee_bps=Decimal(fee_bps),
+                holding_days_assumption=Decimal(holding_days),
+            )
+            return format_opportunities_table(items)
+        finally:
+            await gateway.close()
+
+    table = asyncio.run(_scan())
+    click.echo(table)
 
 
 if __name__ == "__main__":
