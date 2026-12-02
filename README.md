@@ -1,0 +1,93 @@
+# Funding-Arb：低敞口正反向资金费套利下单系统
+
+一套专为生产级量化交易架构设计的**加密货币资金费率套利执行引擎（Funding Rate Arbitrage Execution Engine）**。
+
+支持 **正向套利**（买现货 + 空永续）与 **反向套利**（全仓自动借币卖现货 + 多永续）的建仓与平仓全生命周期执行。核心采用 **“单腿切片挂单（Maker 追盘口）+ 实时累计未对冲敞口 + 达阈值/超时/异动另一腿立即市价或激进 IOC 对冲（Taker）”** 的低敞口架构，一期优先对接 **OKX V5 统一账户**，二期无缝扩展 **Binance（Portfolio Margin / Classic）**。
+
+---
+
+## 核心架构特性
+
+- **极低方向性敞口（Low-Exposure Maker-Taker Loop）**
+  - Maker 腿切片挂 `Post-Only` 限价单抢占盘口最优价，省手续费并赚取点差；
+  - `ExposureAccumulator` 以 `Decimal` 精度实时追踪已成交净敞口，支持**金额阈值（如满 500U）**、**最长滞留时间（如 12s）**、**不利行情偏移（如 12 bps）**与**尾盘清扫**四重触发机制，立即驱动 Taker 腿市价或滑点保护 IOC 对冲。
+- **实战魔鬼细节全覆盖**
+  - **合约面值自动对齐**：内置 `ctVal`（如 OKX 永续按张下单）与基础币 `qty_base` 双向无损换算，不足 1 张的碎股自动留存残差池滚动累计；
+  - **OKX 市价买单防坑**：强制注入 `tgtCcy="base_ccy"`，杜绝按 USDT 金额误算币数；
+  - **扣币手续费净值补偿**：自动修正现货买入扣除基础币手续费带来的累计空头偏移；
+  - **在途对冲防重入锁（In-Flight Hedge Lock）**与 `fill_id` 幂等去重，严防高并发 WS 推送触发双倍对冲。
+- **全周期风控防线**
+  - 盘前账户模式、杠杆倍数、维持保证金率、反套可借额度与借币年化利率上限自检；
+  - 盘中跨腿基差准入守门员（贴水过深自动撤单暂停等待修复）；
+  - 最大裸露敞口硬熔断与跛脚单（Legging Failure）自动反向平仓自愈。
+- **面向多 AI Agent 协作研发设计**
+  - 严格分层解耦，配备详尽的 [`AGENTS.md`](./AGENTS.md)、[`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) 与模块化任务包 [`docs/AGENT_WORKPACKS.md`](./docs/AGENT_WORKPACKS.md)（`WP-01` ~ `WP-07`）。
+
+---
+
+## 目录结构
+
+```text
+├── AGENTS.md                     # AI Agent 协作研发宪章与量化编码铁律
+├── configs/
+│   ├── okx_arb.example.yaml      # OKX 正向/反向套利执行任务配置模板
+│   └── binance_arb.example.yaml  # Binance 套利执行任务配置模板
+├── docs/
+│   ├── ARCHITECTURE.md           # 系统架构、状态机、低敞口数学模型与跨所差异对照
+│   └── AGENT_WORKPACKS.md        # 供后续 Agent 认领开发的模块化任务包 (WP-01 ~ WP-07)
+├── src/funding_arb/
+│   ├── core/                     # 领域模型、枚举、Decimal 精度/张数转换、异步事件总线
+│   ├── config/                   # Pydantic v2 强类型配置校验与环境变量加载
+│   ├── gateways/                 # BaseExchangeGateway 统一契约 + OKX & Binance 适配器包
+│   ├── strategy/                 # 四象限双腿规划器、Maker 盘口定价器、净年化费率评估器
+│   ├── execution/                # 任务状态机、净敞口累计器、Taker 对冲器、对账器、主引擎
+│   ├── risk/                     # 盘前自检、实时风控熔断守卫、紧急跛脚自愈器
+│   ├── storage/                  # SQLite WAL 状态持久化与崩溃恢复接口
+│   ├── monitor/                  # Loguru 结构化日志与 Telegram/WxPusher/Webhook 告警
+│   └── cli.py                    # 命令行入口 (preview / run)
+└── tests/                        # 核心算法、契约、配置校验与状态机单元测试
+```
+
+---
+
+## 快速开始
+
+### 1. 安装依赖
+
+```powershell
+python -m pip install -e ".[dev]"
+```
+
+### 2. 配置环境变量
+
+复制 `.env.example` 为 `.env` 并填入模拟盘或实盘 API 密钥（`.gitignore` 已严格排除 `.env`）：
+
+```powershell
+Copy-Item .env.example .env
+```
+
+### 3. 预览套利双腿执行蓝图
+
+```powershell
+funding-arb preview -c configs/okx_arb.example.yaml
+funding-arb preview -c configs/binance_arb.example.yaml
+```
+
+### 4. 运行单元测试
+
+```powershell
+python -m pytest -v
+```
+
+---
+
+## 后续 Agent 开发路线图
+
+请直接把 [`docs/AGENT_WORKPACKS.md`](./docs/AGENT_WORKPACKS.md) 中的编号任务指派给后续编码 Agent：
+- **`WP-01`**：OKX V5 REST Gateway 实现
+- **`WP-02`**：OKX V5 WebSocket 实时行情与订单/成交流实现
+- **`WP-03`**：`ArbitrageExecutionEngine` 主执行协调循环闭环
+- **`WP-04`**：定时 REST 仓位对账器与跛脚失败反向平仓自愈
+- **`WP-05`**：SQLite 崩溃恢复持久化与多渠道告警推送
+- **`WP-06`**：全市场正反向资金费率净收益扫描器 CLI
+- **`WP-07`**：Binance Portfolio Margin / Classic 网关接入

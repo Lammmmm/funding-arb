@@ -1,0 +1,57 @@
+# ============================================================================
+# Binance 资金费率套利执行配置预留示例 (Phase 2: Portfolio Margin / Classic)
+# ============================================================================
+
+system:
+  env: "demo"
+  log_level: "INFO"
+  state_db_path: "data/binance_state.sqlite3"
+  reconcile_interval_sec: 10.0
+
+exchange:
+  venue: "binance"
+  account_mode: "portfolio_margin"    # portfolio_margin (统一账户，推荐) | classic_split (现货+U本位分仓)
+  margin_mode: "cross"
+  leverage: 3
+  pos_mode: "net"                     # Binance One-way Mode (单向持仓)
+  recv_window_ms: 5000
+
+task:
+  task_id: "bn-eth-neg-open-001"
+  symbol_base: "ETH"
+  symbol_quote: "USDT"
+  spot_symbol: "ETHUSDT"
+  perp_symbol: "ETHUSDT"
+  direction: "negative"               # 反向套利示例：杠杆借 ETH 卖出 + U本位永续做多 ETHUSDT
+  action: "open"
+  target_notional_usdt: "15000"
+  target_base_qty: null
+  maker_leg: "spot"
+
+quoting:
+  pricing_mode: "inside_spread"
+  offset_bps: "0.0"
+  post_only: true                     # Binance GTX (Post-Only)
+  single_slice_usdt: "800"
+  requote_tolerance_bps: "1.5"
+  min_requote_interval_ms: 400
+  max_order_age_sec: 30.0
+  min_acceptable_basis_bps: "-4.0"
+
+hedging:
+  hedge_threshold_usdt: "400"
+  max_unhedged_sec: 10.0
+  adverse_move_bps: "12.0"
+  taker_order_type: "aggressive_ioc"
+  max_slippage_bps: "15.0"
+  max_hedge_retries: 3
+  retry_backoff_ms: 200
+  compensate_base_fee: true
+
+risk:
+  hard_max_unhedged_usdt: "2000"
+  min_margin_ratio: "1.50"
+  max_borrow_apr_pct: "12.0"
+  min_net_funding_apr_pct: "5.0"
+  max_consecutive_api_errors: 5
+  auto_unwind_on_hedge_fail: true

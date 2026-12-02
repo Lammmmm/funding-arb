@@ -1,0 +1,42 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments & Packaging
+.venv/
+venv/
+ENV/
+env/
+build/
+dist/
+*.egg-info/
+src/*.egg-info/
+
+# Secrets & Local configs (NEVER COMMIT)
+.env
+.env.*
+!.env.example
+configs/*.local.yaml
+configs/*_secret.yaml
+
+# Runtime data, logs, SQLite state DBs
+data/
+logs/
+*.db
+*.sqlite
+*.sqlite3
+*.jsonl
+
+# Testing & Coverage
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

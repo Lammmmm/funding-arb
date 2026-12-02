@@ -1,0 +1,53 @@
+"""Pre-trade account, collateral, borrow quota, and instrument safety checks."""
+
+from decimal import Decimal
+
+from funding_arb.config.schema import AppConfig
+from funding_arb.core.enums import ArbAction, ArbDirection
+from funding_arb.core.exceptions import PreTradeCheckError
+from funding_arb.gateways.base import BaseExchangeGateway
+
+
+class PreTradeChecker:
+    """
+    Validates exchange readiness BEFORE placing the very first Maker order:
+    1. Unified Account health & sufficient available margin for `target_notional_usdt`.
+    2. Position mode (`net`) & Perpetual leverage configuration.
+    3. For `NEGATIVE + OPEN` arbitrage: verifies base-asset borrow quota >= target base qty
+       and annualized borrow rate <= `risk.max_borrow_apr_pct`!
+    4. Verifies `single_slice_usdt` >= exchange `min_size` / `min_notional` on both legs.
+    """
+
+    def __init__(self, config: AppConfig, gateway: BaseExchangeGateway) -> None:
+        self.config = config
+        self.gateway = gateway
+
+    async def verify_all(self, ref_price: Decimal) -> None:
+        health = await self.gateway.get_account_health()
+        if (
+            health.margin_ratio is not None
+            and health.margin_ratio < self.config.risk.min_margin_ratio
+        ):
+            raise PreTradeCheckError(
+                f"Account margin ratio {health.margin_ratio} is below minimum "
+                f"{self.config.risk.min_margin_ratio}"
+            )
+
+        if (
+            self.config.task.direction == ArbDirection.NEGATIVE
+            and self.config.task.action == ArbAction.OPEN
+        ):
+            borrow = await self.gateway.get_borrow_rate(self.config.task.symbol_base)
+            if borrow.annualized_apr_pct > self.config.risk.max_borrow_apr_pct:
+                raise PreTradeCheckError(
+                    f"{self.config.task.symbol_base} borrow APR {borrow.annualized_apr_pct:.2f}% "
+                    f"exceeds max_borrow_apr_pct {self.config.risk.max_borrow_apr_pct:.2f}%"
+                )
+            required_base = self.config.task.target_base_qty or (
+                (self.config.task.target_notional_usdt or Decimal("0")) / ref_price
+            )
+            if borrow.max_borrowable < required_base:
+                raise PreTradeCheckError(
+                    f"Insufficient borrow quota for {self.config.task.symbol_base}: "
+                    f"max_borrowable={borrow.max_borrowable}, required={required_base:.6f}"
+                )

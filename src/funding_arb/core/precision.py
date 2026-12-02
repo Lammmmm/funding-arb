@@ -1,0 +1,118 @@
+"""
+Exact Decimal precision utilities for tick rounding, lot truncation,
+contract multiplier (`ctVal`) conversion, and base-currency fee compensation.
+"""
+
+from decimal import Decimal, ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR
+
+from funding_arb.core.enums import OrderSide
+from funding_arb.core.exceptions import PrecisionConstraintError
+from funding_arb.core.types import FillEvent, InstrumentMeta
+
+
+def round_price_to_tick(
+    price: Decimal,
+    tick_size: Decimal,
+    side: OrderSide,
+    *,
+    aggressive: bool = False,
+) -> Decimal:
+    """
+    Align price to `tick_size` without violating maker/taker intent:
+    - Passive Maker BUY (`aggressive=False`): round FLOOR so we don't accidentally cross higher.
+    - Passive Maker SELL (`aggressive=False`): round CEILING so we don't accidentally cross lower.
+    - Aggressive Taker BUY (`aggressive=True`): round CEILING to ensure fill within cap.
+    - Aggressive Taker SELL (`aggressive=True`): round FLOOR to ensure fill within cap.
+    """
+    if tick_size <= Decimal("0"):
+        raise ValueError(f"tick_size must be positive, got {tick_size}")
+
+    if side == OrderSide.BUY:
+        rounding = ROUND_CEILING if aggressive else ROUND_FLOOR
+    else:
+        rounding = ROUND_FLOOR if aggressive else ROUND_CEILING
+
+    steps = (price / tick_size).to_integral_value(rounding=rounding)
+    return steps * tick_size
+
+
+def truncate_to_step(value: Decimal, step: Decimal) -> Decimal:
+    """Truncate a non-negative quantity down (ROUND_DOWN) to an exact multiple of `step`."""
+    if step <= Decimal("0"):
+        raise ValueError(f"step must be positive, got {step}")
+    if value <= Decimal("0"):
+        return Decimal("0")
+    steps = (value / step).to_integral_value(rounding=ROUND_DOWN)
+    return steps * step
+
+
+def base_qty_to_exchange_size(
+    qty_base: Decimal,
+    meta: InstrumentMeta,
+    *,
+    strict_min_check: bool = True,
+    ref_price: Decimal | None = None,
+) -> tuple[Decimal, Decimal]:
+    """
+    Convert normalized `qty_base` (e.g. BTC) into exchange-native order size (`sz`),
+    plus any un-orderable remainder in `qty_base` (`residual_base`).
+
+    Returns:
+        `(exchange_size, actual_base_qty)`
+        - For OKX BTC-USDT-SWAP (`is_contract=True, contract_val=0.01, lot_size=1`):
+          `qty_base = 0.027 BTC` -> `exchange_size = 2` contracts, `actual_base_qty = 0.02 BTC`.
+        - For Spot or Binance USDT-M (`is_contract=False, contract_val=1, lot_size=0.001`):
+          `qty_base = 0.0279 BTC` -> `exchange_size = 0.027`, `actual_base_qty = 0.027 BTC`.
+    """
+    if qty_base <= Decimal("0"):
+        if strict_min_check:
+            raise PrecisionConstraintError(f"Order qty_base must be > 0, got {qty_base}")
+        return Decimal("0"), Decimal("0")
+
+    raw_size = qty_base / meta.contract_val if meta.is_contract else qty_base
+    aligned_size = truncate_to_step(raw_size, meta.lot_size)
+    actual_base_qty = aligned_size * meta.contract_val if meta.is_contract else aligned_size
+
+    if aligned_size < meta.min_size:
+        if strict_min_check:
+            raise PrecisionConstraintError(
+                f"{meta.symbol}: aligned size {aligned_size} < min_size {meta.min_size} "
+                f"(from qty_base={qty_base}, contract_val={meta.contract_val})"
+            )
+        return Decimal("0"), Decimal("0")
+
+    if ref_price is not None and meta.min_notional > Decimal("0"):
+        notional = actual_base_qty * ref_price
+        if notional < meta.min_notional:
+            if strict_min_check:
+                raise PrecisionConstraintError(
+                    f"{meta.symbol}: notional {notional} < min_notional {meta.min_notional}"
+                )
+            return Decimal("0"), Decimal("0")
+
+    return aligned_size, actual_base_qty
+
+
+def exchange_size_to_base_qty(exchange_size: Decimal, meta: InstrumentMeta) -> Decimal:
+    """Convert exchange-native size (contracts or coins) back into normalized `qty_base`."""
+    return exchange_size * meta.contract_val if meta.is_contract else exchange_size
+
+
+def compute_net_fill_delta(
+    fill: FillEvent,
+    base_ccy: str,
+    *,
+    compensate_base_fee: bool = True,
+) -> Decimal:
+    """
+    Compute exact net base-asset inventory delta from a `FillEvent`.
+
+    Why this matters in live trading:
+    When buying Spot BTC-USDT without VIP/OKB/BNB fee deduction, exchanges deduct the fee
+    directly from the received BTC (e.g. buy 0.1000 BTC, fee = +0.0001 BTC -> net +0.0999 BTC).
+    If we don't track net inventory delta, after 100 slices we accumulate a naked short Perp bias!
+    """
+    gross_signed = fill.fill_qty_base if fill.side == OrderSide.BUY else -fill.fill_qty_base
+    if compensate_base_fee and fill.fee_ccy.upper() == base_ccy.upper():
+        return gross_signed - fill.fee
+    return gross_signed

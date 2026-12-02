@@ -1,0 +1,157 @@
+"""
+Smart Maker Quoter: computes Post-Only limit prices, checks entry/exit basis gates,
+and determines when active Maker orders should be amended to chase the top of book.
+"""
+
+from dataclasses import dataclass
+from decimal import Decimal
+
+from funding_arb.config.schema import QuotingConfig
+from funding_arb.core.enums import OrderSide, PricingMode
+from funding_arb.core.precision import round_price_to_tick
+from funding_arb.core.types import InstrumentMeta, OrderBookSnapshot, OrderState
+
+BPS_DIVISOR = Decimal("10000")
+
+
+@dataclass(frozen=True, slots=True)
+class QuoteProposal:
+    """Computed Maker quote decision."""
+
+    allowed_by_basis: bool
+    basis_bps: Decimal
+    target_price: Decimal | None
+    reason: str = ""
+
+
+def compute_effective_basis_bps(
+    *,
+    buy_leg_price: Decimal,
+    sell_leg_price: Decimal,
+) -> Decimal:
+    """
+    Compute execution spread / basis benefit in basis points (bps) for ANY pair of legs:
+        effective_basis_bps = (sell_leg_price - buy_leg_price) / buy_leg_price * 10000
+
+    Why this formula generalizes cleanly across all 4 arbitrage quadrants:
+    - Positive Open  (Buy Spot, Sell Perp): `(perp_bid - spot_buy_px) / spot_buy_px * 1e4`
+      > 0 means Perp trades at a premium (contango) -> we EARN extra spread on entry!
+    - Positive Close (Sell Spot, Buy Perp): `(spot_sell_px - perp_ask) / perp_ask * 1e4`
+      > 0 means Spot trades higher than Perp -> we EARN spread on exit!
+    - Negative Open  (Sell Margin, Buy Perp): `(spot_sell_px - perp_ask) / perp_ask * 1e4`
+      > 0 means Perp trades at a discount (backwardation) -> favorable entry!
+    - Negative Close (Buy Margin, Sell Perp): `(perp_bid - spot_buy_px) / spot_buy_px * 1e4`
+    """
+    if buy_leg_price <= Decimal("0"):
+        raise ValueError(f"buy_leg_price must be > 0, got {buy_leg_price}")
+    return ((sell_leg_price - buy_leg_price) / buy_leg_price) * BPS_DIVISOR
+
+
+class MakerQuoter:
+    """Stateless/pure Maker pricing and re-quoting calculator."""
+
+    def __init__(self, config: QuotingConfig) -> None:
+        self.config = config
+
+    def compute_maker_price(
+        self,
+        book: OrderBookSnapshot,
+        side: OrderSide,
+        meta: InstrumentMeta,
+    ) -> Decimal:
+        """Calculate passive Maker limit price guaranteed not to cross best opposite touch."""
+        best_bid = book.best_bid
+        best_ask = book.best_ask
+        if best_bid is None or best_ask is None:
+            raise ValueError(f"Orderbook for {meta.symbol} is empty or one-sided")
+
+        tick = meta.tick_size
+        mode = self.config.pricing_mode
+
+        if side == OrderSide.BUY:
+            if mode == PricingMode.BEST_TOUCH:
+                raw_px = best_bid.price
+            elif mode == PricingMode.INSIDE_SPREAD:
+                candidate = best_bid.price + tick
+                raw_px = candidate if candidate < best_ask.price else best_bid.price
+            else:  # OFFSET_BPS (positive offset_bps retreats deeper into passive book)
+                raw_px = best_bid.price * (Decimal("1") - self.config.offset_bps / BPS_DIVISOR)
+            aligned = round_price_to_tick(raw_px, tick, OrderSide.BUY, aggressive=False)
+            # Post-only safety clamp: strictly below best_ask
+            if self.config.post_only and aligned >= best_ask.price:
+                aligned = best_ask.price - tick
+            return aligned
+
+        # OrderSide.SELL
+        if mode == PricingMode.BEST_TOUCH:
+            raw_px = best_ask.price
+        elif mode == PricingMode.INSIDE_SPREAD:
+            candidate = best_ask.price - tick
+            raw_px = candidate if candidate > best_bid.price else best_ask.price
+        else:
+            raw_px = best_ask.price * (Decimal("1") + self.config.offset_bps / BPS_DIVISOR)
+        aligned = round_price_to_tick(raw_px, tick, OrderSide.SELL, aggressive=False)
+        if self.config.post_only and aligned <= best_bid.price:
+            aligned = best_bid.price + tick
+        return aligned
+
+    def propose_quote(
+        self,
+        *,
+        maker_book: OrderBookSnapshot,
+        taker_book: OrderBookSnapshot,
+        maker_side: OrderSide,
+        maker_meta: InstrumentMeta,
+    ) -> QuoteProposal:
+        """Compute Maker quote price and check whether current cross-leg basis meets threshold."""
+        maker_px = self.compute_maker_price(maker_book, maker_side, maker_meta)
+        if taker_book.best_bid is None or taker_book.best_ask is None:
+            return QuoteProposal(False, Decimal("-9999"), None, "taker_book_empty")
+
+        if maker_side == OrderSide.BUY:
+            # Maker buys, so Taker will sell at taker best_bid
+            buy_px = maker_px
+            sell_px = taker_book.best_bid.price
+        else:
+            # Maker sells, so Taker will buy at taker best_ask
+            sell_px = maker_px
+            buy_px = taker_book.best_ask.price
+
+        basis_bps = compute_effective_basis_bps(buy_leg_price=buy_px, sell_leg_price=sell_px)
+        if basis_bps < self.config.min_acceptable_basis_bps:
+            return QuoteProposal(
+                allowed_by_basis=False,
+                basis_bps=basis_bps,
+                target_price=maker_px,
+                reason=(
+                    f"basis {basis_bps:.2f} bps < min_acceptable "
+                    f"{self.config.min_acceptable_basis_bps:.2f} bps"
+                ),
+            )
+        return QuoteProposal(
+            allowed_by_basis=True,
+            basis_bps=basis_bps,
+            target_price=maker_px,
+            reason="ok",
+        )
+
+    def should_requote(
+        self,
+        active_order: OrderState,
+        desired_price: Decimal,
+        now_ts_ms: int,
+        last_requote_ts_ms: int,
+    ) -> bool:
+        """Decide whether an open Maker order should be amended to `desired_price`."""
+        if active_order.price is None or active_order.price == desired_price:
+            return False
+
+        if now_ts_ms - last_requote_ts_ms < self.config.min_requote_interval_ms:
+            return False
+
+        age_sec = (now_ts_ms - active_order.created_ts_ms) / 1000.0
+        if age_sec >= self.config.max_order_age_sec:
+            return True
+
+        drift_bps = (abs(desired_price - active_order.price) / active_order.price) * BPS_DIVISOR
+        return drift_bps >= self.config.requote_tolerance_bps

@@ -1,0 +1,24 @@
+"""OKX V5 API endpoints, enums, and error code constants."""
+
+OKX_REST_URL = "https://www.okx.com"
+
+# Production WebSocket endpoints
+OKX_WS_PUBLIC_URL = "wss://ws.okx.com:8443/ws/v5/public"
+OKX_WS_PRIVATE_URL = "wss://ws.okx.com:8443/ws/v5/private"
+
+# Demo Trading (模拟盘) WebSocket endpoints
+OKX_DEMO_WS_PUBLIC_URL = "wss://wspap.okx.com:8443/ws/v5/public?brokerId=9999"
+OKX_DEMO_WS_PRIVATE_URL = "wss://wspap.okx.com:8443/ws/v5/private?brokerId=9999"
+
+# OKX V5 Error Codes requiring special handling
+OKX_ERR_RATE_LIMIT = "50011"
+OKX_ERR_INSUFFICIENT_BALANCE = "51008"
+OKX_ERR_POST_ONLY_REJECTED = "51019"
+OKX_ERR_ORDER_NOT_EXIST = "51400"
+OKX_ERR_AMEND_ALREADY_FILLED = "51502"
+
+# OKX V5 Account Level (`acctLv`)
+OKX_ACCT_SIMPLE = "1"
+OKX_ACCT_SINGLE_CCY_MARGIN = "2"
+OKX_ACCT_MULTI_CCY_MARGIN = "3"
+OKX_ACCT_PORTFOLIO_MARGIN = "4"

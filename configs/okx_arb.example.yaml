@@ -1,0 +1,78 @@
+# ============================================================================
+# OKX 资金费率套利执行配置示例 (支持正向 / 反向套利，Maker 累计 + Taker 市价对冲)
+# ============================================================================
+
+system:
+  env: "demo"                         # "demo" (模拟盘) | "live" (实盘)
+  log_level: "INFO"
+  state_db_path: "data/okx_state.sqlite3"
+  reconcile_interval_sec: 10.0        # 定时 REST 仓位/订单对账间隔
+
+exchange:
+  venue: "okx"
+  account_mode: "unified_multi_ccy"   # unified_single_ccy | unified_multi_ccy | portfolio_margin
+  margin_mode: "cross"                # cross (全仓自动借币/共享保证金) | isolated
+  leverage: 3                         # 永续合约默认杠杆倍数 (建议 2x ~ 5x 控爆仓风险)
+  pos_mode: "net"                     # net (买卖单向持仓模式，套利强烈推荐) | long_short
+  recv_window_ms: 5000
+
+task:
+  task_id: "okx-btc-pos-open-001"
+  symbol_base: "BTC"
+  symbol_quote: "USDT"
+  spot_symbol: "BTC-USDT"
+  perp_symbol: "BTC-USDT-SWAP"
+
+  # 套利方向与动作:
+  # - direction: "positive" (正套: 买现货 + 空永续) | "negative" (反套: 借币卖现货 + 多永续)
+  # - action: "open" (建仓) | "close" (平仓)
+  direction: "positive"
+  action: "open"
+
+  # 目标总规模 (二选一，优先使用 target_notional_usdt；若指定 target_base_qty 则按币数精准执行)
+  target_notional_usdt: "20000"
+  target_base_qty: null
+
+  # 哪一腿挂限价单做 Maker:
+  # - "spot": 现货挂限价单累计，攒满阈值后永续合约直接市价/IOC对冲 (正套推荐: 永续盘口厚、滑点极低)
+  # - "perp": 永续挂限价单累计，攒满阈值后现货直接市价/IOC对冲
+  maker_leg: "spot"
+
+quoting:
+  pricing_mode: "inside_spread"       # best_touch | inside_spread | offset_bps
+  offset_bps: "0.0"                   # pricing_mode=offset_bps 时生效
+  post_only: true                     # 强制只做 Maker (GTX / post_only)，避免误吃单付 Taker 费
+  single_slice_usdt: "1000"           # 单笔 Maker 挂单切片上限 (建议 <= hedge_threshold_usdt * 2)
+  requote_tolerance_bps: "1.5"        # 盘口偏离超过 1.5 bps 时自动改单追盘口
+  min_requote_interval_ms: 400        # 改单防抖最小间隔 (毫秒)，保护 API 限频
+  max_order_age_sec: 30.0             # 单笔挂单最长存活时间，超时重挂刷新状态
+  # 建/平仓基差准入保护 (bps):
+  # 正套建仓基差 = (perp_bid - spot_maker_buy_px) / spot_maker_buy_px * 10000
+  # 例如设置为 -5.0 表示允许最多贴水 5 bps 建仓；低于该值自动撤单暂停等待基差修复
+  min_acceptable_basis_bps: "-5.0"
+
+hedging:
+  # 核心低敞口参数：当未对冲净敞口达到此 USDT 阈值 (且 >= Taker 最小下单粒度/1张) 立即对冲
+  hedge_threshold_usdt: "500"
+  # 时间兜底：若碎单成交未凑满 500U，但已满足最小下单量且暴露超过 12 秒，立即市价对冲
+  max_unhedged_sec: 12.0
+  # 行情异动兜底：未对冲期间若价格朝不利方向移动超过 12 bps，立即无视金额阈值市价对冲
+  adverse_move_bps: "12.0"
+  # Taker 腿下单类型:
+  # - "market": 直接市价单对冲
+  # - "aggressive_ioc": 以对手价穿透 max_slippage_bps 发 IOC 限价单 (等效带滑点保护帽的市价单)
+  taker_order_type: "market"
+  max_slippage_bps: "20.0"
+  max_hedge_retries: 3
+  retry_backoff_ms: 200
+  # 手续费扣币自动补偿：现货买入若扣基础币手续费，是否按净到账持仓计算敞口
+  compensate_base_fee: true
+
+risk:
+  # 硬性熔断上限：任何时刻未对冲净敞口超过此金额立即撤销全部 Maker 单并进入保护态
+  hard_max_unhedged_usdt: "2500"
+  min_margin_ratio: "1.50"            # 统一账户最低维持保证金率安全线 (150% = 1.50)
+  max_borrow_apr_pct: "15.0"          # 反向套利时最大允许年化借币利率 (%)，超限禁止开反套
+  min_net_funding_apr_pct: "5.0"      # 最小要求净年化资金费收益 (%) (仅自动策略模式参考)
+  max_consecutive_api_errors: 5       # 连续 API 异常达到次数触发任务暂停
+  auto_unwind_on_hedge_fail: true     # Taker 对冲连续失败后，是否在 Maker 腿反向市价平掉裸敞口
