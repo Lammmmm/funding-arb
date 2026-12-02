@@ -8,7 +8,12 @@ from funding_arb.core.types import now_ms
 
 ALLOWED_TRANSITIONS: dict[TaskState, set[TaskState]] = {
     TaskState.IDLE: {TaskState.PRE_CHECKING, TaskState.HALTED},
-    TaskState.PRE_CHECKING: {TaskState.RUNNING, TaskState.HALTED},
+    TaskState.PRE_CHECKING: {
+        TaskState.RUNNING,
+        TaskState.PAUSED_RISK,
+        TaskState.TAIL_SWEEPING,
+        TaskState.HALTED,
+    },
     TaskState.RUNNING: {
         TaskState.HEDGING,
         TaskState.PAUSED_BASIS,
@@ -35,11 +40,13 @@ ALLOWED_TRANSITIONS: dict[TaskState, set[TaskState]] = {
     },
     TaskState.PAUSED_RISK: {
         TaskState.RUNNING,
+        TaskState.TAIL_SWEEPING,
         TaskState.EMERGENCY_UNWIND,
         TaskState.HALTED,
     },
     TaskState.TAIL_SWEEPING: {
         TaskState.COMPLETED,
+        TaskState.PAUSED_RISK,
         TaskState.EMERGENCY_UNWIND,
         TaskState.HALTED,
     },

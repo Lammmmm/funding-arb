@@ -35,7 +35,24 @@ class RuntimeRiskGuard:
             )
         return RiskCheckVerdict(passed=True)
 
-    def check_exposure(self, abs_unhedged_notional_usdt: Decimal) -> RiskCheckVerdict:
+    def check_exposure(
+        self,
+        abs_unhedged_notional_usdt: Decimal,
+        *,
+        confirmed_abs_notional_usdt: Decimal | None = None,
+    ) -> RiskCheckVerdict:
+        if (
+            confirmed_abs_notional_usdt is not None
+            and confirmed_abs_notional_usdt > self.config.hard_max_unhedged_usdt
+        ):
+            return RiskCheckVerdict(
+                passed=False,
+                should_halt=True,
+                reason=(
+                    f"confirmed_unhedged_notional {confirmed_abs_notional_usdt:.2f} USDT > "
+                    f"hard_max {self.config.hard_max_unhedged_usdt:.2f} USDT"
+                ),
+            )
         if abs_unhedged_notional_usdt > self.config.hard_max_unhedged_usdt:
             return RiskCheckVerdict(
                 passed=False,

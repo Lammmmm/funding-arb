@@ -53,11 +53,50 @@ class TaskTargetConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_target_amount(self) -> "TaskTargetConfig":
-        if self.target_notional_usdt is None and self.target_base_qty is None:
+        has_notional = self.target_notional_usdt is not None
+        has_base = self.target_base_qty is not None
+        if not has_notional and not has_base:
             raise ValueError(
                 "Either `target_notional_usdt` or `target_base_qty` must be specified."
             )
+        if has_notional and has_base:
+            raise ValueError(
+                "Only one of `target_notional_usdt` or `target_base_qty` may be specified, not both."
+            )
         return self
+
+    def format_target_display(self) -> str:
+        """Render the single active target size using consistent preview/run semantics."""
+        if self.target_notional_usdt is not None:
+            return f"{self.target_notional_usdt} {self.symbol_quote}"
+        assert self.target_base_qty is not None
+        return f"{self.target_base_qty} {self.symbol_base}"
+
+    def compute_required_base_qty(self, ref_price: Decimal) -> Decimal:
+        """Compute total target quantity in base currency using consistent target semantics."""
+        if self.target_base_qty is not None:
+            return self.target_base_qty
+        assert self.target_notional_usdt is not None
+        if ref_price <= Decimal("0"):
+            return Decimal("0")
+        return self.target_notional_usdt / ref_price
+
+    def compute_remaining_base_qty(
+        self,
+        *,
+        filled_base: Decimal,
+        filled_notional_usdt: Decimal,
+        ref_price: Decimal,
+    ) -> Decimal:
+        """Compute remaining Maker target in base currency consistently with preview."""
+        if self.target_base_qty is not None:
+            rem = self.target_base_qty - filled_base
+            return rem if rem > Decimal("0") else Decimal("0")
+        assert self.target_notional_usdt is not None
+        rem_notional = self.target_notional_usdt - filled_notional_usdt
+        if rem_notional <= Decimal("0") or ref_price <= Decimal("0"):
+            return Decimal("0")
+        return rem_notional / ref_price
 
 
 class QuotingConfig(BaseModel):

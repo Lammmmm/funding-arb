@@ -14,6 +14,7 @@ from funding_arb.core.enums import (
     AccountMode,
     InstrumentType,
     LegRole,
+    LegType,
     MarginMode,
     OrderSide,
     OrderStatus,
@@ -31,6 +32,7 @@ from funding_arb.core.types import (
     AccountHealth,
     AmendOrderRequest,
     BorrowRateSnapshot,
+    FillEvent,
     FundingSnapshot,
     InstrumentMeta,
     OrderBookSnapshot,
@@ -53,10 +55,12 @@ from funding_arb.gateways.okx.mapper import (
     build_okx_order_payload,
     parse_okx_account_health,
     parse_okx_borrow_rate,
+    parse_okx_fill_event,
     parse_okx_funding_snapshot,
     parse_okx_instrument_meta,
     parse_okx_order_state,
     parse_okx_orderbook,
+    parse_okx_public_borrow_rates,
 )
 from funding_arb.gateways.okx.ws_manager import OkxWsManager
 
@@ -417,25 +421,7 @@ class OkxExchangeGateway(BaseExchangeGateway):
         )
         if not pub_data:
             return rates
-        for rec in pub_data[0].get("basic", []):
-            ccy = str(rec.get("ccy") or "").upper()
-            raw_rate = rec.get("rate")
-            if not ccy or raw_rate in (None, ""):
-                continue
-            # OKX public basic `rate` is daily interest rate -> divide by 24 for hourly rate
-            hourly = Decimal(str(raw_rate)) / Decimal("24")
-            quota = (
-                Decimal(str(rec["quota"]))
-                if rec.get("quota") not in (None, "")
-                else Decimal("0")
-            )
-            rates[ccy] = BorrowRateSnapshot(
-                venue=VenueId.OKX,
-                ccy=ccy,
-                hourly_rate=hourly,
-                max_borrowable=quota,
-            )
-        return rates
+        return parse_okx_public_borrow_rates(pub_data[0])
 
     @staticmethod
     def _ensure_okx_item_ok(data: list[dict[str, Any]], context: str) -> dict[str, Any]:
@@ -464,9 +450,15 @@ class OkxExchangeGateway(BaseExchangeGateway):
 
         placed_px = Decimal(payload["px"]) if "px" in payload else req.price
         ts = now_ms()
+        ex_ord_id = str(item.get("ordId") or "")
+        cl_ord_id = str(item.get("clOrdId") or req.client_order_id)
+        if ex_ord_id and req.tag in {"arbtaker", "arb_taker"}:
+            self.ws.register_exchange_order_role(ex_ord_id, LegRole.TAKER)
+        elif ex_ord_id and req.tag in {"arbmaker", "arb_maker"}:
+            self.ws.register_exchange_order_role(ex_ord_id, LegRole.MAKER)
         state = OrderState(
-            client_order_id=str(item.get("clOrdId") or req.client_order_id),
-            exchange_order_id=str(item.get("ordId") or ""),
+            client_order_id=cl_ord_id,
+            exchange_order_id=ex_ord_id,
             venue=VenueId.OKX,
             symbol=req.symbol,
             inst_type=req.inst_type,
@@ -621,6 +613,61 @@ class OkxExchangeGateway(BaseExchangeGateway):
         for state in states:
             self._cache_order(state)
         return states
+
+    async def get_order_fills(
+        self,
+        symbol: str,
+        inst_type: InstrumentType,
+        *,
+        client_order_id: str | None = None,
+        exchange_order_id: str | None = None,
+        leg_type: LegType | None = None,
+        leg_role: LegRole | None = None,
+    ) -> list[FillEvent] | None:
+        """Query OKX `/api/v5/trade/fills` for real per-trade fills of an order."""
+        ord_id = exchange_order_id
+        if not ord_id and client_order_id:
+            cached = self._order_cache.get(client_order_id)
+            if cached and cached.exchange_order_id:
+                ord_id = cached.exchange_order_id
+            else:
+                try:
+                    queried = await self.get_order(
+                        symbol, inst_type, client_order_id=client_order_id
+                    )
+                    ord_id = queried.exchange_order_id
+                except OrderNotFoundError:
+                    return []
+        if not ord_id:
+            return []
+
+        meta = await self.get_instrument_meta(symbol, inst_type)
+        okx_inst_type = OKX_INST_TYPE_MAP[inst_type]
+        data = await self.http.get(
+            "/api/v5/trade/fills",
+            params={
+                "instType": okx_inst_type,
+                "instId": symbol,
+                "ordId": ord_id,
+            },
+            auth=True,
+        )
+        resolved_leg_type = leg_type or (
+            LegType.PERP if inst_type == InstrumentType.PERP else LegType.SPOT
+        )
+        resolved_leg_role = leg_role or LegRole.MAKER
+        fills: list[FillEvent] = []
+        for entry in data:
+            fill = parse_okx_fill_event(
+                entry,
+                meta,
+                leg_type=resolved_leg_type,
+                leg_role=resolved_leg_role,
+                default_client_order_id=client_order_id or "",
+            )
+            if fill is not None:
+                fills.append(fill)
+        return fills
 
     async def subscribe_market_data(
         self, instruments: list[tuple[str, InstrumentType]]

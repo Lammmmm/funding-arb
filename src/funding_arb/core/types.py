@@ -5,14 +5,18 @@ from decimal import Decimal
 import time
 
 from funding_arb.core.enums import (
+    ArbAction,
+    ArbDirection,
     HedgeTriggerReason,
     InstrumentType,
     LegRole,
     LegType,
     MarginMode,
+    OrderPurpose,
     OrderSide,
     OrderStatus,
     OrderType,
+    TaskState,
     VenueId,
 )
 
@@ -224,6 +228,11 @@ class FillEvent:
     ts_ms: int = field(default_factory=now_ms)
 
     @property
+    def dedup_key(self) -> tuple[VenueId, InstrumentType, str, str]:
+        """Globally scoped fill deduplication key across venues, instruments, and symbols."""
+        return (self.venue, self.inst_type, self.symbol, self.fill_id)
+
+    @property
     def net_base_delta(self) -> Decimal:
         """
         Signed net position change in base currency after accounting for base-denominated fees.
@@ -255,3 +264,46 @@ class HedgeDecision:
     hedge_qty_base: Decimal = Decimal("0")
     unhedged_notional_usdt: Decimal = Decimal("0")
     residual_dust_base: Decimal = Decimal("0")
+
+
+@dataclass(frozen=True, slots=True)
+class TaskRecord:
+    """Persisted task checkpoint including identity and pre-trade leg position baselines."""
+
+    task_id: str
+    state: TaskState
+    metadata_json: str
+    updated_ts_ms: int
+    venue: VenueId | None = None
+    spot_symbol: str = ""
+    perp_symbol: str = ""
+    direction: ArbDirection | None = None
+    action: ArbAction | None = None
+    maker_leg: LegType | None = None
+    baseline_spot_base: Decimal | None = None
+    baseline_perp_base: Decimal | None = None
+    baseline_captured_ts_ms: int | None = None
+
+
+@dataclass(slots=True)
+class PersistedOrderRecord:
+    """Persisted order intent, ownership metadata, and submission verification state."""
+
+    task_id: str
+    order: OrderState
+    leg_type: LegType
+    leg_role: LegRole
+    purpose: OrderPurpose
+    submission_unknown: bool = False
+    not_found_count: int = 0
+    last_query_ts_ms: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class OwnedOrderRef:
+    """Minimal task-owned order reference for scoped cancellation."""
+
+    client_order_id: str
+    exchange_order_id: str
+    symbol: str
+    inst_type: InstrumentType

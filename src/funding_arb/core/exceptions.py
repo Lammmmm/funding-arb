@@ -12,24 +12,57 @@ class ConfigValidationError(FundingArbError):
 class GatewayError(FundingArbError):
     """Base error for exchange REST/WebSocket operations."""
 
-    def __init__(self, message: str, *, code: str | None = None, retryable: bool = False) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        retryable: bool = False,
+        outcome_unknown: bool = False,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.retryable = retryable
+        self.outcome_unknown = outcome_unknown
 
 
 class RateLimitError(GatewayError):
     """Exchange HTTP 429 or endpoint rate limit exceeded."""
 
     def __init__(self, message: str, *, code: str | None = None) -> None:
-        super().__init__(message, code=code, retryable=True)
+        super().__init__(message, code=code, retryable=True, outcome_unknown=False)
 
 
 class NetworkTransientError(GatewayError):
     """Timeout, connection reset, or 5xx gateway error."""
 
-    def __init__(self, message: str, *, code: str | None = None) -> None:
-        super().__init__(message, code=code, retryable=True)
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        outcome_unknown: bool = True,
+    ) -> None:
+        super().__init__(
+            message,
+            code=code,
+            retryable=True,
+            outcome_unknown=outcome_unknown,
+        )
+
+
+class OrderOutcomeUnknownError(GatewayError):
+    """Order submission outcome is unknown after network/server ambiguity."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        client_order_id: str = "",
+        code: str | None = None,
+    ) -> None:
+        super().__init__(message, code=code, retryable=False, outcome_unknown=True)
+        self.client_order_id = client_order_id
 
 
 class PostOnlyRejectedError(GatewayError):

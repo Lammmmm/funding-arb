@@ -17,7 +17,7 @@ except ImportError:  # pragma: no cover - fallback for older websockets versions
 from funding_arb.config.loader import ExchangeCredentials
 from funding_arb.core.enums import InstrumentType, LegRole, LegType, OrderType
 from funding_arb.core.events import AsyncEventBus
-from funding_arb.core.exceptions import GatewayError
+from funding_arb.core.exceptions import ConfigValidationError, GatewayError
 from funding_arb.core.types import InstrumentMeta
 from funding_arb.gateways.okx.constants import (
     OKX_DEMO_WS_PRIVATE_URL,
@@ -70,6 +70,10 @@ class OkxWsManager:
         reconnect_max_delay_sec: float = 30.0,
         meta_registry: dict[tuple[str, InstrumentType], InstrumentMeta] | None = None,
     ) -> None:
+        if not isinstance(credentials.simulated, bool):
+            raise ConfigValidationError(
+                f"credentials.simulated must be bool, got {credentials.simulated!r}"
+            )
         self.credentials = credentials
         self.event_bus = event_bus
         self._connect_fn = connect_fn or default_ws_connect
@@ -100,6 +104,7 @@ class OkxWsManager:
                 self.register_instrument_meta(meta)
 
         self._order_roles: dict[str, LegRole] = {}
+        self._exchange_order_roles: dict[str, LegRole] = {}
         self._instrument_roles: dict[tuple[str, InstrumentType], LegRole] = {}
 
     @property
@@ -119,6 +124,11 @@ class OkxWsManager:
         """Associate a `client_order_id` with `MAKER` or `TAKER` for `FillEvent` tagging."""
         if client_order_id:
             self._order_roles[client_order_id] = role
+
+    def register_exchange_order_role(self, exchange_order_id: str, role: LegRole) -> None:
+        """Associate an `exchange_order_id` with `MAKER` or `TAKER` for `FillEvent` tagging."""
+        if exchange_order_id:
+            self._exchange_order_roles[exchange_order_id] = role
 
     def register_instrument_role(
         self, symbol: str, inst_type: InstrumentType, role: LegRole
@@ -543,6 +553,9 @@ class OkxWsManager:
     ) -> LegRole:
         if client_order_id and client_order_id in self._order_roles:
             return self._order_roles[client_order_id]
+        exchange_order_id = str(raw_item.get("ordId") or "")
+        if exchange_order_id and exchange_order_id in self._exchange_order_roles:
+            return self._exchange_order_roles[exchange_order_id]
 
         tag = str(raw_item.get("tag") or "")
         if tag in {"arbtaker", "arb_taker"}:

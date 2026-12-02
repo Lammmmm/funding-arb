@@ -32,7 +32,7 @@ from funding_arb.core.enums import (
     VenueId,
 )
 from funding_arb.core.events import AsyncEventBus
-from funding_arb.core.exceptions import GatewayError, PreTradeCheckError
+from funding_arb.core.exceptions import GatewayError, OrderNotFoundError, PreTradeCheckError
 from funding_arb.core.types import (
     AccountHealth,
     AmendOrderRequest,
@@ -104,6 +104,7 @@ class SimulatedExchangeGateway(BaseExchangeGateway):
         self.amended_orders: list[AmendOrderRequest] = []
         self.canceled_order_ids: list[str] = []
         self.open_orders: dict[str, OrderState] = {}
+        self.order_history: dict[str, OrderState] = {}
         self.background_tasks: set[asyncio.Task[None]] = set()
         self._seq = 0
         self.closed = False
@@ -202,7 +203,7 @@ class SimulatedExchangeGateway(BaseExchangeGateway):
             return state
 
         if req.order_type == OrderType.MARKET:
-            return OrderState(
+            st = OrderState(
                 client_order_id=req.client_order_id,
                 exchange_order_id=ex_id,
                 venue=req.venue,
@@ -215,6 +216,8 @@ class SimulatedExchangeGateway(BaseExchangeGateway):
                 filled_qty_base=req.qty_base,
                 status=OrderStatus.FILLED,
             )
+            self.order_history[req.client_order_id] = st
+            return st
 
         # Maker order rests as OPEN
         state = OrderState(
@@ -269,6 +272,7 @@ class SimulatedExchangeGateway(BaseExchangeGateway):
             avg_fill_price=fill_px,
             status=OrderStatus.FILLED,
         )
+        self.order_history[state.client_order_id] = filled_state
         await self.event_bus.publish(fill)
         await self.event_bus.publish(filled_state)
 
@@ -303,7 +307,24 @@ class SimulatedExchangeGateway(BaseExchangeGateway):
         exchange_order_id: str | None = None,
     ) -> bool:
         if client_order_id and client_order_id in self.open_orders:
-            self.open_orders.pop(client_order_id, None)
+            existing = self.open_orders.pop(client_order_id)
+            self.order_history[client_order_id] = OrderState(
+                client_order_id=existing.client_order_id,
+                exchange_order_id=existing.exchange_order_id,
+                venue=existing.venue,
+                symbol=existing.symbol,
+                inst_type=existing.inst_type,
+                side=existing.side,
+                order_type=existing.order_type,
+                price=existing.price,
+                qty_base=existing.qty_base,
+                filled_qty_base=existing.filled_qty_base,
+                avg_fill_price=existing.avg_fill_price,
+                fee_paid=existing.fee_paid,
+                fee_ccy=existing.fee_ccy,
+                status=OrderStatus.CANCELED,
+                created_ts_ms=existing.created_ts_ms,
+            )
             self.canceled_order_ids.append(client_order_id)
             return True
         return False
@@ -311,7 +332,24 @@ class SimulatedExchangeGateway(BaseExchangeGateway):
     async def cancel_all_orders(self, symbol: str, inst_type: InstrumentType) -> int:
         to_remove = [k for k, v in self.open_orders.items() if v.symbol == symbol]
         for k in to_remove:
-            self.open_orders.pop(k, None)
+            existing = self.open_orders.pop(k)
+            self.order_history[k] = OrderState(
+                client_order_id=existing.client_order_id,
+                exchange_order_id=existing.exchange_order_id,
+                venue=existing.venue,
+                symbol=existing.symbol,
+                inst_type=existing.inst_type,
+                side=existing.side,
+                order_type=existing.order_type,
+                price=existing.price,
+                qty_base=existing.qty_base,
+                filled_qty_base=existing.filled_qty_base,
+                avg_fill_price=existing.avg_fill_price,
+                fee_paid=existing.fee_paid,
+                fee_ccy=existing.fee_ccy,
+                status=OrderStatus.CANCELED,
+                created_ts_ms=existing.created_ts_ms,
+            )
             self.canceled_order_ids.append(k)
         return len(to_remove)
 
@@ -324,7 +362,11 @@ class SimulatedExchangeGateway(BaseExchangeGateway):
         exchange_order_id: str | None = None,
     ) -> OrderState:
         assert client_order_id is not None
-        return self.open_orders[client_order_id]
+        if client_order_id in self.open_orders:
+            return self.open_orders[client_order_id]
+        if client_order_id in self.order_history:
+            return self.order_history[client_order_id]
+        raise OrderNotFoundError(f"Order {client_order_id} not found", code="51603")
 
     async def get_open_orders(
         self, symbol: str, inst_type: InstrumentType
@@ -416,6 +458,7 @@ class SimulatedExchangeGateway(BaseExchangeGateway):
         )
         if new_status.is_terminal:
             self.open_orders.pop(order.client_order_id, None)
+            self.order_history[order.client_order_id] = updated
         else:
             self.open_orders[order.client_order_id] = updated
 
@@ -974,6 +1017,8 @@ def test_engine_crash_recovery_prevents_rerun_and_resumes_with_baseline_calibrat
        fills into `accumulator` + `_maker_filled_notional_usdt` + `reconciler`, calibrates
        baseline so pre-crash unhedged delta is preserved, and finishes remaining target cleanly.
     """
+    from funding_arb.core.enums import OrderPurpose
+    from funding_arb.core.types import PersistedOrderRecord
     from funding_arb.storage.state_store import SqliteStateStore
 
     class PositionTrackingSimGateway(SimulatedExchangeGateway):
@@ -1021,7 +1066,40 @@ def test_engine_crash_recovery_prevents_rerun_and_resumes_with_baseline_calibrat
     async def _test_resume() -> None:
         store = SqliteStateStore(db_resume)
         await store.initialize()
+        await store.save_task_baseline(
+            cfg.task.task_id,
+            venue=cfg.exchange.venue,
+            spot_symbol=cfg.task.spot_symbol,
+            perp_symbol=cfg.task.perp_symbol,
+            direction=cfg.task.direction,
+            action=cfg.task.action,
+            maker_leg=cfg.task.maker_leg,
+            baseline_spot_base=Decimal("0"),
+            baseline_perp_base=Decimal("0"),
+            captured_ts_ms=900,
+        )
         await store.save_task_state(cfg.task.task_id, TaskState.RUNNING, "{}")
+        orphan_order = OrderState(
+            client_order_id="orphan_mkr_1",
+            exchange_order_id="orphan_ex_1",
+            venue=VenueId.OKX,
+            symbol="BTC-USDT",
+            inst_type=InstrumentType.SPOT,
+            side=OrderSide.BUY,
+            order_type=OrderType.POST_ONLY,
+            price=Decimal("59990.0"),
+            qty_base=Decimal("0.01"),
+            status=OrderStatus.OPEN,
+        )
+        await store.save_order_record(
+            PersistedOrderRecord(
+                task_id=cfg.task.task_id,
+                order=orphan_order,
+                leg_type=LegType.SPOT,
+                leg_role=LegRole.MAKER,
+                purpose=OrderPurpose.MAKER,
+            )
+        )
         # Pre-crash: Maker bought 0.015 BTC @ 60000 ($900), fee=0.000015 BTC -> net +0.014985
         # Taker hedged 0.01 BTC -> perp -0.01 -> pre-crash unhedged = +0.004985 BTC
         await store.save_fill(

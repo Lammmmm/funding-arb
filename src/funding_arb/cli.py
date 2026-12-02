@@ -4,7 +4,12 @@ import asyncio
 from decimal import Decimal
 import click
 
-from funding_arb.config.loader import ExchangeCredentials, load_app_config, load_credentials
+from funding_arb.config.loader import (
+    ExchangeCredentials,
+    load_app_config,
+    load_credentials,
+    resolve_runtime_environment,
+)
 from funding_arb.config.schema import ExchangeConfig
 from funding_arb.core.enums import VenueId
 from funding_arb.core.events import AsyncEventBus
@@ -38,19 +43,16 @@ def main() -> None:
 def preview_cmd(config_path: str) -> None:
     """Validate YAML config and preview the resolved two-leg execution blueprint."""
     cfg = load_app_config(config_path)
+    resolved_env = resolve_runtime_environment(cfg.exchange.venue, cfg.system.env)
     plan = build_leg_plan(cfg)
 
     click.echo("=" * 72)
     click.echo(f"Task ID        : {cfg.task.task_id}")
-    click.echo(f"Venue / Env    : {cfg.exchange.venue.value.upper()} ({cfg.system.env.value})")
+    click.echo(f"Venue / Env    : {cfg.exchange.venue.value.upper()} ({resolved_env.env.value})")
     click.echo(
         f"Strategy       : {cfg.task.direction.value.upper()} ARB - {cfg.task.action.value.upper()}"
     )
-    target_desc = (
-        f"{cfg.task.target_notional_usdt} {cfg.task.symbol_quote}"
-        if cfg.task.target_notional_usdt is not None
-        else f"{cfg.task.target_base_qty} {cfg.task.symbol_base}"
-    )
+    target_desc = cfg.task.format_target_display()
     click.echo(f"Target Size    : {target_desc} (Maker slice: {cfg.quoting.single_slice_usdt} USDT)")
     click.echo("-" * 72)
     click.echo(
@@ -91,7 +93,7 @@ def run_cmd(config_path: str) -> None:
     """Start the live/demo arbitrage execution engine."""
     cfg = load_app_config(config_path)
     setup_logging(cfg.system.log_level)
-    creds = load_credentials(cfg.exchange.venue)
+    creds = load_credentials(cfg.exchange.venue, expected_env=cfg.system.env)
     bus = AsyncEventBus()
     gateway = create_gateway(cfg.exchange, creds, bus)
     store = SqliteStateStore(cfg.system.state_db_path)

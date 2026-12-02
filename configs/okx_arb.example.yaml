@@ -29,7 +29,7 @@ task:
   direction: "positive"
   action: "open"
 
-  # 目标总规模 (二选一，优先使用 target_notional_usdt；若指定 target_base_qty 则按币数精准执行)
+  # 目标总规模 (二选一互斥：填 target_notional_usdt 或 target_base_qty，另一项必须为 null)
   target_notional_usdt: "20000"
   target_base_qty: null
 

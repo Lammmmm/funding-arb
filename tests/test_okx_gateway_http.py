@@ -688,7 +688,7 @@ def test_okx_gateway_market_data_account_and_positions() -> None:
                             "records": [
                                 {
                                     "ccy": "BTC",
-                                    "rate": "0.000004",
+                                    "rate": "0.000096",  # daily rate -> 0.000004/hr
                                     "availLoan": "12.5",
                                     "loanQuota": "20",
                                 }

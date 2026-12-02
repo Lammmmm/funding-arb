@@ -4,14 +4,27 @@ on the Taker leg whenever `ExposureAccumulator` fires a `HedgeDecision`.
 """
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from decimal import Decimal
 import uuid
 
 from funding_arb.config.schema import HedgingConfig
-from funding_arb.core.enums import OrderSide, OrderType, TakerOrderMode
-from funding_arb.core.exceptions import GatewayError, LeggingEmergencyError
+from funding_arb.core.enums import LegRole, OrderPurpose, OrderSide, OrderType, TakerOrderMode
+from funding_arb.core.exceptions import (
+    GatewayError,
+    LeggingEmergencyError,
+    OrderNotFoundError,
+    OrderOutcomeUnknownError,
+)
 from funding_arb.core.precision import round_price_to_tick
-from funding_arb.core.types import InstrumentMeta, LegSpec, OrderBookSnapshot, OrderRequest, OrderState
+from funding_arb.core.types import (
+    InstrumentMeta,
+    LegSpec,
+    OrderBookSnapshot,
+    OrderRequest,
+    OrderState,
+    now_ms,
+)
 from funding_arb.execution.accumulator import ExposureAccumulator
 from funding_arb.gateways.base import BaseExchangeGateway
 
@@ -33,10 +46,10 @@ def compute_aggressive_ioc_price(
     slip_factor = max_slippage_bps / BPS_DIVISOR
     if side == OrderSide.BUY:
         raw_cap = book.best_ask.price * (Decimal("1") + slip_factor)
-        return round_price_to_tick(raw_cap, meta.tick_size, OrderSide.BUY, aggressive=True)
+        return round_price_to_tick(raw_cap, meta.tick_size, OrderSide.BUY, aggressive=False)
 
     raw_cap = book.best_bid.price * (Decimal("1") - slip_factor)
-    return round_price_to_tick(raw_cap, meta.tick_size, OrderSide.SELL, aggressive=True)
+    return round_price_to_tick(raw_cap, meta.tick_size, OrderSide.SELL, aggressive=False)
 
 
 class TakerHedger:
@@ -49,12 +62,25 @@ class TakerHedger:
         taker_meta: InstrumentMeta,
         accumulator: ExposureAccumulator,
         config: HedgingConfig,
+        *,
+        on_order_intent: Callable[[OrderRequest], Awaitable[None]] | None = None,
+        on_order_update: Callable[[OrderState], Awaitable[None]] | None = None,
+        on_order_rejected: Callable[[OrderRequest, Exception], Awaitable[None]] | None = None,
+        on_order_unknown: Callable[[OrderRequest, Exception], Awaitable[None]] | None = None,
+        verify_order: Callable[[OrderRequest], Awaitable[OrderState | None]] | None = None,
+        clock_ms: Callable[[], int] | None = None,
     ) -> None:
         self.gateway = gateway
         self.taker_leg = taker_leg
         self.taker_meta = taker_meta
         self.accumulator = accumulator
         self.config = config
+        self.on_order_intent = on_order_intent
+        self.on_order_update = on_order_update
+        self.on_order_rejected = on_order_rejected
+        self.on_order_unknown = on_order_unknown
+        self.verify_order = verify_order
+        self._clock_ms = clock_ms or now_ms
 
     def build_hedge_request(
         self,
@@ -91,30 +117,101 @@ class TakerHedger:
             tag="arbtaker",
         )
 
+    async def _verify_unknown_order(self, req: OrderRequest) -> OrderState | None:
+        if self.verify_order is not None:
+            return await self.verify_order(req)
+        try:
+            return await self.gateway.get_order(
+                req.symbol,
+                req.inst_type,
+                client_order_id=req.client_order_id,
+            )
+        except (OrderNotFoundError, GatewayError):
+            return None
+
     async def execute_hedge(
         self,
         qty_base: Decimal,
         taker_book: OrderBookSnapshot | None = None,
     ) -> OrderState:
         """
-        Lock `qty_base` in accumulator, place Taker order, and retry transient failures.
-        Raises `LeggingEmergencyError` if all retries fail so engine triggers risk protection.
+        Persist intent & lock `qty_base` before placing Taker order.
+        - Definite rejections (`outcome_unknown=False`): release lock and retry if retryable.
+        - Ambiguous outcomes (`outcome_unknown=True`): keep original lock/clOrdId, query original
+          order, and raise `OrderOutcomeUnknownError` if still unconfirmed (never send duplicates).
+        - Raises `LeggingEmergencyError` if all retries are definitely rejected.
         """
         last_err: Exception | None = None
         for attempt in range(1, self.config.max_hedge_retries + 1):
             req = self.build_hedge_request(qty_base=qty_base, taker_book=taker_book)
-            self.accumulator.lock_in_flight_hedge(req.client_order_id, qty_base)
+            if self.on_order_intent is not None:
+                await self.on_order_intent(req)
+            self.accumulator.lock_in_flight_hedge(
+                req.client_order_id,
+                qty_base,
+                ts_ms=self._clock_ms(),
+                unknown_outcome=False,
+            )
             try:
                 order_state = await self.gateway.place_order(req)
+                if self.on_order_update is not None:
+                    await self.on_order_update(order_state)
+                if order_state.filled_qty_base > Decimal("0"):
+                    self.accumulator.apply_order_snapshot(
+                        order_state,
+                        leg_type=self.taker_leg.leg_type,
+                        leg_role=LegRole.TAKER,
+                        purpose=OrderPurpose.TAKER,
+                    )
                 if order_state.status.is_terminal:
                     self.accumulator.release_in_flight_hedge(req.client_order_id)
                 return order_state
             except GatewayError as exc:
+                if exc.outcome_unknown:
+                    self.accumulator.update_in_flight_hedge(
+                        req.client_order_id,
+                        qty_base,
+                        unknown_outcome=True,
+                    )
+                    if self.on_order_unknown is not None:
+                        await self.on_order_unknown(req, exc)
+
+                    verified = await self._verify_unknown_order(req)
+                    if verified is not None:
+                        if verified.filled_qty_base > Decimal("0"):
+                            self.accumulator.apply_order_snapshot(
+                                verified,
+                                leg_type=self.taker_leg.leg_type,
+                                leg_role=LegRole.TAKER,
+                                purpose=OrderPurpose.TAKER,
+                            )
+                        if verified.status.is_terminal:
+                            self.accumulator.release_in_flight_hedge(req.client_order_id)
+                        else:
+                            rem = max(Decimal("0"), qty_base - verified.filled_qty_base)
+                            self.accumulator.update_in_flight_hedge(
+                                req.client_order_id,
+                                rem,
+                                unknown_outcome=False,
+                            )
+                        if self.on_order_update is not None:
+                            await self.on_order_update(verified)
+                        return verified
+
+                    raise OrderOutcomeUnknownError(
+                        f"Taker order {req.client_order_id} submission outcome unknown: {exc}",
+                        client_order_id=req.client_order_id,
+                        code=exc.code,
+                    ) from exc
+
                 self.accumulator.release_in_flight_hedge(req.client_order_id)
+                if self.on_order_rejected is not None:
+                    await self.on_order_rejected(req, exc)
                 last_err = exc
                 if not exc.retryable:
                     break
-                await asyncio.sleep((self.config.retry_backoff_ms / 1000.0) * attempt)
+                if attempt < self.config.max_hedge_retries:
+                    await asyncio.sleep((self.config.retry_backoff_ms / 1000.0) * attempt)
 
         raise LeggingEmergencyError(
             f"Taker hedge failed after retries for {qty_base} {self.taker_meta.base_ccy}: {last_err}"

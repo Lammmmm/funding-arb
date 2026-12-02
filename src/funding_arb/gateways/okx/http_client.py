@@ -13,6 +13,7 @@ import httpx
 
 from funding_arb.config.loader import ExchangeCredentials
 from funding_arb.core.exceptions import (
+    ConfigValidationError,
     GatewayError,
     InsufficientMarginError,
     NetworkTransientError,
@@ -64,8 +65,8 @@ def raise_for_okx_error(code: str, msg: str) -> None:
     if code in OKX_ERR_ORDER_NOT_FOUND_CODES:
         raise OrderNotFoundError(text, code=code)
     if code in OKX_ERR_TRANSIENT_CODES:
-        raise NetworkTransientError(text, code=code)
-    raise GatewayError(text, code=code, retryable=False)
+        raise NetworkTransientError(text, code=code, outcome_unknown=True)
+    raise GatewayError(text, code=code, retryable=False, outcome_unknown=False)
 
 
 class OkxHttpClient:
@@ -80,6 +81,10 @@ class OkxHttpClient:
         transport: httpx.AsyncBaseTransport | None = None,
         timestamp_provider: Callable[[], str] | None = None,
     ) -> None:
+        if not isinstance(credentials.simulated, bool):
+            raise ConfigValidationError(
+                f"credentials.simulated must be bool, got {credentials.simulated!r}"
+            )
         self.credentials = credentials
         self.base_url = base_url.rstrip("/")
         self.timeout_sec = timeout_sec
@@ -169,7 +174,10 @@ class OkxHttpClient:
                 content=body_str.encode("utf-8") if body_str else None,
             )
         except (httpx.TimeoutException, httpx.RequestError) as exc:
-            raise NetworkTransientError(f"OKX HTTP transport error: {exc}") from exc
+            raise NetworkTransientError(
+                f"OKX HTTP transport error: {exc}",
+                outcome_unknown=True,
+            ) from exc
 
         if response.status_code == 429:
             raise RateLimitError(
@@ -180,6 +188,7 @@ class OkxHttpClient:
             raise NetworkTransientError(
                 f"OKX HTTP {response.status_code} server error: {response.text}",
                 code=str(response.status_code),
+                outcome_unknown=True,
             )
 
         try:
@@ -188,6 +197,7 @@ class OkxHttpClient:
             raise GatewayError(
                 f"OKX returned invalid JSON (HTTP {response.status_code}): {response.text}",
                 code=str(response.status_code),
+                outcome_unknown=(200 <= response.status_code < 300),
             ) from exc
 
         if response.status_code >= 400:

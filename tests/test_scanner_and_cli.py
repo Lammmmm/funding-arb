@@ -91,8 +91,8 @@ def _mock_okx_scan_handler(request: httpx.Request) -> httpx.Response:
                 "data": [
                     {
                         "records": [
-                            {"ccy": "SOL", "rate": "0.00001", "availLoan": "1000"},   # 8.76% APR
-                            {"ccy": "DOGE", "rate": "0.00003", "availLoan": "50000"},  # 26.28% APR
+                            {"ccy": "SOL", "rate": "0.00024", "availLoan": "1000"},   # 0.00001/hr = 8.76% APR
+                            {"ccy": "DOGE", "rate": "0.00072", "availLoan": "50000"},  # 0.00003/hr = 26.28% APR
                         ]
                     }
                 ],

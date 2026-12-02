@@ -148,8 +148,7 @@ def build_okx_order_payload(req: OrderRequest, meta: InstrumentMeta) -> dict[str
     if req.order_type in {OrderType.LIMIT, OrderType.POST_ONLY, OrderType.IOC, OrderType.FOK}:
         if req.price is None:
             raise ValueError(f"Price required for order_type={req.order_type}")
-        is_aggressive = req.order_type in {OrderType.IOC, OrderType.FOK}
-        px = round_price_to_tick(req.price, meta.tick_size, req.side, aggressive=is_aggressive)
+        px = round_price_to_tick(req.price, meta.tick_size, req.side, aggressive=False)
         payload["px"] = decimal_to_str(px)
 
     if req.tag:
@@ -303,8 +302,16 @@ def parse_okx_funding_snapshot(raw: dict[str, Any]) -> FundingSnapshot:
     )
 
 
+def okx_daily_to_hourly_rate(daily_rate: Decimal) -> Decimal:
+    """Convert an OKX daily interest rate (`rate`) into an hourly rate."""
+    return daily_rate / Decimal("24")
+
+
 def parse_okx_borrow_rate(raw: dict[str, Any], ccy: str) -> BorrowRateSnapshot:
-    """Parse OKX `GET /api/v5/account/interest-limits` for a target currency."""
+    """Parse OKX `GET /api/v5/account/interest-limits` for a target currency.
+
+    OKX returns `records[].rate` as a daily borrow interest rate; convert to hourly.
+    """
     target_ccy = ccy.upper()
     records = raw.get("records")
     matched: dict[str, Any] | None = None
@@ -320,7 +327,8 @@ def parse_okx_borrow_rate(raw: dict[str, Any], ccy: str) -> BorrowRateSnapshot:
     if matched is None:
         raise GatewayError(f"OKX interest-limits missing record for currency {target_ccy}")
 
-    hourly_rate = _dec(matched.get("rate"))
+    daily_rate = _dec(matched.get("rate"))
+    hourly_rate = okx_daily_to_hourly_rate(daily_rate)
     if matched.get("availLoan") not in (None, ""):
         max_borrowable = _dec(matched.get("availLoan"))
     elif matched.get("surplusLmt") not in (None, ""):
@@ -334,6 +342,27 @@ def parse_okx_borrow_rate(raw: dict[str, Any], ccy: str) -> BorrowRateSnapshot:
         hourly_rate=hourly_rate,
         max_borrowable=max_borrowable,
     )
+
+
+def parse_okx_public_borrow_rates(raw: dict[str, Any]) -> dict[str, BorrowRateSnapshot]:
+    """Parse OKX `GET /api/v5/public/interest-rate-loan-quota` basic daily rates to hourly."""
+    rates: dict[str, BorrowRateSnapshot] = {}
+    for rec in raw.get("basic", []):
+        if not isinstance(rec, dict):
+            continue
+        ccy = str(rec.get("ccy") or "").upper()
+        raw_rate = rec.get("rate")
+        if not ccy or raw_rate in (None, ""):
+            continue
+        hourly = okx_daily_to_hourly_rate(_dec(raw_rate))
+        quota = _dec(rec.get("quota"))
+        rates[ccy] = BorrowRateSnapshot(
+            venue=VenueId.OKX,
+            ccy=ccy,
+            hourly_rate=hourly,
+            max_borrowable=quota,
+        )
+    return rates
 
 
 def parse_okx_order_state(raw: dict[str, Any], meta: InstrumentMeta) -> OrderState:
@@ -384,12 +413,14 @@ def parse_okx_fill_event(
     *,
     leg_type: LegType,
     leg_role: LegRole,
+    default_client_order_id: str = "",
 ) -> FillEvent | None:
     """
-    Parse an OKX WS `orders` push into `FillEvent` when `fillSz > 0` and `tradeId`/`fillId` exists.
-    Inverts OKX's signed `fillFee` so fee cost is positive and rebate is negative.
+    Parse an OKX WS `orders` push or REST `/trade/fills` entry into `FillEvent`
+    when `fillSz > 0` and `tradeId`/`fillId`/`billId` exists.
+    Inverts OKX's signed `fillFee`/`fee` so fee cost is positive and rebate is negative.
     """
-    fill_id = str(raw.get("tradeId") or raw.get("fillId") or "")
+    fill_id = str(raw.get("tradeId") or raw.get("fillId") or raw.get("billId") or "")
     fill_sz_raw = raw.get("fillSz")
     if not fill_id or fill_sz_raw in (None, ""):
         return None
@@ -414,12 +445,12 @@ def parse_okx_fill_event(
     else:
         is_maker = leg_role == LegRole.MAKER
 
-    ts_raw = raw.get("fillTime") or raw.get("uTime")
+    ts_raw = raw.get("fillTime") or raw.get("ts") or raw.get("uTime")
     ts_ms = int(ts_raw) if ts_raw not in (None, "") else now_ms()
 
     return FillEvent(
         fill_id=fill_id,
-        client_order_id=str(raw.get("clOrdId") or ""),
+        client_order_id=str(raw.get("clOrdId") or default_client_order_id or ""),
         exchange_order_id=str(raw.get("ordId") or ""),
         venue=VenueId.OKX,
         symbol=meta.symbol,

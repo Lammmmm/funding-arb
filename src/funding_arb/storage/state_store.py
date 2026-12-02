@@ -7,14 +7,25 @@ from pathlib import Path
 import sqlite3
 
 from funding_arb.core.enums import (
+    ArbAction,
+    ArbDirection,
     InstrumentType,
     LegRole,
     LegType,
+    OrderPurpose,
     OrderSide,
+    OrderStatus,
+    OrderType,
     TaskState,
     VenueId,
 )
-from funding_arb.core.types import FillEvent, OrderState, now_ms
+from funding_arb.core.types import (
+    FillEvent,
+    OrderState,
+    PersistedOrderRecord,
+    TaskRecord,
+    now_ms,
+)
 from funding_arb.execution.accumulator import ExposureAccumulator
 
 
@@ -26,7 +37,9 @@ class BaseStateStore(ABC):
         """Create tables (`tasks`, `orders`, `fills`) if not present."""
 
     @abstractmethod
-    async def save_task_state(self, task_id: str, state: TaskState, metadata_json: str = "{}") -> None:
+    async def save_task_state(
+        self, task_id: str, state: TaskState, metadata_json: str | None = None
+    ) -> None:
         """Upsert task FSM checkpoint."""
 
     @abstractmethod
@@ -35,11 +48,39 @@ class BaseStateStore(ABC):
 
     @abstractmethod
     async def save_fill(self, task_id: str, fill: FillEvent) -> None:
-        """Persist `FillEvent` idempotently keyed by `(venue, fill_id)`."""
+        """Persist `FillEvent` idempotently keyed by `(venue, inst_type, symbol, fill_id)`."""
 
     @abstractmethod
     async def load_task_fills(self, task_id: str) -> list[FillEvent]:
         """Replay historical fills on process restart to reconstruct exact `ExposureAccumulator`."""
+
+    async def load_task_state(self, task_id: str) -> tuple[TaskState, str] | None:
+        return None
+
+    async def load_task_record(self, task_id: str) -> TaskRecord | None:
+        return None
+
+    async def save_task_baseline(
+        self,
+        task_id: str,
+        *,
+        venue: VenueId,
+        spot_symbol: str,
+        perp_symbol: str,
+        direction: ArbDirection,
+        action: ArbAction,
+        maker_leg: LegType,
+        baseline_spot_base: Decimal,
+        baseline_perp_base: Decimal,
+        captured_ts_ms: int | None = None,
+    ) -> None:
+        return None
+
+    async def save_order_record(self, record: PersistedOrderRecord) -> None:
+        await self.save_order(record.task_id, record.order)
+
+    async def load_task_orders(self, task_id: str) -> list[PersistedOrderRecord]:
+        return []
 
 
 class SqliteStateStore(BaseStateStore):
@@ -51,7 +92,7 @@ class SqliteStateStore(BaseStateStore):
         self._lock = asyncio.Lock()
 
     async def initialize(self) -> None:
-        """Create parent directories, enable WAL mode, and initialize tables."""
+        """Create parent directories, enable WAL mode, initialize tables, and migrate legacy DBs."""
         async with self._lock:
             self._ensure_open()
             assert self._conn is not None
@@ -65,7 +106,16 @@ class SqliteStateStore(BaseStateStore):
                     task_id TEXT PRIMARY KEY,
                     state TEXT NOT NULL,
                     metadata_json TEXT NOT NULL DEFAULT '{}',
-                    updated_ts_ms INTEGER NOT NULL
+                    updated_ts_ms INTEGER NOT NULL,
+                    venue TEXT,
+                    spot_symbol TEXT,
+                    perp_symbol TEXT,
+                    direction TEXT,
+                    action TEXT,
+                    maker_leg TEXT,
+                    baseline_spot_base TEXT,
+                    baseline_perp_base TEXT,
+                    baseline_captured_ts_ms INTEGER
                 );
 
                 CREATE TABLE IF NOT EXISTS orders (
@@ -86,6 +136,12 @@ class SqliteStateStore(BaseStateStore):
                     status TEXT NOT NULL,
                     created_ts_ms INTEGER NOT NULL,
                     updated_ts_ms INTEGER NOT NULL,
+                    leg_type TEXT NOT NULL DEFAULT '',
+                    leg_role TEXT NOT NULL DEFAULT '',
+                    purpose TEXT NOT NULL DEFAULT '',
+                    submission_unknown INTEGER NOT NULL DEFAULT 0,
+                    not_found_count INTEGER NOT NULL DEFAULT 0,
+                    last_query_ts_ms INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (task_id, client_order_id)
                 );
 
@@ -106,14 +162,100 @@ class SqliteStateStore(BaseStateStore):
                     fee_ccy TEXT NOT NULL,
                     is_maker INTEGER NOT NULL,
                     ts_ms INTEGER NOT NULL,
-                    PRIMARY KEY (venue, fill_id)
+                    PRIMARY KEY (venue, inst_type, symbol, fill_id)
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_fills_task_ts
                     ON fills (task_id, ts_ms ASC);
                 """
             )
+            self._migrate_schema(self._conn)
             self._conn.commit()
+
+    def _migrate_schema(self, conn: sqlite3.Connection) -> None:
+        """Idempotently migrate legacy schema columns and fills primary key without data loss."""
+        task_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()
+        }
+        task_additions = [
+            ("venue", "TEXT"),
+            ("spot_symbol", "TEXT"),
+            ("perp_symbol", "TEXT"),
+            ("direction", "TEXT"),
+            ("action", "TEXT"),
+            ("maker_leg", "TEXT"),
+            ("baseline_spot_base", "TEXT"),
+            ("baseline_perp_base", "TEXT"),
+            ("baseline_captured_ts_ms", "INTEGER"),
+        ]
+        for col_name, col_def in task_additions:
+            if col_name not in task_cols:
+                conn.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_def}")
+
+        order_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(orders)").fetchall()
+        }
+        order_additions = [
+            ("leg_type", "TEXT NOT NULL DEFAULT ''"),
+            ("leg_role", "TEXT NOT NULL DEFAULT ''"),
+            ("purpose", "TEXT NOT NULL DEFAULT ''"),
+            ("submission_unknown", "INTEGER NOT NULL DEFAULT 0"),
+            ("not_found_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_query_ts_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ]
+        for col_name, col_def in order_additions:
+            if col_name not in order_cols:
+                conn.execute(f"ALTER TABLE orders ADD COLUMN {col_name} {col_def}")
+
+        fills_info = conn.execute("PRAGMA table_info(fills)").fetchall()
+        pk_cols = [
+            row[1]
+            for row in sorted(
+                (r for r in fills_info if int(r[5]) > 0),
+                key=lambda r: int(r[5]),
+            )
+        ]
+        desired_pk = ["venue", "inst_type", "symbol", "fill_id"]
+        if pk_cols != desired_pk:
+            conn.executescript(
+                """
+                DROP TABLE IF EXISTS fills_migrated;
+                CREATE TABLE fills_migrated (
+                    venue TEXT NOT NULL,
+                    fill_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    client_order_id TEXT NOT NULL,
+                    exchange_order_id TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    inst_type TEXT NOT NULL,
+                    leg_type TEXT NOT NULL,
+                    leg_role TEXT NOT NULL,
+                    side TEXT NOT NULL,
+                    fill_price TEXT NOT NULL,
+                    fill_qty_base TEXT NOT NULL,
+                    fee TEXT NOT NULL,
+                    fee_ccy TEXT NOT NULL,
+                    is_maker INTEGER NOT NULL,
+                    ts_ms INTEGER NOT NULL,
+                    PRIMARY KEY (venue, inst_type, symbol, fill_id)
+                );
+                INSERT OR IGNORE INTO fills_migrated (
+                    venue, fill_id, task_id, client_order_id, exchange_order_id,
+                    symbol, inst_type, leg_type, leg_role, side,
+                    fill_price, fill_qty_base, fee, fee_ccy, is_maker, ts_ms
+                )
+                SELECT
+                    venue, fill_id, task_id, client_order_id, exchange_order_id,
+                    symbol, inst_type, leg_type, leg_role, side,
+                    fill_price, fill_qty_base, fee, fee_ccy, is_maker, ts_ms
+                FROM fills
+                ORDER BY rowid ASC;
+                DROP TABLE fills;
+                ALTER TABLE fills_migrated RENAME TO fills;
+                CREATE INDEX IF NOT EXISTS idx_fills_task_ts
+                    ON fills (task_id, ts_ms ASC);
+                """
+            )
 
     async def close(self) -> None:
         """Close the SQLite connection cleanly."""
@@ -123,20 +265,81 @@ class SqliteStateStore(BaseStateStore):
                 self._conn = None
 
     async def save_task_state(
-        self, task_id: str, state: TaskState, metadata_json: str = "{}"
+        self, task_id: str, state: TaskState, metadata_json: str | None = None
     ) -> None:
         async with self._lock:
             conn = self._require_conn()
+            insert_meta = metadata_json if metadata_json is not None else "{}"
             conn.execute(
                 """
                 INSERT INTO tasks (task_id, state, metadata_json, updated_ts_ms)
                 VALUES (?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     state = excluded.state,
-                    metadata_json = excluded.metadata_json,
+                    metadata_json = CASE
+                        WHEN ? IS NOT NULL THEN excluded.metadata_json
+                        ELSE tasks.metadata_json
+                    END,
                     updated_ts_ms = excluded.updated_ts_ms
                 """,
-                (task_id, state.value, metadata_json, now_ms()),
+                (task_id, state.value, insert_meta, now_ms(), metadata_json),
+            )
+            conn.commit()
+
+    async def save_task_baseline(
+        self,
+        task_id: str,
+        *,
+        venue: VenueId,
+        spot_symbol: str,
+        perp_symbol: str,
+        direction: ArbDirection,
+        action: ArbAction,
+        maker_leg: LegType,
+        baseline_spot_base: Decimal,
+        baseline_perp_base: Decimal,
+        captured_ts_ms: int | None = None,
+    ) -> None:
+        """Persist pre-trade task identity and write-once dual-leg baselines."""
+        ts = captured_ts_ms if captured_ts_ms is not None else now_ms()
+        async with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    task_id, state, metadata_json, updated_ts_ms,
+                    venue, spot_symbol, perp_symbol, direction, action, maker_leg,
+                    baseline_spot_base, baseline_perp_base, baseline_captured_ts_ms
+                )
+                VALUES (?, ?, '{}', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    venue = COALESCE(tasks.venue, excluded.venue),
+                    spot_symbol = COALESCE(NULLIF(tasks.spot_symbol, ''), excluded.spot_symbol),
+                    perp_symbol = COALESCE(NULLIF(tasks.perp_symbol, ''), excluded.perp_symbol),
+                    direction = COALESCE(tasks.direction, excluded.direction),
+                    action = COALESCE(tasks.action, excluded.action),
+                    maker_leg = COALESCE(tasks.maker_leg, excluded.maker_leg),
+                    baseline_spot_base = COALESCE(tasks.baseline_spot_base, excluded.baseline_spot_base),
+                    baseline_perp_base = COALESCE(tasks.baseline_perp_base, excluded.baseline_perp_base),
+                    baseline_captured_ts_ms = COALESCE(
+                        tasks.baseline_captured_ts_ms, excluded.baseline_captured_ts_ms
+                    ),
+                    updated_ts_ms = excluded.updated_ts_ms
+                """,
+                (
+                    task_id,
+                    TaskState.PRE_CHECKING.value,
+                    ts,
+                    venue.value,
+                    spot_symbol,
+                    perp_symbol,
+                    direction.value,
+                    action.value,
+                    maker_leg.value,
+                    str(baseline_spot_base),
+                    str(baseline_perp_base),
+                    ts,
+                ),
             )
             conn.commit()
 
@@ -152,49 +355,268 @@ class SqliteStateStore(BaseStateStore):
                 return None
             return TaskState(row[0]), str(row[1])
 
+    async def load_task_record(self, task_id: str) -> TaskRecord | None:
+        """Load full persisted task record including identity and pre-trade baseline."""
+        async with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(
+                """
+                SELECT task_id, state, metadata_json, updated_ts_ms,
+                       venue, spot_symbol, perp_symbol, direction, action, maker_leg,
+                       baseline_spot_base, baseline_perp_base, baseline_captured_ts_ms
+                FROM tasks
+                WHERE task_id = ?
+                """,
+                (task_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return TaskRecord(
+                task_id=str(row[0]),
+                state=TaskState(row[1]),
+                metadata_json=str(row[2] or "{}"),
+                updated_ts_ms=int(row[3]),
+                venue=VenueId(row[4]) if row[4] else None,
+                spot_symbol=str(row[5] or ""),
+                perp_symbol=str(row[6] or ""),
+                direction=ArbDirection(row[7]) if row[7] else None,
+                action=ArbAction(row[8]) if row[8] else None,
+                maker_leg=LegType(row[9]) if row[9] else None,
+                baseline_spot_base=Decimal(str(row[10])) if row[10] is not None else None,
+                baseline_perp_base=Decimal(str(row[11])) if row[11] is not None else None,
+                baseline_captured_ts_ms=int(row[12]) if row[12] is not None else None,
+            )
+
+    def _upsert_order_locked(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        task_id: str,
+        order: OrderState,
+        leg_type: str | None = None,
+        leg_role: str | None = None,
+        purpose: str | None = None,
+        submission_unknown: bool | None = None,
+        not_found_count: int | None = None,
+        last_query_ts_ms: int | None = None,
+    ) -> None:
+        existing = conn.execute(
+            """
+            SELECT exchange_order_id, filled_qty_base, avg_fill_price, fee_paid, fee_ccy,
+                   status, created_ts_ms, leg_type, leg_role, purpose,
+                   submission_unknown, not_found_count, last_query_ts_ms
+            FROM orders
+            WHERE task_id = ? AND client_order_id = ?
+            """,
+            (task_id, order.client_order_id),
+        ).fetchone()
+
+        eff_ex_id = order.exchange_order_id
+        eff_filled = order.filled_qty_base
+        eff_avg_px = order.avg_fill_price
+        eff_fee = order.fee_paid
+        eff_fee_ccy = order.fee_ccy
+        eff_status = order.status
+        eff_created_ts = order.created_ts_ms
+        eff_leg_type = leg_type or ""
+        eff_leg_role = leg_role or ""
+        eff_purpose = purpose or ""
+        eff_unknown = bool(submission_unknown) if submission_unknown is not None else False
+        eff_nf_count = int(not_found_count) if not_found_count is not None else 0
+        eff_last_query = int(last_query_ts_ms) if last_query_ts_ms is not None else 0
+
+        if existing is not None:
+            prev_ex_id = str(existing[0] or "")
+            prev_filled = Decimal(str(existing[1] or "0"))
+            prev_avg_px = Decimal(str(existing[2] or "0"))
+            prev_fee = Decimal(str(existing[3] or "0"))
+            prev_fee_ccy = str(existing[4] or "")
+            prev_status = OrderStatus(str(existing[5]))
+            prev_created = int(existing[6])
+
+            if not eff_ex_id:
+                eff_ex_id = prev_ex_id
+            if prev_filled > eff_filled:
+                eff_filled = prev_filled
+                eff_avg_px = prev_avg_px
+                eff_fee = prev_fee
+                eff_fee_ccy = prev_fee_ccy
+            if prev_status.is_terminal and not eff_status.is_terminal:
+                eff_status = prev_status
+            if prev_created < eff_created_ts:
+                eff_created_ts = prev_created
+
+            if leg_type is None:
+                eff_leg_type = str(existing[7] or "")
+            elif not eff_leg_type:
+                eff_leg_type = str(existing[7] or "")
+            if leg_role is None:
+                eff_leg_role = str(existing[8] or "")
+            elif not eff_leg_role:
+                eff_leg_role = str(existing[8] or "")
+            if purpose is None:
+                eff_purpose = str(existing[9] or "")
+            elif not eff_purpose:
+                eff_purpose = str(existing[9] or "")
+            if submission_unknown is None:
+                eff_unknown = bool(existing[10])
+            if not_found_count is None:
+                eff_nf_count = int(existing[11] or 0)
+            if last_query_ts_ms is None:
+                eff_last_query = int(existing[12] or 0)
+
+        conn.execute(
+            """
+            INSERT INTO orders (
+                task_id, client_order_id, exchange_order_id, venue, symbol,
+                inst_type, side, order_type, price, qty_base, filled_qty_base,
+                avg_fill_price, fee_paid, fee_ccy, status, created_ts_ms, updated_ts_ms,
+                leg_type, leg_role, purpose, submission_unknown, not_found_count, last_query_ts_ms
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(task_id, client_order_id) DO UPDATE SET
+                exchange_order_id = excluded.exchange_order_id,
+                price = excluded.price,
+                qty_base = excluded.qty_base,
+                filled_qty_base = excluded.filled_qty_base,
+                avg_fill_price = excluded.avg_fill_price,
+                fee_paid = excluded.fee_paid,
+                fee_ccy = excluded.fee_ccy,
+                status = excluded.status,
+                created_ts_ms = excluded.created_ts_ms,
+                updated_ts_ms = excluded.updated_ts_ms,
+                leg_type = excluded.leg_type,
+                leg_role = excluded.leg_role,
+                purpose = excluded.purpose,
+                submission_unknown = excluded.submission_unknown,
+                not_found_count = excluded.not_found_count,
+                last_query_ts_ms = excluded.last_query_ts_ms
+            """,
+            (
+                task_id,
+                order.client_order_id,
+                eff_ex_id,
+                order.venue.value,
+                order.symbol,
+                order.inst_type.value,
+                order.side.value,
+                order.order_type.value,
+                str(order.price) if order.price is not None else None,
+                str(order.qty_base),
+                str(eff_filled),
+                str(eff_avg_px),
+                str(eff_fee),
+                eff_fee_ccy,
+                eff_status.value,
+                eff_created_ts,
+                order.updated_ts_ms,
+                eff_leg_type,
+                eff_leg_role,
+                eff_purpose,
+                1 if eff_unknown else 0,
+                eff_nf_count,
+                eff_last_query,
+            ),
+        )
+
     async def save_order(self, task_id: str, order: OrderState) -> None:
         async with self._lock:
             conn = self._require_conn()
-            conn.execute(
-                """
-                INSERT INTO orders (
-                    task_id, client_order_id, exchange_order_id, venue, symbol,
-                    inst_type, side, order_type, price, qty_base, filled_qty_base,
-                    avg_fill_price, fee_paid, fee_ccy, status, created_ts_ms, updated_ts_ms
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(task_id, client_order_id) DO UPDATE SET
-                    exchange_order_id = excluded.exchange_order_id,
-                    price = excluded.price,
-                    qty_base = excluded.qty_base,
-                    filled_qty_base = excluded.filled_qty_base,
-                    avg_fill_price = excluded.avg_fill_price,
-                    fee_paid = excluded.fee_paid,
-                    fee_ccy = excluded.fee_ccy,
-                    status = excluded.status,
-                    updated_ts_ms = excluded.updated_ts_ms
-                """,
-                (
-                    task_id,
-                    order.client_order_id,
-                    order.exchange_order_id,
-                    order.venue.value,
-                    order.symbol,
-                    order.inst_type.value,
-                    order.side.value,
-                    order.order_type.value,
-                    str(order.price) if order.price is not None else None,
-                    str(order.qty_base),
-                    str(order.filled_qty_base),
-                    str(order.avg_fill_price),
-                    str(order.fee_paid),
-                    order.fee_ccy,
-                    order.status.value,
-                    order.created_ts_ms,
-                    order.updated_ts_ms,
-                ),
+            self._upsert_order_locked(conn, task_id=task_id, order=order)
+            conn.commit()
+
+    async def save_order_record(self, record: PersistedOrderRecord) -> None:
+        """Persist full order intent, ownership, and unknown-submission metadata."""
+        async with self._lock:
+            conn = self._require_conn()
+            self._upsert_order_locked(
+                conn,
+                task_id=record.task_id,
+                order=record.order,
+                leg_type=record.leg_type.value,
+                leg_role=record.leg_role.value,
+                purpose=record.purpose.value,
+                submission_unknown=record.submission_unknown,
+                not_found_count=record.not_found_count,
+                last_query_ts_ms=record.last_query_ts_ms,
             )
             conn.commit()
+
+    async def load_task_orders(self, task_id: str) -> list[PersistedOrderRecord]:
+        """Load all persisted orders and ownership records for `task_id`."""
+        async with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(
+                """
+                SELECT client_order_id, exchange_order_id, venue, symbol, inst_type,
+                       side, order_type, price, qty_base, filled_qty_base,
+                       avg_fill_price, fee_paid, fee_ccy, status,
+                       created_ts_ms, updated_ts_ms,
+                       leg_type, leg_role, purpose,
+                       submission_unknown, not_found_count, last_query_ts_ms
+                FROM orders
+                WHERE task_id = ?
+                ORDER BY created_ts_ms ASC, rowid ASC
+                """,
+                (task_id,),
+            ).fetchall()
+
+            records: list[PersistedOrderRecord] = []
+            for r in rows:
+                inst_type = InstrumentType(str(r[4]))
+                ord_type = OrderType(str(r[6]))
+                leg_type = (
+                    LegType(str(r[16]))
+                    if r[16]
+                    else (LegType.PERP if inst_type == InstrumentType.PERP else LegType.SPOT)
+                )
+                leg_role = (
+                    LegRole(str(r[17]))
+                    if r[17]
+                    else (
+                        LegRole.MAKER
+                        if ord_type in {OrderType.POST_ONLY, OrderType.LIMIT}
+                        else LegRole.TAKER
+                    )
+                )
+                purpose = (
+                    OrderPurpose(str(r[18]))
+                    if r[18]
+                    else (
+                        OrderPurpose.MAKER if leg_role == LegRole.MAKER else OrderPurpose.TAKER
+                    )
+                )
+                order = OrderState(
+                    client_order_id=str(r[0]),
+                    exchange_order_id=str(r[1]),
+                    venue=VenueId(str(r[2])),
+                    symbol=str(r[3]),
+                    inst_type=inst_type,
+                    side=OrderSide(str(r[5])),
+                    order_type=ord_type,
+                    price=Decimal(str(r[7])) if r[7] is not None else None,
+                    qty_base=Decimal(str(r[8])),
+                    filled_qty_base=Decimal(str(r[9])),
+                    avg_fill_price=Decimal(str(r[10])),
+                    fee_paid=Decimal(str(r[11])),
+                    fee_ccy=str(r[12]),
+                    status=OrderStatus(str(r[13])),
+                    created_ts_ms=int(r[14]),
+                    updated_ts_ms=int(r[15]),
+                )
+                records.append(
+                    PersistedOrderRecord(
+                        task_id=task_id,
+                        order=order,
+                        leg_type=leg_type,
+                        leg_role=leg_role,
+                        purpose=purpose,
+                        submission_unknown=bool(r[19]),
+                        not_found_count=int(r[20] or 0),
+                        last_query_ts_ms=int(r[21] or 0),
+                    )
+                )
+            return records
 
     async def save_fill(self, task_id: str, fill: FillEvent) -> None:
         async with self._lock:
@@ -268,12 +690,34 @@ class SqliteStateStore(BaseStateStore):
     async def replay_into_accumulator(
         self, task_id: str, accumulator: ExposureAccumulator
     ) -> int:
-        """Load persisted fills for `task_id` and replay them into `accumulator`."""
+        """Load persisted fills and provisional order snapshots and replay into `accumulator`."""
         fills = await self.load_task_fills(task_id)
+        orders = await self.load_task_orders(task_id)
+        order_purpose_map = {
+            (rec.order.client_order_id, rec.order.inst_type, rec.order.symbol): rec.purpose
+            for rec in orders
+        }
         replayed = 0
         for fill in fills:
-            if accumulator.record_fill(fill):
+            purpose = order_purpose_map.get(
+                (fill.client_order_id, fill.inst_type, fill.symbol)
+            )
+            if purpose == OrderPurpose.UNWIND and hasattr(accumulator, "record_unwind_fill"):
+                recorded = accumulator.record_unwind_fill(fill)
+            else:
+                recorded = accumulator.record_fill(fill)
+            if recorded:
                 replayed += 1
+
+        if hasattr(accumulator, "apply_order_snapshot"):
+            for rec in orders:
+                if rec.order.filled_qty_base > Decimal("0"):
+                    accumulator.apply_order_snapshot(
+                        rec.order,
+                        leg_type=rec.leg_type,
+                        leg_role=rec.leg_role,
+                        purpose=rec.purpose,
+                    )
         return replayed
 
     def _ensure_open(self) -> None:

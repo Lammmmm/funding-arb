@@ -18,20 +18,15 @@ def round_price_to_tick(
     aggressive: bool = False,
 ) -> Decimal:
     """
-    Align price to `tick_size` without violating maker/taker intent:
-    - Passive Maker BUY (`aggressive=False`): round FLOOR so we don't accidentally cross higher.
-    - Passive Maker SELL (`aggressive=False`): round CEILING so we don't accidentally cross lower.
-    - Aggressive Taker BUY (`aggressive=True`): round CEILING to ensure fill within cap.
-    - Aggressive Taker SELL (`aggressive=True`): round FLOOR to ensure fill within cap.
+    Align price to `tick_size` without violating price bounds or slippage caps:
+    - BUY limit / slippage-capped IOC: round FLOOR so price never exceeds the BUY cap.
+    - SELL limit / slippage-capped IOC: round CEILING so price never drops below the SELL floor.
     """
     if tick_size <= Decimal("0"):
         raise ValueError(f"tick_size must be positive, got {tick_size}")
 
-    if side == OrderSide.BUY:
-        rounding = ROUND_CEILING if aggressive else ROUND_FLOOR
-    else:
-        rounding = ROUND_FLOOR if aggressive else ROUND_CEILING
-
+    _ = aggressive
+    rounding = ROUND_FLOOR if side == OrderSide.BUY else ROUND_CEILING
     steps = (price / tick_size).to_integral_value(rounding=rounding)
     return steps * tick_size
 

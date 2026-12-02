@@ -36,8 +36,7 @@ def build_binance_order_payload(req: OrderRequest, meta: InstrumentMeta) -> dict
     else:
         if req.price is None:
             raise ValueError(f"Price required for order_type={req.order_type}")
-        is_aggressive = req.order_type in {OrderType.IOC, OrderType.FOK}
-        px = round_price_to_tick(req.price, meta.tick_size, req.side, aggressive=is_aggressive)
+        px = round_price_to_tick(req.price, meta.tick_size, req.side, aggressive=False)
         payload["type"] = "LIMIT"
         payload["price"] = format(px.normalize(), "f")
         if req.order_type == OrderType.POST_ONLY:

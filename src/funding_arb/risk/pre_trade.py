@@ -47,9 +47,7 @@ class PreTradeChecker:
                     f"{self.config.task.symbol_base} borrow APR {borrow.annualized_apr_pct:.2f}% "
                     f"exceeds max_borrow_apr_pct {self.config.risk.max_borrow_apr_pct:.2f}%"
                 )
-            required_base = self.config.task.target_base_qty or (
-                (self.config.task.target_notional_usdt or Decimal("0")) / ref_price
-            )
+            required_base = self.config.task.compute_required_base_qty(ref_price)
             if borrow.max_borrowable < required_base:
                 raise PreTradeCheckError(
                     f"Insufficient borrow quota for {self.config.task.symbol_base}: "

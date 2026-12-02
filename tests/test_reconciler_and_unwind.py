@@ -38,6 +38,7 @@ from funding_arb.core.types import (
     OrderBookSnapshot,
     OrderRequest,
     OrderState,
+    OwnedOrderRef,
     PriceLevel,
 )
 from funding_arb.execution.accumulator import ExposureAccumulator
@@ -88,6 +89,7 @@ class ReconcileMockGateway(BaseExchangeGateway):
         self.perp_pos = Decimal("-1.00")
         self.orders: dict[str, OrderState] = {}
         self.placed: list[OrderRequest] = []
+        self.canceled_orders: list[tuple[str, str | None, str | None]] = []
         self.canceled_all_calls: list[tuple[str, InstrumentType]] = []
         self.margin_ratio: Decimal | None = Decimal("5.0")
         self.fail_taker_orders: int = 0
@@ -192,6 +194,7 @@ class ReconcileMockGateway(BaseExchangeGateway):
         client_order_id: str | None = None,
         exchange_order_id: str | None = None,
     ) -> bool:
+        self.canceled_orders.append((symbol, client_order_id, exchange_order_id))
         return True
 
     async def cancel_all_orders(self, symbol: str, inst_type: InstrumentType) -> int:
@@ -383,14 +386,25 @@ def test_emergency_unwinder_flattens_or_skips_correctly(
         assert res_close_margin.side == OrderSide.SELL
         assert not gw.placed[-1].reduce_only
 
-        # 4. auto_unwind=False -> cancels orders only, places no reverse order
+        # 4. auto_unwind=False -> cancels owned orders only, places no reverse order, never calls cancel_all_orders
         prev_count = len(gw.placed)
         res3 = await unwinder.flatten_unhedged_delta(
-            spot_leg, Decimal("0.05"), auto_unwind=False
+            spot_leg,
+            Decimal("0.05"),
+            auto_unwind=False,
+            owned_orders=[
+                OwnedOrderRef(
+                    client_order_id="mkr_owned_1",
+                    exchange_order_id="ex_owned_1",
+                    symbol="BTC-USDT",
+                    inst_type=InstrumentType.SPOT,
+                )
+            ],
         )
         assert res3 is None
         assert len(gw.placed) == prev_count
-        assert len(gw.canceled_all_calls) == 5
+        assert len(gw.canceled_all_calls) == 0
+        assert ("BTC-USDT", "mkr_owned_1", "ex_owned_1") in gw.canceled_orders
 
     asyncio.run(_run())
 

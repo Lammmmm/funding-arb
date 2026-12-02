@@ -58,6 +58,12 @@ class LegRole(StrEnum):
     TAKER = "taker"
 
 
+class OrderPurpose(StrEnum):
+    MAKER = "maker"
+    TAKER = "taker"
+    UNWIND = "unwind"
+
+
 class InstrumentType(StrEnum):
     SPOT = "spot"
     MARGIN = "margin"

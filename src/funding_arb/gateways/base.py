@@ -6,12 +6,13 @@ from decimal import Decimal
 
 from funding_arb.config.loader import ExchangeCredentials
 from funding_arb.config.schema import ExchangeConfig
-from funding_arb.core.enums import InstrumentType, MarginMode, VenueId
+from funding_arb.core.enums import InstrumentType, LegRole, LegType, MarginMode, VenueId
 from funding_arb.core.events import AsyncEventBus
 from funding_arb.core.types import (
     AccountHealth,
     AmendOrderRequest,
     BorrowRateSnapshot,
+    FillEvent,
     FundingSnapshot,
     InstrumentMeta,
     OrderBookSnapshot,
@@ -160,6 +161,22 @@ class BaseExchangeGateway(ABC):
         self, symbol: str, inst_type: InstrumentType
     ) -> list[OrderState]:
         """List all currently open orders on the given instrument via REST."""
+
+    async def get_order_fills(
+        self,
+        symbol: str,
+        inst_type: InstrumentType,
+        *,
+        client_order_id: str | None = None,
+        exchange_order_id: str | None = None,
+        leg_type: LegType | None = None,
+        leg_role: LegRole | None = None,
+    ) -> list[FillEvent] | None:
+        """
+        Optional REST endpoint returning per-trade fills (`FillEvent` with real trade IDs)
+        for a specific order. Returns `None` if unsupported by this gateway.
+        """
+        return None
 
     # -------------------------------------------------------------------------
     # WebSocket Subscriptions

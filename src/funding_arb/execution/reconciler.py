@@ -1,22 +1,29 @@
 """Periodic REST Reconciler preventing WS packet drop / state drift."""
 
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from decimal import Decimal
 
 from loguru import logger
 
-from funding_arb.core.enums import InstrumentType, LegRole, LegType
+from funding_arb.core.enums import InstrumentType, LegRole, LegType, OrderPurpose
 from funding_arb.core.events import AsyncEventBus
 from funding_arb.core.exceptions import OrderNotFoundError
-from funding_arb.core.types import FillEvent, LegSpec
+from funding_arb.core.types import (
+    FillEvent,
+    LegSpec,
+    OrderState,
+    PersistedOrderRecord,
+    now_ms,
+)
 from funding_arb.execution.accumulator import ExposureAccumulator
 from funding_arb.gateways.base import BaseExchangeGateway
 from funding_arb.monitor.notifier import AlertSeverity, BaseNotifier, NoopNotifier
 from funding_arb.storage.state_store import BaseStateStore
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class TrackedOrderRef:
     client_order_id: str
     exchange_order_id: str
@@ -24,6 +31,9 @@ class TrackedOrderRef:
     inst_type: InstrumentType
     leg_type: LegType
     leg_role: LegRole
+    purpose: OrderPurpose = OrderPurpose.MAKER
+    submission_unknown: bool = False
+    not_found_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,12 +48,14 @@ class ReconcileReport:
     has_unresolved_drift: bool = False
     message: str = "ok"
     recovered_fills: tuple[FillEvent, ...] = ()
+    recovered_orders: tuple[OrderState, ...] = ()
+    unknown_orders_remaining: int = 0
 
 
 class PositionReconciler:
     """
-    Periodically queries REST positions, balances, and open/tracked orders to detect any
-    discrepancy between WebSocket-accumulated state and exchange truth.
+    Periodically queries REST positions, tracked orders, and per-trade fills to detect
+    and repair any discrepancy between WebSocket-accumulated state and exchange truth.
     """
 
     def __init__(
@@ -58,6 +70,9 @@ class PositionReconciler:
         state_store: BaseStateStore | None = None,
         task_id: str = "",
         event_bus: AsyncEventBus | None = None,
+        in_flight_stale_sec: float = 5.0,
+        on_order_recovered: Callable[[TrackedOrderRef, OrderState], Awaitable[None]] | None = None,
+        on_order_not_found: Callable[[TrackedOrderRef], Awaitable[None]] | None = None,
     ) -> None:
         self.gateway = gateway
         self.accumulator = accumulator
@@ -68,6 +83,9 @@ class PositionReconciler:
         self.state_store = state_store
         self.task_id = task_id
         self.event_bus = event_bus
+        self.in_flight_stale_sec = in_flight_stale_sec
+        self.on_order_recovered = on_order_recovered
+        self.on_order_not_found = on_order_not_found
 
         self._baseline_captured = False
         self._baseline_spot_base = Decimal("0")
@@ -82,6 +100,20 @@ class PositionReconciler:
         self.spot_leg = spot_leg
         self.perp_leg = perp_leg
 
+    def set_baseline(self, spot_base: Decimal, perp_base: Decimal) -> None:
+        """Restore previously persisted pre-trade baselines without recomputing from live positions."""
+        self._baseline_spot_base = spot_base
+        self._baseline_perp_base = perp_base
+        self._baseline_captured = True
+
+    @property
+    def baseline_spot_base(self) -> Decimal:
+        return self._baseline_spot_base
+
+    @property
+    def baseline_perp_base(self) -> Decimal:
+        return self._baseline_perp_base
+
     async def capture_baseline(
         self,
         *,
@@ -90,8 +122,6 @@ class PositionReconciler:
     ) -> tuple[Decimal, Decimal]:
         """
         Record starting REST positions on Spot/Margin and Perp legs before trading begins.
-        When resuming after crash recovery, subtracts `recovered_*_delta` so pre-crash
-        unhedged exposure remains visible to reconciliation.
         """
         if self.spot_leg is None or self.perp_leg is None:
             raise ValueError("spot_leg and perp_leg must be set before capture_baseline()")
@@ -115,9 +145,21 @@ class PositionReconciler:
         inst_type: InstrumentType,
         leg_type: LegType,
         leg_role: LegRole,
+        purpose: OrderPurpose | None = None,
+        submission_unknown: bool = False,
     ) -> None:
-        """Register an order placed by the engine so REST reconciler can recover missed fills."""
+        """Register an order placed by this task so REST reconciler can recover missed fills."""
         if not client_order_id:
+            return
+        eff_purpose = purpose or (
+            OrderPurpose.MAKER if leg_role == LegRole.MAKER else OrderPurpose.TAKER
+        )
+        existing = self._tracked_orders.get(client_order_id)
+        if existing is not None:
+            if exchange_order_id:
+                existing.exchange_order_id = exchange_order_id
+            existing.submission_unknown = submission_unknown
+            existing.purpose = eff_purpose
             return
         self._tracked_orders[client_order_id] = TrackedOrderRef(
             client_order_id=client_order_id,
@@ -126,10 +168,34 @@ class PositionReconciler:
             inst_type=inst_type,
             leg_type=leg_type,
             leg_role=leg_role,
+            purpose=eff_purpose,
+            submission_unknown=submission_unknown,
         )
 
+    def mark_order_unknown(self, client_order_id: str) -> None:
+        ref = self._tracked_orders.get(client_order_id)
+        if ref is not None:
+            ref.submission_unknown = True
+
+    def mark_order_known(self, client_order_id: str, exchange_order_id: str = "") -> None:
+        ref = self._tracked_orders.get(client_order_id)
+        if ref is not None:
+            ref.submission_unknown = False
+            if exchange_order_id:
+                ref.exchange_order_id = exchange_order_id
+
+    def mark_order_settled(self, client_order_id: str) -> None:
+        ref = self._tracked_orders.get(client_order_id)
+        if ref is not None:
+            ref.submission_unknown = False
+        self._settled_order_ids.add(client_order_id)
+
+    def is_order_settled(self, client_order_id: str) -> bool:
+        """Return True once an order has been confirmed settled/terminal."""
+        return client_order_id in self._settled_order_ids
+
     def record_known_fill(self, fill: FillEvent) -> None:
-        """Record a processed fill so reconciler knows how much was already received via WS."""
+        """Record a processed fill so reconciler tracks WS fill quantities."""
         if not fill.client_order_id:
             return
         self._recorded_fill_qty[fill.client_order_id] = (
@@ -140,16 +206,186 @@ class PositionReconciler:
                 self._recorded_fee_base.get(fill.client_order_id, Decimal("0")) + fill.fee
             )
 
-    async def reconcile_once(self) -> ReconcileReport:
-        """Compare REST net position delta against `accumulator.raw_net_delta_base` and repair missed fills."""
+    def _has_unknown_orders(self) -> bool:
+        return any(
+            ref.submission_unknown and cid not in self._settled_order_ids
+            for cid, ref in self._tracked_orders.items()
+        )
+
+    async def reconcile_tracked_orders(
+        self,
+        *,
+        only_cids: set[str] | None = None,
+    ) -> tuple[list[FillEvent], list[OrderState], int]:
+        """
+        Actively query tracked unsettled orders (and their per-trade fills when supported).
+        Returns `(recovered_fills, updated_orders, snapshot_repairs_count)`.
+        """
+        recovered_fills: list[FillEvent] = []
+        updated_orders: list[OrderState] = []
+        snapshot_repairs = 0
+
+        for cid, ref in list(self._tracked_orders.items()):
+            if cid in self._settled_order_ids:
+                continue
+            if only_cids is not None and cid not in only_cids:
+                continue
+
+            try:
+                order = await self.gateway.get_order(
+                    ref.symbol,
+                    ref.inst_type,
+                    client_order_id=ref.client_order_id,
+                    exchange_order_id=ref.exchange_order_id or None,
+                )
+            except OrderNotFoundError:
+                ref.not_found_count += 1
+                if self.on_order_not_found is not None:
+                    with suppress(Exception):
+                        await self.on_order_not_found(ref)
+                if not ref.submission_unknown:
+                    self._settled_order_ids.add(cid)
+                continue
+            except Exception as exc:
+                logger.warning(f"Reconciler failed querying order {cid}: {exc}")
+                continue
+
+            ref.submission_unknown = False
+            if order.exchange_order_id:
+                ref.exchange_order_id = order.exchange_order_id
+            updated_orders.append(order)
+
+            # 1. Prefer true per-trade fills with real exchange trade IDs
+            real_fills: list[FillEvent] | None = None
+            with suppress(Exception):
+                real_fills = await self.gateway.get_order_fills(
+                    ref.symbol,
+                    ref.inst_type,
+                    client_order_id=ref.client_order_id,
+                    exchange_order_id=order.exchange_order_id or ref.exchange_order_id or None,
+                    leg_type=ref.leg_type,
+                    leg_role=ref.leg_role,
+                )
+
+            if real_fills:
+                for fill in real_fills:
+                    normalized_fill = (
+                        fill
+                        if (fill.client_order_id == cid and fill.leg_role == ref.leg_role and fill.leg_type == ref.leg_type)
+                        else FillEvent(
+                            fill_id=fill.fill_id,
+                            client_order_id=fill.client_order_id or cid,
+                            exchange_order_id=fill.exchange_order_id or order.exchange_order_id,
+                            venue=fill.venue,
+                            symbol=fill.symbol,
+                            inst_type=fill.inst_type,
+                            leg_type=ref.leg_type,
+                            leg_role=ref.leg_role,
+                            side=fill.side,
+                            fill_price=fill.fill_price,
+                            fill_qty_base=fill.fill_qty_base,
+                            fee=fill.fee,
+                            fee_ccy=fill.fee_ccy,
+                            is_maker=fill.is_maker,
+                            ts_ms=fill.ts_ms,
+                        )
+                    )
+                    if normalized_fill.dedup_key in self.accumulator._seen_fill_keys:
+                        continue
+                    if ref.purpose == OrderPurpose.UNWIND:
+                        if self.accumulator.record_unwind_fill(normalized_fill):
+                            if self.state_store is not None and self.task_id:
+                                with suppress(Exception):
+                                    await self.state_store.save_fill(self.task_id, normalized_fill)
+                            recovered_fills.append(normalized_fill)
+                    elif self.event_bus is not None:
+                        await self.event_bus.publish(normalized_fill)
+                        if normalized_fill.dedup_key not in self.accumulator._seen_fill_keys:
+                            if self.accumulator.record_fill(normalized_fill):
+                                self.record_known_fill(normalized_fill)
+                                if self.state_store is not None and self.task_id:
+                                    with suppress(Exception):
+                                        await self.state_store.save_fill(
+                                            self.task_id, normalized_fill
+                                        )
+                        recovered_fills.append(normalized_fill)
+                    else:
+                        if self.accumulator.record_fill(normalized_fill):
+                            self.record_known_fill(normalized_fill)
+                            if self.state_store is not None and self.task_id:
+                                with suppress(Exception):
+                                    await self.state_store.save_fill(self.task_id, normalized_fill)
+                            recovered_fills.append(normalized_fill)
+
+            # 2. Merge provisional cumulative order snapshot when per-trade fills are unavailable or incomplete
+            if order.filled_qty_base > Decimal("0"):
+                added_qty = self.accumulator.apply_order_snapshot(
+                    order,
+                    leg_type=ref.leg_type,
+                    leg_role=ref.leg_role,
+                    purpose=ref.purpose,
+                )
+                if added_qty > Decimal("0"):
+                    snapshot_repairs += 1
+
+            if self.state_store is not None and self.task_id:
+                with suppress(Exception):
+                    await self.state_store.save_order_record(
+                        PersistedOrderRecord(
+                            task_id=self.task_id,
+                            order=order,
+                            leg_type=ref.leg_type,
+                            leg_role=ref.leg_role,
+                            purpose=ref.purpose,
+                            submission_unknown=False,
+                            not_found_count=ref.not_found_count,
+                            last_query_ts_ms=now_ms(),
+                        )
+                    )
+
+            if self.on_order_recovered is not None:
+                with suppress(Exception):
+                    await self.on_order_recovered(ref, order)
+
+            if self.event_bus is not None:
+                await self.event_bus.publish(order)
+
+            if order.status.is_terminal:
+                if ref.leg_role == LegRole.TAKER and ref.purpose == OrderPurpose.TAKER:
+                    self.accumulator.release_in_flight_hedge(cid)
+                self._settled_order_ids.add(cid)
+
+        return recovered_fills, updated_orders, snapshot_repairs
+
+    async def reconcile_once(
+        self,
+        *,
+        now_ts_ms: int | None = None,
+        verify_in_flight: bool = False,
+        query_orders: bool = True,
+    ) -> ReconcileReport:
+        """Compare REST net position delta against `accumulator.confirmed_net_exposure_base` and repair missed fills."""
         if self.spot_leg is None or self.perp_leg is None:
             raise ValueError("spot_leg and perp_leg must be configured for reconciliation")
 
-        if self.accumulator.in_flight_hedge_qty_base > Decimal("0"):
+        cur_ts = now_ts_ms if now_ts_ms is not None else now_ms()
+        stale_cids = set(
+            self.accumulator.stale_in_flight_order_ids(
+                cur_ts, int(self.in_flight_stale_sec * 1000)
+            )
+        )
+        has_unknown = self.accumulator.has_unknown_in_flight() or self._has_unknown_orders()
+
+        if (
+            self.accumulator.in_flight_hedge_qty_base > Decimal("0")
+            and not verify_in_flight
+            and not stale_cids
+            and not has_unknown
+        ):
             return ReconcileReport(
                 skipped_in_flight=True,
                 exchange_net_delta_base=Decimal("0"),
-                accumulator_net_delta_base=self.accumulator.raw_net_delta_base,
+                accumulator_net_delta_base=self.accumulator.confirmed_net_exposure_base,
                 discrepancy_base=Decimal("0"),
                 message="skipped_due_to_in_flight_hedge",
             )
@@ -166,7 +402,7 @@ class PositionReconciler:
         exchange_net_delta = (spot_pos - self._baseline_spot_base) + (
             perp_pos - self._baseline_perp_base
         )
-        acc_delta = self.accumulator.raw_net_delta_base
+        acc_delta = self.accumulator.confirmed_net_exposure_base
         discrepancy = exchange_net_delta - acc_delta
 
         spot_meta = await self.gateway.get_instrument_meta(
@@ -180,7 +416,13 @@ class PositionReconciler:
             perp_meta.min_size * perp_meta.contract_val,
         )
 
-        if abs(discrepancy) < tolerance:
+        need_order_query = (
+            abs(discrepancy) >= tolerance
+            or bool(stale_cids)
+            or has_unknown
+            or verify_in_flight
+        )
+        if not need_order_query:
             return ReconcileReport(
                 skipped_in_flight=False,
                 exchange_net_delta_base=exchange_net_delta,
@@ -189,10 +431,24 @@ class PositionReconciler:
                 message="matched",
             )
 
-        recovered_fills = await self._recover_missed_order_fills()
-        repaired = len(recovered_fills)
-        if repaired > 0 and self.event_bus is not None:
-            # Re-query REST positions in case publishing recovered fills triggered immediate hedging
+        if query_orders:
+            only_cids = (
+                stale_cids
+                if (
+                    abs(discrepancy) < tolerance
+                    and not verify_in_flight
+                    and not has_unknown
+                    and stale_cids
+                )
+                else None
+            )
+            recovered_fills, updated_orders, snapshot_repairs = await self.reconcile_tracked_orders(
+                only_cids=only_cids
+            )
+        else:
+            recovered_fills, updated_orders, snapshot_repairs = [], [], 0
+        repaired = len(recovered_fills) + snapshot_repairs
+        if repaired > 0:
             spot_pos = await self.gateway.get_net_position_base(
                 self.spot_leg.symbol, self.spot_leg.inst_type
             )
@@ -203,9 +459,14 @@ class PositionReconciler:
                 perp_pos - self._baseline_perp_base
             )
 
-        acc_after = self.accumulator.raw_net_delta_base
+        acc_after = self.accumulator.confirmed_net_exposure_base
         discrepancy_after = exchange_net_delta - acc_after
         has_drift = abs(discrepancy_after) >= tolerance
+        unknown_remaining = sum(
+            1
+            for cid, ref in self._tracked_orders.items()
+            if ref.submission_unknown and cid not in self._settled_order_ids
+        )
 
         if has_drift:
             msg = (
@@ -220,9 +481,11 @@ class PositionReconciler:
                     msg,
                     AlertSeverity.WARNING,
                 )
-        else:
+        elif repaired > 0:
             msg = f"reconciled_ok (repaired={repaired})"
             logger.info(f"PositionReconciler repaired {repaired} missed fills for {self.task_id}")
+        else:
+            msg = "matched"
 
         return ReconcileReport(
             skipped_in_flight=False,
@@ -233,69 +496,6 @@ class PositionReconciler:
             has_unresolved_drift=has_drift,
             message=msg,
             recovered_fills=tuple(recovered_fills),
+            recovered_orders=tuple(updated_orders),
+            unknown_orders_remaining=unknown_remaining,
         )
-
-    async def _recover_missed_order_fills(self) -> list[FillEvent]:
-        recovered: list[FillEvent] = []
-        for cid, ref in list(self._tracked_orders.items()):
-            if cid in self._settled_order_ids:
-                continue
-            try:
-                order = await self.gateway.get_order(
-                    ref.symbol,
-                    ref.inst_type,
-                    client_order_id=ref.client_order_id,
-                    exchange_order_id=ref.exchange_order_id or None,
-                )
-            except OrderNotFoundError:
-                self._settled_order_ids.add(cid)
-                continue
-            except Exception as exc:
-                logger.warning(f"Reconciler failed querying order {cid}: {exc}")
-                continue
-
-            local_filled = self._recorded_fill_qty.get(cid, Decimal("0"))
-            if order.filled_qty_base > local_filled:
-                missing_qty = order.filled_qty_base - local_filled
-                if order.fee_ccy.upper() == self.accumulator.base_ccy:
-                    local_fee = self._recorded_fee_base.get(cid, Decimal("0"))
-                    missing_fee = order.fee_paid - local_fee
-                else:
-                    missing_fee = order.fee_paid
-
-                fill_id = (
-                    f"reconcile:{order.exchange_order_id or cid}:{order.filled_qty_base}"
-                )
-                synthetic_fill = FillEvent(
-                    fill_id=fill_id,
-                    client_order_id=cid,
-                    exchange_order_id=order.exchange_order_id,
-                    venue=order.venue,
-                    symbol=ref.symbol,
-                    inst_type=ref.inst_type,
-                    leg_type=ref.leg_type,
-                    leg_role=ref.leg_role,
-                    side=order.side,
-                    fill_price=order.avg_fill_price or (order.price or Decimal("0")),
-                    fill_qty_base=missing_qty,
-                    fee=missing_fee,
-                    fee_ccy=order.fee_ccy,
-                    is_maker=(ref.leg_role == LegRole.MAKER),
-                    ts_ms=order.updated_ts_ms,
-                )
-                if self.event_bus is not None:
-                    prev_qty = self._recorded_fill_qty.get(cid, Decimal("0"))
-                    await self.event_bus.publish(synthetic_fill)
-                    if self._recorded_fill_qty.get(cid, Decimal("0")) > prev_qty:
-                        recovered.append(synthetic_fill)
-                elif self.accumulator.record_fill(synthetic_fill):
-                    self.record_known_fill(synthetic_fill)
-                    if self.state_store is not None and self.task_id:
-                        with suppress(Exception):
-                            await self.state_store.save_fill(self.task_id, synthetic_fill)
-                    recovered.append(synthetic_fill)
-
-            if order.status.is_terminal:
-                self._settled_order_ids.add(cid)
-
-        return recovered
