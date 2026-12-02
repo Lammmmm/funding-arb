@@ -8,6 +8,8 @@ from funding_arb.core.events import AsyncEventBus
 from funding_arb.execution.engine import ArbitrageExecutionEngine
 from funding_arb.gateways.registry import create_gateway
 from funding_arb.monitor.logger import setup_logging
+from funding_arb.monitor.notifier import build_notifier_from_env
+from funding_arb.storage.state_store import SqliteStateStore
 from funding_arb.strategy.leg_planner import build_leg_plan
 
 
@@ -84,8 +86,23 @@ def run_cmd(config_path: str) -> None:
     creds = load_credentials(cfg.exchange.venue)
     bus = AsyncEventBus()
     gateway = create_gateway(cfg.exchange, creds, bus)
-    engine = ArbitrageExecutionEngine(cfg, gateway, bus)
-    asyncio.run(engine.start())
+    store = SqliteStateStore(cfg.system.state_db_path)
+    notifier = build_notifier_from_env()
+    engine = ArbitrageExecutionEngine(
+        cfg,
+        gateway,
+        bus,
+        state_store=store,
+        notifier=notifier,
+    )
+
+    async def _run() -> None:
+        try:
+            await engine.start()
+        finally:
+            await store.close()
+
+    asyncio.run(_run())
 
 
 if __name__ == "__main__":

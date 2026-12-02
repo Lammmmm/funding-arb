@@ -1,7 +1,14 @@
-"""Alert notification abstractions for Telegram, WxPusher, and generic Webhooks."""
+"""Alert notification implementations for Telegram, WxPusher, and generic Webhooks."""
 
 from abc import ABC, abstractmethod
+import asyncio
 from enum import StrEnum
+import os
+from typing import Any
+
+from dotenv import load_dotenv
+import httpx
+from loguru import logger
 
 
 class AlertSeverity(StrEnum):
@@ -25,8 +32,134 @@ class NoopNotifier(BaseNotifier):
         return None
 
 
+class _HttpJsonNotifier(BaseNotifier):
+    """Base async HTTP notifier with strict <=3s timeout and non-blocking exception isolation."""
+
+    def __init__(
+        self,
+        *,
+        channel_name: str,
+        timeout_sec: float = 3.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._channel_name = channel_name
+        self._timeout_sec = min(float(timeout_sec), 3.0)
+        self._transport = transport
+
+    async def _post_json(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        try:
+            async with httpx.AsyncClient(
+                timeout=self._timeout_sec,
+                transport=self._transport,
+            ) as client:
+                resp = await client.post(url, json=payload, headers=headers)
+                if resp.status_code >= 400:
+                    logger.warning(
+                        f"{self._channel_name} alert returned HTTP {resp.status_code}: {resp.text}"
+                    )
+        except Exception as exc:
+            logger.warning(f"{self._channel_name} alert failed (non-blocking): {exc}")
+
+
+class TelegramNotifier(_HttpJsonNotifier):
+    """Sends operational/risk alerts via Telegram Bot API `sendMessage`."""
+
+    def __init__(
+        self,
+        bot_token: str,
+        chat_id: str,
+        *,
+        timeout_sec: float = 3.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        super().__init__(channel_name="Telegram", timeout_sec=timeout_sec, transport=transport)
+        self.bot_token = bot_token
+        self.chat_id = chat_id
+
+    async def send_alert(
+        self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO
+    ) -> None:
+        url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
+        text = f"[{severity.value}] {title}\n{message}"
+        await self._post_json(
+            url,
+            {
+                "chat_id": self.chat_id,
+                "text": text,
+                "disable_web_page_preview": True,
+            },
+        )
+
+
+class WxPusherNotifier(_HttpJsonNotifier):
+    """Sends alerts via WxPusher REST API."""
+
+    def __init__(
+        self,
+        app_token: str,
+        uids: list[str],
+        *,
+        timeout_sec: float = 3.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        super().__init__(channel_name="WxPusher", timeout_sec=timeout_sec, transport=transport)
+        self.app_token = app_token
+        self.uids = uids
+
+    async def send_alert(
+        self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO
+    ) -> None:
+        url = "https://wxpusher.zjiecode.com/api/send/message"
+        summary = f"[{severity.value}] {title}"
+        await self._post_json(
+            url,
+            {
+                "appToken": self.app_token,
+                "summary": summary[:100],
+                "content": f"{summary}\n{message}",
+                "contentType": 1,
+                "uids": self.uids,
+            },
+        )
+
+
+class WebhookNotifier(_HttpJsonNotifier):
+    """Sends alerts to a generic JSON HTTP webhook (Feishu / DingTalk / Slack / custom)."""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout_sec: float = 3.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        super().__init__(channel_name="Webhook", timeout_sec=timeout_sec, transport=transport)
+        self.url = url
+        self.headers = headers or {}
+
+    async def send_alert(
+        self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO
+    ) -> None:
+        await self._post_json(
+            self.url,
+            {
+                "title": title,
+                "message": message,
+                "severity": severity.value,
+            },
+            headers=self.headers or None,
+        )
+
+
 class CompositeNotifier(BaseNotifier):
-    """Fan-out alerts to multiple configured channels (Telegram / WxPusher / Webhook) in WP-05."""
+    """Fan-out alerts concurrently to multiple configured channels."""
 
     def __init__(self, channels: list[BaseNotifier] | None = None) -> None:
         self.channels = channels or []
@@ -34,5 +167,40 @@ class CompositeNotifier(BaseNotifier):
     async def send_alert(
         self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO
     ) -> None:
-        for ch in self.channels:
-            await ch.send_alert(title=title, message=message, severity=severity)
+        if not self.channels:
+            return
+        results = await asyncio.gather(
+            *(ch.send_alert(title=title, message=message, severity=severity) for ch in self.channels),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, Exception):
+                logger.warning(f"CompositeNotifier channel error (non-blocking): {result}")
+
+
+def build_notifier_from_env() -> BaseNotifier:
+    """Build a configured notifier from environment variables / `.env`."""
+    load_dotenv(override=False)
+    channels: list[BaseNotifier] = []
+
+    tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    tg_chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if tg_token and tg_chat_id:
+        channels.append(TelegramNotifier(bot_token=tg_token, chat_id=tg_chat_id))
+
+    wx_token = os.getenv("WXPUSHER_APP_TOKEN", "").strip()
+    wx_uids_raw = os.getenv("WXPUSHER_UID", "").strip()
+    if wx_token and wx_uids_raw:
+        uids = [u.strip() for u in wx_uids_raw.split(",") if u.strip()]
+        if uids:
+            channels.append(WxPusherNotifier(app_token=wx_token, uids=uids))
+
+    webhook_url = os.getenv("WEBHOOK_URL", "").strip()
+    if webhook_url:
+        channels.append(WebhookNotifier(url=webhook_url))
+
+    if not channels:
+        return NoopNotifier()
+    if len(channels) == 1:
+        return channels[0]
+    return CompositeNotifier(channels)
