@@ -88,7 +88,7 @@ class TakerHedger:
             margin_mode=self.taker_leg.margin_mode,
             reduce_only=self.taker_leg.reduce_only,
             auto_borrow_repay=self.taker_leg.auto_borrow_repay,
-            tag="arb_taker",
+            tag="arbtaker",
         )
 
     async def execute_hedge(

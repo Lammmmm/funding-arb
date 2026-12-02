@@ -1,5 +1,6 @@
 """OKX V5 Unified Account Exchange Gateway implementation (Phase 1 primary target)."""
 
+from contextlib import suppress
 from decimal import Decimal
 from typing import Any
 
@@ -86,6 +87,8 @@ class OkxExchangeGateway(BaseExchangeGateway):
         )
         self.ws = OkxWsManager(credentials=credentials, event_bus=event_bus)
         self._order_cache: dict[str, OrderState] = {}
+        self._auto_loan_enabled: bool = False
+        self.event_bus.subscribe(OrderState, self._on_ws_order_state)
 
     @property
     def capabilities(self) -> GatewayCapabilities:
@@ -103,6 +106,8 @@ class OkxExchangeGateway(BaseExchangeGateway):
 
     async def close(self) -> None:
         """Gracefully close WS streams and HTTP sessions."""
+        with suppress(Exception):
+            self.event_bus.unsubscribe(OrderState, self._on_ws_order_state)
         await self.ws.stop()
         await self.http.close()
 
@@ -116,10 +121,9 @@ class OkxExchangeGateway(BaseExchangeGateway):
             return cached
 
         okx_inst_type = OKX_INST_TYPE_MAP[inst_type]
-        query_inst_type = "SPOT" if okx_inst_type == "MARGIN" else okx_inst_type
         data = await self.http.get(
             "/api/v5/public/instruments",
-            params={"instType": query_inst_type, "instId": symbol},
+            params={"instType": okx_inst_type, "instId": symbol},
             auth=False,
         )
         if not data:
@@ -142,6 +146,8 @@ class OkxExchangeGateway(BaseExchangeGateway):
         perp_symbol: str,
         leverage: int,
         margin_mode: MarginMode,
+        *,
+        require_auto_loan: bool = False,
     ) -> None:
         """Verify unified account mode, set position mode (`net_mode`), and set perp leverage."""
         cfg_data = await self.http.get("/api/v5/account/config", auth=True)
@@ -188,11 +194,16 @@ class OkxExchangeGateway(BaseExchangeGateway):
                     f"Failed to set OKX posMode={desired_pos_mode}: {exc}"
                 ) from exc
 
-        if acct.get("autoLoan") is False:
-            logger.warning(
-                "OKX account autoLoan is disabled; negative funding arbitrage (margin borrow) "
-                "requires autoLoan=true or sufficient spot inventory."
-            )
+        if acct.get("autoLoan") is True:
+            self._auto_loan_enabled = True
+        elif acct.get("autoLoan") is False:
+            if require_auto_loan:
+                await self._enable_auto_loan()
+            else:
+                logger.warning(
+                    "OKX account autoLoan is disabled; negative funding arbitrage (margin borrow) "
+                    "will automatically enable it or block startup."
+                )
 
         mgn_mode = "cross" if margin_mode == MarginMode.CROSS else "isolated"
         await self.http.post(
@@ -204,6 +215,32 @@ class OkxExchangeGateway(BaseExchangeGateway):
             },
             auth=True,
         )
+
+    async def ensure_auto_loan_enabled(self) -> None:
+        """Ensure OKX unified account `autoLoan` is enabled before negative-arb borrowing."""
+        if self._auto_loan_enabled:
+            return
+        cfg_data = await self.http.get("/api/v5/account/config", auth=True)
+        if not cfg_data:
+            raise PreTradeCheckError("OKX /api/v5/account/config returned empty data")
+        if cfg_data[0].get("autoLoan") is True:
+            self._auto_loan_enabled = True
+            return
+        await self._enable_auto_loan()
+
+    async def _enable_auto_loan(self) -> None:
+        try:
+            resp = await self.http.post(
+                "/api/v5/account/set-auto-loan",
+                body={"autoLoan": True},
+                auth=True,
+            )
+        except GatewayError as exc:
+            raise PreTradeCheckError(f"Failed to enable OKX autoLoan: {exc}") from exc
+
+        if resp and resp[0].get("autoLoan") is False:
+            raise PreTradeCheckError("OKX /api/v5/account/set-auto-loan returned autoLoan=false")
+        self._auto_loan_enabled = True
 
     async def get_net_position_base(
         self, symbol: str, inst_type: InstrumentType
@@ -305,9 +342,9 @@ class OkxExchangeGateway(BaseExchangeGateway):
         _, actual_base_qty = base_qty_to_exchange_size(
             req.qty_base, meta, strict_min_check=True, ref_price=req.price
         )
-        if req.tag == "arb_taker":
+        if req.tag in {"arbtaker", "arb_taker"}:
             self.ws.register_order_role(req.client_order_id, LegRole.TAKER)
-        elif req.tag == "arb_maker":
+        elif req.tag in {"arbmaker", "arb_maker"}:
             self.ws.register_order_role(req.client_order_id, LegRole.MAKER)
 
         data = await self.http.post("/api/v5/trade/order", body=payload, auth=True)
@@ -335,25 +372,30 @@ class OkxExchangeGateway(BaseExchangeGateway):
     async def amend_order(self, req: AmendOrderRequest) -> OrderState:
         """Modify price and/or base quantity of an active order in place."""
         meta = await self.get_instrument_meta(req.symbol, req.inst_type)
-        payload = build_okx_amend_payload(req, meta)
+        prev = (
+            (self._order_cache.get(req.client_order_id) if req.client_order_id else None)
+            or (self._order_cache.get(req.exchange_order_id) if req.exchange_order_id else None)
+        )
+        effective_side = req.side or (prev.side if prev else OrderSide.BUY)
+        payload = build_okx_amend_payload(req, meta, side=effective_side)
         data = await self.http.post("/api/v5/trade/amend-order", body=payload, auth=True)
         item = self._ensure_okx_item_ok(data, "amend_order")
 
         cl_ord_id = str(item.get("clOrdId") or req.client_order_id or "")
         ex_ord_id = str(item.get("ordId") or req.exchange_order_id or "")
-        prev = self._order_cache.get(cl_ord_id) or self._order_cache.get(ex_ord_id)
+        latest = self._order_cache.get(cl_ord_id) or self._order_cache.get(ex_ord_id) or prev
 
-        new_qty = prev.qty_base if prev is not None else (req.new_qty_base or Decimal("0"))
+        new_qty = latest.qty_base if latest is not None else (req.new_qty_base or Decimal("0"))
         if req.new_qty_base is not None:
             _, new_qty = base_qty_to_exchange_size(
                 req.new_qty_base, meta, strict_min_check=True, ref_price=req.new_price
             )
 
-        new_px = req.new_price if req.new_price is not None else (prev.price if prev else None)
+        new_px = req.new_price if req.new_price is not None else (latest.price if latest else None)
         if new_px is not None:
             from funding_arb.core.precision import round_price_to_tick
 
-            side_for_tick = prev.side if prev else OrderSide.BUY
+            side_for_tick = req.side or (latest.side if latest else OrderSide.BUY)
             new_px = round_price_to_tick(new_px, meta.tick_size, side_for_tick, aggressive=False)
         state = OrderState(
             client_order_id=cl_ord_id,
@@ -361,16 +403,16 @@ class OkxExchangeGateway(BaseExchangeGateway):
             venue=VenueId.OKX,
             symbol=req.symbol,
             inst_type=req.inst_type,
-            side=prev.side if prev else OrderSide.BUY,
-            order_type=prev.order_type if prev else OrderType.LIMIT,
+            side=latest.side if latest else effective_side,
+            order_type=latest.order_type if latest else OrderType.LIMIT,
             price=new_px,
             qty_base=new_qty,
-            filled_qty_base=prev.filled_qty_base if prev else Decimal("0"),
-            avg_fill_price=prev.avg_fill_price if prev else Decimal("0"),
-            fee_paid=prev.fee_paid if prev else Decimal("0"),
-            fee_ccy=prev.fee_ccy if prev else "",
-            status=prev.status if prev else OrderStatus.OPEN,
-            created_ts_ms=prev.created_ts_ms if prev else now_ms(),
+            filled_qty_base=latest.filled_qty_base if latest else Decimal("0"),
+            avg_fill_price=latest.avg_fill_price if latest else Decimal("0"),
+            fee_paid=latest.fee_paid if latest else Decimal("0"),
+            fee_ccy=latest.fee_ccy if latest else "",
+            status=latest.status if latest else OrderStatus.OPEN,
+            created_ts_ms=latest.created_ts_ms if latest else now_ms(),
             updated_ts_ms=now_ms(),
         )
         self._cache_order(state)
@@ -483,6 +525,23 @@ class OkxExchangeGateway(BaseExchangeGateway):
             meta = await self.get_instrument_meta(symbol, inst_type)
             self.ws.register_instrument_meta(meta)
         await self.ws.subscribe_orders(instruments)
+
+    async def _on_ws_order_state(self, order: OrderState) -> None:
+        if order.venue != VenueId.OKX:
+            return
+        prev = (
+            self._order_cache.get(order.client_order_id)
+            or self._order_cache.get(order.exchange_order_id)
+        )
+        if prev is not None:
+            if order.filled_qty_base < prev.filled_qty_base:
+                order.filled_qty_base = prev.filled_qty_base
+                order.avg_fill_price = prev.avg_fill_price
+                order.fee_paid = prev.fee_paid
+                order.fee_ccy = prev.fee_ccy
+            if prev.created_ts_ms < order.created_ts_ms:
+                order.created_ts_ms = prev.created_ts_ms
+        self._cache_order(order)
 
     def _cache_order(self, state: OrderState) -> None:
         if state.client_order_id:

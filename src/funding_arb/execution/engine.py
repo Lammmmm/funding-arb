@@ -63,6 +63,8 @@ class ArbitrageExecutionEngine:
         notifier: BaseNotifier | None = None,
         tick_interval_sec: float = 0.2,
         clock_ms: Callable[[], int] | None = None,
+        risk_recovery_backoff_sec: float = 2.0,
+        max_risk_recovery_attempts: int = 3,
     ) -> None:
         self.config = config
         self.gateway = gateway
@@ -71,6 +73,8 @@ class ArbitrageExecutionEngine:
         self.notifier: BaseNotifier = notifier or NoopNotifier()
         self.tick_interval_sec = tick_interval_sec
         self._clock_ms = clock_ms or now_ms
+        self.risk_recovery_backoff_sec = risk_recovery_backoff_sec
+        self.max_risk_recovery_attempts = max_risk_recovery_attempts
 
         self.fsm = TaskStateMachine(initial=TaskState.IDLE)
         self.leg_plan: ArbitrageLegPlan = build_leg_plan(config)
@@ -100,6 +104,8 @@ class ArbitrageExecutionEngine:
         self._done_event = asyncio.Event()
         self._tail_sweep_started = False
         self._emergency_triggered = False
+        self._risk_recovery_attempts = 0
+        self._next_risk_recovery_ts_ms = 0
 
         # Subscribe internal event handlers
         self.event_bus.subscribe(OrderBookSnapshot, self._on_orderbook)
@@ -205,6 +211,8 @@ class ArbitrageExecutionEngine:
                         await self._run_tail_sweep()
                         break
                     await self._manage_maker_quote()
+                elif self.fsm.state == TaskState.PAUSED_RISK:
+                    await self._attempt_risk_recovery()
                 elif self.fsm.state == TaskState.TAIL_SWEEPING and not self._tail_sweep_started:
                     await self._run_tail_sweep()
                     break
@@ -378,7 +386,7 @@ class ArbitrageExecutionEngine:
             margin_mode=maker_leg.margin_mode,
             reduce_only=maker_leg.reduce_only,
             auto_borrow_repay=maker_leg.auto_borrow_repay,
-            tag="arb_maker",
+            tag="arbmaker",
         )
         try:
             order_state = await self.gateway.place_order(req)
@@ -411,17 +419,27 @@ class ArbitrageExecutionEngine:
                 client_order_id=active.client_order_id,
                 exchange_order_id=active.exchange_order_id or None,
                 new_price=desired_price,
+                side=active.side,
             )
             try:
                 amended = await self.gateway.amend_order(amend_req)
                 self.risk_guard.record_api_success()
                 self._last_requote_ts_ms = now_ts
+                current = self._active_maker_order
                 if (
-                    amended.client_order_id in self._terminal_order_ids
+                    current is None
+                    or amended.client_order_id in self._terminal_order_ids
                     or amended.status.is_terminal
                 ):
                     self._active_maker_order = None
                 else:
+                    if current.filled_qty_base > amended.filled_qty_base:
+                        amended.filled_qty_base = current.filled_qty_base
+                        amended.avg_fill_price = current.avg_fill_price
+                        amended.fee_paid = current.fee_paid
+                        amended.fee_ccy = current.fee_ccy
+                        amended.status = current.status
+                    amended.created_ts_ms = min(active.created_ts_ms, current.created_ts_ms)
                     self._active_maker_order = amended
                 return
             except PostOnlyRejectedError as exc:
@@ -564,11 +582,71 @@ class ArbitrageExecutionEngine:
         if not verdict.passed and verdict.should_pause and not self.fsm.is_terminal:
             if self.fsm.state in {TaskState.RUNNING, TaskState.HEDGING, TaskState.PAUSED_BASIS}:
                 await self._transition_to(TaskState.PAUSED_RISK, verdict.reason)
+                self._risk_recovery_attempts = 0
+                self._next_risk_recovery_ts_ms = self._clock_ms() + int(
+                    self.risk_recovery_backoff_sec * 1000
+                )
+                await self._best_effort_cancel_active_maker_unlocked()
                 await self._notify(
                     "Arbitrage Paused (API Errors)",
                     f"Task {self.config.task.task_id} paused: {verdict.reason}",
                     AlertSeverity.WARNING,
                 )
+
+    async def _best_effort_cancel_active_maker_unlocked(self) -> None:
+        """Cancel resting Maker orders directly without acquiring `_quote_lock` or re-entering error handler."""
+        maker_leg = self.leg_plan.maker_leg
+        active = self._active_maker_order
+        if active is not None:
+            with suppress(Exception):
+                await self.gateway.cancel_order(
+                    maker_leg.symbol,
+                    maker_leg.inst_type,
+                    client_order_id=active.client_order_id,
+                    exchange_order_id=active.exchange_order_id or None,
+                )
+                self._terminal_order_ids.add(active.client_order_id)
+                self._active_maker_order = None
+        with suppress(Exception):
+            await self.gateway.cancel_all_orders(maker_leg.symbol, maker_leg.inst_type)
+
+    async def _attempt_risk_recovery(self) -> None:
+        """Probe gateway connectivity & margin health after `PAUSED_RISK` cooldown."""
+        if self.fsm.state != TaskState.PAUSED_RISK or self.fsm.is_terminal:
+            return
+        now_ts = self._clock_ms()
+        if now_ts < self._next_risk_recovery_ts_ms:
+            return
+
+        self._risk_recovery_attempts += 1
+        try:
+            health = await self.gateway.get_account_health()
+        except Exception as exc:
+            logger.warning(
+                f"Risk recovery probe {self._risk_recovery_attempts}/"
+                f"{self.max_risk_recovery_attempts} failed for {self.config.task.task_id}: {exc}"
+            )
+            if self._risk_recovery_attempts >= self.max_risk_recovery_attempts:
+                await self._handle_emergency(f"risk_recovery_exhausted: {exc}")
+            else:
+                self._next_risk_recovery_ts_ms = self._clock_ms() + int(
+                    self.risk_recovery_backoff_sec * 1000 * self._risk_recovery_attempts
+                )
+            return
+
+        verdict = self.risk_guard.check_account_health(health)
+        if not verdict.passed and verdict.should_halt:
+            await self._handle_emergency(verdict.reason)
+            return
+
+        self.risk_guard.record_api_success()
+        self._risk_recovery_attempts = 0
+        await self._transition_to(TaskState.RUNNING, "risk_recovered")
+        await self._notify(
+            "Arbitrage Resumed",
+            f"Task {self.config.task.task_id} recovered from PAUSED_RISK",
+            AlertSeverity.INFO,
+        )
 
     async def _handle_emergency(self, reason: str) -> None:
         if self._emergency_triggered or self.fsm.is_terminal:

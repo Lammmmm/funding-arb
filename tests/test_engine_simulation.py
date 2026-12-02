@@ -175,7 +175,7 @@ class SimulatedExchangeGateway(BaseExchangeGateway):
         self._seq += 1
         ex_id = f"sim_ex_{self._seq}"
 
-        if req.tag == "arb_taker":
+        if req.tag == "arbtaker":
             if self.fail_taker_orders > 0:
                 self.fail_taker_orders -= 1
                 raise GatewayError("Simulated taker rejection", code="50000", retryable=False)
@@ -608,8 +608,8 @@ def test_engine_negative_open_20000_usdt_simulation(
     asyncio.run(_run())
 
     assert engine.fsm.state == TaskState.COMPLETED
-    maker_reqs = [r for r in gw.placed_orders if r.tag == "arb_maker"]
-    taker_reqs = [r for r in gw.placed_orders if r.tag == "arb_taker"]
+    maker_reqs = [r for r in gw.placed_orders if r.tag == "arbmaker"]
+    taker_reqs = [r for r in gw.placed_orders if r.tag == "arbtaker"]
     assert maker_reqs and all(
         r.inst_type == InstrumentType.MARGIN and r.side == OrderSide.SELL and r.auto_borrow_repay
         for r in maker_reqs
@@ -657,16 +657,16 @@ def test_engine_timeout_and_adverse_move_hedge_triggers(
         # Fill 0.015 BTC (net ~0.014985 BTC >= 1 perp contract, ~$900 < $2000 threshold)
         await gw1.fill_open_maker_order(Decimal("0.015"), ts_ms=clock1[0])
         await asyncio.sleep(0.03)
-        assert not any(r.tag == "arb_taker" for r in gw1.placed_orders)
+        assert not any(r.tag == "arbtaker" for r in gw1.placed_orders)
 
         # Advance virtual clock past max_unhedged_sec (5s) -> tick timer hedges!
         clock1[0] += 6000
         for _ in range(40):
-            if any(r.tag == "arb_taker" for r in gw1.placed_orders):
+            if any(r.tag == "arbtaker" for r in gw1.placed_orders):
                 break
             await asyncio.sleep(0.02)
 
-        assert any(r.tag == "arb_taker" for r in gw1.placed_orders)
+        assert any(r.tag == "arbtaker" for r in gw1.placed_orders)
         await eng1.stop_gracefully("test_done")
         await task
 
@@ -703,11 +703,11 @@ def test_engine_timeout_and_adverse_move_hedge_triggers(
             await asyncio.sleep(0.01)
 
         await gw2.fill_open_maker_order(Decimal("0.015"), ts_ms=clock2[0])
-        assert not any(r.tag == "arb_taker" for r in gw2.placed_orders)
+        assert not any(r.tag == "arbtaker" for r in gw2.placed_orders)
 
         # Price drops 20 bps -> adverse move for unhedged LONG -> immediate Taker hedge on book update
         await gw2.push_orderbook(_book("BTC-USDT-SWAP", "59880.0", "59882.0"))
-        assert any(r.tag == "arb_taker" for r in gw2.placed_orders)
+        assert any(r.tag == "arbtaker" for r in gw2.placed_orders)
         await eng2.stop_gracefully("test_done")
         await task
 
@@ -773,3 +773,173 @@ def test_engine_pretrade_failure_and_emergency_unwind(
     states = [r.to_state for r in eng2.fsm.history]
     assert TaskState.EMERGENCY_UNWIND in states
     assert len(gw2.open_orders) == 0
+
+
+def test_engine_amend_preserves_ws_fill_and_paused_risk_recovery_or_halt(
+    okx_btc_spot_meta: InstrumentMeta,
+    okx_btc_perp_meta: InstrumentMeta,
+) -> None:
+    """
+    Verify:
+    1. `_amend_or_replace_maker_order` never overwrites WS-updated `filled_qty_base` with 0.
+    2. Entering `PAUSED_RISK` cancels resting Maker orders and either recovers to `RUNNING`
+       when health check succeeds or exits cleanly via `EMERGENCY_UNWIND -> HALTED`.
+    """
+
+    class AmendRaceAndErrorGateway(SimulatedExchangeGateway):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+            self.fail_health_probes = 0
+            self.fail_next_amends = 0
+
+        async def get_account_health(self) -> AccountHealth:
+            if self.fail_health_probes > 0:
+                self.fail_health_probes -= 1
+                raise GatewayError("Simulated network outage", code="50001", retryable=True)
+            return await super().get_account_health()
+
+        async def amend_order(self, req: AmendOrderRequest) -> OrderState:
+            if self.fail_next_amends > 0:
+                self.fail_next_amends -= 1
+                raise GatewayError("Simulated amend failure", code="50001", retryable=True)
+            # Simulate a WS partial fill arriving during the amend HTTP roundtrip
+            await self.fill_open_maker_order(Decimal("0.004"), ts_ms=5000)
+            existing = self.open_orders[req.client_order_id or ""]
+            # Return a stale-looking response (filled_qty_base=0) just like REST amend ack
+            return OrderState(
+                client_order_id=existing.client_order_id,
+                exchange_order_id=existing.exchange_order_id,
+                venue=existing.venue,
+                symbol=existing.symbol,
+                inst_type=existing.inst_type,
+                side=existing.side,
+                order_type=existing.order_type,
+                price=req.new_price,
+                qty_base=existing.qty_base,
+                filled_qty_base=Decimal("0"),
+                status=OrderStatus.OPEN,
+                created_ts_ms=99999999,
+            )
+
+    # Case 1: Amend preserves WS fill + PAUSED_RISK cancels Maker order and recovers to RUNNING
+    cfg1 = _make_config(direction=ArbDirection.POSITIVE)
+    cfg1 = cfg1.model_copy(
+        update={
+            "risk": cfg1.risk.model_copy(update={"max_consecutive_api_errors": 2}),
+        }
+    )
+    bus1 = AsyncEventBus()
+    clock1 = [100_000]
+    gw1 = AmendRaceAndErrorGateway(
+        cfg1.exchange,
+        ExchangeCredentials("k", "s", "p", simulated=True),
+        bus1,
+        spot_meta=okx_btc_spot_meta,
+        perp_meta=okx_btc_perp_meta,
+        initial_spot_book=_book("BTC-USDT", "60000.0", "60002.0"),
+        initial_perp_book=_book("BTC-USDT-SWAP", "60010.0", "60012.0"),
+    )
+    eng1 = ArbitrageExecutionEngine(
+        cfg1,
+        gw1,
+        bus1,
+        tick_interval_sec=0.02,
+        clock_ms=lambda: clock1[0],
+        risk_recovery_backoff_sec=0.05,
+        max_risk_recovery_attempts=2,
+    )
+
+    async def _run_case1() -> None:
+        task = asyncio.create_task(eng1.start())
+        for _ in range(40):
+            if eng1.fsm.state == TaskState.RUNNING and gw1.open_orders:
+                break
+            await asyncio.sleep(0.01)
+
+        orig_created_ts = eng1._active_maker_order.created_ts_ms  # type: ignore[union-attr]
+        # Trigger amend -> WS fills 0.004 mid-flight, stale amend response has filled=0
+        clock1[0] += 200
+        await gw1.push_orderbook(_book("BTC-USDT", "60020.0", "60022.0"))
+        await gw1.push_orderbook(_book("BTC-USDT-SWAP", "60030.0", "60032.0"))
+        await asyncio.sleep(0.02)
+        assert eng1._active_maker_order is not None
+        assert eng1._active_maker_order.filled_qty_base == Decimal("0.004")
+        assert eng1._active_maker_order.created_ts_ms == orig_created_ts
+
+        # Inject 2 consecutive amend API errors -> enters PAUSED_RISK & cancels Maker order!
+        gw1.fail_next_amends = 2
+        clock1[0] += 200
+        await gw1.push_orderbook(_book("BTC-USDT-SWAP", "60050.0", "60052.0"))
+        await gw1.push_orderbook(_book("BTC-USDT", "60040.0", "60042.0"))
+        clock1[0] += 200
+        await gw1.push_orderbook(_book("BTC-USDT-SWAP", "60070.0", "60072.0"))
+        await gw1.push_orderbook(_book("BTC-USDT", "60060.0", "60062.0"))
+        assert eng1.fsm.state == TaskState.PAUSED_RISK
+        assert len(gw1.open_orders) == 0
+
+        # Advance virtual clock past recovery backoff -> health probe succeeds -> RUNNING!
+        clock1[0] += 500
+        for _ in range(40):
+            if eng1.fsm.state == TaskState.RUNNING:
+                break
+            await asyncio.sleep(0.015)
+        assert eng1.fsm.state == TaskState.RUNNING
+        await eng1.stop_gracefully("test_done")
+        await task
+
+    asyncio.run(_run_case1())
+
+    # Case 2: PAUSED_RISK exhausts recovery probes -> EMERGENCY_UNWIND -> HALTED
+    cfg2 = _make_config(direction=ArbDirection.POSITIVE)
+    cfg2 = cfg2.model_copy(
+        update={
+            "risk": cfg2.risk.model_copy(update={"max_consecutive_api_errors": 1}),
+        }
+    )
+    bus2 = AsyncEventBus()
+    clock2 = [200_000]
+    gw2 = AmendRaceAndErrorGateway(
+        cfg2.exchange,
+        ExchangeCredentials("k", "s", "p", simulated=True),
+        bus2,
+        spot_meta=okx_btc_spot_meta,
+        perp_meta=okx_btc_perp_meta,
+        initial_spot_book=_book("BTC-USDT", "60000.0", "60002.0"),
+        initial_perp_book=_book("BTC-USDT-SWAP", "60010.0", "60012.0"),
+    )
+    eng2 = ArbitrageExecutionEngine(
+        cfg2,
+        gw2,
+        bus2,
+        tick_interval_sec=0.02,
+        clock_ms=lambda: clock2[0],
+        risk_recovery_backoff_sec=0.02,
+        max_risk_recovery_attempts=2,
+    )
+
+    async def _run_case2() -> None:
+        task = asyncio.create_task(eng2.start())
+        for _ in range(40):
+            if eng2.fsm.state == TaskState.RUNNING and gw2.open_orders:
+                break
+            await asyncio.sleep(0.01)
+
+        gw2.fail_next_amends = 1
+        gw2.fail_health_probes = 5
+        clock2[0] += 200
+        await gw2.push_orderbook(_book("BTC-USDT-SWAP", "60030.0", "60032.0"))
+        await gw2.push_orderbook(_book("BTC-USDT", "60020.0", "60022.0"))
+        assert eng2.fsm.state == TaskState.PAUSED_RISK
+
+        for _ in range(40):
+            clock2[0] += 200
+            if eng2.fsm.state == TaskState.HALTED:
+                break
+            await asyncio.sleep(0.015)
+
+        assert eng2.fsm.state == TaskState.HALTED
+        assert TaskState.EMERGENCY_UNWIND in [r.to_state for r in eng2.fsm.history]
+        await asyncio.wait_for(task, timeout=2.0)
+
+    asyncio.run(_run_case2())
+

@@ -37,6 +37,10 @@ class PreTradeChecker:
             self.config.task.direction == ArbDirection.NEGATIVE
             and self.config.task.action == ArbAction.OPEN
         ):
+            ensure_auto_loan = getattr(self.gateway, "ensure_auto_loan_enabled", None)
+            if callable(ensure_auto_loan):
+                await ensure_auto_loan()
+
             borrow = await self.gateway.get_borrow_rate(self.config.task.symbol_base)
             if borrow.annualized_apr_pct > self.config.risk.max_borrow_apr_pct:
                 raise PreTradeCheckError(

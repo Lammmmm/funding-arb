@@ -9,6 +9,7 @@ Handles OKX's critical nuances so strategy/execution layers never touch raw stri
 """
 
 from decimal import Decimal
+import re
 from typing import Any
 
 from funding_arb.core.enums import (
@@ -88,6 +89,19 @@ def decimal_to_str(val: Decimal) -> str:
     return format(normalized, "f")
 
 
+_OKX_TAG_PATTERN = re.compile(r"^[A-Za-z0-9]{1,16}$")
+
+
+def sanitize_okx_tag(raw_tag: str) -> str:
+    """Sanitize an order tag to strictly match OKX V5's `^[A-Za-z0-9]{1,16}$` rule."""
+    cleaned = re.sub(r"[^A-Za-z0-9]", "", raw_tag)[:16]
+    if not cleaned or not _OKX_TAG_PATTERN.fullmatch(cleaned):
+        raise ValueError(
+            f"Invalid OKX order tag {raw_tag!r}: must contain 1-16 alphanumeric characters"
+        )
+    return cleaned
+
+
 def _dec(raw_val: Any, default: str = "0") -> Decimal:
     """Safely parse optional OKX numeric string fields into Decimal."""
     if raw_val is None or raw_val == "":
@@ -118,11 +132,10 @@ def build_okx_order_payload(req: OrderRequest, meta: InstrumentMeta) -> dict[str
         "sz": decimal_to_str(exch_size),
     }
 
-    # CRITICAL PITFALL GUARD: Force base_ccy sizing on OKX Spot/Margin Market orders!
-    if (
-        req.inst_type in {InstrumentType.SPOT, InstrumentType.MARGIN}
-        and req.order_type == OrderType.MARKET
-    ):
+    # CRITICAL PITFALL GUARD: Force base_ccy sizing ONLY on OKX SPOT Market orders (no `ccy`!).
+    # `MARGIN` orders specify `ccy=quote_ccy`, where OKX already treats `sz` as base currency;
+    # sending `tgtCcy` alongside `ccy` on MARGIN orders triggers OKX 51000 conflict.
+    if req.inst_type == InstrumentType.SPOT and req.order_type == OrderType.MARKET:
         payload["tgtCcy"] = "base_ccy"
 
     # Margin currency specification when trading spot-margin (negative arb borrow/repay)
@@ -140,13 +153,18 @@ def build_okx_order_payload(req: OrderRequest, meta: InstrumentMeta) -> dict[str
         payload["px"] = decimal_to_str(px)
 
     if req.tag:
-        payload["tag"] = req.tag[:16]
+        payload["tag"] = sanitize_okx_tag(req.tag)
 
     return payload
 
 
-def build_okx_amend_payload(req: AmendOrderRequest, meta: InstrumentMeta) -> dict[str, Any]:
-    """Build an OKX V5 `POST /api/v5/trade/amend-order` payload."""
+def build_okx_amend_payload(
+    req: AmendOrderRequest,
+    meta: InstrumentMeta,
+    *,
+    side: OrderSide | None = None,
+) -> dict[str, Any]:
+    """Build an OKX V5 `POST /api/v5/trade/amend-order` payload with tick-aligned price."""
     if not req.client_order_id and not req.exchange_order_id:
         raise ValueError("Either `client_order_id` or `exchange_order_id` is required to amend")
 
@@ -159,12 +177,20 @@ def build_okx_amend_payload(req: AmendOrderRequest, meta: InstrumentMeta) -> dic
     if req.client_order_id:
         payload["clOrdId"] = req.client_order_id
 
+    aligned_new_price: Decimal | None = None
     if req.new_price is not None:
-        payload["newPx"] = decimal_to_str(req.new_price)
+        effective_side = side or req.side or OrderSide.BUY
+        aligned_new_price = round_price_to_tick(
+            req.new_price, meta.tick_size, effective_side, aggressive=False
+        )
+        payload["newPx"] = decimal_to_str(aligned_new_price)
 
     if req.new_qty_base is not None:
         exch_size, _ = base_qty_to_exchange_size(
-            req.new_qty_base, meta, strict_min_check=True, ref_price=req.new_price
+            req.new_qty_base,
+            meta,
+            strict_min_check=True,
+            ref_price=aligned_new_price if aligned_new_price is not None else req.new_price,
         )
         payload["newSz"] = decimal_to_str(exch_size)
 

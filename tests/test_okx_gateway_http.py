@@ -25,6 +25,7 @@ from funding_arb.core.enums import (
 )
 from funding_arb.core.events import AsyncEventBus
 from funding_arb.core.exceptions import (
+    GatewayError,
     InsufficientMarginError,
     NetworkTransientError,
     OrderNotFoundError,
@@ -32,9 +33,14 @@ from funding_arb.core.exceptions import (
     PreTradeCheckError,
     RateLimitError,
 )
-from funding_arb.core.types import AmendOrderRequest, OrderRequest
+from funding_arb.core.types import AmendOrderRequest, InstrumentMeta, OrderRequest, OrderState
 from funding_arb.gateways.okx.gateway import OkxExchangeGateway
 from funding_arb.gateways.okx.http_client import OkxHttpClient, sign_okx_request
+from funding_arb.gateways.okx.mapper import (
+    build_okx_amend_payload,
+    build_okx_order_payload,
+    sanitize_okx_tag,
+)
 
 
 def _spot_instrument_raw() -> dict[str, Any]:
@@ -352,6 +358,223 @@ def test_okx_gateway_instruments_orders_amend_and_cancel() -> None:
         await gw.close()
 
     asyncio.run(_run())
+
+
+def test_okx_tag_sanitization_and_margin_market_payload(
+    okx_btc_spot_meta: InstrumentMeta,
+) -> None:
+    assert sanitize_okx_tag("arb_maker") == "arbmaker"
+    assert sanitize_okx_tag("arb-taker-123") == "arbtaker123"
+    with pytest.raises(ValueError, match="Invalid OKX order tag"):
+        sanitize_okx_tag("___---")
+
+    margin_meta = InstrumentMeta(
+        venue=VenueId.OKX,
+        symbol="BTC-USDT",
+        inst_type=InstrumentType.MARGIN,
+        base_ccy="BTC",
+        quote_ccy="USDT",
+        tick_size=Decimal("0.1"),
+        lot_size=Decimal("0.00001"),
+        min_size=Decimal("0.00001"),
+    )
+    margin_mkt_req = OrderRequest(
+        client_order_id="cl_mgn_1",
+        venue=VenueId.OKX,
+        symbol="BTC-USDT",
+        inst_type=InstrumentType.MARGIN,
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        qty_base=Decimal("0.02"),
+        margin_mode=MarginMode.CROSS,
+        auto_borrow_repay=True,
+        reduce_only=True,
+        tag="arb_taker",
+    )
+    margin_payload = build_okx_order_payload(margin_mkt_req, margin_meta)
+    assert margin_payload["ccy"] == "USDT"
+    assert "tgtCcy" not in margin_payload
+    assert margin_payload["tag"] == "arbtaker"
+
+    spot_mkt_req = OrderRequest(
+        client_order_id="cl_spot_mkt",
+        venue=VenueId.OKX,
+        symbol="BTC-USDT",
+        inst_type=InstrumentType.SPOT,
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        qty_base=Decimal("0.02"),
+        tag="arbmaker",
+    )
+    spot_payload = build_okx_order_payload(spot_mkt_req, okx_btc_spot_meta)
+    assert spot_payload["tgtCcy"] == "base_ccy"
+    assert "ccy" not in spot_payload
+    assert spot_payload["tag"] == "arbmaker"
+
+
+def test_okx_margin_meta_queries_margin_and_amend_tick_preserves_fills(
+    okx_btc_spot_meta: InstrumentMeta,
+) -> None:
+    queried_inst_types: list[str] = []
+
+    def make_gateway_with_inflight_ws_fill() -> tuple[OkxExchangeGateway, AsyncEventBus]:
+        bus = AsyncEventBus()
+        cfg = ExchangeConfig(venue=VenueId.OKX, margin_mode=MarginMode.CROSS, leverage=3)
+        creds = ExchangeCredentials("k", "s", "p", simulated=True)
+
+        async def async_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/api/v5/public/instruments":
+                inst_type_param = request.url.params.get("instType", "")
+                queried_inst_types.append(inst_type_param)
+                raw = _spot_instrument_raw()
+                raw["instType"] = inst_type_param
+                return httpx.Response(200, json={"code": "0", "data": [raw]})
+            if path == "/api/v5/trade/order":
+                return httpx.Response(
+                    200,
+                    json={"code": "0", "data": [{"clOrdId": "cl_am_1", "ordId": "ord_am_1", "sCode": "0"}]},
+                )
+            if path == "/api/v5/trade/amend-order":
+                # Simulate WS OrderState update arriving while amend HTTP request is in flight!
+                await bus.publish(
+                    OrderState(
+                        client_order_id="cl_am_1",
+                        exchange_order_id="ord_am_1",
+                        venue=VenueId.OKX,
+                        symbol="BTC-USDT",
+                        inst_type=InstrumentType.MARGIN,
+                        side=OrderSide.SELL,
+                        order_type=OrderType.POST_ONLY,
+                        price=Decimal("60000.0"),
+                        qty_base=Decimal("0.1"),
+                        filled_qty_base=Decimal("0.04"),
+                        avg_fill_price=Decimal("60000.0"),
+                        status=OrderStatus.PARTIALLY_FILLED,
+                        created_ts_ms=111111,
+                    )
+                )
+                body = json.loads(request.content.decode("utf-8"))
+                # SELL unaligned 60001.23 -> ceiling to 60001.3
+                assert body["newPx"] == "60001.3"
+                return httpx.Response(
+                    200,
+                    json={"code": "0", "data": [{"clOrdId": "cl_am_1", "ordId": "ord_am_1", "sCode": "0"}]},
+                )
+            raise AssertionError(f"Unexpected path: {path}")
+
+        transport = httpx.MockTransport(async_handler)
+        gw = OkxExchangeGateway(cfg, creds, bus, http_transport=transport)
+        return gw, bus
+
+    # Verify build_okx_amend_payload tick rounding directly for BUY (floor) vs SELL (ceiling)
+    buy_amend = build_okx_amend_payload(
+        AmendOrderRequest(
+            venue=VenueId.OKX,
+            symbol="BTC-USDT",
+            inst_type=InstrumentType.SPOT,
+            client_order_id="c1",
+            new_price=Decimal("60001.29"),
+            side=OrderSide.BUY,
+        ),
+        okx_btc_spot_meta,
+    )
+    assert buy_amend["newPx"] == "60001.2"
+    sell_amend = build_okx_amend_payload(
+        AmendOrderRequest(
+            venue=VenueId.OKX,
+            symbol="BTC-USDT",
+            inst_type=InstrumentType.SPOT,
+            client_order_id="c1",
+            new_price=Decimal("60001.21"),
+            side=OrderSide.SELL,
+        ),
+        okx_btc_spot_meta,
+    )
+    assert sell_amend["newPx"] == "60001.3"
+
+    async def _run() -> None:
+        gw, _ = make_gateway_with_inflight_ws_fill()
+        await gw.connect()
+        meta = await gw.get_instrument_meta("BTC-USDT", InstrumentType.MARGIN)
+        assert meta.inst_type == InstrumentType.MARGIN
+        assert queried_inst_types == ["MARGIN"]
+
+        await gw.place_order(
+            OrderRequest(
+                client_order_id="cl_am_1",
+                venue=VenueId.OKX,
+                symbol="BTC-USDT",
+                inst_type=InstrumentType.MARGIN,
+                side=OrderSide.SELL,
+                order_type=OrderType.POST_ONLY,
+                qty_base=Decimal("0.1"),
+                price=Decimal("60000.0"),
+            )
+        )
+        amended = await gw.amend_order(
+            AmendOrderRequest(
+                venue=VenueId.OKX,
+                symbol="BTC-USDT",
+                inst_type=InstrumentType.MARGIN,
+                client_order_id="cl_am_1",
+                exchange_order_id="ord_am_1",
+                new_price=Decimal("60001.23"),
+                side=OrderSide.SELL,
+            )
+        )
+        assert amended.filled_qty_base == Decimal("0.04")
+        assert amended.status == OrderStatus.PARTIALLY_FILLED
+        assert amended.created_ts_ms == 111111
+        assert amended.price == Decimal("60001.3")
+        await gw.close()
+
+    asyncio.run(_run())
+
+
+def test_okx_auto_loan_enable_and_failure_blocking() -> None:
+    set_auto_loan_calls: list[dict[str, Any]] = []
+
+    def handler_ok(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v5/account/config":
+            return httpx.Response(
+                200,
+                json={"code": "0", "data": [{"acctLv": "3", "posMode": "net_mode", "autoLoan": False}]},
+            )
+        if request.url.path == "/api/v5/account/set-auto-loan":
+            body = json.loads(request.content.decode("utf-8"))
+            set_auto_loan_calls.append(body)
+            return httpx.Response(200, json={"code": "0", "data": [{"autoLoan": True}]})
+        if request.url.path == "/api/v5/account/set-leverage":
+            return httpx.Response(200, json={"code": "0", "data": [{"lever": "3"}]})
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    def handler_fail(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v5/account/config":
+            return httpx.Response(
+                200,
+                json={"code": "0", "data": [{"acctLv": "3", "posMode": "net_mode", "autoLoan": False}]},
+            )
+        if request.url.path == "/api/v5/account/set-auto-loan":
+            return httpx.Response(200, json={"code": "51000", "msg": "Cannot enable autoLoan", "data": []})
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    async def _run() -> None:
+        gw_ok = _make_gateway(handler_ok)
+        await gw_ok.connect()
+        await gw_ok.configure_account_for_arb("BTC-USDT-SWAP", 3, MarginMode.CROSS)
+        await gw_ok.ensure_auto_loan_enabled()
+        await gw_ok.close()
+        assert set_auto_loan_calls == [{"autoLoan": True}]
+
+        gw_fail = _make_gateway(handler_fail)
+        await gw_fail.connect()
+        with pytest.raises(PreTradeCheckError, match="autoLoan"):
+            await gw_fail.ensure_auto_loan_enabled()
+        await gw_fail.close()
+
+    asyncio.run(_run())
+
     instrument_gets = [c for c in calls if c[0] == "GET" and "/public/instruments" in c[1]]
     assert len(instrument_gets) == 2  # Spot cached on second call
 
@@ -509,6 +732,223 @@ def test_okx_gateway_market_data_account_and_positions() -> None:
         await gw.close()
 
     asyncio.run(_run())
+
+
+def test_okx_tag_sanitization_and_margin_market_payload(
+    okx_btc_spot_meta: InstrumentMeta,
+) -> None:
+    assert sanitize_okx_tag("arb_maker") == "arbmaker"
+    assert sanitize_okx_tag("arb-taker-123") == "arbtaker123"
+    with pytest.raises(ValueError, match="Invalid OKX order tag"):
+        sanitize_okx_tag("___---")
+
+    margin_meta = InstrumentMeta(
+        venue=VenueId.OKX,
+        symbol="BTC-USDT",
+        inst_type=InstrumentType.MARGIN,
+        base_ccy="BTC",
+        quote_ccy="USDT",
+        tick_size=Decimal("0.1"),
+        lot_size=Decimal("0.00001"),
+        min_size=Decimal("0.00001"),
+    )
+    margin_mkt_req = OrderRequest(
+        client_order_id="cl_mgn_1",
+        venue=VenueId.OKX,
+        symbol="BTC-USDT",
+        inst_type=InstrumentType.MARGIN,
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        qty_base=Decimal("0.02"),
+        margin_mode=MarginMode.CROSS,
+        auto_borrow_repay=True,
+        reduce_only=True,
+        tag="arb_taker",
+    )
+    margin_payload = build_okx_order_payload(margin_mkt_req, margin_meta)
+    assert margin_payload["ccy"] == "USDT"
+    assert "tgtCcy" not in margin_payload
+    assert margin_payload["tag"] == "arbtaker"
+
+    spot_mkt_req = OrderRequest(
+        client_order_id="cl_spot_mkt",
+        venue=VenueId.OKX,
+        symbol="BTC-USDT",
+        inst_type=InstrumentType.SPOT,
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        qty_base=Decimal("0.02"),
+        tag="arbmaker",
+    )
+    spot_payload = build_okx_order_payload(spot_mkt_req, okx_btc_spot_meta)
+    assert spot_payload["tgtCcy"] == "base_ccy"
+    assert "ccy" not in spot_payload
+    assert spot_payload["tag"] == "arbmaker"
+
+
+def test_okx_margin_meta_queries_margin_and_amend_tick_preserves_fills(
+    okx_btc_spot_meta: InstrumentMeta,
+) -> None:
+    queried_inst_types: list[str] = []
+
+    def make_gateway_with_inflight_ws_fill() -> tuple[OkxExchangeGateway, AsyncEventBus]:
+        bus = AsyncEventBus()
+        cfg = ExchangeConfig(venue=VenueId.OKX, margin_mode=MarginMode.CROSS, leverage=3)
+        creds = ExchangeCredentials("k", "s", "p", simulated=True)
+
+        async def async_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/api/v5/public/instruments":
+                inst_type_param = request.url.params.get("instType", "")
+                queried_inst_types.append(inst_type_param)
+                raw = _spot_instrument_raw()
+                raw["instType"] = inst_type_param
+                return httpx.Response(200, json={"code": "0", "data": [raw]})
+            if path == "/api/v5/trade/order":
+                return httpx.Response(
+                    200,
+                    json={"code": "0", "data": [{"clOrdId": "cl_am_1", "ordId": "ord_am_1", "sCode": "0"}]},
+                )
+            if path == "/api/v5/trade/amend-order":
+                # Simulate WS OrderState update arriving while amend HTTP request is in flight!
+                await bus.publish(
+                    OrderState(
+                        client_order_id="cl_am_1",
+                        exchange_order_id="ord_am_1",
+                        venue=VenueId.OKX,
+                        symbol="BTC-USDT",
+                        inst_type=InstrumentType.MARGIN,
+                        side=OrderSide.SELL,
+                        order_type=OrderType.POST_ONLY,
+                        price=Decimal("60000.0"),
+                        qty_base=Decimal("0.1"),
+                        filled_qty_base=Decimal("0.04"),
+                        avg_fill_price=Decimal("60000.0"),
+                        status=OrderStatus.PARTIALLY_FILLED,
+                        created_ts_ms=111111,
+                    )
+                )
+                body = json.loads(request.content.decode("utf-8"))
+                # SELL unaligned 60001.23 -> ceiling to 60001.3
+                assert body["newPx"] == "60001.3"
+                return httpx.Response(
+                    200,
+                    json={"code": "0", "data": [{"clOrdId": "cl_am_1", "ordId": "ord_am_1", "sCode": "0"}]},
+                )
+            raise AssertionError(f"Unexpected path: {path}")
+
+        transport = httpx.MockTransport(async_handler)
+        gw = OkxExchangeGateway(cfg, creds, bus, http_transport=transport)
+        return gw, bus
+
+    # Verify build_okx_amend_payload tick rounding directly for BUY (floor) vs SELL (ceiling)
+    buy_amend = build_okx_amend_payload(
+        AmendOrderRequest(
+            venue=VenueId.OKX,
+            symbol="BTC-USDT",
+            inst_type=InstrumentType.SPOT,
+            client_order_id="c1",
+            new_price=Decimal("60001.29"),
+            side=OrderSide.BUY,
+        ),
+        okx_btc_spot_meta,
+    )
+    assert buy_amend["newPx"] == "60001.2"
+    sell_amend = build_okx_amend_payload(
+        AmendOrderRequest(
+            venue=VenueId.OKX,
+            symbol="BTC-USDT",
+            inst_type=InstrumentType.SPOT,
+            client_order_id="c1",
+            new_price=Decimal("60001.21"),
+            side=OrderSide.SELL,
+        ),
+        okx_btc_spot_meta,
+    )
+    assert sell_amend["newPx"] == "60001.3"
+
+    async def _run() -> None:
+        gw, _ = make_gateway_with_inflight_ws_fill()
+        await gw.connect()
+        meta = await gw.get_instrument_meta("BTC-USDT", InstrumentType.MARGIN)
+        assert meta.inst_type == InstrumentType.MARGIN
+        assert queried_inst_types == ["MARGIN"]
+
+        await gw.place_order(
+            OrderRequest(
+                client_order_id="cl_am_1",
+                venue=VenueId.OKX,
+                symbol="BTC-USDT",
+                inst_type=InstrumentType.MARGIN,
+                side=OrderSide.SELL,
+                order_type=OrderType.POST_ONLY,
+                qty_base=Decimal("0.1"),
+                price=Decimal("60000.0"),
+            )
+        )
+        amended = await gw.amend_order(
+            AmendOrderRequest(
+                venue=VenueId.OKX,
+                symbol="BTC-USDT",
+                inst_type=InstrumentType.MARGIN,
+                client_order_id="cl_am_1",
+                exchange_order_id="ord_am_1",
+                new_price=Decimal("60001.23"),
+                side=OrderSide.SELL,
+            )
+        )
+        assert amended.filled_qty_base == Decimal("0.04")
+        assert amended.status == OrderStatus.PARTIALLY_FILLED
+        assert amended.created_ts_ms == 111111
+        assert amended.price == Decimal("60001.3")
+        await gw.close()
+
+    asyncio.run(_run())
+
+
+def test_okx_auto_loan_enable_and_failure_blocking() -> None:
+    set_auto_loan_calls: list[dict[str, Any]] = []
+
+    def handler_ok(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v5/account/config":
+            return httpx.Response(
+                200,
+                json={"code": "0", "data": [{"acctLv": "3", "posMode": "net_mode", "autoLoan": False}]},
+            )
+        if request.url.path == "/api/v5/account/set-auto-loan":
+            body = json.loads(request.content.decode("utf-8"))
+            set_auto_loan_calls.append(body)
+            return httpx.Response(200, json={"code": "0", "data": [{"autoLoan": True}]})
+        if request.url.path == "/api/v5/account/set-leverage":
+            return httpx.Response(200, json={"code": "0", "data": [{"lever": "3"}]})
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    def handler_fail(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v5/account/config":
+            return httpx.Response(
+                200,
+                json={"code": "0", "data": [{"acctLv": "3", "posMode": "net_mode", "autoLoan": False}]},
+            )
+        if request.url.path == "/api/v5/account/set-auto-loan":
+            return httpx.Response(200, json={"code": "51000", "msg": "Cannot enable autoLoan", "data": []})
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    async def _run() -> None:
+        gw_ok = _make_gateway(handler_ok)
+        await gw_ok.connect()
+        await gw_ok.configure_account_for_arb("BTC-USDT-SWAP", 3, MarginMode.CROSS)
+        await gw_ok.ensure_auto_loan_enabled()
+        await gw_ok.close()
+        assert set_auto_loan_calls == [{"autoLoan": True}]
+
+        gw_fail = _make_gateway(handler_fail)
+        await gw_fail.connect()
+        with pytest.raises(PreTradeCheckError, match="autoLoan"):
+            await gw_fail.ensure_auto_loan_enabled()
+        await gw_fail.close()
+
+    asyncio.run(_run())
+
     assert ("/api/v5/account/set-position-mode", {"posMode": "net_mode"}) in post_bodies
     assert (
         "/api/v5/account/set-leverage",
@@ -533,6 +973,223 @@ def test_okx_account_mode_incompatible_raises_pretrade_error() -> None:
         await gw.close()
 
     asyncio.run(_run())
+
+
+def test_okx_tag_sanitization_and_margin_market_payload(
+    okx_btc_spot_meta: InstrumentMeta,
+) -> None:
+    assert sanitize_okx_tag("arb_maker") == "arbmaker"
+    assert sanitize_okx_tag("arb-taker-123") == "arbtaker123"
+    with pytest.raises(ValueError, match="Invalid OKX order tag"):
+        sanitize_okx_tag("___---")
+
+    margin_meta = InstrumentMeta(
+        venue=VenueId.OKX,
+        symbol="BTC-USDT",
+        inst_type=InstrumentType.MARGIN,
+        base_ccy="BTC",
+        quote_ccy="USDT",
+        tick_size=Decimal("0.1"),
+        lot_size=Decimal("0.00001"),
+        min_size=Decimal("0.00001"),
+    )
+    margin_mkt_req = OrderRequest(
+        client_order_id="cl_mgn_1",
+        venue=VenueId.OKX,
+        symbol="BTC-USDT",
+        inst_type=InstrumentType.MARGIN,
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        qty_base=Decimal("0.02"),
+        margin_mode=MarginMode.CROSS,
+        auto_borrow_repay=True,
+        reduce_only=True,
+        tag="arb_taker",
+    )
+    margin_payload = build_okx_order_payload(margin_mkt_req, margin_meta)
+    assert margin_payload["ccy"] == "USDT"
+    assert "tgtCcy" not in margin_payload
+    assert margin_payload["tag"] == "arbtaker"
+
+    spot_mkt_req = OrderRequest(
+        client_order_id="cl_spot_mkt",
+        venue=VenueId.OKX,
+        symbol="BTC-USDT",
+        inst_type=InstrumentType.SPOT,
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        qty_base=Decimal("0.02"),
+        tag="arbmaker",
+    )
+    spot_payload = build_okx_order_payload(spot_mkt_req, okx_btc_spot_meta)
+    assert spot_payload["tgtCcy"] == "base_ccy"
+    assert "ccy" not in spot_payload
+    assert spot_payload["tag"] == "arbmaker"
+
+
+def test_okx_margin_meta_queries_margin_and_amend_tick_preserves_fills(
+    okx_btc_spot_meta: InstrumentMeta,
+) -> None:
+    queried_inst_types: list[str] = []
+
+    def make_gateway_with_inflight_ws_fill() -> tuple[OkxExchangeGateway, AsyncEventBus]:
+        bus = AsyncEventBus()
+        cfg = ExchangeConfig(venue=VenueId.OKX, margin_mode=MarginMode.CROSS, leverage=3)
+        creds = ExchangeCredentials("k", "s", "p", simulated=True)
+
+        async def async_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/api/v5/public/instruments":
+                inst_type_param = request.url.params.get("instType", "")
+                queried_inst_types.append(inst_type_param)
+                raw = _spot_instrument_raw()
+                raw["instType"] = inst_type_param
+                return httpx.Response(200, json={"code": "0", "data": [raw]})
+            if path == "/api/v5/trade/order":
+                return httpx.Response(
+                    200,
+                    json={"code": "0", "data": [{"clOrdId": "cl_am_1", "ordId": "ord_am_1", "sCode": "0"}]},
+                )
+            if path == "/api/v5/trade/amend-order":
+                # Simulate WS OrderState update arriving while amend HTTP request is in flight!
+                await bus.publish(
+                    OrderState(
+                        client_order_id="cl_am_1",
+                        exchange_order_id="ord_am_1",
+                        venue=VenueId.OKX,
+                        symbol="BTC-USDT",
+                        inst_type=InstrumentType.MARGIN,
+                        side=OrderSide.SELL,
+                        order_type=OrderType.POST_ONLY,
+                        price=Decimal("60000.0"),
+                        qty_base=Decimal("0.1"),
+                        filled_qty_base=Decimal("0.04"),
+                        avg_fill_price=Decimal("60000.0"),
+                        status=OrderStatus.PARTIALLY_FILLED,
+                        created_ts_ms=111111,
+                    )
+                )
+                body = json.loads(request.content.decode("utf-8"))
+                # SELL unaligned 60001.23 -> ceiling to 60001.3
+                assert body["newPx"] == "60001.3"
+                return httpx.Response(
+                    200,
+                    json={"code": "0", "data": [{"clOrdId": "cl_am_1", "ordId": "ord_am_1", "sCode": "0"}]},
+                )
+            raise AssertionError(f"Unexpected path: {path}")
+
+        transport = httpx.MockTransport(async_handler)
+        gw = OkxExchangeGateway(cfg, creds, bus, http_transport=transport)
+        return gw, bus
+
+    # Verify build_okx_amend_payload tick rounding directly for BUY (floor) vs SELL (ceiling)
+    buy_amend = build_okx_amend_payload(
+        AmendOrderRequest(
+            venue=VenueId.OKX,
+            symbol="BTC-USDT",
+            inst_type=InstrumentType.SPOT,
+            client_order_id="c1",
+            new_price=Decimal("60001.29"),
+            side=OrderSide.BUY,
+        ),
+        okx_btc_spot_meta,
+    )
+    assert buy_amend["newPx"] == "60001.2"
+    sell_amend = build_okx_amend_payload(
+        AmendOrderRequest(
+            venue=VenueId.OKX,
+            symbol="BTC-USDT",
+            inst_type=InstrumentType.SPOT,
+            client_order_id="c1",
+            new_price=Decimal("60001.21"),
+            side=OrderSide.SELL,
+        ),
+        okx_btc_spot_meta,
+    )
+    assert sell_amend["newPx"] == "60001.3"
+
+    async def _run() -> None:
+        gw, _ = make_gateway_with_inflight_ws_fill()
+        await gw.connect()
+        meta = await gw.get_instrument_meta("BTC-USDT", InstrumentType.MARGIN)
+        assert meta.inst_type == InstrumentType.MARGIN
+        assert queried_inst_types == ["MARGIN"]
+
+        await gw.place_order(
+            OrderRequest(
+                client_order_id="cl_am_1",
+                venue=VenueId.OKX,
+                symbol="BTC-USDT",
+                inst_type=InstrumentType.MARGIN,
+                side=OrderSide.SELL,
+                order_type=OrderType.POST_ONLY,
+                qty_base=Decimal("0.1"),
+                price=Decimal("60000.0"),
+            )
+        )
+        amended = await gw.amend_order(
+            AmendOrderRequest(
+                venue=VenueId.OKX,
+                symbol="BTC-USDT",
+                inst_type=InstrumentType.MARGIN,
+                client_order_id="cl_am_1",
+                exchange_order_id="ord_am_1",
+                new_price=Decimal("60001.23"),
+                side=OrderSide.SELL,
+            )
+        )
+        assert amended.filled_qty_base == Decimal("0.04")
+        assert amended.status == OrderStatus.PARTIALLY_FILLED
+        assert amended.created_ts_ms == 111111
+        assert amended.price == Decimal("60001.3")
+        await gw.close()
+
+    asyncio.run(_run())
+
+
+def test_okx_auto_loan_enable_and_failure_blocking() -> None:
+    set_auto_loan_calls: list[dict[str, Any]] = []
+
+    def handler_ok(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v5/account/config":
+            return httpx.Response(
+                200,
+                json={"code": "0", "data": [{"acctLv": "3", "posMode": "net_mode", "autoLoan": False}]},
+            )
+        if request.url.path == "/api/v5/account/set-auto-loan":
+            body = json.loads(request.content.decode("utf-8"))
+            set_auto_loan_calls.append(body)
+            return httpx.Response(200, json={"code": "0", "data": [{"autoLoan": True}]})
+        if request.url.path == "/api/v5/account/set-leverage":
+            return httpx.Response(200, json={"code": "0", "data": [{"lever": "3"}]})
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    def handler_fail(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v5/account/config":
+            return httpx.Response(
+                200,
+                json={"code": "0", "data": [{"acctLv": "3", "posMode": "net_mode", "autoLoan": False}]},
+            )
+        if request.url.path == "/api/v5/account/set-auto-loan":
+            return httpx.Response(200, json={"code": "51000", "msg": "Cannot enable autoLoan", "data": []})
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    async def _run() -> None:
+        gw_ok = _make_gateway(handler_ok)
+        await gw_ok.connect()
+        await gw_ok.configure_account_for_arb("BTC-USDT-SWAP", 3, MarginMode.CROSS)
+        await gw_ok.ensure_auto_loan_enabled()
+        await gw_ok.close()
+        assert set_auto_loan_calls == [{"autoLoan": True}]
+
+        gw_fail = _make_gateway(handler_fail)
+        await gw_fail.connect()
+        with pytest.raises(PreTradeCheckError, match="autoLoan"):
+            await gw_fail.ensure_auto_loan_enabled()
+        await gw_fail.close()
+
+    asyncio.run(_run())
+
 
 
 @pytest.mark.parametrize(
@@ -608,3 +1265,220 @@ def test_okx_error_code_mapping(
         await gw.close()
 
     asyncio.run(_run())
+
+
+def test_okx_tag_sanitization_and_margin_market_payload(
+    okx_btc_spot_meta: InstrumentMeta,
+) -> None:
+    assert sanitize_okx_tag("arb_maker") == "arbmaker"
+    assert sanitize_okx_tag("arb-taker-123") == "arbtaker123"
+    with pytest.raises(ValueError, match="Invalid OKX order tag"):
+        sanitize_okx_tag("___---")
+
+    margin_meta = InstrumentMeta(
+        venue=VenueId.OKX,
+        symbol="BTC-USDT",
+        inst_type=InstrumentType.MARGIN,
+        base_ccy="BTC",
+        quote_ccy="USDT",
+        tick_size=Decimal("0.1"),
+        lot_size=Decimal("0.00001"),
+        min_size=Decimal("0.00001"),
+    )
+    margin_mkt_req = OrderRequest(
+        client_order_id="cl_mgn_1",
+        venue=VenueId.OKX,
+        symbol="BTC-USDT",
+        inst_type=InstrumentType.MARGIN,
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        qty_base=Decimal("0.02"),
+        margin_mode=MarginMode.CROSS,
+        auto_borrow_repay=True,
+        reduce_only=True,
+        tag="arb_taker",
+    )
+    margin_payload = build_okx_order_payload(margin_mkt_req, margin_meta)
+    assert margin_payload["ccy"] == "USDT"
+    assert "tgtCcy" not in margin_payload
+    assert margin_payload["tag"] == "arbtaker"
+
+    spot_mkt_req = OrderRequest(
+        client_order_id="cl_spot_mkt",
+        venue=VenueId.OKX,
+        symbol="BTC-USDT",
+        inst_type=InstrumentType.SPOT,
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        qty_base=Decimal("0.02"),
+        tag="arbmaker",
+    )
+    spot_payload = build_okx_order_payload(spot_mkt_req, okx_btc_spot_meta)
+    assert spot_payload["tgtCcy"] == "base_ccy"
+    assert "ccy" not in spot_payload
+    assert spot_payload["tag"] == "arbmaker"
+
+
+def test_okx_margin_meta_queries_margin_and_amend_tick_preserves_fills(
+    okx_btc_spot_meta: InstrumentMeta,
+) -> None:
+    queried_inst_types: list[str] = []
+
+    def make_gateway_with_inflight_ws_fill() -> tuple[OkxExchangeGateway, AsyncEventBus]:
+        bus = AsyncEventBus()
+        cfg = ExchangeConfig(venue=VenueId.OKX, margin_mode=MarginMode.CROSS, leverage=3)
+        creds = ExchangeCredentials("k", "s", "p", simulated=True)
+
+        async def async_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/api/v5/public/instruments":
+                inst_type_param = request.url.params.get("instType", "")
+                queried_inst_types.append(inst_type_param)
+                raw = _spot_instrument_raw()
+                raw["instType"] = inst_type_param
+                return httpx.Response(200, json={"code": "0", "data": [raw]})
+            if path == "/api/v5/trade/order":
+                return httpx.Response(
+                    200,
+                    json={"code": "0", "data": [{"clOrdId": "cl_am_1", "ordId": "ord_am_1", "sCode": "0"}]},
+                )
+            if path == "/api/v5/trade/amend-order":
+                # Simulate WS OrderState update arriving while amend HTTP request is in flight!
+                await bus.publish(
+                    OrderState(
+                        client_order_id="cl_am_1",
+                        exchange_order_id="ord_am_1",
+                        venue=VenueId.OKX,
+                        symbol="BTC-USDT",
+                        inst_type=InstrumentType.MARGIN,
+                        side=OrderSide.SELL,
+                        order_type=OrderType.POST_ONLY,
+                        price=Decimal("60000.0"),
+                        qty_base=Decimal("0.1"),
+                        filled_qty_base=Decimal("0.04"),
+                        avg_fill_price=Decimal("60000.0"),
+                        status=OrderStatus.PARTIALLY_FILLED,
+                        created_ts_ms=111111,
+                    )
+                )
+                body = json.loads(request.content.decode("utf-8"))
+                # SELL unaligned 60001.23 -> ceiling to 60001.3
+                assert body["newPx"] == "60001.3"
+                return httpx.Response(
+                    200,
+                    json={"code": "0", "data": [{"clOrdId": "cl_am_1", "ordId": "ord_am_1", "sCode": "0"}]},
+                )
+            raise AssertionError(f"Unexpected path: {path}")
+
+        transport = httpx.MockTransport(async_handler)
+        gw = OkxExchangeGateway(cfg, creds, bus, http_transport=transport)
+        return gw, bus
+
+    # Verify build_okx_amend_payload tick rounding directly for BUY (floor) vs SELL (ceiling)
+    buy_amend = build_okx_amend_payload(
+        AmendOrderRequest(
+            venue=VenueId.OKX,
+            symbol="BTC-USDT",
+            inst_type=InstrumentType.SPOT,
+            client_order_id="c1",
+            new_price=Decimal("60001.29"),
+            side=OrderSide.BUY,
+        ),
+        okx_btc_spot_meta,
+    )
+    assert buy_amend["newPx"] == "60001.2"
+    sell_amend = build_okx_amend_payload(
+        AmendOrderRequest(
+            venue=VenueId.OKX,
+            symbol="BTC-USDT",
+            inst_type=InstrumentType.SPOT,
+            client_order_id="c1",
+            new_price=Decimal("60001.21"),
+            side=OrderSide.SELL,
+        ),
+        okx_btc_spot_meta,
+    )
+    assert sell_amend["newPx"] == "60001.3"
+
+    async def _run() -> None:
+        gw, _ = make_gateway_with_inflight_ws_fill()
+        await gw.connect()
+        meta = await gw.get_instrument_meta("BTC-USDT", InstrumentType.MARGIN)
+        assert meta.inst_type == InstrumentType.MARGIN
+        assert queried_inst_types == ["MARGIN"]
+
+        await gw.place_order(
+            OrderRequest(
+                client_order_id="cl_am_1",
+                venue=VenueId.OKX,
+                symbol="BTC-USDT",
+                inst_type=InstrumentType.MARGIN,
+                side=OrderSide.SELL,
+                order_type=OrderType.POST_ONLY,
+                qty_base=Decimal("0.1"),
+                price=Decimal("60000.0"),
+            )
+        )
+        amended = await gw.amend_order(
+            AmendOrderRequest(
+                venue=VenueId.OKX,
+                symbol="BTC-USDT",
+                inst_type=InstrumentType.MARGIN,
+                client_order_id="cl_am_1",
+                exchange_order_id="ord_am_1",
+                new_price=Decimal("60001.23"),
+                side=OrderSide.SELL,
+            )
+        )
+        assert amended.filled_qty_base == Decimal("0.04")
+        assert amended.status == OrderStatus.PARTIALLY_FILLED
+        assert amended.created_ts_ms == 111111
+        assert amended.price == Decimal("60001.3")
+        await gw.close()
+
+    asyncio.run(_run())
+
+
+def test_okx_auto_loan_enable_and_failure_blocking() -> None:
+    set_auto_loan_calls: list[dict[str, Any]] = []
+
+    def handler_ok(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v5/account/config":
+            return httpx.Response(
+                200,
+                json={"code": "0", "data": [{"acctLv": "3", "posMode": "net_mode", "autoLoan": False}]},
+            )
+        if request.url.path == "/api/v5/account/set-auto-loan":
+            body = json.loads(request.content.decode("utf-8"))
+            set_auto_loan_calls.append(body)
+            return httpx.Response(200, json={"code": "0", "data": [{"autoLoan": True}]})
+        if request.url.path == "/api/v5/account/set-leverage":
+            return httpx.Response(200, json={"code": "0", "data": [{"lever": "3"}]})
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    def handler_fail(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v5/account/config":
+            return httpx.Response(
+                200,
+                json={"code": "0", "data": [{"acctLv": "3", "posMode": "net_mode", "autoLoan": False}]},
+            )
+        if request.url.path == "/api/v5/account/set-auto-loan":
+            return httpx.Response(200, json={"code": "51000", "msg": "Cannot enable autoLoan", "data": []})
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    async def _run() -> None:
+        gw_ok = _make_gateway(handler_ok)
+        await gw_ok.connect()
+        await gw_ok.configure_account_for_arb("BTC-USDT-SWAP", 3, MarginMode.CROSS)
+        await gw_ok.ensure_auto_loan_enabled()
+        await gw_ok.close()
+        assert set_auto_loan_calls == [{"autoLoan": True}]
+
+        gw_fail = _make_gateway(handler_fail)
+        await gw_fail.connect()
+        with pytest.raises(PreTradeCheckError, match="autoLoan"):
+            await gw_fail.ensure_auto_loan_enabled()
+        await gw_fail.close()
+
+    asyncio.run(_run())
+

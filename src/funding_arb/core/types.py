@@ -170,6 +170,7 @@ class AmendOrderRequest:
     exchange_order_id: str | None = None
     new_qty_base: Decimal | None = None
     new_price: Decimal | None = None
+    side: OrderSide | None = None
 
 
 @dataclass(slots=True)

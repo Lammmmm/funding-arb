@@ -10,6 +10,8 @@ import hmac
 import json
 from typing import Any
 
+import pytest
+
 from funding_arb.config.loader import ExchangeCredentials
 from funding_arb.core.enums import (
     InstrumentType,
@@ -20,6 +22,7 @@ from funding_arb.core.enums import (
     VenueId,
 )
 from funding_arb.core.events import AsyncEventBus
+from funding_arb.core.exceptions import GatewayError
 from funding_arb.core.precision import compute_net_fill_delta
 from funding_arb.core.types import FillEvent, InstrumentMeta, OrderBookSnapshot, OrderState
 from funding_arb.gateways.okx.constants import (
@@ -397,6 +400,7 @@ def test_okx_ws_heartbeat_and_reconnect_replay(
             connect_fn=fake_connect,
             heartbeat_interval_sec=0.05,
             pong_timeout_sec=0.5,
+            subscribe_timeout_sec=2.0,
             reconnect_base_delay_sec=0.01,
             reconnect_max_delay_sec=0.02,
             meta_registry={("BTC-USDT", InstrumentType.SPOT): okx_btc_spot_meta},
@@ -425,3 +429,67 @@ def test_okx_ws_heartbeat_and_reconnect_replay(
     assert any('"op": "login"' in msg for msg in priv_conns[0].sent)
     assert any('"op": "subscribe"' in msg and "orders" in msg for msg in priv_conns[0].sent)
     assert "ping" in priv_conns[0].sent
+
+
+def test_okx_ws_subscribe_waits_for_ack_and_fails_on_timeout_or_error(
+    okx_btc_spot_meta: InstrumentMeta,
+) -> None:
+    class SilentAckFakeWs(FakeWebSocket):
+        async def send(self, data: str) -> None:
+            self.sent.append(data)
+            if data == "ping":
+                self._queue.put_nowait("pong")
+                return
+            payload = json.loads(data)
+            if payload.get("op") == "login":
+                self._queue.put_nowait(json.dumps({"event": "login", "code": "0", "msg": ""}))
+            # Deliberately DO NOT emit {"event": "subscribe"} ack!
+
+    class ErrorAckFakeWs(FakeWebSocket):
+        async def send(self, data: str) -> None:
+            self.sent.append(data)
+            payload = json.loads(data)
+            if payload.get("op") == "subscribe":
+                for arg in payload.get("args", []):
+                    self._queue.put_nowait(
+                        json.dumps(
+                            {"event": "error", "code": "60018", "msg": "Invalid instId", "arg": arg}
+                        )
+                    )
+
+    @asynccontextmanager
+    async def silent_connect(url: str, **kwargs: Any) -> AsyncIterator[SilentAckFakeWs]:
+        ws = SilentAckFakeWs([])
+        yield ws
+
+    @asynccontextmanager
+    async def error_connect(url: str, **kwargs: Any) -> AsyncIterator[ErrorAckFakeWs]:
+        ws = ErrorAckFakeWs([])
+        yield ws
+
+    async def _run() -> None:
+        bus = AsyncEventBus()
+        mgr_timeout = OkxWsManager(
+            ExchangeCredentials("ak", "sec", "pass", simulated=True),
+            bus,
+            connect_fn=silent_connect,
+            subscribe_timeout_sec=0.05,
+            meta_registry={("BTC-USDT", InstrumentType.SPOT): okx_btc_spot_meta},
+        )
+        with pytest.raises(GatewayError, match="timed out"):
+            await mgr_timeout.subscribe_orders([("BTC-USDT", InstrumentType.SPOT)])
+        await mgr_timeout.stop()
+
+        mgr_err = OkxWsManager(
+            ExchangeCredentials("ak", "sec", "pass", simulated=True),
+            bus,
+            connect_fn=error_connect,
+            subscribe_timeout_sec=1.0,
+            meta_registry={("BTC-USDT", InstrumentType.SPOT): okx_btc_spot_meta},
+        )
+        with pytest.raises(GatewayError, match="Invalid instId"):
+            await mgr_err.subscribe_books([("BTC-USDT", InstrumentType.SPOT)])
+        await mgr_err.stop()
+
+    asyncio.run(_run())
+

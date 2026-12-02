@@ -33,6 +33,16 @@ from funding_arb.gateways.okx.mapper import (
     parse_okx_orderbook,
 )
 
+SubKey = tuple[tuple[str, str], ...]
+
+
+def _sub_key(arg: dict[str, str]) -> SubKey:
+    return tuple(sorted((str(k), str(v)) for k, v in arg.items()))
+
+
+def _arg_matches_key(ack_arg: dict[str, Any], key: SubKey) -> bool:
+    return all(str(ack_arg.get(k, "")) == v for k, v in key)
+
 
 class OkxWsManager:
     """
@@ -41,6 +51,7 @@ class OkxWsManager:
     Features:
     - Automatic live vs. demo endpoint selection based on `credentials.simulated`.
     - Private WS HMAC-SHA256 authentication (`/users/self/verify`).
+    - Subscription confirmation synchronization (`subscribe_books` / `subscribe_orders` wait for server ack).
     - 20-second idle `"ping"` / `"pong"` application-level heartbeat.
     - Exponential backoff reconnection with automatic subscription replay.
     - Normalization of `books5` -> `OrderBookSnapshot` and `orders` -> `FillEvent` + `OrderState`.
@@ -54,6 +65,7 @@ class OkxWsManager:
         connect_fn: Callable[..., Any] | None = None,
         heartbeat_interval_sec: float = 20.0,
         pong_timeout_sec: float = 10.0,
+        subscribe_timeout_sec: float = 10.0,
         reconnect_base_delay_sec: float = 1.0,
         reconnect_max_delay_sec: float = 30.0,
         meta_registry: dict[tuple[str, InstrumentType], InstrumentMeta] | None = None,
@@ -63,6 +75,7 @@ class OkxWsManager:
         self._connect_fn = connect_fn or default_ws_connect
         self.heartbeat_interval_sec = heartbeat_interval_sec
         self.pong_timeout_sec = pong_timeout_sec
+        self.subscribe_timeout_sec = subscribe_timeout_sec
         self.reconnect_base_delay_sec = reconnect_base_delay_sec
         self.reconnect_max_delay_sec = reconnect_max_delay_sec
 
@@ -75,6 +88,10 @@ class OkxWsManager:
 
         self._public_subs: list[dict[str, str]] = []
         self._private_subs: list[dict[str, str]] = []
+        self._public_ack_events: dict[SubKey, asyncio.Event] = {}
+        self._private_ack_events: dict[SubKey, asyncio.Event] = {}
+        self._public_sub_errors: dict[SubKey, str] = {}
+        self._private_sub_errors: dict[SubKey, str] = {}
 
         self._meta_by_key: dict[tuple[str, InstrumentType], InstrumentMeta] = {}
         self._meta_by_symbol: dict[str, InstrumentMeta] = {}
@@ -158,11 +175,25 @@ class OkxWsManager:
         self._public_ws = None
         self._private_ws = None
 
-    async def subscribe_books(self, instruments: list[tuple[str, InstrumentType]]) -> None:
-        """Subscribe to `books5` channel for the given instruments."""
+    async def subscribe_books(
+        self,
+        instruments: list[tuple[str, InstrumentType]],
+        *,
+        timeout_sec: float | None = None,
+    ) -> None:
+        """Subscribe to `books5` channel and await server confirmation."""
+        if not instruments:
+            return
+
         new_args: list[dict[str, str]] = []
+        target_keys: list[SubKey] = []
         for symbol, _ in instruments:
             arg = {"channel": "books5", "instId": symbol}
+            key = _sub_key(arg)
+            target_keys.append(key)
+            self._public_sub_errors.pop(key, None)
+            if key not in self._public_ack_events:
+                self._public_ack_events[key] = asyncio.Event()
             if arg not in self._public_subs:
                 self._public_subs.append(arg)
                 new_args.append(arg)
@@ -173,9 +204,26 @@ class OkxWsManager:
             with suppress(Exception):
                 await self._public_ws.send(json.dumps({"op": "subscribe", "args": new_args}))
 
-    async def subscribe_orders(self, instruments: list[tuple[str, InstrumentType]]) -> None:
-        """Subscribe to private `orders` channel for the given instruments."""
+        await self._await_subscriptions(
+            target_keys=target_keys,
+            ack_events=self._public_ack_events,
+            sub_errors=self._public_sub_errors,
+            channel_label="public books5",
+            timeout_sec=timeout_sec,
+        )
+
+    async def subscribe_orders(
+        self,
+        instruments: list[tuple[str, InstrumentType]],
+        *,
+        timeout_sec: float | None = None,
+    ) -> None:
+        """Subscribe to private `orders` channel, authenticate if needed, and await confirmation."""
+        if not instruments:
+            return
+
         new_args: list[dict[str, str]] = []
+        target_keys: list[SubKey] = []
         for symbol, inst_type in instruments:
             okx_inst_type = (
                 "SPOT"
@@ -185,6 +233,11 @@ class OkxWsManager:
                 else "SWAP"
             )
             arg = {"channel": "orders", "instType": okx_inst_type, "instId": symbol}
+            key = _sub_key(arg)
+            target_keys.append(key)
+            self._private_sub_errors.pop(key, None)
+            if key not in self._private_ack_events:
+                self._private_ack_events[key] = asyncio.Event()
             if arg not in self._private_subs:
                 self._private_subs.append(arg)
                 new_args.append(arg)
@@ -194,6 +247,39 @@ class OkxWsManager:
         if new_args and self._private_ws is not None and self._private_authed:
             with suppress(Exception):
                 await self._private_ws.send(json.dumps({"op": "subscribe", "args": new_args}))
+
+        await self._await_subscriptions(
+            target_keys=target_keys,
+            ack_events=self._private_ack_events,
+            sub_errors=self._private_sub_errors,
+            channel_label="private orders",
+            timeout_sec=timeout_sec,
+        )
+
+    async def _await_subscriptions(
+        self,
+        *,
+        target_keys: list[SubKey],
+        ack_events: dict[SubKey, asyncio.Event],
+        sub_errors: dict[SubKey, str],
+        channel_label: str,
+        timeout_sec: float | None,
+    ) -> None:
+        eff_timeout = self.subscribe_timeout_sec if timeout_sec is None else timeout_sec
+        events = [ack_events[k] for k in target_keys]
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*(ev.wait() for ev in events)),
+                timeout=eff_timeout,
+            )
+        except asyncio.TimeoutError as exc:
+            raise GatewayError(
+                f"OKX {channel_label} WS subscribe confirmation timed out after {eff_timeout:.2f}s"
+            ) from exc
+
+        for key in target_keys:
+            if key in sub_errors:
+                raise GatewayError(f"OKX {channel_label} WS subscribe failed: {sub_errors[key]}")
 
     def _ensure_public_task(self) -> None:
         if self._public_task is None or self._public_task.done():
@@ -218,15 +304,29 @@ class OkxWsManager:
                     if is_private:
                         self._private_ws = ws
                         self._private_authed = False
-                        await self._authenticate_private(ws)
+                        try:
+                            await self._authenticate_private(ws)
+                        except GatewayError as auth_exc:
+                            self._fail_pending_acks(
+                                self._private_ack_events,
+                                self._private_sub_errors,
+                                str(auth_exc),
+                            )
+                            raise
                         self._private_authed = True
                         if self._private_subs:
+                            if attempt > 0:
+                                for ev in self._private_ack_events.values():
+                                    ev.clear()
                             await ws.send(
                                 json.dumps({"op": "subscribe", "args": list(self._private_subs)})
                             )
                     else:
                         self._public_ws = ws
                         if self._public_subs:
+                            if attempt > 0:
+                                for ev in self._public_ack_events.values():
+                                    ev.clear()
                             await ws.send(
                                 json.dumps({"op": "subscribe", "args": list(self._public_subs)})
                             )
@@ -303,6 +403,33 @@ class OkxWsManager:
                 return
             await handler(text)
 
+    def _ack_subscription(
+        self,
+        ack_arg: dict[str, Any],
+        ack_events: dict[SubKey, asyncio.Event],
+        sub_errors: dict[SubKey, str],
+    ) -> None:
+        for key, ev in ack_events.items():
+            if _arg_matches_key(ack_arg, key):
+                sub_errors.pop(key, None)
+                ev.set()
+
+    def _fail_pending_acks(
+        self,
+        ack_events: dict[SubKey, asyncio.Event],
+        sub_errors: dict[SubKey, str],
+        err_msg: str,
+        ack_arg: dict[str, Any] | None = None,
+    ) -> None:
+        for key, ev in ack_events.items():
+            if ack_arg:
+                if _arg_matches_key(ack_arg, key):
+                    sub_errors[key] = err_msg
+                    ev.set()
+            elif not ev.is_set():
+                sub_errors[key] = err_msg
+                ev.set()
+
     async def handle_public_message(self, raw_message: str) -> None:
         """Parse an OKX public WS frame and publish `OrderBookSnapshot` to `event_bus`."""
         if raw_message == "pong":
@@ -310,8 +437,19 @@ class OkxWsManager:
         payload = json.loads(raw_message)
         event = payload.get("event")
         if event:
-            if event == "error":
+            if event == "subscribe":
+                ack_arg = payload.get("arg") or {}
+                self._ack_subscription(ack_arg, self._public_ack_events, self._public_sub_errors)
+            elif event == "error":
                 logger.warning(f"OKX public WS error event: {payload}")
+                err_msg = f"[{payload.get('code', '')}] {payload.get('msg', 'subscribe error')}"
+                ack_arg = payload.get("arg")
+                self._fail_pending_acks(
+                    self._public_ack_events,
+                    self._public_sub_errors,
+                    err_msg,
+                    ack_arg if isinstance(ack_arg, dict) else None,
+                )
             return
 
         arg = payload.get("arg") or {}
@@ -338,8 +476,19 @@ class OkxWsManager:
         payload = json.loads(raw_message)
         event = payload.get("event")
         if event:
-            if event == "error":
+            if event == "subscribe":
+                ack_arg = payload.get("arg") or {}
+                self._ack_subscription(ack_arg, self._private_ack_events, self._private_sub_errors)
+            elif event == "error":
                 logger.warning(f"OKX private WS error event: {payload}")
+                err_msg = f"[{payload.get('code', '')}] {payload.get('msg', 'subscribe error')}"
+                ack_arg = payload.get("arg")
+                self._fail_pending_acks(
+                    self._private_ack_events,
+                    self._private_sub_errors,
+                    err_msg,
+                    ack_arg if isinstance(ack_arg, dict) else None,
+                )
             return
 
         arg = payload.get("arg") or {}
@@ -361,7 +510,9 @@ class OkxWsManager:
             leg_type = (
                 LegType.PERP if meta.inst_type == InstrumentType.PERP else LegType.SPOT
             )
-            leg_role = self._resolve_leg_role(item, order_state.client_order_id, meta, order_state.order_type)
+            leg_role = self._resolve_leg_role(
+                item, order_state.client_order_id, meta, order_state.order_type
+            )
             fill_event = parse_okx_fill_event(
                 item,
                 meta,
@@ -394,9 +545,9 @@ class OkxWsManager:
             return self._order_roles[client_order_id]
 
         tag = str(raw_item.get("tag") or "")
-        if tag == "arb_taker":
+        if tag in {"arbtaker", "arb_taker"}:
             return LegRole.TAKER
-        if tag == "arb_maker":
+        if tag in {"arbmaker", "arb_maker"}:
             return LegRole.MAKER
 
         if client_order_id.startswith("hdg"):
