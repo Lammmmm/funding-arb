@@ -1,11 +1,29 @@
-"""OKX V5 Unified Account Exchange Gateway skeleton (Phase 1 primary target)."""
+"""OKX V5 Unified Account Exchange Gateway implementation (Phase 1 primary target)."""
 
 from decimal import Decimal
+from typing import Any
+
+import httpx
+from loguru import logger
 
 from funding_arb.config.loader import ExchangeCredentials
 from funding_arb.config.schema import ExchangeConfig
-from funding_arb.core.enums import InstrumentType, MarginMode, VenueId
+from funding_arb.core.enums import (
+    AccountMode,
+    InstrumentType,
+    MarginMode,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    VenueId,
+)
 from funding_arb.core.events import AsyncEventBus
+from funding_arb.core.exceptions import (
+    GatewayError,
+    OrderNotFoundError,
+    PreTradeCheckError,
+)
+from funding_arb.core.precision import base_qty_to_exchange_size, exchange_size_to_base_qty
 from funding_arb.core.types import (
     AccountHealth,
     AmendOrderRequest,
@@ -15,8 +33,28 @@ from funding_arb.core.types import (
     OrderBookSnapshot,
     OrderRequest,
     OrderState,
+    now_ms,
 )
 from funding_arb.gateways.base import BaseExchangeGateway, GatewayCapabilities
+from funding_arb.gateways.okx.constants import (
+    OKX_ACCT_MULTI_CCY_MARGIN,
+    OKX_ACCT_PORTFOLIO_MARGIN,
+    OKX_ACCT_SINGLE_CCY_MARGIN,
+    OKX_POS_MODE_MAP,
+    OKX_REST_URL,
+)
+from funding_arb.gateways.okx.http_client import OkxHttpClient, raise_for_okx_error
+from funding_arb.gateways.okx.mapper import (
+    OKX_INST_TYPE_MAP,
+    build_okx_amend_payload,
+    build_okx_order_payload,
+    parse_okx_account_health,
+    parse_okx_borrow_rate,
+    parse_okx_funding_snapshot,
+    parse_okx_instrument_meta,
+    parse_okx_order_state,
+    parse_okx_orderbook,
+)
 from funding_arb.gateways.okx.ws_manager import OkxWsManager
 
 
@@ -27,7 +65,7 @@ class OkxExchangeGateway(BaseExchangeGateway):
     Supports:
     - Positive Arb: `SPOT` (or `MARGIN` cross) Buy + `SWAP` Short
     - Negative Arb: `MARGIN` (cross auto-borrow) Sell + `SWAP` Long
-    - Native low-latency in-place order amendment (`POST /api/v5/trade/amend-order` or WS `amend-order`)
+    - Native low-latency in-place order amendment (`POST /api/v5/trade/amend-order`)
     """
 
     def __init__(
@@ -35,9 +73,18 @@ class OkxExchangeGateway(BaseExchangeGateway):
         config: ExchangeConfig,
         credentials: ExchangeCredentials,
         event_bus: AsyncEventBus,
+        *,
+        http_transport: httpx.AsyncBaseTransport | None = None,
+        base_url: str = OKX_REST_URL,
     ) -> None:
         super().__init__(config, credentials, event_bus)
+        self.http = OkxHttpClient(
+            credentials=credentials,
+            base_url=base_url,
+            transport=http_transport,
+        )
         self.ws = OkxWsManager(credentials=credentials, event_bus=event_bus)
+        self._order_cache: dict[str, OrderState] = {}
 
     @property
     def capabilities(self) -> GatewayCapabilities:
@@ -50,22 +97,43 @@ class OkxExchangeGateway(BaseExchangeGateway):
         )
 
     async def connect(self) -> None:
-        # TODO(WP-01): Create async HTTP client (httpx/aiohttp) with HMAC-SHA256 signer
-        # and header `x-simulated-trading: 1` when `self.credentials.simulated` is True.
-        raise NotImplementedError("TODO(WP-01): Implement OKX HTTP session & WS initialization")
+        """Initialize the async HTTP client."""
+        await self.http.connect()
 
     async def close(self) -> None:
+        """Gracefully close WS streams and HTTP sessions."""
         await self.ws.stop()
+        await self.http.close()
 
     async def get_instrument_meta(
         self, symbol: str, inst_type: InstrumentType
     ) -> InstrumentMeta:
-        # TODO(WP-01): Call GET /api/v5/public/instruments and parse via `parse_okx_instrument_meta`
-        raise NotImplementedError("TODO(WP-01): Implement OKX get_instrument_meta")
+        """Fetch and cache normalized instrument precision & contract multiplier metadata."""
+        cache_key = (symbol, inst_type)
+        cached = self._meta_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        okx_inst_type = OKX_INST_TYPE_MAP[inst_type]
+        query_inst_type = "SPOT" if okx_inst_type == "MARGIN" else okx_inst_type
+        data = await self.http.get(
+            "/api/v5/public/instruments",
+            params={"instType": query_inst_type, "instId": symbol},
+            auth=False,
+        )
+        if not data:
+            raise GatewayError(f"OKX instrument not found: {symbol} ({okx_inst_type})")
+
+        meta = parse_okx_instrument_meta(data[0], inst_type)
+        self._meta_cache[cache_key] = meta
+        return meta
 
     async def get_account_health(self) -> AccountHealth:
-        # TODO(WP-01): Call GET /api/v5/account/balance (`totalEq`, `isoEq`, `mgnRatio`, `availEq`)
-        raise NotImplementedError("TODO(WP-01): Implement OKX get_account_health")
+        """Query unified account equity, available margin, and maintenance margin ratio."""
+        data = await self.http.get("/api/v5/account/balance", auth=True)
+        if not data:
+            raise GatewayError("OKX /api/v5/account/balance returned empty data")
+        return parse_okx_account_health(data[0])
 
     async def configure_account_for_arb(
         self,
@@ -73,43 +141,234 @@ class OkxExchangeGateway(BaseExchangeGateway):
         leverage: int,
         margin_mode: MarginMode,
     ) -> None:
-        # TODO(WP-01):
-        # 1. GET /api/v5/account/config -> verify `acctLv` in {"3", "4"} and `posMode == "net_mode"`,
-        #    and `autoLoan == True` if running negative arbitrage.
-        # 2. POST /api/v5/account/set-leverage for `perp_symbol`.
-        raise NotImplementedError("TODO(WP-01): Implement OKX pre-trade account configuration")
+        """Verify unified account mode, set position mode (`net_mode`), and set perp leverage."""
+        cfg_data = await self.http.get("/api/v5/account/config", auth=True)
+        if not cfg_data:
+            raise PreTradeCheckError("OKX /api/v5/account/config returned empty data")
+        acct = cfg_data[0]
+
+        acct_lv = str(acct.get("acctLv", ""))
+        if self.config.account_mode in {
+            AccountMode.UNIFIED_MULTI_CCY,
+            AccountMode.PORTFOLIO_MARGIN,
+        }:
+            allowed_levels = {OKX_ACCT_MULTI_CCY_MARGIN, OKX_ACCT_PORTFOLIO_MARGIN}
+        elif self.config.account_mode == AccountMode.UNIFIED_SINGLE_CCY:
+            allowed_levels = {
+                OKX_ACCT_SINGLE_CCY_MARGIN,
+                OKX_ACCT_MULTI_CCY_MARGIN,
+                OKX_ACCT_PORTFOLIO_MARGIN,
+            }
+        else:
+            allowed_levels = {
+                OKX_ACCT_SINGLE_CCY_MARGIN,
+                OKX_ACCT_MULTI_CCY_MARGIN,
+                OKX_ACCT_PORTFOLIO_MARGIN,
+            }
+
+        if acct_lv not in allowed_levels:
+            raise PreTradeCheckError(
+                f"OKX account level acctLv={acct_lv!r} incompatible with configured "
+                f"account_mode={self.config.account_mode.value}"
+            )
+
+        desired_pos_mode = OKX_POS_MODE_MAP[self.config.pos_mode]
+        current_pos_mode = str(acct.get("posMode", ""))
+        if current_pos_mode != desired_pos_mode:
+            try:
+                await self.http.post(
+                    "/api/v5/account/set-position-mode",
+                    body={"posMode": desired_pos_mode},
+                    auth=True,
+                )
+            except GatewayError as exc:
+                raise PreTradeCheckError(
+                    f"Failed to set OKX posMode={desired_pos_mode}: {exc}"
+                ) from exc
+
+        if acct.get("autoLoan") is False:
+            logger.warning(
+                "OKX account autoLoan is disabled; negative funding arbitrage (margin borrow) "
+                "requires autoLoan=true or sufficient spot inventory."
+            )
+
+        mgn_mode = "cross" if margin_mode == MarginMode.CROSS else "isolated"
+        await self.http.post(
+            "/api/v5/account/set-leverage",
+            body={
+                "instId": perp_symbol,
+                "lever": str(leverage),
+                "mgnMode": mgn_mode,
+            },
+            auth=True,
+        )
 
     async def get_net_position_base(
         self, symbol: str, inst_type: InstrumentType
     ) -> Decimal:
-        # TODO(WP-01):
-        # - For SPOT/MARGIN: GET /api/v5/account/balance -> `eq` (net equity of base_ccy including liab)
-        # - For PERP: GET /api/v5/account/positions -> `pos * ctVal`
-        raise NotImplementedError("TODO(WP-01): Implement OKX get_net_position_base")
+        """Return signed net position in base currency (`+` long/inventory, `-` short/debt)."""
+        meta = await self.get_instrument_meta(symbol, inst_type)
+        if inst_type in {InstrumentType.SPOT, InstrumentType.MARGIN}:
+            data = await self.http.get(
+                "/api/v5/account/balance",
+                params={"ccy": meta.base_ccy},
+                auth=True,
+            )
+            if not data:
+                return Decimal("0")
+            for detail in data[0].get("details", []):
+                if str(detail.get("ccy", "")).upper() == meta.base_ccy.upper():
+                    if detail.get("eq") not in (None, ""):
+                        return Decimal(str(detail["eq"]))
+                    cash_bal = (
+                        Decimal(str(detail["cashBal"]))
+                        if detail.get("cashBal") not in (None, "")
+                        else Decimal("0")
+                    )
+                    liab = (
+                        abs(Decimal(str(detail["liab"])))
+                        if detail.get("liab") not in (None, "")
+                        else Decimal("0")
+                    )
+                    return cash_bal - liab
+            return Decimal("0")
+
+        data = await self.http.get(
+            "/api/v5/account/positions",
+            params={"instType": "SWAP", "instId": symbol},
+            auth=True,
+        )
+        total_contracts = Decimal("0")
+        for pos_row in data:
+            pos_raw = pos_row.get("pos")
+            if pos_raw in (None, ""):
+                continue
+            pos_val = Decimal(str(pos_raw))
+            pos_side = str(pos_row.get("posSide", "net")).lower()
+            if pos_side == "short" and pos_val > Decimal("0"):
+                pos_val = -pos_val
+            total_contracts += pos_val
+        return exchange_size_to_base_qty(total_contracts, meta)
 
     async def get_orderbook(
         self, symbol: str, inst_type: InstrumentType, depth: int = 5
     ) -> OrderBookSnapshot:
-        # TODO(WP-01): GET /api/v5/market/books?instId={symbol}&sz={depth}
-        raise NotImplementedError("TODO(WP-01): Implement OKX get_orderbook")
+        """REST snapshot of top N order book levels normalized to base currency."""
+        meta = await self.get_instrument_meta(symbol, inst_type)
+        data = await self.http.get(
+            "/api/v5/market/books",
+            params={"instId": symbol, "sz": str(depth)},
+            auth=False,
+        )
+        if not data:
+            raise GatewayError(f"OKX /api/v5/market/books returned empty data for {symbol}")
+        return parse_okx_orderbook(data[0], meta)
 
     async def get_funding_snapshot(self, perp_symbol: str) -> FundingSnapshot:
-        # TODO(WP-01): GET /api/v5/public/funding-rate?instId={perp_symbol}
-        # Compute interval_hours = (fundingTime - prevFundingTime) or (nextFundingTime - fundingTime) / 3600_000
-        raise NotImplementedError("TODO(WP-01): Implement OKX get_funding_snapshot")
+        """Fetch current & predicted funding rate and dynamic settlement interval."""
+        data = await self.http.get(
+            "/api/v5/public/funding-rate",
+            params={"instId": perp_symbol},
+            auth=False,
+        )
+        if not data:
+            raise GatewayError(f"OKX funding-rate returned empty data for {perp_symbol}")
+        return parse_okx_funding_snapshot(data[0])
 
     async def get_borrow_rate(self, ccy: str) -> BorrowRateSnapshot:
-        # TODO(WP-01): GET /api/v5/account/interest-limits?ccy={ccy}
-        raise NotImplementedError("TODO(WP-01): Implement OKX get_borrow_rate")
+        """Fetch current hourly borrow interest rate & max borrowable quota for `ccy`."""
+        data = await self.http.get(
+            "/api/v5/account/interest-limits",
+            params={"ccy": ccy.upper()},
+            auth=True,
+        )
+        if not data:
+            raise GatewayError(f"OKX interest-limits returned empty data for {ccy}")
+        return parse_okx_borrow_rate(data[0], ccy)
+
+    @staticmethod
+    def _ensure_okx_item_ok(data: list[dict[str, Any]], context: str) -> dict[str, Any]:
+        if not data:
+            raise GatewayError(f"OKX {context} returned empty data")
+        item = data[0]
+        s_code = str(item.get("sCode") or "0")
+        if s_code != "0":
+            raise_for_okx_error(s_code, str(item.get("sMsg") or context))
+        return item
 
     async def place_order(self, req: OrderRequest) -> OrderState:
-        # TODO(WP-01): Build payload via `build_okx_order_payload` -> POST /api/v5/trade/order
-        # Map OKX error 51019 -> `PostOnlyRejectedError`, 51008 -> `InsufficientMarginError`.
-        raise NotImplementedError("TODO(WP-01): Implement OKX place_order")
+        """Submit a new Maker or Taker order."""
+        meta = await self.get_instrument_meta(req.symbol, req.inst_type)
+        payload = build_okx_order_payload(req, meta)
+        _, actual_base_qty = base_qty_to_exchange_size(
+            req.qty_base, meta, strict_min_check=True, ref_price=req.price
+        )
+
+        data = await self.http.post("/api/v5/trade/order", body=payload, auth=True)
+        item = self._ensure_okx_item_ok(data, "place_order")
+
+        placed_px = Decimal(payload["px"]) if "px" in payload else req.price
+        ts = now_ms()
+        state = OrderState(
+            client_order_id=str(item.get("clOrdId") or req.client_order_id),
+            exchange_order_id=str(item.get("ordId") or ""),
+            venue=VenueId.OKX,
+            symbol=req.symbol,
+            inst_type=req.inst_type,
+            side=req.side,
+            order_type=req.order_type,
+            price=placed_px,
+            qty_base=actual_base_qty,
+            status=OrderStatus.OPEN,
+            created_ts_ms=ts,
+            updated_ts_ms=ts,
+        )
+        self._cache_order(state)
+        return state
 
     async def amend_order(self, req: AmendOrderRequest) -> OrderState:
-        # TODO(WP-01): POST /api/v5/trade/amend-order (`newPx`, `newSz` converted via meta)
-        raise NotImplementedError("TODO(WP-01): Implement OKX amend_order")
+        """Modify price and/or base quantity of an active order in place."""
+        meta = await self.get_instrument_meta(req.symbol, req.inst_type)
+        payload = build_okx_amend_payload(req, meta)
+        data = await self.http.post("/api/v5/trade/amend-order", body=payload, auth=True)
+        item = self._ensure_okx_item_ok(data, "amend_order")
+
+        cl_ord_id = str(item.get("clOrdId") or req.client_order_id or "")
+        ex_ord_id = str(item.get("ordId") or req.exchange_order_id or "")
+        prev = self._order_cache.get(cl_ord_id) or self._order_cache.get(ex_ord_id)
+
+        new_qty = prev.qty_base if prev is not None else (req.new_qty_base or Decimal("0"))
+        if req.new_qty_base is not None:
+            _, new_qty = base_qty_to_exchange_size(
+                req.new_qty_base, meta, strict_min_check=True, ref_price=req.new_price
+            )
+
+        new_px = req.new_price if req.new_price is not None else (prev.price if prev else None)
+        if new_px is not None:
+            from funding_arb.core.precision import round_price_to_tick
+
+            side_for_tick = prev.side if prev else OrderSide.BUY
+            new_px = round_price_to_tick(new_px, meta.tick_size, side_for_tick, aggressive=False)
+        state = OrderState(
+            client_order_id=cl_ord_id,
+            exchange_order_id=ex_ord_id,
+            venue=VenueId.OKX,
+            symbol=req.symbol,
+            inst_type=req.inst_type,
+            side=prev.side if prev else OrderSide.BUY,
+            order_type=prev.order_type if prev else OrderType.LIMIT,
+            price=new_px,
+            qty_base=new_qty,
+            filled_qty_base=prev.filled_qty_base if prev else Decimal("0"),
+            avg_fill_price=prev.avg_fill_price if prev else Decimal("0"),
+            fee_paid=prev.fee_paid if prev else Decimal("0"),
+            fee_ccy=prev.fee_ccy if prev else "",
+            status=prev.status if prev else OrderStatus.OPEN,
+            created_ts_ms=prev.created_ts_ms if prev else now_ms(),
+            updated_ts_ms=now_ms(),
+        )
+        self._cache_order(state)
+        return state
 
     async def cancel_order(
         self,
@@ -119,12 +378,45 @@ class OkxExchangeGateway(BaseExchangeGateway):
         client_order_id: str | None = None,
         exchange_order_id: str | None = None,
     ) -> bool:
-        # TODO(WP-01): POST /api/v5/trade/cancel-order
-        raise NotImplementedError("TODO(WP-01): Implement OKX cancel_order")
+        """Cancel an active order by client_order_id or exchange_order_id."""
+        if not client_order_id and not exchange_order_id:
+            raise ValueError("Either `client_order_id` or `exchange_order_id` is required")
+
+        body: dict[str, Any] = {"instId": symbol}
+        if exchange_order_id:
+            body["ordId"] = exchange_order_id
+        if client_order_id:
+            body["clOrdId"] = client_order_id
+
+        data = await self.http.post("/api/v5/trade/cancel-order", body=body, auth=True)
+        self._ensure_okx_item_ok(data, "cancel_order")
+        return True
 
     async def cancel_all_orders(self, symbol: str, inst_type: InstrumentType) -> int:
-        # TODO(WP-01): Fetch open orders & batch cancel via POST /api/v5/trade/cancel-batch-orders
-        raise NotImplementedError("TODO(WP-01): Implement OKX cancel_all_orders")
+        """Cancel all open orders on the given instrument. Returns count canceled."""
+        open_orders = await self.get_open_orders(symbol, inst_type)
+        if not open_orders:
+            return 0
+
+        canceled = 0
+        for idx in range(0, len(open_orders), 20):
+            batch = open_orders[idx : idx + 20]
+            payload = []
+            for order in batch:
+                entry: dict[str, str] = {"instId": symbol}
+                if order.exchange_order_id:
+                    entry["ordId"] = order.exchange_order_id
+                elif order.client_order_id:
+                    entry["clOrdId"] = order.client_order_id
+                payload.append(entry)
+
+            data = await self.http.post(
+                "/api/v5/trade/cancel-batch-orders", body=payload, auth=True
+            )
+            for item in data:
+                if str(item.get("sCode") or "0") == "0":
+                    canceled += 1
+        return canceled
 
     async def get_order(
         self,
@@ -134,14 +426,41 @@ class OkxExchangeGateway(BaseExchangeGateway):
         client_order_id: str | None = None,
         exchange_order_id: str | None = None,
     ) -> OrderState:
-        # TODO(WP-01): GET /api/v5/trade/order
-        raise NotImplementedError("TODO(WP-01): Implement OKX get_order")
+        """Query latest state of a specific order via REST."""
+        if not client_order_id and not exchange_order_id:
+            raise ValueError("Either `client_order_id` or `exchange_order_id` is required")
+
+        meta = await self.get_instrument_meta(symbol, inst_type)
+        params: dict[str, Any] = {"instId": symbol}
+        if exchange_order_id:
+            params["ordId"] = exchange_order_id
+        if client_order_id:
+            params["clOrdId"] = client_order_id
+
+        data = await self.http.get("/api/v5/trade/order", params=params, auth=True)
+        if not data:
+            raise OrderNotFoundError(
+                f"OKX order not found: {symbol} clOrdId={client_order_id} ordId={exchange_order_id}"
+            )
+        state = parse_okx_order_state(data[0], meta)
+        self._cache_order(state)
+        return state
 
     async def get_open_orders(
         self, symbol: str, inst_type: InstrumentType
     ) -> list[OrderState]:
-        # TODO(WP-01): GET /api/v5/trade/orders-pending
-        raise NotImplementedError("TODO(WP-01): Implement OKX get_open_orders")
+        """List all currently open orders on the given instrument via REST."""
+        meta = await self.get_instrument_meta(symbol, inst_type)
+        okx_inst_type = OKX_INST_TYPE_MAP[inst_type]
+        data = await self.http.get(
+            "/api/v5/trade/orders-pending",
+            params={"instType": okx_inst_type, "instId": symbol},
+            auth=True,
+        )
+        states = [parse_okx_order_state(entry, meta) for entry in data]
+        for state in states:
+            self._cache_order(state)
+        return states
 
     async def subscribe_market_data(
         self, instruments: list[tuple[str, InstrumentType]]
@@ -152,3 +471,9 @@ class OkxExchangeGateway(BaseExchangeGateway):
         self, instruments: list[tuple[str, InstrumentType]]
     ) -> None:
         await self.ws.subscribe_orders(instruments)
+
+    def _cache_order(self, state: OrderState) -> None:
+        if state.client_order_id:
+            self._order_cache[state.client_order_id] = state
+        if state.exchange_order_id:
+            self._order_cache[state.exchange_order_id] = state

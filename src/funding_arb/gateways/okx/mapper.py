@@ -13,20 +13,45 @@ from typing import Any
 
 from funding_arb.core.enums import (
     InstrumentType,
+    LegRole,
+    LegType,
     MarginMode,
     OrderSide,
     OrderStatus,
     OrderType,
     VenueId,
 )
-from funding_arb.core.precision import base_qty_to_exchange_size, round_price_to_tick
-from funding_arb.core.types import InstrumentMeta, OrderRequest
+from funding_arb.core.exceptions import GatewayError
+from funding_arb.core.precision import (
+    base_qty_to_exchange_size,
+    exchange_size_to_base_qty,
+    round_price_to_tick,
+)
+from funding_arb.core.types import (
+    AccountHealth,
+    AmendOrderRequest,
+    BorrowRateSnapshot,
+    FillEvent,
+    FundingSnapshot,
+    InstrumentMeta,
+    OrderBookSnapshot,
+    OrderRequest,
+    OrderState,
+    PriceLevel,
+    now_ms,
+)
 
 
 OKX_INST_TYPE_MAP: dict[InstrumentType, str] = {
     InstrumentType.SPOT: "SPOT",
     InstrumentType.MARGIN: "MARGIN",
     InstrumentType.PERP: "SWAP",
+}
+
+OKX_INST_TYPE_REVERSE_MAP: dict[str, InstrumentType] = {
+    "SPOT": InstrumentType.SPOT,
+    "MARGIN": InstrumentType.MARGIN,
+    "SWAP": InstrumentType.PERP,
 }
 
 OKX_ORD_TYPE_MAP: dict[OrderType, str] = {
@@ -37,6 +62,15 @@ OKX_ORD_TYPE_MAP: dict[OrderType, str] = {
     OrderType.FOK: "fok",
 }
 
+OKX_ORD_TYPE_REVERSE_MAP: dict[str, OrderType] = {
+    "limit": OrderType.LIMIT,
+    "post_only": OrderType.POST_ONLY,
+    "market": OrderType.MARKET,
+    "ioc": OrderType.IOC,
+    "fok": OrderType.FOK,
+    "optimal_limit_ioc": OrderType.IOC,
+}
+
 OKX_STATE_MAP: dict[str, OrderStatus] = {
     "live": OrderStatus.OPEN,
     "partially_filled": OrderStatus.PARTIALLY_FILLED,
@@ -44,6 +78,21 @@ OKX_STATE_MAP: dict[str, OrderStatus] = {
     "canceled": OrderStatus.CANCELED,
     "mmp_canceled": OrderStatus.CANCELED,
 }
+
+
+def decimal_to_str(val: Decimal) -> str:
+    """Format a Decimal without scientific notation and normalize negative zero."""
+    normalized = val.normalize()
+    if normalized == Decimal("0"):
+        return "0"
+    return format(normalized, "f")
+
+
+def _dec(raw_val: Any, default: str = "0") -> Decimal:
+    """Safely parse optional OKX numeric string fields into Decimal."""
+    if raw_val is None or raw_val == "":
+        return Decimal(default)
+    return Decimal(str(raw_val))
 
 
 def build_okx_order_payload(req: OrderRequest, meta: InstrumentMeta) -> dict[str, Any]:
@@ -66,11 +115,14 @@ def build_okx_order_payload(req: OrderRequest, meta: InstrumentMeta) -> dict[str
         "clOrdId": req.client_order_id,
         "side": req.side.value,
         "ordType": OKX_ORD_TYPE_MAP[req.order_type],
-        "sz": format(exch_size.normalize(), "f"),
+        "sz": decimal_to_str(exch_size),
     }
 
-    # CRITICAL PITFALL GUARD: Force base_ccy sizing on OKX Spot Market orders!
-    if req.inst_type == InstrumentType.SPOT and req.order_type == OrderType.MARKET:
+    # CRITICAL PITFALL GUARD: Force base_ccy sizing on OKX Spot/Margin Market orders!
+    if (
+        req.inst_type in {InstrumentType.SPOT, InstrumentType.MARGIN}
+        and req.order_type == OrderType.MARKET
+    ):
         payload["tgtCcy"] = "base_ccy"
 
     # Margin currency specification when trading spot-margin (negative arb borrow/repay)
@@ -85,10 +137,36 @@ def build_okx_order_payload(req: OrderRequest, meta: InstrumentMeta) -> dict[str
             raise ValueError(f"Price required for order_type={req.order_type}")
         is_aggressive = req.order_type in {OrderType.IOC, OrderType.FOK}
         px = round_price_to_tick(req.price, meta.tick_size, req.side, aggressive=is_aggressive)
-        payload["px"] = format(px.normalize(), "f")
+        payload["px"] = decimal_to_str(px)
 
     if req.tag:
         payload["tag"] = req.tag[:16]
+
+    return payload
+
+
+def build_okx_amend_payload(req: AmendOrderRequest, meta: InstrumentMeta) -> dict[str, Any]:
+    """Build an OKX V5 `POST /api/v5/trade/amend-order` payload."""
+    if not req.client_order_id and not req.exchange_order_id:
+        raise ValueError("Either `client_order_id` or `exchange_order_id` is required to amend")
+
+    payload: dict[str, Any] = {
+        "instId": req.symbol,
+        "cxlOnFail": False,
+    }
+    if req.exchange_order_id:
+        payload["ordId"] = req.exchange_order_id
+    if req.client_order_id:
+        payload["clOrdId"] = req.client_order_id
+
+    if req.new_price is not None:
+        payload["newPx"] = decimal_to_str(req.new_price)
+
+    if req.new_qty_base is not None:
+        exch_size, _ = base_qty_to_exchange_size(
+            req.new_qty_base, meta, strict_min_check=True, ref_price=req.new_price
+        )
+        payload["newSz"] = decimal_to_str(exch_size)
 
     return payload
 
@@ -113,4 +191,220 @@ def parse_okx_instrument_meta(raw: dict[str, Any], inst_type: InstrumentType) ->
         is_contract=is_contract,
         contract_val=ct_val,
         max_market_size=Decimal(raw["maxMktSz"]) if raw.get("maxMktSz") else None,
+    )
+
+
+def parse_okx_orderbook(raw: dict[str, Any], meta: InstrumentMeta) -> OrderBookSnapshot:
+    """Parse an OKX `books`/`books5` payload into `OrderBookSnapshot` with base quantities."""
+    bids = tuple(
+        PriceLevel(
+            price=Decimal(str(entry[0])),
+            qty_base=exchange_size_to_base_qty(Decimal(str(entry[1])), meta),
+        )
+        for entry in raw.get("bids", [])
+    )
+    asks = tuple(
+        PriceLevel(
+            price=Decimal(str(entry[0])),
+            qty_base=exchange_size_to_base_qty(Decimal(str(entry[1])), meta),
+        )
+        for entry in raw.get("asks", [])
+    )
+    ts_ms = int(raw["ts"]) if raw.get("ts") else now_ms()
+    return OrderBookSnapshot(
+        venue=VenueId.OKX,
+        symbol=meta.symbol,
+        bids=bids,
+        asks=asks,
+        ts_ms=ts_ms,
+    )
+
+
+def parse_okx_account_health(raw: dict[str, Any]) -> AccountHealth:
+    """Parse an entry from OKX `GET /api/v5/account/balance` into `AccountHealth`."""
+    total_eq = _dec(raw.get("totalEq"))
+    mmr = _dec(raw.get("mmr"))
+
+    if raw.get("availEq") not in (None, ""):
+        avail_eq = _dec(raw.get("availEq"))
+    elif raw.get("adjEq") not in (None, ""):
+        avail_eq = max(Decimal("0"), _dec(raw.get("adjEq")) - _dec(raw.get("imr")))
+    else:
+        avail_eq = total_eq
+
+    raw_mgn_ratio = raw.get("mgnRatio")
+    margin_ratio = (
+        Decimal(str(raw_mgn_ratio)) if raw_mgn_ratio not in (None, "") else None
+    )
+    ts_ms = int(raw["uTime"]) if raw.get("uTime") else now_ms()
+
+    return AccountHealth(
+        venue=VenueId.OKX,
+        total_equity_usd=total_eq,
+        available_margin_usd=avail_eq,
+        maintenance_margin_usd=mmr,
+        margin_ratio=margin_ratio,
+        ts_ms=ts_ms,
+    )
+
+
+def parse_okx_funding_snapshot(raw: dict[str, Any]) -> FundingSnapshot:
+    """Parse OKX `GET /api/v5/public/funding-rate` response using exact Decimal math."""
+    funding_rate = Decimal(str(raw["fundingRate"]))
+    raw_pred = raw.get("nextFundingRate")
+    predicted_rate = Decimal(str(raw_pred)) if raw_pred not in (None, "") else None
+
+    funding_ts = int(raw["fundingTime"])
+    next_funding_raw = raw.get("nextFundingTime")
+    prev_funding_raw = raw.get("prevFundingTime")
+
+    if next_funding_raw not in (None, "") and int(next_funding_raw) > funding_ts:
+        interval_hours = Decimal(int(next_funding_raw) - funding_ts) / Decimal("3600000")
+    elif prev_funding_raw not in (None, "") and funding_ts > int(prev_funding_raw):
+        interval_hours = Decimal(funding_ts - int(prev_funding_raw)) / Decimal("3600000")
+    else:
+        interval_hours = Decimal("8")
+
+    ts_ms = int(raw["ts"]) if raw.get("ts") else now_ms()
+    return FundingSnapshot(
+        venue=VenueId.OKX,
+        symbol=str(raw["instId"]),
+        funding_rate=funding_rate,
+        predicted_rate=predicted_rate,
+        next_funding_ts_ms=funding_ts,
+        interval_hours=interval_hours,
+        ts_ms=ts_ms,
+    )
+
+
+def parse_okx_borrow_rate(raw: dict[str, Any], ccy: str) -> BorrowRateSnapshot:
+    """Parse OKX `GET /api/v5/account/interest-limits` for a target currency."""
+    target_ccy = ccy.upper()
+    records = raw.get("records")
+    matched: dict[str, Any] | None = None
+
+    if isinstance(records, list):
+        for rec in records:
+            if isinstance(rec, dict) and str(rec.get("ccy", "")).upper() == target_ccy:
+                matched = rec
+                break
+    elif str(raw.get("ccy", "")).upper() == target_ccy:
+        matched = raw
+
+    if matched is None:
+        raise GatewayError(f"OKX interest-limits missing record for currency {target_ccy}")
+
+    hourly_rate = _dec(matched.get("rate"))
+    if matched.get("availLoan") not in (None, ""):
+        max_borrowable = _dec(matched.get("availLoan"))
+    elif matched.get("surplusLmt") not in (None, ""):
+        max_borrowable = _dec(matched.get("surplusLmt"))
+    else:
+        max_borrowable = _dec(matched.get("loanQuota"))
+
+    return BorrowRateSnapshot(
+        venue=VenueId.OKX,
+        ccy=target_ccy,
+        hourly_rate=hourly_rate,
+        max_borrowable=max_borrowable,
+    )
+
+
+def parse_okx_order_state(raw: dict[str, Any], meta: InstrumentMeta) -> OrderState:
+    """Parse OKX REST/WS order payload into normalized `OrderState` in base currency."""
+    raw_px = raw.get("px")
+    price = Decimal(str(raw_px)) if raw_px not in (None, "") else None
+
+    qty_base = exchange_size_to_base_qty(_dec(raw.get("sz")), meta)
+    filled_qty_base = exchange_size_to_base_qty(_dec(raw.get("accFillSz")), meta)
+    avg_fill_price = _dec(raw.get("avgPx"))
+
+    # OKX uses negative `fee` for fee cost and positive for rebate; invert to our convention
+    raw_fee = _dec(raw.get("fee"))
+    fee_paid = -raw_fee
+    if fee_paid == Decimal("0"):
+        fee_paid = Decimal("0")
+
+    side = OrderSide(str(raw["side"]).lower())
+    ord_type = OKX_ORD_TYPE_REVERSE_MAP.get(str(raw.get("ordType", "limit")), OrderType.LIMIT)
+    status = OKX_STATE_MAP.get(str(raw.get("state", "")), OrderStatus.OPEN)
+
+    created_ts_ms = int(raw["cTime"]) if raw.get("cTime") else now_ms()
+    updated_ts_ms = int(raw["uTime"]) if raw.get("uTime") else created_ts_ms
+
+    return OrderState(
+        client_order_id=str(raw.get("clOrdId") or ""),
+        exchange_order_id=str(raw.get("ordId") or ""),
+        venue=VenueId.OKX,
+        symbol=meta.symbol,
+        inst_type=meta.inst_type,
+        side=side,
+        order_type=ord_type,
+        price=price,
+        qty_base=qty_base,
+        filled_qty_base=filled_qty_base,
+        avg_fill_price=avg_fill_price,
+        fee_paid=fee_paid,
+        fee_ccy=str(raw.get("feeCcy") or ""),
+        status=status,
+        created_ts_ms=created_ts_ms,
+        updated_ts_ms=updated_ts_ms,
+    )
+
+
+def parse_okx_fill_event(
+    raw: dict[str, Any],
+    meta: InstrumentMeta,
+    *,
+    leg_type: LegType,
+    leg_role: LegRole,
+) -> FillEvent | None:
+    """
+    Parse an OKX WS `orders` push into `FillEvent` when `fillSz > 0` and `tradeId`/`fillId` exists.
+    Inverts OKX's signed `fillFee` so fee cost is positive and rebate is negative.
+    """
+    fill_id = str(raw.get("tradeId") or raw.get("fillId") or "")
+    fill_sz_raw = raw.get("fillSz")
+    if not fill_id or fill_sz_raw in (None, ""):
+        return None
+
+    fill_sz_exch = Decimal(str(fill_sz_raw))
+    if fill_sz_exch <= Decimal("0"):
+        return None
+
+    fill_qty_base = exchange_size_to_base_qty(fill_sz_exch, meta)
+    fill_px_raw = raw.get("fillPx") if raw.get("fillPx") not in (None, "") else raw.get("avgPx")
+    fill_price = _dec(fill_px_raw)
+
+    raw_fee_val = raw.get("fillFee") if raw.get("fillFee") not in (None, "") else raw.get("fee")
+    fee = -_dec(raw_fee_val)
+    if fee == Decimal("0"):
+        fee = Decimal("0")
+
+    fee_ccy = str(raw.get("fillFeeCcy") or raw.get("feeCcy") or "")
+    exec_type = raw.get("execType")
+    if exec_type in {"M", "T"}:
+        is_maker = exec_type == "M"
+    else:
+        is_maker = leg_role == LegRole.MAKER
+
+    ts_raw = raw.get("fillTime") or raw.get("uTime")
+    ts_ms = int(ts_raw) if ts_raw not in (None, "") else now_ms()
+
+    return FillEvent(
+        fill_id=fill_id,
+        client_order_id=str(raw.get("clOrdId") or ""),
+        exchange_order_id=str(raw.get("ordId") or ""),
+        venue=VenueId.OKX,
+        symbol=meta.symbol,
+        inst_type=meta.inst_type,
+        leg_type=leg_type,
+        leg_role=leg_role,
+        side=OrderSide(str(raw["side"]).lower()),
+        fill_price=fill_price,
+        fill_qty_base=fill_qty_base,
+        fee=fee,
+        fee_ccy=fee_ccy,
+        is_maker=is_maker,
+        ts_ms=ts_ms,
     )

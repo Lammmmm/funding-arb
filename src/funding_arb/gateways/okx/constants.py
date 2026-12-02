@@ -1,5 +1,7 @@
 """OKX V5 API endpoints, enums, and error code constants."""
 
+from funding_arb.core.enums import PositionMode
+
 OKX_REST_URL = "https://www.okx.com"
 
 # Production WebSocket endpoints
@@ -15,10 +17,21 @@ OKX_ERR_RATE_LIMIT = "50011"
 OKX_ERR_INSUFFICIENT_BALANCE = "51008"
 OKX_ERR_POST_ONLY_REJECTED = "51019"
 OKX_ERR_ORDER_NOT_EXIST = "51400"
+OKX_ERR_CANCEL_ALREADY_FILLED = "51401"
 OKX_ERR_AMEND_ALREADY_FILLED = "51502"
+OKX_ERR_ORDER_NOT_FOUND_GET = "51603"
+
+OKX_ERR_INSUFFICIENT_MARGIN_CODES = frozenset({"51008", "51009", "51119", "51120"})
+OKX_ERR_ORDER_NOT_FOUND_CODES = frozenset({"51400", "51401", "51502", "51603"})
+OKX_ERR_TRANSIENT_CODES = frozenset({"50001", "50004", "50013", "50026"})
 
 # OKX V5 Account Level (`acctLv`)
 OKX_ACCT_SIMPLE = "1"
 OKX_ACCT_SINGLE_CCY_MARGIN = "2"
 OKX_ACCT_MULTI_CCY_MARGIN = "3"
 OKX_ACCT_PORTFOLIO_MARGIN = "4"
+
+OKX_POS_MODE_MAP: dict[PositionMode, str] = {
+    PositionMode.NET: "net_mode",
+    PositionMode.LONG_SHORT: "long_short_mode",
+}
