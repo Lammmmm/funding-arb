@@ -198,6 +198,21 @@ class SimulatedExchangeGateway(BaseExchangeGateway):
             task.add_done_callback(self.background_tasks.discard)
             return state
 
+        if req.order_type == OrderType.MARKET:
+            return OrderState(
+                client_order_id=req.client_order_id,
+                exchange_order_id=ex_id,
+                venue=req.venue,
+                symbol=req.symbol,
+                inst_type=req.inst_type,
+                side=req.side,
+                order_type=req.order_type,
+                price=req.price,
+                qty_base=req.qty_base,
+                filled_qty_base=req.qty_base,
+                status=OrderStatus.FILLED,
+            )
+
         # Maker order rests as OPEN
         state = OrderState(
             client_order_id=req.client_order_id,

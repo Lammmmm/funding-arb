@@ -40,11 +40,13 @@ from funding_arb.core.types import (
 )
 from funding_arb.execution.accumulator import ExposureAccumulator
 from funding_arb.execution.hedger import TakerHedger
+from funding_arb.execution.reconciler import PositionReconciler
 from funding_arb.execution.state_machine import TaskStateMachine
 from funding_arb.gateways.base import BaseExchangeGateway
 from funding_arb.monitor.notifier import AlertSeverity, BaseNotifier, NoopNotifier
 from funding_arb.risk.guards import RuntimeRiskGuard
 from funding_arb.risk.pre_trade import PreTradeChecker
+from funding_arb.risk.unwind import EmergencyUnwinder
 from funding_arb.storage.state_store import BaseStateStore
 from funding_arb.strategy.leg_planner import ArbitrageLegPlan, build_leg_plan
 from funding_arb.strategy.quoter import MakerQuoter
@@ -86,6 +88,17 @@ class ArbitrageExecutionEngine:
         )
         self.pre_trade_checker = PreTradeChecker(config, gateway)
         self.risk_guard = RuntimeRiskGuard(config.risk)
+        self.unwinder = EmergencyUnwinder(gateway)
+        self.reconciler = PositionReconciler(
+            gateway=gateway,
+            accumulator=self.accumulator,
+            interval_sec=config.system.reconcile_interval_sec,
+            spot_leg=self.leg_plan.spot_leg,
+            perp_leg=self.leg_plan.perp_leg,
+            notifier=self.notifier,
+            state_store=state_store,
+            task_id=config.task.task_id,
+        )
         self.hedger: TakerHedger | None = None
 
         self._spot_meta: InstrumentMeta | None = None
@@ -106,6 +119,7 @@ class ArbitrageExecutionEngine:
         self._emergency_triggered = False
         self._risk_recovery_attempts = 0
         self._next_risk_recovery_ts_ms = 0
+        self._last_periodic_check_ts_ms = 0
 
         # Subscribe internal event handlers
         self.event_bus.subscribe(OrderBookSnapshot, self._on_orderbook)
@@ -159,6 +173,8 @@ class ArbitrageExecutionEngine:
                 raise RuntimeError("Initial order books are empty; cannot derive reference price")
 
             await self.pre_trade_checker.verify_all(ref_price=ref_price)
+            await self.reconciler.capture_baseline()
+            self._last_periodic_check_ts_ms = self._clock_ms()
 
             assert self._taker_meta is not None
             self.hedger = TakerHedger(
@@ -209,6 +225,9 @@ class ArbitrageExecutionEngine:
                         break
                     if self._is_maker_target_reached():
                         await self._run_tail_sweep()
+                        break
+                    await self._run_periodic_checks_if_due()
+                    if self.fsm.is_terminal or self._done_event.is_set():
                         break
                     await self._manage_maker_quote()
                 elif self.fsm.state == TaskState.PAUSED_RISK:
@@ -285,6 +304,7 @@ class ArbitrageExecutionEngine:
         if not is_new:
             return
 
+        self.reconciler.record_known_fill(fill)
         if fill.leg_role == LegRole.MAKER:
             self._maker_filled_notional_usdt += fill.fill_qty_base * fill.fill_price
 
@@ -392,6 +412,14 @@ class ArbitrageExecutionEngine:
             order_state = await self.gateway.place_order(req)
             self.risk_guard.record_api_success()
             self._last_requote_ts_ms = now_ts
+            self.reconciler.track_order(
+                client_order_id=order_state.client_order_id or req.client_order_id,
+                exchange_order_id=order_state.exchange_order_id,
+                symbol=maker_leg.symbol,
+                inst_type=maker_leg.inst_type,
+                leg_type=maker_leg.leg_type,
+                leg_role=LegRole.MAKER,
+            )
             if (
                 req.client_order_id not in self._terminal_order_ids
                 and not order_state.status.is_terminal
@@ -503,9 +531,17 @@ class ArbitrageExecutionEngine:
                 entered_hedging = True
 
             try:
-                await self.hedger.execute_hedge(
+                taker_order = await self.hedger.execute_hedge(
                     qty_base=decision.hedge_qty_base,
                     taker_book=taker_book,
+                )
+                self.reconciler.track_order(
+                    client_order_id=taker_order.client_order_id,
+                    exchange_order_id=taker_order.exchange_order_id,
+                    symbol=self.leg_plan.taker_leg.symbol,
+                    inst_type=self.leg_plan.taker_leg.inst_type,
+                    leg_type=self.leg_plan.taker_leg.leg_type,
+                    leg_role=LegRole.TAKER,
                 )
                 self.risk_guard.record_api_success()
             except LeggingEmergencyError as exc:
@@ -648,6 +684,30 @@ class ArbitrageExecutionEngine:
             AlertSeverity.INFO,
         )
 
+    async def _run_periodic_checks_if_due(self) -> None:
+        """Periodically reconcile positions via REST and check unified account margin ratio."""
+        now_ts = self._clock_ms()
+        interval_ms = int(self.config.system.reconcile_interval_sec * 1000)
+        if now_ts - self._last_periodic_check_ts_ms < interval_ms:
+            return
+        self._last_periodic_check_ts_ms = now_ts
+
+        try:
+            await self.reconciler.reconcile_once()
+        except Exception as exc:
+            logger.warning(f"Periodic reconcile_once error for {self.config.task.task_id}: {exc}")
+
+        try:
+            health = await self.gateway.get_account_health()
+        except GatewayError as exc:
+            await self._handle_api_error(exc)
+            return
+
+        self.risk_guard.record_api_success()
+        verdict = self.risk_guard.check_account_health(health)
+        if not verdict.passed and verdict.should_halt:
+            await self._handle_emergency(verdict.reason)
+
     async def _handle_emergency(self, reason: str) -> None:
         if self._emergency_triggered or self.fsm.is_terminal:
             return
@@ -669,6 +729,19 @@ class ArbitrageExecutionEngine:
             TaskState.TAIL_SWEEPING,
         }:
             await self._transition_to(TaskState.EMERGENCY_UNWIND, reason)
+
+        try:
+            await self.unwinder.flatten_unhedged_delta(
+                maker_leg=self.leg_plan.maker_leg,
+                signed_unhedged_base=self.accumulator.raw_net_delta_base,
+                auto_unwind=self.config.risk.auto_unwind_on_hedge_fail,
+                ref_price=self._get_ref_price(),
+            )
+        except Exception as exc:
+            logger.exception(
+                f"EmergencyUnwinder failed while flattening {self.config.task.task_id}: {exc}"
+            )
+
         if not self.fsm.is_terminal:
             await self._transition_to(TaskState.HALTED, reason)
 
