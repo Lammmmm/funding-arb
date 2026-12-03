@@ -16,6 +16,8 @@ import asyncio
 from collections.abc import Callable
 from contextlib import suppress
 from decimal import Decimal
+import json
+from typing import Any
 import uuid
 
 from loguru import logger
@@ -157,6 +159,7 @@ class ArbitrageExecutionEngine:
         self._tail_sweep_wait_start_mono: float | None = None
         self._tail_sweep_zero_fill_attempts: int = 0
         self._emergency_triggered = False
+        self._emergency_reason: str | None = None
         self._emergency_wait_start_ts_ms: int | None = None
         self._emergency_wait_start_mono: float | None = None
         self._last_emergency_poll_mono: float = 0.0
@@ -222,6 +225,7 @@ class ArbitrageExecutionEngine:
         )
 
         await self._transition_to(TaskState.PRE_CHECKING, "start_pre_check")
+        pre_trade_block_reason: str | None = None
         try:
             await self.gateway.connect()
 
@@ -241,12 +245,6 @@ class ArbitrageExecutionEngine:
                 self._maker_meta = self._perp_meta
                 self._taker_meta = self._spot_meta
 
-            await self.gateway.configure_account_for_arb(
-                perp_symbol=perp_leg.symbol,
-                leverage=self.config.exchange.leverage,
-                margin_mode=self.config.exchange.margin_mode,
-            )
-
             spot_book = await self.gateway.get_orderbook(
                 spot_leg.symbol, spot_leg.inst_type, depth=5
             )
@@ -259,44 +257,6 @@ class ArbitrageExecutionEngine:
             ref_price = self._get_ref_price()
             if ref_price is None:
                 raise RuntimeError("Initial order books are empty; cannot derive reference price")
-
-            await self.pre_trade_checker.verify_all(ref_price=ref_price)
-
-            if (
-                task_record is not None
-                and task_record.baseline_spot_base is not None
-                and task_record.baseline_perp_base is not None
-            ):
-                self.reconciler.set_baseline(
-                    task_record.baseline_spot_base,
-                    task_record.baseline_perp_base,
-                )
-            else:
-                b_spot, b_perp = await self.reconciler.capture_baseline()
-                if self.state_store is not None:
-                    save_baseline_fn = getattr(self.state_store, "save_task_baseline", None)
-                    if callable(save_baseline_fn):
-                        await save_baseline_fn(
-                            self.config.task.task_id,
-                            venue=self.config.exchange.venue,
-                            spot_symbol=spot_leg.symbol,
-                            perp_symbol=perp_leg.symbol,
-                            direction=self.config.task.direction,
-                            action=self.config.task.action,
-                            maker_leg=self.config.task.maker_leg,
-                            baseline_spot_base=b_spot,
-                            baseline_perp_base=b_perp,
-                            captured_ts_ms=self._clock_ms(),
-                        )
-
-            self._restore_persisted_state(
-                historical_fills=historical_fills,
-                historical_orders=historical_orders,
-            )
-            self._last_periodic_check_ts_ms = self._clock_ms()
-
-            if has_history:
-                await self._reconcile_on_resume()
 
             assert self._taker_meta is not None
             self.hedger = TakerHedger(
@@ -317,8 +277,90 @@ class ArbitrageExecutionEngine:
                 (spot_leg.symbol, spot_leg.inst_type),
                 (perp_leg.symbol, perp_leg.inst_type),
             ]
-            await self.gateway.subscribe_market_data(instruments)
-            await self.gateway.subscribe_private_streams(instruments)
+
+            if has_history:
+                if (
+                    task_record is not None
+                    and task_record.baseline_spot_base is not None
+                    and task_record.baseline_perp_base is not None
+                ):
+                    self.reconciler.set_baseline(
+                        task_record.baseline_spot_base,
+                        task_record.baseline_perp_base,
+                    )
+                else:
+                    b_spot, b_perp = await self.reconciler.capture_baseline()
+                    if self.state_store is not None:
+                        save_baseline_fn = getattr(self.state_store, "save_task_baseline", None)
+                        if callable(save_baseline_fn):
+                            await save_baseline_fn(
+                                self.config.task.task_id,
+                                venue=self.config.exchange.venue,
+                                spot_symbol=spot_leg.symbol,
+                                perp_symbol=perp_leg.symbol,
+                                direction=self.config.task.direction,
+                                action=self.config.task.action,
+                                maker_leg=self.config.task.maker_leg,
+                                baseline_spot_base=b_spot,
+                                baseline_perp_base=b_perp,
+                                captured_ts_ms=self._clock_ms(),
+                            )
+
+                self._restore_persisted_state(
+                    historical_fills=historical_fills,
+                    historical_orders=historical_orders,
+                )
+                self._last_periodic_check_ts_ms = self._clock_ms()
+
+                await self.gateway.subscribe_market_data(instruments)
+                await self.gateway.subscribe_private_streams(instruments)
+                await self._reconcile_on_resume()
+
+                try:
+                    await self.pre_trade_checker.verify_all(ref_price=ref_price)
+                    await self.gateway.configure_account_for_arb(
+                        perp_symbol=perp_leg.symbol,
+                        leverage=self.config.exchange.leverage,
+                        margin_mode=self.config.exchange.margin_mode,
+                    )
+                except PreTradeCheckError as exc:
+                    pre_trade_block_reason = str(exc)
+                    logger.warning(
+                        f"Pre-trade check failed on resumed task {self.config.task.task_id}; "
+                        f"entering recovery-only emergency mode (new Maker quotes disabled): {exc}"
+                    )
+            else:
+                await self.gateway.configure_account_for_arb(
+                    perp_symbol=perp_leg.symbol,
+                    leverage=self.config.exchange.leverage,
+                    margin_mode=self.config.exchange.margin_mode,
+                )
+                await self.pre_trade_checker.verify_all(ref_price=ref_price)
+
+                b_spot, b_perp = await self.reconciler.capture_baseline()
+                if self.state_store is not None:
+                    save_baseline_fn = getattr(self.state_store, "save_task_baseline", None)
+                    if callable(save_baseline_fn):
+                        await save_baseline_fn(
+                            self.config.task.task_id,
+                            venue=self.config.exchange.venue,
+                            spot_symbol=spot_leg.symbol,
+                            perp_symbol=perp_leg.symbol,
+                            direction=self.config.task.direction,
+                            action=self.config.task.action,
+                            maker_leg=self.config.task.maker_leg,
+                            baseline_spot_base=b_spot,
+                            baseline_perp_base=b_perp,
+                            captured_ts_ms=self._clock_ms(),
+                        )
+
+                self._restore_persisted_state(
+                    historical_fills=historical_fills,
+                    historical_orders=historical_orders,
+                )
+                self._last_periodic_check_ts_ms = self._clock_ms()
+                await self.gateway.subscribe_market_data(instruments)
+                await self.gateway.subscribe_private_streams(instruments)
         except asyncio.CancelledError:
             await self._run_shielded(self._shutdown_gracefully_core(reason="cancelled"))
             await self._run_shielded(self.gateway.close())
@@ -335,7 +377,11 @@ class ArbitrageExecutionEngine:
             await self.gateway.close()
             raise
 
-        if self._has_unknown_orders() or self._has_stale_in_flight_orders(self._clock_ms()):
+        if pre_trade_block_reason is not None:
+            await self._handle_emergency(
+                f"recovery_blocked_by_pre_trade: {pre_trade_block_reason}"
+            )
+        elif self._has_unknown_orders() or self._has_stale_in_flight_orders(self._clock_ms()):
             await self._enter_paused_risk(
                 "resumed_with_unknown_orders",
                 notify_title="Arbitrage Paused (Unconfirmed Orders on Resume)",
@@ -352,17 +398,13 @@ class ArbitrageExecutionEngine:
 
         try:
             self._wake_event.clear()
-            await self._step_execution_loop()
+            if not self.fsm.is_terminal and not self._done_event.is_set():
+                await self._step_execution_loop()
             while not self.fsm.is_terminal and not self._done_event.is_set():
                 if not self._wake_event.is_set():
-                    wait_task = asyncio.create_task(self._wake_event.wait())
-                    try:
-                        await asyncio.wait({wait_task}, timeout=self.tick_interval_sec)
-                    finally:
-                        if not wait_task.done():
-                            wait_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await wait_task
+                    with suppress(TimeoutError):
+                        async with asyncio.timeout(self.tick_interval_sec):
+                            await self._wake_event.wait()
                 else:
                     await asyncio.sleep(0)
                 self._wake_event.clear()
@@ -730,6 +772,21 @@ class ArbitrageExecutionEngine:
             return
         rec.not_found_count = ref.not_found_count
         rec.last_query_ts_ms = self._clock_ms()
+        if not rec.order.status.is_terminal:
+            rec.submission_unknown = True
+            if rec.purpose == OrderPurpose.TAKER:
+                lock_qty = (
+                    rec.order.remaining_qty_base
+                    if rec.order.remaining_qty_base > Decimal("0")
+                    else rec.order.qty_base
+                )
+                self.accumulator.lock_in_flight_hedge(
+                    rec.order.client_order_id,
+                    lock_qty,
+                    ts_ms=rec.order.created_ts_ms,
+                    unknown_outcome=True,
+                )
+            self._wake_event.set()
         await self._persist_order_record(rec)
 
     async def _on_taker_order_intent(self, req: OrderRequest) -> None:
@@ -799,12 +856,15 @@ class ArbitrageExecutionEngine:
         *,
         purpose: OrderPurpose | None = None,
         non_terminal_only: bool = True,
+        exclude_canceling: bool = False,
     ) -> list[OwnedOrderRef]:
         refs: list[OwnedOrderRef] = []
         for rec in self._owned_orders.values():
             if purpose is not None and rec.purpose != purpose:
                 continue
             if non_terminal_only and rec.order.status.is_terminal and not rec.submission_unknown:
+                continue
+            if exclude_canceling and rec.order.status == OrderStatus.CANCELING:
                 continue
             refs.append(
                 OwnedOrderRef(
@@ -1178,6 +1238,15 @@ class ArbitrageExecutionEngine:
         self._last_cancel_poll_mono = now_mono
         await self.reconciler.reconcile_tracked_orders(only_cids=canceling_cids)
         await self._check_runtime_exposure_guard()
+        if (
+            not self.fsm.is_terminal
+            and self._has_unknown_orders()
+            and self.fsm.state in {TaskState.RUNNING, TaskState.PAUSED_BASIS, TaskState.HEDGING}
+        ):
+            await self._enter_paused_risk(
+                "canceling_order_status_unconfirmed",
+                notify_title="Arbitrage Paused (Canceling Order Unconfirmed)",
+            )
 
     async def _manage_maker_quote(self) -> None:
         async with self._quote_lock:
@@ -1410,11 +1479,20 @@ class ArbitrageExecutionEngine:
                 self._last_requote_ts_ms = now_ts
                 return
             except OrderNotFoundError:
-                self._terminal_order_ids.add(active.client_order_id)
-                self._active_maker_order = None
-                if rec is not None:
-                    await self.reconciler.reconcile_tracked_orders(
-                        only_cids={active.client_order_id}
+                if rec is None:
+                    self._active_maker_order = None
+                    return
+                await self.reconciler.reconcile_tracked_orders(
+                    only_cids={active.client_order_id}
+                )
+                if (
+                    rec.submission_unknown
+                    and not rec.order.status.is_terminal
+                    and self.fsm.state in {TaskState.RUNNING, TaskState.PAUSED_BASIS, TaskState.HEDGING}
+                ):
+                    await self._enter_paused_risk(
+                        "maker_order_not_found_on_amend",
+                        notify_title="Arbitrage Paused (Maker Order Unconfirmed)",
                     )
                 return
             except GatewayError as exc:
@@ -1467,16 +1545,14 @@ class ArbitrageExecutionEngine:
                 only_cids={active.client_order_id}
             )
             if (
-                not rec.order.status.is_terminal
-                and not rec.submission_unknown
-                and not self._lacks_authoritative_acceptance(rec)
-                and self.reconciler.is_order_settled(active.client_order_id)
+                rec.submission_unknown
+                and not rec.order.status.is_terminal
+                and self.fsm.state in {TaskState.RUNNING, TaskState.PAUSED_BASIS, TaskState.HEDGING}
             ):
-                rec.order.status = OrderStatus.CANCELED
-                rec.order.updated_ts_ms = self._clock_ms()
-                self._terminal_order_ids.add(active.client_order_id)
-                self._active_maker_order = None
-                await self._persist_order_record(rec)
+                await self._enter_paused_risk(
+                    "maker_order_not_found_on_cancel",
+                    notify_title="Arbitrage Paused (Maker Cancel Unconfirmed)",
+                )
         except GatewayError as exc:
             await self._handle_api_error(exc)
 
@@ -1528,10 +1604,8 @@ class ArbitrageExecutionEngine:
 
         canceled_count = 0
         for cid, rec in candidates.items():
-            # Never cancel or mark CANCELED an order whose submission is unconfirmed with no exchange ID
-            if (
-                rec.submission_unknown or self._lacks_authoritative_acceptance(rec)
-            ) and not rec.order.exchange_order_id:
+            # Never cancel or fabricate terminal status while submission/existence is unconfirmed
+            if rec.submission_unknown or self._lacks_authoritative_acceptance(rec):
                 continue
             # Do not attempt to cancel MARKET Taker orders; verify via get_order/WS instead
             if rec.purpose == OrderPurpose.TAKER and rec.order.order_type == OrderType.MARKET:
@@ -1551,23 +1625,6 @@ class ArbitrageExecutionEngine:
                 canceled_count += 1
             except OrderNotFoundError:
                 await self.reconciler.reconcile_tracked_orders(only_cids={cid})
-                if (
-                    not rec.order.status.is_terminal
-                    and not rec.submission_unknown
-                    and not self._lacks_authoritative_acceptance(rec)
-                    and self.reconciler.is_order_settled(cid)
-                ):
-                    rec.order.status = OrderStatus.CANCELED
-                    rec.order.updated_ts_ms = self._clock_ms()
-                    self._terminal_order_ids.add(cid)
-                    if (
-                        self._active_maker_order is not None
-                        and self._active_maker_order.client_order_id == cid
-                    ):
-                        self._active_maker_order = None
-                    if rec.purpose == OrderPurpose.TAKER:
-                        self.accumulator.release_in_flight_hedge(cid)
-                    await self._persist_order_record(rec)
             except GatewayError as exc:
                 logger.warning(f"Failed canceling owned order {cid}: {exc}")
         return canceled_count
@@ -1943,6 +2000,7 @@ class ArbitrageExecutionEngine:
         if self._emergency_triggered or self.fsm.is_terminal:
             return
         self._emergency_triggered = True
+        self._emergency_reason = reason
         self._emergency_wait_start_ts_ms = self._clock_ms()
         self._emergency_wait_start_mono = asyncio.get_running_loop().time()
         logger.error(f"EMERGENCY UNWIND triggered for {self.config.task.task_id}: {reason}")
@@ -1966,15 +2024,14 @@ class ArbitrageExecutionEngine:
             TaskState.PAUSED_RISK,
             TaskState.TAIL_SWEEPING,
         }:
-            if self.fsm.state == TaskState.PRE_CHECKING:
-                await self._transition_to(TaskState.RUNNING, "prepare_emergency_unwind")
             await self._transition_to(TaskState.EMERGENCY_UNWIND, reason)
 
         await self._advance_emergency_unwind(initial_reason=reason)
 
-    async def _advance_emergency_unwind(self, *, initial_reason: str = "emergency_unwind") -> None:
+    async def _advance_emergency_unwind(self, *, initial_reason: str | None = None) -> None:
         if self.fsm.is_terminal or self.fsm.state != TaskState.EMERGENCY_UNWIND:
             return
+        effective_reason = self._emergency_reason or initial_reason or "emergency_unwind"
 
         now_ts = self._clock_ms()
         now_mono = asyncio.get_running_loop().time()
@@ -1996,6 +2053,8 @@ class ArbitrageExecutionEngine:
                 await self.reconciler.reconcile_tracked_orders(
                     only_cids=unresolved_makers | unresolved_takers | unresolved_unwinds
                 )
+            with suppress(Exception):
+                await self._cancel_owned_orders(purpose=OrderPurpose.MAKER)
             with suppress(Exception):
                 await self._cancel_owned_orders(purpose=OrderPurpose.TAKER)
             unresolved_takers = self._unresolved_taker_cids()
@@ -2019,7 +2078,9 @@ class ArbitrageExecutionEngine:
                     signed_unhedged_base=safe_delta,
                     auto_unwind=True,
                     ref_price=self._get_ref_price(),
-                    owned_orders=self._owned_order_refs(purpose=OrderPurpose.MAKER),
+                    owned_orders=self._owned_order_refs(
+                        purpose=OrderPurpose.MAKER, exclude_canceling=True
+                    ),
                     on_order_intent=self._on_unwind_order_intent,
                 )
                 if unwind_order is not None:
@@ -2044,8 +2105,13 @@ class ArbitrageExecutionEngine:
                     f"EmergencyUnwinder failed while flattening {self.config.task.task_id}: {exc}"
                 )
 
-        # 3. Wait for unresolved Taker/Unwind orders up to emergency_wait_timeout_sec before HALTED
-        unresolved_after = self._unresolved_taker_cids() | self._unresolved_unwind_cids()
+        # 3. Wait for all unresolved Maker/Taker/Unwind orders up to emergency_wait_timeout_sec before HALTED
+        unresolved_makers_after = self._unresolved_maker_cids()
+        unresolved_takers_after = self._unresolved_taker_cids()
+        unresolved_unwinds_after = self._unresolved_unwind_cids()
+        unresolved_after = (
+            unresolved_makers_after | unresolved_takers_after | unresolved_unwinds_after
+        )
         elapsed_sec = max(
             (now_ts - self._emergency_wait_start_ts_ms) / 1000.0,
             now_mono - self._emergency_wait_start_mono,
@@ -2053,26 +2119,97 @@ class ArbitrageExecutionEngine:
         if unresolved_after and elapsed_sec < self.emergency_wait_timeout_sec:
             return
 
+        for cid in sorted(unresolved_after):
+            rec = self._owned_orders.get(cid)
+            if rec is not None:
+                with suppress(Exception):
+                    await self._persist_order_record(rec)
+
+        makers_detail = self._summarize_unresolved_orders(unresolved_makers_after)
+        takers_detail = self._summarize_unresolved_orders(unresolved_takers_after)
+        unwinds_detail = self._summarize_unresolved_orders(unresolved_unwinds_after)
+        recovery_entry = self._build_recovery_entry()
+        makers_summary = self._format_unresolved_orders_summary(makers_detail)
+        takers_summary = self._format_unresolved_orders_summary(takers_detail)
+        unwinds_summary = self._format_unresolved_orders_summary(unwinds_detail)
+
+        halt_metadata: dict[str, Any] = {
+            "halt_reason": effective_reason,
+            "task_id": self.config.task.task_id,
+            "state_db_path": self.config.system.state_db_path,
+            "confirmed_net_exposure_base": str(self.accumulator.confirmed_net_exposure_base),
+            "unconfirmed_makers": makers_detail,
+            "unconfirmed_takers": takers_detail,
+            "unconfirmed_unwinds": unwinds_detail,
+            "recovery_entry": recovery_entry,
+        }
+
         if unresolved_after:
             logger.error(
-                f"Task {self.config.task.task_id} halting with unconfirmed Taker orders "
-                f"{sorted(unresolved_after)}; records preserved in SQLite for verification."
+                f"Task {self.config.task.task_id} halting ({effective_reason}) with unconfirmed orders: "
+                f"makers={makers_summary}, takers={takers_summary}, unwinds={unwinds_summary}; "
+                f"records preserved in SQLite. Recovery: {recovery_entry}"
             )
 
         if not self.fsm.is_terminal:
-            await self._transition_to(TaskState.HALTED, initial_reason)
+            await self._transition_to(TaskState.HALTED, effective_reason, metadata=halt_metadata)
 
         await self._notify(
             "EMERGENCY HALT",
             (
-                f"Task {self.config.task.task_id} halted: {initial_reason}; "
-                f"confirmed_net={self.accumulator.confirmed_net_exposure_base}, "
-                f"unconfirmed_takers={sorted(unresolved_after)}"
+                f"Task {self.config.task.task_id} halted: {effective_reason}; "
+                f"confirmed_net={self.accumulator.confirmed_net_exposure_base}; "
+                f"unconfirmed_makers={makers_summary}; "
+                f"unconfirmed_takers={takers_summary}; "
+                f"unconfirmed_unwinds={unwinds_summary}; "
+                f"recovery={recovery_entry}"
             ),
             AlertSeverity.CRITICAL,
         )
         self._done_event.set()
         self._wake_event.set()
+
+    def _summarize_unresolved_orders(self, cids: set[str]) -> list[dict[str, str]]:
+        details: list[dict[str, str]] = []
+        for cid in sorted(cids):
+            rec = self._owned_orders.get(cid)
+            if rec is None:
+                details.append({"client_order_id": cid})
+                continue
+            details.append(
+                {
+                    "client_order_id": rec.order.client_order_id,
+                    "exchange_order_id": rec.order.exchange_order_id,
+                    "symbol": rec.order.symbol,
+                    "purpose": rec.purpose.value,
+                    "status": rec.order.status.value,
+                    "remaining_qty_base": str(rec.order.remaining_qty_base),
+                    "filled_qty_base": str(rec.order.filled_qty_base),
+                }
+            )
+        return details
+
+    @staticmethod
+    def _format_unresolved_orders_summary(details: list[dict[str, str]]) -> str:
+        if not details:
+            return "[]"
+        parts = [
+            (
+                f"{item.get('client_order_id', '')}"
+                f"(ex={item.get('exchange_order_id', '')},"
+                f"status={item.get('status', 'unknown')},"
+                f"remaining={item.get('remaining_qty_base', 'unknown')})"
+            )
+            for item in details
+        ]
+        return "[" + ", ".join(parts) + "]"
+
+    def _build_recovery_entry(self) -> str:
+        return (
+            f"Verify/cancel unconfirmed orders on {self.config.exchange.venue.value} "
+            f"or run recovery via `python -m funding_arb.cli run -c <config.yaml>` "
+            f"(task_id={self.config.task.task_id}, state_db={self.config.system.state_db_path})"
+        )
 
     def _get_ref_price(self) -> Decimal | None:
         taker_book = self._books.get(self.leg_plan.taker_leg.symbol)
@@ -2123,11 +2260,24 @@ class ArbitrageExecutionEngine:
         )
         return actual_base
 
-    async def _transition_to(self, target: TaskState, reason: str) -> None:
+    async def _transition_to(
+        self,
+        target: TaskState,
+        reason: str,
+        *,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
         self.fsm.transition_to(target, reason=reason)
         if self.state_store is not None:
+            meta_json = (
+                json.dumps(metadata, ensure_ascii=False, sort_keys=True)
+                if metadata is not None
+                else None
+            )
             with suppress(Exception):
-                await self.state_store.save_task_state(self.config.task.task_id, target)
+                await self.state_store.save_task_state(
+                    self.config.task.task_id, target, metadata_json=meta_json
+                )
 
     async def _notify(self, title: str, message: str, severity: AlertSeverity) -> None:
         with suppress(Exception):

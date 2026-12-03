@@ -195,6 +195,26 @@ class ReconcileMockGateway(BaseExchangeGateway):
         exchange_order_id: str | None = None,
     ) -> bool:
         self.canceled_orders.append((symbol, client_order_id, exchange_order_id))
+        if client_order_id and client_order_id in self.orders:
+            existing = self.orders[client_order_id]
+            if not existing.status.is_terminal:
+                self.orders[client_order_id] = OrderState(
+                    client_order_id=existing.client_order_id,
+                    exchange_order_id=existing.exchange_order_id,
+                    venue=existing.venue,
+                    symbol=existing.symbol,
+                    inst_type=existing.inst_type,
+                    side=existing.side,
+                    order_type=existing.order_type,
+                    price=existing.price,
+                    qty_base=existing.qty_base,
+                    filled_qty_base=existing.filled_qty_base,
+                    avg_fill_price=existing.avg_fill_price,
+                    fee_paid=existing.fee_paid,
+                    fee_ccy=existing.fee_ccy,
+                    status=OrderStatus.CANCELED,
+                    created_ts_ms=existing.created_ts_ms,
+                )
         return True
 
     async def cancel_all_orders(self, symbol: str, inst_type: InstrumentType) -> int:

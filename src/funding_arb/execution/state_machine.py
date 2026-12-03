@@ -12,6 +12,7 @@ ALLOWED_TRANSITIONS: dict[TaskState, set[TaskState]] = {
         TaskState.RUNNING,
         TaskState.PAUSED_RISK,
         TaskState.TAIL_SWEEPING,
+        TaskState.EMERGENCY_UNWIND,
         TaskState.HALTED,
     },
     TaskState.RUNNING: {

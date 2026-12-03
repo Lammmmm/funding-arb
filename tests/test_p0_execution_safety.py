@@ -1268,3 +1268,397 @@ def test_cancel_ack_retains_tracking_and_remaining_qty_through_basis_recovery_la
         await store.close()
 
     asyncio.run(_run())
+
+
+def test_p0_2_emergency_unwind_waits_for_canceling_maker_unwinds_late_partial_fill_before_halt(
+    tmp_path: Path,
+    okx_btc_spot_meta: InstrumentMeta,
+    okx_btc_perp_meta: InstrumentMeta,
+) -> None:
+    """
+    Scenario (P0-2 regression):
+      Maker #1 placed -> emergency halt triggered (margin breach) -> cancel ACK returned while
+      Maker #1 stays OPEN on exchange -> late partial fill (0.01) arrives -> final CANCELED arrives.
+    Verify:
+      1. Engine stays in EMERGENCY_UNWIND while Maker #1 is CANCELING / non-terminal on exchange.
+      2. Late partial fill during EMERGENCY_UNWIND is flattened via reverse unwind market order.
+      3. Only after final CANCELED confirms Maker terminal state does engine transition to HALTED.
+    """
+    db_path = tmp_path / "p0_2_emg_maker_wait.sqlite3"
+    base_cfg = _cfg(task_id="p02-emg-maker-wait", target_base_qty="0.02", db_path=str(db_path))
+    cfg = base_cfg.model_copy(
+        update={"system": base_cfg.system.model_copy(update={"reconcile_interval_sec": 0.02})}
+    )
+    bus = AsyncEventBus()
+    gw = _SafetyMockGateway(
+        cfg.exchange,
+        ExchangeCredentials("k", "s", "p", simulated=True),
+        bus,
+        okx_btc_spot_meta,
+        okx_btc_perp_meta,
+    )
+
+    orig_place = gw.place_order
+    breach_health = False
+
+    async def _place_defer(req: OrderRequest) -> OrderState:
+        if req.tag == "arbmaker":
+            gw.defer_cancel_completion.add(req.client_order_id)
+        return await orig_place(req)
+
+    async def _health() -> AccountHealth:
+        return AccountHealth(
+            venue=VenueId.OKX,
+            total_equity_usd=Decimal("100000"),
+            available_margin_usd=Decimal("80000"),
+            maintenance_margin_usd=Decimal("5000"),
+            margin_ratio=Decimal("1.10") if breach_health else Decimal("5.0"),
+        )
+
+    gw.place_order = _place_defer  # type: ignore[method-assign]
+    gw.get_account_health = _health  # type: ignore[method-assign]
+
+    async def _run() -> None:
+        nonlocal breach_health
+        store = SqliteStateStore(db_path)
+        eng = ArbitrageExecutionEngine(
+            cfg,
+            gw,
+            bus,
+            state_store=store,
+            tick_interval_sec=0.015,
+            emergency_wait_timeout_sec=1.5,
+        )
+        task = asyncio.create_task(eng.start())
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if eng._active_maker_order is not None and eng._active_maker_order.status == OrderStatus.OPEN:
+                break
+            await asyncio.sleep(0.02)
+        assert eng._active_maker_order is not None
+        mkr1_cid = eng._active_maker_order.client_order_id
+
+        # Trigger EMERGENCY_UNWIND via periodic margin check
+        breach_health = True
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if eng.fsm.state == TaskState.EMERGENCY_UNWIND:
+                break
+            await asyncio.sleep(0.02)
+        assert eng.fsm.state == TaskState.EMERGENCY_UNWIND
+        assert mkr1_cid in gw.canceled_ids
+        assert gw.exchange_orders[mkr1_cid].status == OrderStatus.OPEN
+
+        # Wait multiple ticks: must remain in EMERGENCY_UNWIND while Maker #1 is still CANCELING/OPEN
+        await asyncio.sleep(0.08)
+        assert eng.fsm.state == TaskState.EMERGENCY_UNWIND
+        assert eng._owned_orders[mkr1_cid].order.status == OrderStatus.CANCELING
+
+        # Deliver late partial fill (0.01 BTC) while Maker still non-terminal on exchange
+        await gw.emit_ws_fill(
+            mkr1_cid,
+            Decimal("0.01"),
+            Decimal("60000"),
+            LegType.SPOT,
+            LegRole.MAKER,
+            final_status=OrderStatus.PARTIALLY_FILLED,
+        )
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if (
+                any(r.tag == "arbunwind" for r in gw.placed_requests)
+                and eng.accumulator.confirmed_net_exposure_base == Decimal("0")
+            ):
+                break
+            await asyncio.sleep(0.02)
+        assert [r.qty_base for r in gw.placed_requests if r.tag == "arbunwind"] == [Decimal("0.01")]
+        assert gw.spot_pos == Decimal("0")
+        assert eng.accumulator.confirmed_net_exposure_base == Decimal("0")
+        # Still waiting in EMERGENCY_UNWIND because Maker #1 is not terminal yet
+        assert eng.fsm.state == TaskState.EMERGENCY_UNWIND
+
+        # Now deliver final CANCELED -> engine completes emergency unwind and enters HALTED
+        await gw.emit_ws_cancel(mkr1_cid)
+        await asyncio.wait_for(task, timeout=3.0)
+        assert eng.fsm.state == TaskState.HALTED
+        assert gw.spot_pos == Decimal("0")
+        assert eng.accumulator.confirmed_net_exposure_base == Decimal("0")
+        orders = {r.order.client_order_id: r for r in await store.load_task_orders(cfg.task.task_id)}
+        assert orders[mkr1_cid].order.status == OrderStatus.CANCELED
+        await store.close()
+
+    asyncio.run(_run())
+
+
+def test_p0_2_emergency_halt_timeout_persists_and_alerts_unconfirmed_maker_remaining_and_recovery(
+    tmp_path: Path,
+    okx_btc_spot_meta: InstrumentMeta,
+    okx_btc_perp_meta: InstrumentMeta,
+) -> None:
+    """
+    When verification timeout expires while a Maker order remains CANCELING / unconfirmed terminal,
+    HALTED metadata, persisted order row, and CRITICAL alert must all report the Maker ID,
+    remaining quantity, and recovery entry.
+    """
+    db_path = tmp_path / "p0_2_emg_maker_timeout.sqlite3"
+    base_cfg = _cfg(task_id="p02-emg-maker-timeout", target_base_qty="0.02", db_path=str(db_path))
+    cfg = base_cfg.model_copy(
+        update={"system": base_cfg.system.model_copy(update={"reconcile_interval_sec": 0.02})}
+    )
+    bus = AsyncEventBus()
+    notifier = _RecordingNotifier()
+    gw = _SafetyMockGateway(
+        cfg.exchange,
+        ExchangeCredentials("k", "s", "p", simulated=True),
+        bus,
+        okx_btc_spot_meta,
+        okx_btc_perp_meta,
+    )
+
+    orig_place = gw.place_order
+    breach_health = False
+
+    async def _place_defer(req: OrderRequest) -> OrderState:
+        if req.tag == "arbmaker":
+            gw.defer_cancel_completion.add(req.client_order_id)
+        return await orig_place(req)
+
+    async def _health() -> AccountHealth:
+        return AccountHealth(
+            venue=VenueId.OKX,
+            total_equity_usd=Decimal("100000"),
+            available_margin_usd=Decimal("80000"),
+            maintenance_margin_usd=Decimal("5000"),
+            margin_ratio=Decimal("1.10") if breach_health else Decimal("5.0"),
+        )
+
+    gw.place_order = _place_defer  # type: ignore[method-assign]
+    gw.get_account_health = _health  # type: ignore[method-assign]
+
+    async def _run() -> None:
+        nonlocal breach_health
+        store = SqliteStateStore(db_path)
+        eng = ArbitrageExecutionEngine(
+            cfg,
+            gw,
+            bus,
+            notifier=notifier,
+            state_store=store,
+            tick_interval_sec=0.015,
+            emergency_wait_timeout_sec=0.12,
+        )
+        task = asyncio.create_task(eng.start())
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if eng._active_maker_order is not None and eng._active_maker_order.status == OrderStatus.OPEN:
+                break
+            await asyncio.sleep(0.02)
+        assert eng._active_maker_order is not None
+        mkr1_cid = eng._active_maker_order.client_order_id
+
+        breach_health = True
+        await asyncio.wait_for(task, timeout=3.0)
+        assert eng.fsm.state == TaskState.HALTED
+
+        # 1. Verify persisted task metadata lists unconfirmed Maker ID, remaining qty, and recovery entry
+        task_state = await store.load_task_state(cfg.task.task_id)
+        assert task_state is not None
+        state, meta_raw = task_state
+        assert state == TaskState.HALTED
+        meta = json.loads(meta_raw)
+        assert meta["halt_reason"] == "margin_ratio 1.10 < min_margin_ratio 1.50"
+        assert meta["halt_reason"] != "emergency_unwind"
+        assert meta["recovery_entry"]
+        assert "funding_arb.cli run" in meta["recovery_entry"]
+        assert cfg.task.task_id in meta["recovery_entry"]
+        assert str(db_path) in meta["recovery_entry"]
+        unconfirmed_makers = meta["unconfirmed_makers"]
+        assert len(unconfirmed_makers) == 1
+        assert unconfirmed_makers[0]["client_order_id"] == mkr1_cid
+        assert unconfirmed_makers[0]["exchange_order_id"] == "ex_1"
+        assert unconfirmed_makers[0]["remaining_qty_base"] == "0.02"
+        assert unconfirmed_makers[0]["status"] == "canceling"
+
+        # 2. Verify persisted order record still retains CANCELING & full remaining qty
+        orders = {r.order.client_order_id: r for r in await store.load_task_orders(cfg.task.task_id)}
+        assert orders[mkr1_cid].order.status == OrderStatus.CANCELING
+        assert orders[mkr1_cid].order.remaining_qty_base == Decimal("0.02")
+
+        # 3. Verify CRITICAL EMERGENCY HALT alert includes halt_reason, Maker ID, remaining qty, and recovery entry
+        crit_alerts = [
+            msg
+            for title, msg, sev in notifier.alerts
+            if title == "EMERGENCY HALT" and sev == AlertSeverity.CRITICAL
+        ]
+        assert len(crit_alerts) == 1
+        alert_msg = crit_alerts[0]
+        assert "margin_ratio 1.10 < min_margin_ratio 1.50" in alert_msg
+        assert mkr1_cid in alert_msg
+        assert "remaining=0.02" in alert_msg
+        assert "funding_arb.cli run" in alert_msg
+        assert str(db_path) in alert_msg
+        await store.close()
+
+    asyncio.run(_run())
+
+
+def test_emergency_halt_recovery_with_low_margin_queries_original_maker_handles_late_fill_and_cancel_without_new_maker(
+    tmp_path: Path,
+    okx_btc_spot_meta: InstrumentMeta,
+    okx_btc_perp_meta: InstrumentMeta,
+) -> None:
+    """
+    Scenario:
+      Run 1: 0.02 BTC Maker cancel times out -> exchange keeps OPEN, SQLite has CANCELING + HALTED.
+      Run 2: Account margin ratio remains 1.10 (< 1.50) and user runs recovery (`eng2.start()`).
+             Late partial fill (0.01) arrives -> final CANCELED arrives.
+    Verify:
+      1. Low margin does NOT block old-order recovery; engine queries original Maker clOrdId.
+      2. Zero new Maker orders placed (`RUNNING` is never entered).
+      3. Late partial fill is unwound cleanly, final CANCELED is tracked, and SQLite matches exchange.
+      4. Persisted `halt_reason` preserves the original cause across polling ticks.
+    """
+    db_path = tmp_path / "emg_halt_low_margin_recovery.sqlite3"
+    base_cfg = _cfg(task_id="emg-low-margin-rec", target_base_qty="0.02", db_path=str(db_path))
+    cfg = base_cfg.model_copy(
+        update={"system": base_cfg.system.model_copy(update={"reconcile_interval_sec": 0.02})}
+    )
+    bus1 = AsyncEventBus()
+    notifier1 = _RecordingNotifier()
+    gw = _SafetyMockGateway(
+        cfg.exchange,
+        ExchangeCredentials("k", "s", "p", simulated=True),
+        bus1,
+        okx_btc_spot_meta,
+        okx_btc_perp_meta,
+    )
+
+    orig_place = gw.place_order
+    breach_health = False
+
+    async def _place_defer(req: OrderRequest) -> OrderState:
+        if req.tag == "arbmaker":
+            gw.defer_cancel_completion.add(req.client_order_id)
+        return await orig_place(req)
+
+    async def _health() -> AccountHealth:
+        return AccountHealth(
+            venue=VenueId.OKX,
+            total_equity_usd=Decimal("100000"),
+            available_margin_usd=Decimal("80000"),
+            maintenance_margin_usd=Decimal("5000"),
+            margin_ratio=Decimal("1.10") if breach_health else Decimal("5.0"),
+        )
+
+    gw.place_order = _place_defer  # type: ignore[method-assign]
+    gw.get_account_health = _health  # type: ignore[method-assign]
+
+    async def _run() -> None:
+        nonlocal breach_health
+        # --- Run 1: Trigger emergency halt with timeout while Maker stays OPEN ---
+        store1 = SqliteStateStore(db_path)
+        eng1 = ArbitrageExecutionEngine(
+            cfg,
+            gw,
+            bus1,
+            notifier=notifier1,
+            state_store=store1,
+            tick_interval_sec=0.015,
+            emergency_wait_timeout_sec=0.12,
+        )
+        task1 = asyncio.create_task(eng1.start())
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if eng1._active_maker_order is not None and eng1._active_maker_order.status == OrderStatus.OPEN:
+                break
+            await asyncio.sleep(0.02)
+        assert eng1._active_maker_order is not None
+        mkr1_cid = eng1._active_maker_order.client_order_id
+
+        breach_health = True
+        await asyncio.wait_for(task1, timeout=3.0)
+        assert eng1.fsm.state == TaskState.HALTED
+        state1 = await store1.load_task_state(cfg.task.task_id)
+        assert state1 is not None
+        assert json.loads(state1[1])["halt_reason"] == "margin_ratio 1.10 < min_margin_ratio 1.50"
+        await store1.close()
+
+        assert gw.exchange_orders[mkr1_cid].status == OrderStatus.OPEN
+
+        # --- Run 2: Resume via standard start() flow while margin_ratio stays 1.10 (< 1.50) ---
+        gw.get_order_calls.clear()
+        placed_before_recovery = len(gw.placed_requests)
+        bus2 = AsyncEventBus()
+        gw.event_bus = bus2
+        notifier2 = _RecordingNotifier()
+        store2 = SqliteStateStore(db_path)
+        eng2 = ArbitrageExecutionEngine(
+            cfg,
+            gw,
+            bus2,
+            notifier=notifier2,
+            state_store=store2,
+            tick_interval_sec=0.015,
+            emergency_wait_timeout_sec=2.0,
+        )
+        task2 = asyncio.create_task(eng2.start())
+
+        # Must enter EMERGENCY_UNWIND (never RUNNING), query original Maker clOrdId, and place 0 Makers
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if eng2.fsm.state == TaskState.EMERGENCY_UNWIND and mkr1_cid in gw.get_order_calls:
+                break
+            await asyncio.sleep(0.02)
+        assert eng2.fsm.state == TaskState.EMERGENCY_UNWIND
+        assert TaskState.RUNNING not in [t.to_state for t in eng2.fsm.history]
+        assert gw.get_order_calls.count(mkr1_cid) >= 1
+        assert [
+            r for r in gw.placed_requests[placed_before_recovery:] if r.tag == "arbmaker"
+        ] == []
+
+        # Inject late partial fill (0.01 BTC) during recovery -> must be unwound cleanly
+        await gw.emit_ws_fill(
+            mkr1_cid,
+            Decimal("0.01"),
+            Decimal("60000"),
+            LegType.SPOT,
+            LegRole.MAKER,
+            final_status=OrderStatus.PARTIALLY_FILLED,
+        )
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if (
+                any(r.tag == "arbunwind" for r in gw.placed_requests[placed_before_recovery:])
+                and eng2.accumulator.confirmed_net_exposure_base == Decimal("0")
+            ):
+                break
+            await asyncio.sleep(0.02)
+        unwind_reqs = [
+            r for r in gw.placed_requests[placed_before_recovery:] if r.tag == "arbunwind"
+        ]
+        assert [r.qty_base for r in unwind_reqs] == [Decimal("0.01")]
+        assert gw.spot_pos == Decimal("0")
+        assert eng2.fsm.state == TaskState.EMERGENCY_UNWIND
+
+        # Deliver final CANCELED -> transitions cleanly to HALTED
+        await gw.emit_ws_cancel(mkr1_cid)
+        await asyncio.wait_for(task2, timeout=3.0)
+        assert eng2.fsm.state == TaskState.HALTED
+        assert [r.client_order_id for r in gw.placed_requests if r.tag == "arbmaker"] == [mkr1_cid]
+
+        # Persisted SQLite order status & HALTED metadata match exchange state and preserve halt_reason
+        orders2 = {r.order.client_order_id: r for r in await store2.load_task_orders(cfg.task.task_id)}
+        assert orders2[mkr1_cid].order.status == gw.exchange_orders[mkr1_cid].status == OrderStatus.CANCELED
+        assert orders2[mkr1_cid].order.filled_qty_base == Decimal("0.01")
+        state2 = await store2.load_task_state(cfg.task.task_id)
+        assert state2 is not None
+        meta2 = json.loads(state2[1])
+        assert meta2["unconfirmed_makers"] == []
+        assert "Account margin ratio 1.10 is below minimum 1.50" in meta2["halt_reason"]
+        assert meta2["halt_reason"] != "emergency_unwind"
+        await store2.close()
+
+    asyncio.run(_run())

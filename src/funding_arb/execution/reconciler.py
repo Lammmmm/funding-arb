@@ -240,11 +240,10 @@ class PositionReconciler:
                 )
             except OrderNotFoundError:
                 ref.not_found_count += 1
+                ref.submission_unknown = True
                 if self.on_order_not_found is not None:
                     with suppress(Exception):
                         await self.on_order_not_found(ref)
-                if not ref.submission_unknown:
-                    self._settled_order_ids.add(cid)
                 continue
             except Exception as exc:
                 logger.warning(f"Reconciler failed querying order {cid}: {exc}")

@@ -1432,3 +1432,138 @@ def test_restart_treats_unconfirmed_pending_new_as_unknown_first_not_found_then_
         await store2.close()
 
     asyncio.run(_run())
+
+
+def test_p0_1_canceling_restart_downtime_fill_first_not_found_then_filled_recovers_single_maker(
+    tmp_path: Path,
+    okx_btc_spot_meta: InstrumentMeta,
+    okx_btc_perp_meta: InstrumentMeta,
+) -> None:
+    """
+    Scenario (P0-1 regression):
+      SQLite has persisted `CANCELING` for accepted Maker `mkr_canceling_1`
+      -> downtime fills 0.02 BTC on exchange (`FILLED`)
+      -> restart: first REST `get_order` returns `OrderNotFoundError`, subsequent probe sees `FILLED`.
+    Verify:
+      1. First `OrderNotFoundError` NEVER marks `mkr_canceling_1` as `CANCELED` or settled; blocks new Maker.
+      2. Engine enters `PAUSED_RISK`, probes original `clOrdId`, recovers 0.02 BTC fill, hedges 0.02 BTC Perp.
+      3. Strictly one Maker `clOrdId` exists end-to-end; final positions & SQLite audit match 0.02 / -0.02.
+    """
+    db_path = tmp_path / "p0_1_canceling_not_found.sqlite3"
+    cfg = _cfg(task_id="p01-canceling-nf", target_base_qty="0.02", db_path=str(db_path))
+
+    async def _run() -> None:
+        store1 = SqliteStateStore(db_path)
+        await store1.initialize()
+        await store1.save_task_state(cfg.task.task_id, TaskState.RUNNING)
+        await store1.save_task_baseline(
+            cfg.task.task_id,
+            venue=VenueId.OKX,
+            spot_symbol="BTC-USDT",
+            perp_symbol="BTC-USDT-SWAP",
+            direction=ArbDirection.POSITIVE,
+            action=ArbAction.OPEN,
+            maker_leg=LegType.SPOT,
+            baseline_spot_base=Decimal("0"),
+            baseline_perp_base=Decimal("0"),
+            captured_ts_ms=1000,
+        )
+        canceling_order = OrderState(
+            client_order_id="mkr_canceling_1",
+            exchange_order_id="ex_mkr_c1",
+            venue=VenueId.OKX,
+            symbol="BTC-USDT",
+            inst_type=InstrumentType.SPOT,
+            side=OrderSide.BUY,
+            order_type=OrderType.POST_ONLY,
+            price=Decimal("60000"),
+            qty_base=Decimal("0.02"),
+            filled_qty_base=Decimal("0"),
+            status=OrderStatus.CANCELING,
+            created_ts_ms=1000,
+            updated_ts_ms=1050,
+        )
+        await store1.save_order_record(
+            PersistedOrderRecord(
+                task_id=cfg.task.task_id,
+                purpose=OrderPurpose.MAKER,
+                leg_type=LegType.SPOT,
+                leg_role=LegRole.MAKER,
+                order=canceling_order,
+                submission_unknown=False,
+            )
+        )
+        await store1.close()
+
+        bus = AsyncEventBus()
+        gw = _SafetyMockGateway(
+            cfg.exchange,
+            ExchangeCredentials("k", "s", "p", simulated=True),
+            bus,
+            okx_btc_spot_meta,
+            okx_btc_perp_meta,
+        )
+        gw.exchange_orders["mkr_canceling_1"] = OrderState(
+            client_order_id="mkr_canceling_1",
+            exchange_order_id="ex_mkr_c1",
+            venue=VenueId.OKX,
+            symbol="BTC-USDT",
+            inst_type=InstrumentType.SPOT,
+            side=OrderSide.BUY,
+            order_type=OrderType.POST_ONLY,
+            price=Decimal("60000"),
+            qty_base=Decimal("0.02"),
+            filled_qty_base=Decimal("0"),
+            status=OrderStatus.OPEN,
+        )
+        gw._fill_on_exchange_only(
+            gw.exchange_orders["mkr_canceling_1"],
+            Decimal("0.02"),
+            Decimal("60000"),
+            LegType.SPOT,
+            LegRole.MAKER,
+        )
+        # Simulate transient REST lookup miss on first query right after restart
+        gw.not_found_remaining["mkr_canceling_1"] = 1
+
+        store2 = SqliteStateStore(db_path)
+        eng = ArbitrageExecutionEngine(
+            cfg,
+            gw,
+            bus,
+            state_store=store2,
+            tick_interval_sec=0.015,
+            risk_recovery_backoff_sec=0.03,
+            max_unknown_order_verify_attempts=5,
+        )
+        await asyncio.wait_for(eng.start(), timeout=5.0)
+
+        assert eng.fsm.state == TaskState.COMPLETED
+        assert TaskState.PAUSED_RISK in [t.to_state for t in eng.fsm.history]
+        assert gw.get_order_calls.count("mkr_canceling_1") >= 2
+        assert [r for r in gw.placed_requests if r.tag == "arbmaker"] == []
+        assert [r.qty_base for r in gw.placed_requests if r.tag == "arbtaker"] == [Decimal("0.02")]
+        assert gw.spot_pos == Decimal("0.02")
+        assert gw.perp_pos == Decimal("-0.02")
+        assert eng.accumulator.gross_maker_filled_base == Decimal("0.02")
+        assert eng.accumulator.confirmed_net_exposure_base == Decimal("0")
+
+        persisted_makers = [
+            r for r in await store2.load_task_orders(cfg.task.task_id) if r.purpose == OrderPurpose.MAKER
+        ]
+        assert [r.order.client_order_id for r in persisted_makers] == ["mkr_canceling_1"]
+        assert persisted_makers[0].order.status == OrderStatus.FILLED
+        assert persisted_makers[0].order.filled_qty_base == Decimal("0.02")
+        assert persisted_makers[0].submission_unknown is False
+
+        fresh = ExposureAccumulator(
+            base_ccy="BTC",
+            taker_side=OrderSide.SELL,
+            hedging_config=cfg.hedging,
+        )
+        await store2.replay_into_accumulator(cfg.task.task_id, fresh)
+        assert fresh.gross_maker_filled_base == Decimal("0.02")
+        assert fresh.confirmed_net_exposure_base == Decimal("0")
+        await store2.close()
+
+    asyncio.run(_run())
