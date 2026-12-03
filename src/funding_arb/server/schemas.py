@@ -1,0 +1,441 @@
+"""Pydantic v2 API & WebSocket schemas with strict Decimal-string financial serialization."""
+
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Annotated, Any
+
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+
+from funding_arb.config.schema import (
+    AppConfig,
+    ExchangeConfig,
+    HedgingConfig,
+    QuotingConfig,
+    RiskConfig,
+    SystemConfig,
+    TaskTargetConfig,
+)
+from funding_arb.core.enums import (
+    AccountMode,
+    ArbAction,
+    ArbDirection,
+    Environment,
+    LegType,
+    MarginMode,
+    PositionMode,
+    PricingMode,
+    TakerOrderMode,
+    VenueId,
+)
+
+
+def dec_to_str(val: Decimal | None) -> str | None:
+    """Serialize a Decimal as a plain non-scientific string (normalizing -0 to '0')."""
+    if val is None:
+        return None
+    if val == Decimal("0"):
+        return "0"
+    normalized = val.normalize()
+    if normalized == Decimal("0"):
+        return "0"
+    return format(normalized, "f")
+
+
+def quantize_str(val: Decimal | None, places: int = 2) -> str | None:
+    """Quantize a Decimal to fixed decimal places and serialize as a plain string."""
+    if val is None:
+        return None
+    q = Decimal("1").scaleb(-places)
+    rounded = val.quantize(q, rounding=ROUND_HALF_UP)
+    if rounded == Decimal("0"):
+        rounded = Decimal("0").quantize(q)
+    return format(rounded, "f")
+
+
+def _parse_safe_decimal(raw: Any) -> Decimal:
+    if isinstance(raw, bool):
+        raise ValueError("Boolean is not a valid Decimal value")
+    if isinstance(raw, Decimal):
+        d = raw
+    elif isinstance(raw, (int, str)):
+        text = str(raw).strip()
+        if not text:
+            raise ValueError("Empty string is not a valid Decimal value")
+        try:
+            d = Decimal(text)
+        except InvalidOperation as exc:
+            raise ValueError(f"Invalid Decimal value: {raw!r}") from exc
+    elif isinstance(raw, float):
+        try:
+            d = Decimal(str(raw))
+        except InvalidOperation as exc:
+            raise ValueError(f"Invalid Decimal value: {raw!r}") from exc
+    else:
+        raise ValueError(f"Unsupported type for Decimal: {type(raw).__name__}")
+    if not d.is_finite():
+        raise ValueError(f"Non-finite Decimal value is not allowed: {raw!r}")
+    return d
+
+
+SafeDecimal = Annotated[Decimal, BeforeValidator(_parse_safe_decimal)]
+
+
+class ExchangeCreateParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    account_mode: AccountMode = AccountMode.UNIFIED_MULTI_CCY
+    margin_mode: MarginMode = MarginMode.CROSS
+    leverage: int = Field(default=3, ge=1, le=20)
+    pos_mode: PositionMode = PositionMode.NET
+    recv_window_ms: int = Field(default=5000, ge=1000, le=60000)
+
+
+class QuotingCreateParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pricing_mode: PricingMode = PricingMode.INSIDE_SPREAD
+    offset_bps: SafeDecimal = Decimal("0")
+    post_only: bool = True
+    single_slice_usdt: SafeDecimal = Field(default=Decimal("1000"), gt=Decimal("0"))
+    requote_tolerance_bps: SafeDecimal = Field(default=Decimal("1.5"), ge=Decimal("0"))
+    min_requote_interval_ms: int = Field(default=400, ge=50)
+    max_order_age_sec: float = Field(default=30.0, gt=1.0)
+    min_acceptable_basis_bps: SafeDecimal = Decimal("-5.0")
+
+
+class HedgingCreateParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    hedge_threshold_usdt: SafeDecimal = Field(default=Decimal("500"), gt=Decimal("0"))
+    max_unhedged_sec: float = Field(default=12.0, gt=0.5)
+    adverse_move_bps: SafeDecimal = Field(default=Decimal("12.0"), gt=Decimal("0"))
+    taker_order_type: TakerOrderMode = TakerOrderMode.MARKET
+    max_slippage_bps: SafeDecimal = Field(
+        default=Decimal("20.0"), gt=Decimal("0"), le=Decimal("200")
+    )
+    max_hedge_retries: int = Field(default=3, ge=1, le=10)
+    retry_backoff_ms: int = Field(default=200, ge=20)
+    compensate_base_fee: bool = True
+
+
+class RiskCreateParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    hard_max_unhedged_usdt: SafeDecimal = Field(default=Decimal("2500"), gt=Decimal("0"))
+    min_margin_ratio: SafeDecimal = Field(default=Decimal("1.50"), gt=Decimal("1.05"))
+    max_borrow_apr_pct: SafeDecimal = Field(default=Decimal("15.0"), ge=Decimal("0"))
+    min_net_funding_apr_pct: SafeDecimal = Decimal("5.0")
+    max_consecutive_api_errors: int = Field(default=5, ge=1)
+    auto_unwind_on_hedge_fail: bool = True
+
+
+class TaskCreateRequest(BaseModel):
+    """REST payload for previewing or launching an OKX funding arbitrage task."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str | None = Field(default=None, min_length=3, max_length=64)
+    env: Environment | None = None
+    symbol_base: str | None = None
+    symbol_quote: str = Field(default="USDT", min_length=1)
+    spot_symbol: str = Field(min_length=3)
+    perp_symbol: str = Field(min_length=3)
+    direction: ArbDirection
+    action: ArbAction
+    maker_leg: LegType = LegType.SPOT
+    target_notional_usdt: SafeDecimal | None = Field(default=None, gt=Decimal("0"))
+    target_base_qty: SafeDecimal | None = Field(default=None, gt=Decimal("0"))
+    reconcile_interval_sec: float = Field(default=10.0, gt=0.5)
+    exchange: ExchangeCreateParams = Field(default_factory=ExchangeCreateParams)
+    quoting: QuotingCreateParams = Field(default_factory=QuotingCreateParams)
+    hedging: HedgingCreateParams = Field(default_factory=HedgingCreateParams)
+    risk: RiskCreateParams = Field(default_factory=RiskCreateParams)
+
+    @model_validator(mode="after")
+    def _validate_target_pair(self) -> "TaskCreateRequest":
+        has_notional = self.target_notional_usdt is not None
+        has_base = self.target_base_qty is not None
+        if not has_notional and not has_base:
+            raise ValueError("Either `target_notional_usdt` or `target_base_qty` must be provided.")
+        if has_notional and has_base:
+            raise ValueError(
+                "Only one of `target_notional_usdt` or `target_base_qty` may be provided."
+            )
+        return self
+
+    def resolved_symbol_base(self) -> str:
+        if self.symbol_base and self.symbol_base.strip():
+            return self.symbol_base.strip().upper()
+        return self.spot_symbol.strip().split("-")[0].upper()
+
+    def to_app_config(
+        self,
+        *,
+        resolved_env: Environment,
+        state_db_path: str,
+        resolved_task_id: str,
+    ) -> AppConfig:
+        """Convert API request into a fully validated `AppConfig` pinned to OKX."""
+        base_ccy = self.resolved_symbol_base()
+        quote_ccy = self.symbol_quote.strip().upper()
+        return AppConfig(
+            system=SystemConfig(
+                env=resolved_env,
+                state_db_path=state_db_path,
+                reconcile_interval_sec=self.reconcile_interval_sec,
+            ),
+            exchange=ExchangeConfig(
+                venue=VenueId.OKX,
+                account_mode=self.exchange.account_mode,
+                margin_mode=self.exchange.margin_mode,
+                leverage=self.exchange.leverage,
+                pos_mode=self.exchange.pos_mode,
+                recv_window_ms=self.exchange.recv_window_ms,
+            ),
+            task=TaskTargetConfig(
+                task_id=resolved_task_id,
+                symbol_base=base_ccy,
+                symbol_quote=quote_ccy,
+                spot_symbol=self.spot_symbol.strip().upper(),
+                perp_symbol=self.perp_symbol.strip().upper(),
+                direction=self.direction,
+                action=self.action,
+                target_notional_usdt=self.target_notional_usdt,
+                target_base_qty=self.target_base_qty,
+                maker_leg=self.maker_leg,
+            ),
+            quoting=QuotingConfig(
+                pricing_mode=self.quoting.pricing_mode,
+                offset_bps=self.quoting.offset_bps,
+                post_only=self.quoting.post_only,
+                single_slice_usdt=self.quoting.single_slice_usdt,
+                requote_tolerance_bps=self.quoting.requote_tolerance_bps,
+                min_requote_interval_ms=self.quoting.min_requote_interval_ms,
+                max_order_age_sec=self.quoting.max_order_age_sec,
+                min_acceptable_basis_bps=self.quoting.min_acceptable_basis_bps,
+            ),
+            hedging=HedgingConfig(
+                hedge_threshold_usdt=self.hedging.hedge_threshold_usdt,
+                max_unhedged_sec=self.hedging.max_unhedged_sec,
+                adverse_move_bps=self.hedging.adverse_move_bps,
+                taker_order_type=self.hedging.taker_order_type,
+                max_slippage_bps=self.hedging.max_slippage_bps,
+                max_hedge_retries=self.hedging.max_hedge_retries,
+                retry_backoff_ms=self.hedging.retry_backoff_ms,
+                compensate_base_fee=self.hedging.compensate_base_fee,
+            ),
+            risk=RiskConfig(
+                hard_max_unhedged_usdt=self.risk.hard_max_unhedged_usdt,
+                min_margin_ratio=self.risk.min_margin_ratio,
+                max_borrow_apr_pct=self.risk.max_borrow_apr_pct,
+                min_net_funding_apr_pct=self.risk.min_net_funding_apr_pct,
+                max_consecutive_api_errors=self.risk.max_consecutive_api_errors,
+                auto_unwind_on_hedge_fail=self.risk.auto_unwind_on_hedge_fail,
+            ),
+        )
+
+
+class TaskStopRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = "manual_stop"
+
+
+class RiskMonitorToggleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+
+
+class AccountHealthResponse(BaseModel):
+    venue: str = "okx"
+    total_equity_usd: str | None = None
+    available_margin_usd: str | None = None
+    maintenance_margin_usd: str | None = None
+    margin_ratio: str | None = None
+    credentials_configured: bool = False
+    ts_ms: int | None = None
+    error: str | None = None
+
+
+class ServiceStatusResponse(BaseModel):
+    status: str = "ok"
+    venue: str = "okx"
+    env: str
+    simulated: bool
+    auth_required: bool
+    active_task_count: int
+    total_task_count: int
+    risk_monitor_enabled: bool
+    account_health: AccountHealthResponse
+    server_ts_ms: int
+
+
+class LegBlueprintResponse(BaseModel):
+    leg_type: str
+    role: str
+    inst_type: str
+    symbol: str
+    side: str
+    margin_mode: str
+    auto_borrow_repay: bool
+    reduce_only: bool
+    order_type: str
+
+
+class TaskPreviewResponse(BaseModel):
+    task_id: str
+    env: str
+    simulated: bool
+    direction: str
+    action: str
+    symbol_base: str
+    symbol_quote: str
+    spot_symbol: str
+    perp_symbol: str
+    target_display: str
+    target_notional_usdt: str | None = None
+    target_base_qty: str | None = None
+    maker_leg: LegBlueprintResponse
+    taker_leg: LegBlueprintResponse
+    single_slice_usdt: str
+    hedge_threshold_usdt: str
+    max_unhedged_sec: float
+    adverse_move_bps: str
+    min_acceptable_basis_bps: str
+    hard_max_unhedged_usdt: str
+    min_margin_ratio: str
+    max_borrow_apr_pct: str
+    taker_order_type: str
+    max_slippage_bps: str
+
+
+class FillItemResponse(BaseModel):
+    fill_id: str
+    task_id: str
+    client_order_id: str
+    exchange_order_id: str
+    symbol: str
+    inst_type: str
+    leg_type: str
+    leg_role: str
+    side: str
+    fill_price: str
+    fill_qty_base: str
+    notional_usdt: str
+    fee: str
+    fee_ccy: str
+    is_maker: bool
+    ts_ms: int
+
+
+class TaskSnapshotResponse(BaseModel):
+    task_id: str
+    venue: str
+    env: str
+    spot_symbol: str
+    perp_symbol: str
+    symbol_base: str
+    symbol_quote: str
+    direction: str
+    action: str
+    maker_leg: str
+    state: str
+    is_active: bool
+    is_terminal: bool
+    can_resume: bool
+    can_create_close: bool
+    target_notional_usdt: str | None = None
+    target_base_qty: str | None = None
+    target_display: str
+    progress_pct: str
+    gross_maker_filled_base: str
+    maker_filled_notional_usdt: str
+    maker_avg_price: str | None = None
+    gross_taker_filled_base: str
+    taker_filled_notional_usdt: str
+    taker_avg_price: str | None = None
+    active_maker_order_price: str | None = None
+    active_maker_order_qty_base: str | None = None
+    current_basis_bps: str | None = None
+    ref_price: str | None = None
+    unhedged_net_base: str
+    unhedged_net_usdt: str | None = None
+    in_flight_hedge_base: str
+    projected_unhedged_base: str
+    total_fees_by_ccy: dict[str, str]
+    fill_count: int
+    last_error: str | None = None
+    updated_ts_ms: int
+    recent_fills: list[FillItemResponse] = Field(default_factory=list)
+
+
+class CloseDraftResponse(BaseModel):
+    source_task_id: str
+    source_direction: str
+    source_gross_maker_filled_base: str
+    draft: dict[str, Any]
+    preview: TaskPreviewResponse
+
+
+class ScanOpportunityResponse(BaseModel):
+    rank: int
+    perp_symbol: str
+    spot_symbol: str
+    base_ccy: str
+    direction: str
+    funding_rate: str
+    funding_rate_pct: str
+    predicted_rate: str | None = None
+    predicted_rate_pct: str | None = None
+    interval_hours: str
+    gross_funding_apr_pct: str
+    borrow_cost_apr_pct: str
+    net_apr_pct: str
+    breakeven_days: str | None = None
+    volume_24h_usdt: str
+
+
+class PortfolioPairResponse(BaseModel):
+    base_ccy: str
+    spot_symbol: str
+    perp_symbol: str
+    direction: str
+    spot_base: str
+    spot_cash_base: str
+    spot_liability_base: str
+    spot_equity_usd: str
+    perp_base: str
+    perp_avg_price: str
+    mark_price: str
+    perp_unrealized_pnl_usd: str
+    net_delta_base: str
+    net_delta_usdt: str
+    abs_net_delta_usdt: str
+    delta_warning: bool
+    funding_rate: str | None = None
+    funding_rate_pct: str | None = None
+    predicted_rate: str | None = None
+    predicted_rate_pct: str | None = None
+    interval_hours: str | None = None
+    next_funding_ts_ms: int | None = None
+    borrow_apr_pct: str
+    funding_apr_pct: str | None = None
+    net_apr_pct: str | None = None
+    is_rate_inverted: bool = False
+    arb_notional_usdt: str
+    recommended_close_qty_base: str
+
+
+class PortfolioSummaryResponse(BaseModel):
+    venue: str = "okx"
+    env: str
+    simulated: bool
+    account_health: AccountHealthResponse
+    pairs: list[PortfolioPairResponse]
+    total_arb_notional_usdt: str
+    total_net_delta_usdt: str
+    total_abs_net_delta_usdt: str
+    weighted_net_apr_pct: str | None = None
+    risk_monitor_enabled: bool
+    ts_ms: int
+    warning: str | None = None

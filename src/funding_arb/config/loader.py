@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 import os
 from pathlib import Path
-from dotenv import load_dotenv
+from dotenv import find_dotenv, load_dotenv
 from pydantic import ValidationError
 import yaml
 
@@ -19,6 +19,12 @@ _ENV_VAR_BY_VENUE: dict[VenueId, str] = {
 
 _STRICT_TRUE_VALUES = frozenset({"1", "true"})
 _STRICT_FALSE_VALUES = frozenset({"0", "false"})
+
+
+def _load_cwd_dotenv() -> None:
+    found = find_dotenv(usecwd=True)
+    if found:
+        load_dotenv(dotenv_path=found, override=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,7 +69,7 @@ def resolve_runtime_environment(
         if env_file is not None:
             load_dotenv(dotenv_path=env_file, override=False)
         else:
-            load_dotenv(override=False)
+            _load_cwd_dotenv()
 
     expected_simulated = configured_env == Environment.DEMO
     env_var_name = _ENV_VAR_BY_VENUE.get(venue)
@@ -136,7 +142,7 @@ def load_credentials(
     if env_file is not None:
         load_dotenv(dotenv_path=env_file, override=False)
     else:
-        load_dotenv(override=False)
+        _load_cwd_dotenv()
 
     if expected_env is not None:
         resolved = resolve_runtime_environment(

@@ -283,6 +283,37 @@ class TaskRecord:
     baseline_spot_base: Decimal | None = None
     baseline_perp_base: Decimal | None = None
     baseline_captured_ts_ms: int | None = None
+    config_json: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SpotBalanceSnapshot:
+    """Normalized Spot/Margin currency balance & borrow liability snapshot."""
+
+    venue: VenueId
+    ccy: str
+    equity_base: Decimal
+    cash_balance_base: Decimal
+    liability_base: Decimal
+    interest_base: Decimal = Decimal("0")
+    equity_usd: Decimal = Decimal("0")
+
+
+@dataclass(frozen=True, slots=True)
+class PerpPositionSnapshot:
+    """Normalized USDT perpetual position snapshot expressed strictly in base currency."""
+
+    venue: VenueId
+    symbol: str
+    base_ccy: str
+    quote_ccy: str
+    position_base: Decimal
+    avg_price: Decimal = Decimal("0")
+    mark_price: Decimal = Decimal("0")
+    unrealized_pnl_usd: Decimal = Decimal("0")
+    leverage: Decimal | None = None
+    margin_mode: str = "cross"
+    ts_ms: int = field(default_factory=now_ms)
 
 
 @dataclass(slots=True)

@@ -8,6 +8,8 @@ websockets>=12.0
 tenacity>=8.2.0
 click>=8.1.0
 loguru>=0.7.2
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
 
 # Exchange SDKs (optional / reference)
 python-okx>=0.3.6

@@ -38,6 +38,8 @@ from funding_arb.core.types import (
     OrderBookSnapshot,
     OrderRequest,
     OrderState,
+    PerpPositionSnapshot,
+    SpotBalanceSnapshot,
     now_ms,
 )
 from funding_arb.gateways.base import BaseExchangeGateway, GatewayCapabilities
@@ -54,6 +56,7 @@ from funding_arb.gateways.okx.mapper import (
     build_okx_amend_payload,
     build_okx_order_payload,
     parse_okx_account_health,
+    parse_okx_balance_details,
     parse_okx_borrow_rate,
     parse_okx_fill_event,
     parse_okx_funding_snapshot,
@@ -61,6 +64,7 @@ from funding_arb.gateways.okx.mapper import (
     parse_okx_order_state,
     parse_okx_orderbook,
     parse_okx_public_borrow_rates,
+    parse_okx_swap_position,
 )
 from funding_arb.gateways.okx.ws_manager import OkxWsManager
 
@@ -145,6 +149,76 @@ class OkxExchangeGateway(BaseExchangeGateway):
         if not data:
             raise GatewayError("OKX /api/v5/account/balance returned empty data")
         return parse_okx_account_health(data[0])
+
+    async def get_account_health_and_balances(
+        self,
+    ) -> tuple[AccountHealth, dict[str, SpotBalanceSnapshot]]:
+        """Query unified account health and all Spot/Margin currency balances in one call."""
+        data = await self.http.get("/api/v5/account/balance", auth=True)
+        if not data:
+            raise GatewayError("OKX /api/v5/account/balance returned empty data")
+        return parse_okx_account_health(data[0]), parse_okx_balance_details(data[0])
+
+    async def get_all_swap_positions(self) -> list[PerpPositionSnapshot]:
+        """Fetch all non-zero USDT SWAP positions normalized into base currency (`pos * ctVal`)."""
+        data = await self.http.get(
+            "/api/v5/account/positions",
+            params={"instType": "SWAP"},
+            auth=True,
+        )
+        rows_by_inst: dict[str, list[dict[str, Any]]] = {}
+        for row in data:
+            inst_id = str(row.get("instId") or "")
+            if not inst_id or not inst_id.endswith("-USDT-SWAP"):
+                continue
+            rows_by_inst.setdefault(inst_id, []).append(row)
+
+        positions: list[PerpPositionSnapshot] = []
+        for inst_id, rows in rows_by_inst.items():
+            meta = await self.get_instrument_meta(inst_id, InstrumentType.PERP)
+            parsed_rows: list[PerpPositionSnapshot] = []
+            for row in rows:
+                snap = parse_okx_swap_position(row, meta)
+                if snap is not None:
+                    parsed_rows.append(snap)
+            if not parsed_rows:
+                continue
+            if len(parsed_rows) == 1:
+                positions.append(parsed_rows[0])
+                continue
+
+            net_base = sum((r.position_base for r in parsed_rows), Decimal("0"))
+            if net_base == Decimal("0"):
+                continue
+            total_abs = sum((abs(r.position_base) for r in parsed_rows), Decimal("0"))
+            avg_px = (
+                sum((abs(r.position_base) * r.avg_price for r in parsed_rows), Decimal("0"))
+                / total_abs
+                if total_abs > Decimal("0")
+                else Decimal("0")
+            )
+            mark_px = next(
+                (r.mark_price for r in parsed_rows if r.mark_price > Decimal("0")),
+                Decimal("0"),
+            )
+            total_upl = sum((r.unrealized_pnl_usd for r in parsed_rows), Decimal("0"))
+            latest_ts = max(r.ts_ms for r in parsed_rows)
+            positions.append(
+                PerpPositionSnapshot(
+                    venue=VenueId.OKX,
+                    symbol=meta.symbol,
+                    base_ccy=meta.base_ccy.upper(),
+                    quote_ccy=meta.quote_ccy.upper(),
+                    position_base=net_base,
+                    avg_price=avg_px,
+                    mark_price=mark_px,
+                    unrealized_pnl_usd=total_upl,
+                    leverage=parsed_rows[0].leverage,
+                    margin_mode=parsed_rows[0].margin_mode,
+                    ts_ms=latest_ts,
+                )
+            )
+        return positions
 
     async def configure_account_for_arb(
         self,

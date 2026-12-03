@@ -125,6 +125,30 @@ class ExposureAccumulator:
         return self._maker_filled_notional_usdt
 
     @property
+    def gross_taker_filled_base(self) -> Decimal:
+        """Total cumulative gross base quantity filled on the Taker hedge leg."""
+        return sum(
+            (
+                entry.applied_qty_base
+                for entry in self._orders.values()
+                if entry.purpose == OrderPurpose.TAKER
+            ),
+            Decimal("0"),
+        )
+
+    @property
+    def taker_filled_notional_usdt(self) -> Decimal:
+        """Total cumulative Taker filled notional in quote currency (USDT)."""
+        return sum(
+            (
+                entry.applied_notional_usdt
+                for entry in self._orders.values()
+                if entry.purpose == OrderPurpose.TAKER
+            ),
+            Decimal("0"),
+        )
+
+    @property
     def total_fees_by_ccy(self) -> dict[str, Decimal]:
         """Effective cumulative fees grouped by fee currency."""
         return dict(self._total_fees_by_ccy)

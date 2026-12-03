@@ -38,7 +38,9 @@ from funding_arb.core.types import (
     OrderBookSnapshot,
     OrderRequest,
     OrderState,
+    PerpPositionSnapshot,
     PriceLevel,
+    SpotBalanceSnapshot,
     now_ms,
 )
 
@@ -269,6 +271,73 @@ def parse_okx_account_health(raw: dict[str, Any]) -> AccountHealth:
         available_margin_usd=avail_eq,
         maintenance_margin_usd=mmr,
         margin_ratio=margin_ratio,
+        ts_ms=ts_ms,
+    )
+
+
+def parse_okx_balance_details(raw: dict[str, Any]) -> dict[str, SpotBalanceSnapshot]:
+    """Parse `details[]` from OKX `GET /api/v5/account/balance` into normalized Spot/Margin snapshots."""
+    balances: dict[str, SpotBalanceSnapshot] = {}
+    for detail in raw.get("details", []):
+        if not isinstance(detail, dict):
+            continue
+        ccy = str(detail.get("ccy") or "").upper()
+        if not ccy:
+            continue
+        cash_bal = _dec(detail.get("cashBal"))
+        liab = abs(_dec(detail.get("liab")))
+        interest = abs(_dec(detail.get("interest")))
+        if detail.get("eq") not in (None, ""):
+            eq_base = Decimal(str(detail["eq"]))
+        else:
+            eq_base = cash_bal - liab
+        eq_usd = _dec(detail.get("eqUsd"))
+        balances[ccy] = SpotBalanceSnapshot(
+            venue=VenueId.OKX,
+            ccy=ccy,
+            equity_base=eq_base,
+            cash_balance_base=cash_bal,
+            liability_base=liab,
+            interest_base=interest,
+            equity_usd=eq_usd,
+        )
+    return balances
+
+
+def parse_okx_swap_position(
+    raw: dict[str, Any], meta: InstrumentMeta
+) -> PerpPositionSnapshot | None:
+    """Parse an OKX `GET /api/v5/account/positions` SWAP row into `PerpPositionSnapshot` in base currency."""
+    pos_raw = raw.get("pos")
+    if pos_raw in (None, ""):
+        return None
+    pos_contracts = Decimal(str(pos_raw))
+    if pos_contracts == Decimal("0"):
+        return None
+    pos_side = str(raw.get("posSide", "net")).lower()
+    if pos_side == "short" and pos_contracts > Decimal("0"):
+        pos_contracts = -pos_contracts
+
+    position_base = exchange_size_to_base_qty(pos_contracts, meta)
+    if position_base == Decimal("0"):
+        return None
+
+    lever_raw = raw.get("lever")
+    leverage = Decimal(str(lever_raw)) if lever_raw not in (None, "") else None
+    ts_raw = raw.get("uTime") or raw.get("cTime")
+    ts_ms = int(ts_raw) if ts_raw not in (None, "") else now_ms()
+
+    return PerpPositionSnapshot(
+        venue=VenueId.OKX,
+        symbol=meta.symbol,
+        base_ccy=meta.base_ccy.upper(),
+        quote_ccy=meta.quote_ccy.upper(),
+        position_base=position_base,
+        avg_price=_dec(raw.get("avgPx")),
+        mark_price=_dec(raw.get("markPx")),
+        unrealized_pnl_usd=_dec(raw.get("upl")),
+        leverage=leverage,
+        margin_mode=str(raw.get("mgnMode") or "cross").lower(),
         ts_ms=ts_ms,
     )
 

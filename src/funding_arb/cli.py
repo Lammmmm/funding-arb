@@ -193,5 +193,55 @@ def scan_cmd(
     click.echo(table)
 
 
+@main.command("serve")
+@click.option(
+    "--host",
+    default="127.0.0.1",
+    show_default=True,
+    type=str,
+    help="Bind address (keep 127.0.0.1 for SSH local port forwarding).",
+)
+@click.option(
+    "--port",
+    default=8787,
+    show_default=True,
+    type=int,
+    help="HTTP/WebSocket listening port.",
+)
+@click.option(
+    "--db-path",
+    default="data/okx_state.sqlite3",
+    show_default=True,
+    type=str,
+    help="SQLite WAL state database path.",
+)
+@click.option(
+    "--log-level",
+    default="INFO",
+    show_default=True,
+    type=str,
+    help="Logging verbosity level.",
+)
+def serve_cmd(host: str, port: int, db_path: str, log_level: str) -> None:
+    """Start the 24/7 OKX daemon backend and real-time Web dashboard."""
+    import uvicorn
+
+    from funding_arb.server.app import create_app, resolve_server_okx_env
+
+    setup_logging(log_level)
+    resolved_env, simulated = resolve_server_okx_env()
+    if host not in {"127.0.0.1", "localhost", "::1"}:
+        click.echo(
+            f"WARNING: binding to non-loopback host {host!r}; ensure firewall/DASHBOARD_TOKEN are enabled.",
+            err=True,
+        )
+    click.echo(
+        f"Starting funding-arb OKX dashboard server on http://{host}:{port} "
+        f"[env={resolved_env.value.upper()} simulated={simulated}]"
+    )
+    app = create_app(db_path=db_path, server_env=resolved_env)
+    uvicorn.run(app, host=host, port=port, log_level=log_level.lower())
+
+
 if __name__ == "__main__":
     main()

@@ -44,8 +44,13 @@
 │   ├── risk/                     # 盘前自检、实时风控熔断守卫、紧急跛脚自愈器
 │   ├── storage/                  # SQLite WAL 状态持久化与崩溃恢复接口
 │   ├── monitor/                  # Loguru 结构化日志与 Telegram/WxPusher/Webhook 告警
-│   └── cli.py                    # 命令行入口 (preview / run)
-└── tests/                        # 核心算法、契约、配置校验与状态机单元测试
+│   ├── server/                   # FastAPI 常驻任务编排、OKX 持仓看板与零构建 Web 控制台
+│   └── cli.py                    # 命令行入口 (preview / run / scan / serve)
+├── deploy/
+│   └── funding-arb.service       # 日本 VPS systemd 常驻服务模板
+├── scripts/
+│   └── map_jp_dashboard.ps1      # Windows 本地 SSH 端口转发脚本
+└── tests/                        # 核心算法、契约、配置校验、服务编排与控制台单元测试
 ```
 
 ---
@@ -73,7 +78,16 @@ funding-arb preview -c configs/okx_arb.example.yaml
 funding-arb preview -c configs/binance_arb.example.yaml
 ```
 
-### 4. 运行单元测试
+### 4. 启动 OKX 7×24h 常驻后端与实时 Web 控制台
+
+```bash
+funding-arb serve --host 127.0.0.1 --port 8787
+```
+
+- 默认仅绑定 `127.0.0.1:8787`，本地电脑通过 SSH 隧道即可在浏览器打开控制台（支持 OKX DEMO/LIVE 标识、全市场费率扫描一键填单、双腿计划预览、后台任务启停/续跑/一键反手平仓、持仓净敞口偏差监控与 WebSocket 实时成交流水）；
+- 日本 VPS `systemd` 守护部署与 Windows 隧道映射详见 [`docs/DEPLOY_JP_VPS.md`](./docs/DEPLOY_JP_VPS.md)。
+
+### 5. 运行单元测试
 
 ```powershell
 python -m pytest -v

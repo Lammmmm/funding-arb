@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Funding-Arb · OKX 低敞口套利控制台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-title">FUNDING-ARB</span>
+        <span class="brand-sub">OKX V5 低敞口正反套执行终端</span>
+      </div>
+      <span id="env-badge" class="badge badge-demo">OKX DEMO (模拟盘)</span>
+      <span id="ws-status" class="ws-pill ws-connecting">
+        <span class="ws-dot"></span>
+        <span id="ws-status-text">连接中...</span>
+      </span>
+    </div>
+
+    <div class="topbar-kpis">
+      <div class="kpi-card">
+        <span class="kpi-label">账户总权益 (USD)</span>
+        <span id="kpi-equity" class="kpi-value mono">--</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">可用保证金 (USD)</span>
+        <span id="kpi-avail" class="kpi-value mono">--</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">维持保证金率</span>
+        <span id="kpi-mgn-ratio" class="kpi-value mono">--</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">活跃任务</span>
+        <span id="kpi-active-tasks" class="kpi-value mono">0</span>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <label class="toggle-chip" title="后台巡检维持保证金率与净费率倒挂并通过 Notifier 告警">
+        <input type="checkbox" id="risk-monitor-toggle" />
+        <span>持仓风控巡检告警</span>
+      </label>
+      <button id="btn-auth-modal" class="btn btn-ghost btn-sm hidden" type="button">鉴权密钥</button>
+    </div>
+  </header>
+
+  <div id="live-warning-banner" class="live-banner hidden">
+    当前连接为 <strong>OKX LIVE 实盘环境</strong>！所有下单、撤单、对冲与平仓均将作用于真实资金账户，请务必先预览双腿计划并核对风控参数。
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+
+  <main class="dashboard-grid">
+    <!-- 1. OKX 套利持仓看板 -->
+    <section class="panel panel-portfolio">
+      <div class="panel-header">
+        <div>
+          <h2>当前 OKX 套利持仓对冲看板</h2>
+          <p class="panel-desc">自动配对 Spot/Margin 净持仓（含借币负债）与 USDT-SWAP 合约仓位（折合基础币），实时检查双腿净敞口偏差</p>
+        </div>
+        <div class="panel-actions">
+          <div class="portfolio-summary-pills">
+            <span class="summary-chip">组合名义规模: <strong id="pf-total-notional" class="mono">--</strong> USDT</span>
+            <span class="summary-chip">总净偏差: <strong id="pf-total-delta" class="mono">--</strong> USDT</span>
+            <span class="summary-chip">加权净 APR: <strong id="pf-weighted-apr" class="mono">--</strong></span>
+          </div>
+          <button id="btn-refresh-portfolio" class="btn btn-secondary btn-sm" type="button">刷新持仓</button>
+        </div>
+      </div>
+
+      <div id="portfolio-warning" class="inline-alert hidden"></div>
+
+      <div class="table-wrap">
+        <table class="data-table" id="portfolio-table">
+          <thead>
+            <tr>
+              <th>币种 / 配对</th>
+              <th>方向</th>
+              <th class="num">现货净持仓 (币)</th>
+              <th class="num">借币负债 (币)</th>
+              <th class="num">永续持仓 (币)</th>
+              <th class="num">双腿净偏差 (币 / U)</th>
+              <th class="num">当期 / 预测费率</th>
+              <th class="num">下次结算倒计时</th>
+              <th class="num">借币年化</th>
+              <th class="num">净年化 APR</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="portfolio-tbody">
+            <tr><td colspan="11" class="empty-cell">正在加载 OKX 统一账户持仓...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 2. 左侧：费率扫描器 + 下单表单 -->
+    <section class="panel panel-scanner">
+      <div class="panel-header">
+        <div>
+          <h2>OKX 全市场资金费率机会扫描</h2>
+          <p class="panel-desc">点击任意行自动填充右侧任务下单表单（已扣除反套借币成本与往返手续费摊销）</p>
+        </div>
+      </div>
+
+      <form id="scan-form" class="inline-filter-bar">
+        <label>
+          方向
+          <select id="scan-direction">
+            <option value="all">全部 (正/反套)</option>
+            <option value="positive">仅正向套利</option>
+            <option value="negative">仅反向套利</option>
+          </select>
+        </label>
+        <label>
+          最低 24h 成交额 (U)
+          <input id="scan-min-vol" type="text" value="5000000" />
+        </label>
+        <label>
+          持有天数
+          <input id="scan-holding-days" type="text" value="7" />
+        </label>
+        <label>
+          往返费率 (bps)
+          <input id="scan-fee-bps" type="text" value="12" />
+        </label>
+        <label>
+          Top N
+          <input id="scan-top" type="number" min="1" max="50" value="15" />
+        </label>
+        <button id="btn-scan" class="btn btn-primary btn-sm" type="submit">扫描机会</button>
+      </form>
+
+      <div class="table-wrap table-scroll-md">
+        <table class="data-table clickable-rows" id="scan-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>永续合约</th>
+              <th>推荐方向</th>
+              <th class="num">当期费率</th>
+              <th class="num">周期</th>
+              <th class="num">毛APR%</th>
+              <th class="num">借币APR%</th>
+              <th class="num">净APR%</th>
+              <th class="num">回本(天)</th>
+              <th class="num">24h成交额(M)</th>
+            </tr>
+          </thead>
+          <tbody id="scan-tbody">
+            <tr><td colspan="10" class="empty-cell">点击「扫描机会」获取 OKX 全市场排行</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel panel-order-form">
+      <div class="panel-header">
+        <div>
+          <h2>新建低敞口套利任务</h2>
+          <p class="panel-desc">Maker 单腿切片挂单累计 + 达阈值/超时/不利波动立即 Taker 对冲</p>
+        </div>
+      </div>
+
+      <form id="task-form" class="task-form">
+        <div class="form-row-2">
+          <label>
+            现货/杠杆交易对
+            <input id="f-spot-symbol" type="text" value="BTC-USDT" required />
+          </label>
+          <label>
+            永续合约交易对
+            <input id="f-perp-symbol" type="text" value="BTC-USDT-SWAP" required />
+          </label>
+        </div>
+
+        <div class="form-row-3">
+          <label>
+            套利方向
+            <select id="f-direction">
+              <option value="positive">positive (正套: 买现+空永续)</option>
+              <option value="negative">negative (反套: 借卖现+多永续)</option>
+            </select>
+          </label>
+          <label>
+            执行动作
+            <select id="f-action">
+              <option value="open">open (建仓)</option>
+              <option value="close">close (平仓)</option>
+            </select>
+          </label>
+          <label>
+            Maker 挂单腿
+            <select id="f-maker-leg">
+              <option value="spot">spot (推荐)</option>
+              <option value="perp">perp</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="target-switcher">
+          <div class="target-tabs">
+            <button type="button" id="tab-target-notional" class="tab-btn active">按 USDT 金额</button>
+            <button type="button" id="tab-target-base" class="tab-btn">按基础币数量</button>
+          </div>
+          <div id="target-notional-wrap">
+            <label>
+              目标名义规模 (USDT)
+              <input id="f-target-notional" type="text" value="2000" />
+            </label>
+          </div>
+          <div id="target-base-wrap" class="hidden">
+            <label>
+              目标基础币数量 (如 BTC / ETH)
+              <input id="f-target-base" type="text" placeholder="例如 0.5" />
+            </label>
+          </div>
+        </div>
+
+        <div class="form-row-3">
+          <label>
+            单切片规模 (USDT)
+            <input id="f-single-slice" type="text" value="500" required />
+          </label>
+          <label>
+            对冲触发阈值 (USDT)
+            <input id="f-hedge-threshold" type="text" value="300" required />
+          </label>
+          <label>
+            硬熔断上限 (USDT)
+            <input id="f-hard-max" type="text" value="1500" required />
+          </label>
+        </div>
+
+        <div class="form-row-3">
+          <label>
+            最长未对冲 (秒)
+            <input id="f-max-unhedged-sec" type="number" step="0.5" min="1" value="12" required />
+          </label>
+          <label>
+            不利波动阈值 (bps)
+            <input id="f-adverse-bps" type="text" value="12.0" required />
+          </label>
+          <label>
+            最小准入基差 (bps)
+            <input id="f-min-basis-bps" type="text" value="-5.0" required />
+          </label>
+        </div>
+
+        <div class="form-row-3">
+          <label>
+            Taker 对冲方式
+            <select id="f-taker-mode">
+              <option value="market">market (市价单)</option>
+              <option value="aggressive_ioc">aggressive_ioc (滑点帽IOC)</option>
+            </select>
+          </label>
+          <label>
+            最大滑点帽 (bps)
+            <input id="f-max-slippage" type="text" value="20.0" required />
+          </label>
+          <label>
+            合约杠杆倍数
+            <input id="f-leverage" type="number" min="1" max="20" value="3" required />
+          </label>
+        </div>
+
+        <label>
+          自定义 Task ID (可选，留空自动生成)
+          <input id="f-task-id" type="text" placeholder="例如 okx-eth-pos-open-001" />
+        </label>
+
+        <div class="form-actions">
+          <button id="btn-preview-task" class="btn btn-secondary" type="button">预览双腿计划</button>
+          <button id="btn-start-task" class="btn btn-primary" type="submit">启动后台执行</button>
+        </div>
+      </form>
+
+      <div id="preview-box" class="preview-box hidden"></div>
+    </section>
+
+    <!-- 3. 运行中与历史任务实时监控区 -->
+    <section class="panel panel-tasks">
+      <div class="panel-header">
+        <div>
+          <h2>运行中与历史任务实时监控</h2>
+          <p class="panel-desc">通过 WebSocket 实时推送状态机、基差、Maker 挂单价、未对冲裸敞口与逐笔成交流水</p>
+        </div>
+        <button id="btn-refresh-tasks" class="btn btn-secondary btn-sm" type="button">同步任务列表</button>
+      </div>
+
+      <div id="tasks-list" class="tasks-list">
+        <div class="empty-cell">暂无运行中或历史任务</div>
+      </div>
+    </section>
+
+    <!-- 4. 实时成交流水 -->
+    <section class="panel panel-fills">
+      <div class="panel-header">
+        <div>
+          <h2>实时成交流水 (WS 推送)</h2>
+          <p class="panel-desc">展示所有任务最近成交的 Maker / Taker FillEvent（价格与数量严格采用 Decimal 字符串）</p>
+        </div>
+      </div>
+      <div class="table-wrap table-scroll-sm">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>任务 ID</th>
+              <th>角色</th>
+              <th>标的</th>
+              <th>方向</th>
+              <th class="num">成交价</th>
+              <th class="num">成交量 (币)</th>
+              <th class="num">名义金额 (U)</th>
+              <th class="num">手续费</th>
+            </tr>
+          </thead>
+          <tbody id="live-fills-tbody">
+            <tr><td colspan="9" class="empty-cell">等待成交回报...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- Token 鉴权弹窗 -->
+  <div id="auth-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h3>需要控制台访问鉴权</h3>
+      <p>服务端已启用 <code>DASHBOARD_TOKEN</code>，请输入访问密钥以解锁接口与 WebSocket 实时推送。</p>
+      <input id="auth-token-input" type="password" placeholder="输入 DASHBOARD_TOKEN" />
+      <div class="modal-actions">
+        <button id="btn-auth-submit" class="btn btn-primary" type="button">验证并连接</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

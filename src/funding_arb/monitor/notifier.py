@@ -6,7 +6,7 @@ from enum import StrEnum
 import os
 from typing import Any
 
-from dotenv import load_dotenv
+from dotenv import find_dotenv, load_dotenv
 import httpx
 from loguru import logger
 
@@ -180,7 +180,9 @@ class CompositeNotifier(BaseNotifier):
 
 def build_notifier_from_env() -> BaseNotifier:
     """Build a configured notifier from environment variables / `.env`."""
-    load_dotenv(override=False)
+    found = find_dotenv(usecwd=True)
+    if found:
+        load_dotenv(dotenv_path=found, override=False)
     channels: list[BaseNotifier] = []
 
     tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()

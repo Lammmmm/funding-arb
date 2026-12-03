@@ -82,6 +82,24 @@ class BaseStateStore(ABC):
     async def load_task_orders(self, task_id: str) -> list[PersistedOrderRecord]:
         return []
 
+    async def save_task_config(
+        self,
+        task_id: str,
+        config_json: str,
+        *,
+        state: TaskState = TaskState.IDLE,
+        venue: VenueId | None = None,
+        spot_symbol: str = "",
+        perp_symbol: str = "",
+        direction: ArbDirection | None = None,
+        action: ArbAction | None = None,
+        maker_leg: LegType | None = None,
+    ) -> None:
+        return None
+
+    async def list_task_records(self, limit: int = 200) -> list[TaskRecord]:
+        return []
+
 
 class SqliteStateStore(BaseStateStore):
     """SQLite WAL-mode state store persisting task checkpoints, orders, and exact Decimal fills."""
@@ -115,7 +133,8 @@ class SqliteStateStore(BaseStateStore):
                     maker_leg TEXT,
                     baseline_spot_base TEXT,
                     baseline_perp_base TEXT,
-                    baseline_captured_ts_ms INTEGER
+                    baseline_captured_ts_ms INTEGER,
+                    config_json TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS orders (
@@ -187,6 +206,7 @@ class SqliteStateStore(BaseStateStore):
             ("baseline_spot_base", "TEXT"),
             ("baseline_perp_base", "TEXT"),
             ("baseline_captured_ts_ms", "INTEGER"),
+            ("config_json", "TEXT NOT NULL DEFAULT ''"),
         ]
         for col_name, col_def in task_additions:
             if col_name not in task_cols:
@@ -363,7 +383,8 @@ class SqliteStateStore(BaseStateStore):
                 """
                 SELECT task_id, state, metadata_json, updated_ts_ms,
                        venue, spot_symbol, perp_symbol, direction, action, maker_leg,
-                       baseline_spot_base, baseline_perp_base, baseline_captured_ts_ms
+                       baseline_spot_base, baseline_perp_base, baseline_captured_ts_ms,
+                       config_json
                 FROM tasks
                 WHERE task_id = ?
                 """,
@@ -371,21 +392,97 @@ class SqliteStateStore(BaseStateStore):
             ).fetchone()
             if row is None:
                 return None
-            return TaskRecord(
-                task_id=str(row[0]),
-                state=TaskState(row[1]),
-                metadata_json=str(row[2] or "{}"),
-                updated_ts_ms=int(row[3]),
-                venue=VenueId(row[4]) if row[4] else None,
-                spot_symbol=str(row[5] or ""),
-                perp_symbol=str(row[6] or ""),
-                direction=ArbDirection(row[7]) if row[7] else None,
-                action=ArbAction(row[8]) if row[8] else None,
-                maker_leg=LegType(row[9]) if row[9] else None,
-                baseline_spot_base=Decimal(str(row[10])) if row[10] is not None else None,
-                baseline_perp_base=Decimal(str(row[11])) if row[11] is not None else None,
-                baseline_captured_ts_ms=int(row[12]) if row[12] is not None else None,
+            return self._row_to_task_record(row)
+
+    @staticmethod
+    def _row_to_task_record(row: tuple[object, ...]) -> TaskRecord:
+        return TaskRecord(
+            task_id=str(row[0]),
+            state=TaskState(row[1]),
+            metadata_json=str(row[2] or "{}"),
+            updated_ts_ms=int(row[3]),  # type: ignore[arg-type]
+            venue=VenueId(row[4]) if row[4] else None,  # type: ignore[arg-type]
+            spot_symbol=str(row[5] or ""),
+            perp_symbol=str(row[6] or ""),
+            direction=ArbDirection(row[7]) if row[7] else None,  # type: ignore[arg-type]
+            action=ArbAction(row[8]) if row[8] else None,  # type: ignore[arg-type]
+            maker_leg=LegType(row[9]) if row[9] else None,  # type: ignore[arg-type]
+            baseline_spot_base=Decimal(str(row[10])) if row[10] is not None else None,
+            baseline_perp_base=Decimal(str(row[11])) if row[11] is not None else None,
+            baseline_captured_ts_ms=int(row[12]) if row[12] is not None else None,  # type: ignore[arg-type]
+            config_json=str(row[13] or ""),
+        )
+
+    async def save_task_config(
+        self,
+        task_id: str,
+        config_json: str,
+        *,
+        state: TaskState = TaskState.IDLE,
+        venue: VenueId | None = None,
+        spot_symbol: str = "",
+        perp_symbol: str = "",
+        direction: ArbDirection | None = None,
+        action: ArbAction | None = None,
+        maker_leg: LegType | None = None,
+    ) -> None:
+        """Persist serialized task configuration & identity without overwriting baselines or active state."""
+        ts = now_ms()
+        async with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    task_id, state, metadata_json, updated_ts_ms,
+                    venue, spot_symbol, perp_symbol, direction, action, maker_leg,
+                    config_json
+                )
+                VALUES (?, ?, '{}', ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    venue = COALESCE(tasks.venue, excluded.venue),
+                    spot_symbol = COALESCE(NULLIF(tasks.spot_symbol, ''), excluded.spot_symbol),
+                    perp_symbol = COALESCE(NULLIF(tasks.perp_symbol, ''), excluded.perp_symbol),
+                    direction = COALESCE(tasks.direction, excluded.direction),
+                    action = COALESCE(tasks.action, excluded.action),
+                    maker_leg = COALESCE(tasks.maker_leg, excluded.maker_leg),
+                    config_json = CASE
+                        WHEN excluded.config_json != '' THEN excluded.config_json
+                        ELSE tasks.config_json
+                    END,
+                    updated_ts_ms = excluded.updated_ts_ms
+                """,
+                (
+                    task_id,
+                    state.value,
+                    ts,
+                    venue.value if venue is not None else None,
+                    spot_symbol,
+                    perp_symbol,
+                    direction.value if direction is not None else None,
+                    action.value if action is not None else None,
+                    maker_leg.value if maker_leg is not None else None,
+                    config_json,
+                ),
             )
+            conn.commit()
+
+    async def list_task_records(self, limit: int = 200) -> list[TaskRecord]:
+        """List persisted task records ordered by most recently updated first."""
+        async with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(
+                """
+                SELECT task_id, state, metadata_json, updated_ts_ms,
+                       venue, spot_symbol, perp_symbol, direction, action, maker_leg,
+                       baseline_spot_base, baseline_perp_base, baseline_captured_ts_ms,
+                       config_json
+                FROM tasks
+                ORDER BY updated_ts_ms DESC, rowid DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [self._row_to_task_record(r) for r in rows]
 
     def _upsert_order_locked(
         self,
