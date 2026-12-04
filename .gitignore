@@ -17,6 +17,7 @@ src/*.egg-info/
 .env
 .env.*
 !.env.example
+!.env.local.example
 configs/*.local.yaml
 configs/*_secret.yaml
 
