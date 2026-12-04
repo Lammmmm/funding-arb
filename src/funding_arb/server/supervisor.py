@@ -329,6 +329,16 @@ class TaskSupervisor:
         )
         return _build_preview_response(cfg, self.simulated)
 
+    async def _check_symbol_available(self, sym_key: tuple[str, str], task_id: str) -> None:
+        holder = self._symbol_locks.get(sym_key) or await self.state_store.find_unsettled_task(
+            *sym_key, excluding=task_id
+        )
+        if holder is not None:
+            raise SymbolConflictError(
+                f"Symbol pair {sym_key[0]} / {sym_key[1]} reserved by task {holder!r}. "
+                "Reconcile the existing task before starting another."
+            )
+
     async def start_task(self, req: TaskCreateRequest) -> TaskSnapshotResponse:
         """Validate, persist, and launch a new OKX arbitrage task in the background."""
         self._validate_request_env(req.env)
@@ -350,11 +360,24 @@ class TaskSupervisor:
                 )
 
             sym_key = _symbol_pair_key(cfg.task.spot_symbol, cfg.task.perp_symbol)
-            holder = self._symbol_locks.get(sym_key)
-            if holder is not None:
-                raise SymbolConflictError(
-                    f"Symbol pair {sym_key[0]} / {sym_key[1]} already has active task {holder!r}."
-                )
+            await self._check_symbol_available(sym_key, task_id)
+
+            if req.source_open_task_id:
+                source = await self.state_store.load_task_record(req.source_open_task_id)
+                if (
+                    source is None
+                    or source.action != ArbAction.OPEN
+                    or source.direction != cfg.task.direction
+                    or (source.spot_symbol, source.perp_symbol) != sym_key
+                ):
+                    raise ValueError("Close request does not match its source OPEN task.")
+                source_cfg = self._resolve_config_for_record(source)
+                if source_cfg is not None and source_cfg.system.env != self.server_env:
+                    raise ValueError("Close request belongs to another trading environment.")
+                acc = await self._replay_accumulator(source.task_id, source_cfg, source)
+                available = await self._remaining_close_qty(source.task_id, acc, cfg.task.direction)
+                if cfg.task.target_base_qty is None or cfg.task.target_base_qty > available:
+                    raise ValueError(f"Close target exceeds remaining paired quantity {available}.")
 
             creds = self._credentials_provider()
             expected_sim = self.server_env == Environment.DEMO
@@ -374,6 +397,7 @@ class TaskSupervisor:
                 direction=cfg.task.direction,
                 action=cfg.task.action,
                 maker_leg=cfg.task.maker_leg,
+                source_open_task_id=req.source_open_task_id,
             )
             self._history_configs[task_id] = cfg
             self._last_errors.pop(task_id, None)
@@ -396,6 +420,8 @@ class TaskSupervisor:
                     f"Task {task_id!r} is already COMPLETED and cannot be resumed."
                 )
 
+            if await self.state_store.has_newer_linked_execution(task_id):
+                raise TaskConflictError("A newer close task has order activity. Generate a fresh close draft.")
             cfg = self._history_configs.get(task_id)
             if cfg is None and rec.config_json:
                 cfg = AppConfig.model_validate_json(rec.config_json)
@@ -425,11 +451,7 @@ class TaskSupervisor:
                 )
 
             sym_key = _symbol_pair_key(cfg.task.spot_symbol, cfg.task.perp_symbol)
-            holder = self._symbol_locks.get(sym_key)
-            if holder is not None:
-                raise SymbolConflictError(
-                    f"Symbol pair {sym_key[0]} / {sym_key[1]} already has active task {holder!r}."
-                )
+            await self._check_symbol_available(sym_key, task_id)
 
             creds = self._credentials_provider()
             if creds.simulated != (self.server_env == Environment.DEMO):
@@ -543,15 +565,15 @@ class TaskSupervisor:
             )
 
         if managed is not None:
-            gross_maker_base = managed.engine.accumulator.gross_maker_filled_base
+            acc = managed.engine.accumulator
         else:
             acc = await self._replay_accumulator(task_id, cfg, rec)
-            gross_maker_base = acc.gross_maker_filled_base
 
-        if gross_maker_base <= Decimal("0"):
-            raise ValueError(f"Task {task_id!r} has zero Maker filled quantity; nothing to close.")
+        close_qty = await self._remaining_close_qty(task_id, acc, direction)
+        if close_qty <= 0:
+            raise ValueError(f"Task {task_id!r} has no paired position to close.")
 
-        qty_str = dec_to_str(gross_maker_base) or "0"
+        qty_str = dec_to_str(close_qty) or "0"
         base_prefix = f"{task_id}-close"
         close_task_id = f"{base_prefix[:55]}-{uuid.uuid4().hex[:6]}"
         if cfg is not None:
@@ -621,14 +643,31 @@ class TaskSupervisor:
                 "target_base_qty": qty_str,
             }
 
+        draft["source_open_task_id"] = task_id
         req = TaskCreateRequest.model_validate(draft)
         preview = self.preview_task(req)
         return CloseDraftResponse(
             source_task_id=task_id,
             source_direction=direction.value,
-            source_gross_maker_filled_base=qty_str,
+            source_gross_maker_filled_base=dec_to_str(acc.gross_maker_filled_base) or "0",
             draft=draft,
             preview=preview,
+        )
+
+    async def _remaining_close_qty(
+        self, task_id: str, acc: ExposureAccumulator, direction: ArbDirection,
+    ) -> Decimal:
+        closed_spot = closed_perp = Decimal("0")
+        for close_id in await self.state_store.linked_close_task_ids(task_id):
+            close_rec = await self.state_store.load_task_record(close_id)
+            close_acc = await self._replay_accumulator(
+                close_id, self._resolve_config_for_record(close_rec), close_rec
+            )
+            spot, perp = close_acc.net_leg_positions()
+            closed_spot += spot
+            closed_perp += perp
+        return acc.paired_close_qty_base(
+            direction, closed_spot=closed_spot, closed_perp=closed_perp
         )
 
     async def get_task_snapshot(self, task_id: str) -> TaskSnapshotResponse:
@@ -714,12 +753,9 @@ class TaskSupervisor:
                 task=TaskTargetConfig(
                     task_id=task_id,
                     symbol_base=base_ccy,
-                    spot_symbol=(
-                        rec.spot_symbol if rec and rec.spot_symbol else f"{base_ccy}-USDT"
-                    ),
-                    perp_symbol=(
-                        rec.perp_symbol if rec and rec.perp_symbol else f"{base_ccy}-USDT-SWAP"
-                    ),
+                    # Only the leg sides are used for read-only replay of legacy records.
+                    spot_symbol=f"{base_ccy}-USDT",
+                    perp_symbol=f"{base_ccy}-USDT-SWAP",
                     direction=direction,
                     action=action,
                     target_base_qty=Decimal("1"),
@@ -804,6 +840,9 @@ class TaskSupervisor:
 
         state = engine.fsm.state
         is_terminal = engine.fsm.is_terminal
+        can_close = cfg.task.action == ArbAction.OPEN and await self._remaining_close_qty(
+            cfg.task.task_id, engine.accumulator, cfg.task.direction
+        ) > 0
         return TaskSnapshotResponse(
             task_id=cfg.task.task_id,
             venue=cfg.exchange.venue.value,
@@ -819,7 +858,7 @@ class TaskSupervisor:
             is_active=not is_terminal and not managed.done,
             is_terminal=is_terminal,
             can_resume=False,
-            can_create_close=(cfg.task.action == ArbAction.OPEN and gross_maker > Decimal("0")),
+            can_create_close=can_close,
             target_notional_usdt=dec_to_str(cfg.task.target_notional_usdt),
             target_base_qty=dec_to_str(cfg.task.target_base_qty),
             target_display=cfg.task.format_target_display(),
@@ -916,6 +955,11 @@ class TaskSupervisor:
             and (has_baseline or not traded_before)
         )
 
+        if can_resume and await self.state_store.has_newer_linked_execution(rec.task_id):
+            can_resume = False
+        can_close = action_val == ArbAction.OPEN.value and await self._remaining_close_qty(
+            rec.task_id, acc, ArbDirection(direction_val)
+        ) > 0
         return TaskSnapshotResponse(
             task_id=rec.task_id,
             venue=(rec.venue.value if rec.venue else "okx"),
@@ -931,7 +975,7 @@ class TaskSupervisor:
             is_active=False,
             is_terminal=rec.state in {TaskState.COMPLETED, TaskState.HALTED},
             can_resume=can_resume,
-            can_create_close=(action_val == ArbAction.OPEN.value and gross_maker > Decimal("0")),
+            can_create_close=can_close,
             target_notional_usdt=target_notional,
             target_base_qty=target_base,
             target_display=target_display,

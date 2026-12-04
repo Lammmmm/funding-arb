@@ -1,9 +1,13 @@
 """Tests for ExposureAccumulator low-exposure triggers, in-flight lock, and MakerQuoter."""
 
+from dataclasses import replace
 from decimal import Decimal
+
+import pytest
 
 from funding_arb.config.schema import HedgingConfig, QuotingConfig
 from funding_arb.core.enums import (
+    ArbDirection,
     HedgeTriggerReason,
     InstrumentType,
     LegRole,
@@ -43,6 +47,31 @@ def _make_fill(
         is_maker=(role == LegRole.MAKER),
         ts_ms=ts_ms,
     )
+
+
+@pytest.mark.parametrize("compensate", [False, True])
+def test_paired_close_qty_includes_wallet_fee_and_unwind(compensate: bool) -> None:
+    acc = ExposureAccumulator("BTC", OrderSide.SELL, HedgingConfig(compensate_base_fee=compensate))
+    spot = replace(_make_fill("s", LegRole.MAKER, OrderSide.BUY, "0.1"),
+                   fee=Decimal("0.0001"), fee_ccy="BTC")
+    perp = _make_fill("p", LegRole.TAKER, OrderSide.SELL, "0.1", cl_ord_id="hedge")
+    acc.record_fill(spot)
+    assert acc.paired_close_qty_base(ArbDirection.POSITIVE) == 0
+    acc.record_fill(perp)
+    acc.record_fill(spot)
+    assert acc.paired_close_qty_base(ArbDirection.POSITIVE) == Decimal("0.0999")
+    acc.record_unwind_fill(_make_fill("u", LegRole.MAKER, OrderSide.SELL, "0.04", cl_ord_id="unwind"))
+    assert acc.paired_close_qty_base(ArbDirection.POSITIVE) == Decimal("0.0599")
+    assert acc.paired_close_qty_base(ArbDirection.NEGATIVE) == 0
+
+
+def test_reverse_close_qty_with_perp_maker() -> None:
+    acc = ExposureAccumulator("BTC", OrderSide.SELL, HedgingConfig())
+    acc.record_fill(replace(_make_fill("p", LegRole.MAKER, OrderSide.BUY, "0.12"),
+                            inst_type=InstrumentType.PERP, leg_type=LegType.PERP))
+    acc.record_fill(replace(_make_fill("s", LegRole.TAKER, OrderSide.SELL, "0.1"),
+                            inst_type=InstrumentType.MARGIN, leg_type=LegType.SPOT))
+    assert acc.paired_close_qty_base(ArbDirection.NEGATIVE) == Decimal("0.1")
 
 
 def test_accumulator_threshold_dust_and_inflight_lock(okx_btc_perp_meta: InstrumentMeta) -> None:

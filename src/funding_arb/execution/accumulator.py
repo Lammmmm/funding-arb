@@ -12,6 +12,7 @@ from decimal import Decimal
 
 from funding_arb.config.schema import HedgingConfig
 from funding_arb.core.enums import (
+    ArbDirection,
     HedgeTriggerReason,
     InstrumentType,
     LegRole,
@@ -183,6 +184,31 @@ class ExposureAccumulator:
     def effective_unhedged_signed_base(self) -> Decimal:
         """Alias of `projected_unhedged_signed_base` used to avoid duplicate hedge orders."""
         return self.projected_unhedged_signed_base
+
+    def net_leg_positions(self) -> tuple[Decimal, Decimal]:
+        """Signed spot and perpetual inventory from this task, including unwinds."""
+        # Base-denominated fees debit the wallet even when hedge fee compensation is off.
+        spot = -self._total_fees_by_ccy.get(self.base_ccy, Decimal("0"))
+        perp = Decimal("0")
+        for order in self._orders.values():
+            qty = order.applied_qty_base
+            signed = qty if order.side == OrderSide.BUY else -qty
+            if order.leg_type == LegType.SPOT:
+                spot += signed
+            else:
+                perp += signed
+        return spot, perp
+
+    def paired_close_qty_base(
+        self, direction: ArbDirection, *, closed_spot: Decimal = Decimal("0"),
+        closed_perp: Decimal = Decimal("0"),
+    ) -> Decimal:
+        spot, perp = self.net_leg_positions()
+        spot += closed_spot
+        perp += closed_perp
+        if direction == ArbDirection.NEGATIVE:
+            spot, perp = -spot, -perp
+        return max(Decimal("0"), min(spot, -perp))
 
     def snapshot(self) -> ExposureSnapshot:
         """Return a consistent view of confirmed, in-flight, and projected exposure."""

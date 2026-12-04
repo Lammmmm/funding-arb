@@ -3,7 +3,7 @@
     Funding-Arb OKX 套利控制台 — 日本 VPS 本地 SSH 端口转发一键启动脚本
 .DESCRIPTION
     将本机 127.0.0.1:<LOCAL_PORT> 安全映射至日本 VPS 127.0.0.1:<REMOTE_PORT>，
-    自动完成端口冲突检测、可用隧道复用、服务连通轮询及浏览器自动打开。
+    自动检测端口冲突，确认本次 SSH 进程拥有监听端口后打开浏览器。
 #>
 
 param(
@@ -91,24 +91,28 @@ function Test-DashboardStatusOk([int]$Port, [string]$Token) {
     $headers = @{}
     if (-not [string]::IsNullOrWhiteSpace($Token)) {
         $headers["Authorization"] = "Bearer $Token"
-        $headers["X-Dashboard-Token"] = $Token
-        $statusUrl = "${statusUrl}?token=$([uri]::EscapeDataString($Token))"
     }
     try {
-        $resp = Invoke-WebRequest -Uri $statusUrl -Headers $headers -Method Get -TimeoutSec 2 -UseBasicParsing
+        $resp = Invoke-WebRequest -Uri $statusUrl -Headers $headers -Method Get -MaximumRedirection 0 -TimeoutSec 2 -UseBasicParsing
         return ($resp.StatusCode -eq 200)
     } catch {
         return $false
     }
 }
 
+function Test-OwnedSshListener([int]$Port, [System.Diagnostics.Process]$SshProcess) {
+    if ($SshProcess.HasExited) { return $false }
+    $listener = Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+    return ($null -ne $listener -and $listener.OwningProcess -eq $SshProcess.Id -and -not $SshProcess.HasExited)
+}
+
 function Find-NextFreeLocalPort([int]$StartPort) {
-    for ($p = $StartPort + 1; $p -le ($StartPort + 50); $p++) {
+    for ($p = $StartPort + 1; $p -le [Math]::Min(65535, $StartPort + 50); $p++) {
         if (-not (Test-TcpPortListening -Port $p)) {
             return $p
         }
     }
-    return ($StartPort + 100)
+    throw "没有可用的备用端口，请指定其他本地端口。"
 }
 
 function Get-PortOwnerSummary([int]$Port) {
@@ -166,27 +170,13 @@ if ([string]::IsNullOrWhiteSpace($alias) -and [string]::IsNullOrWhiteSpace($vpsH
 }
 
 # ============================================================================
-# 4. 启动前检查本地端口是否已被占用（防呆复用 / 冲突自动切换）
+# 4. 已占用的端口仅作冲突处理
 # ============================================================================
 if (Test-TcpPortListening -Port $localPort) {
-    Write-Host "[检测] 本地端口 127.0.0.1:$localPort 处于监听状态，正在探测是否为已连通的 Funding-Arb 隧道..." -ForegroundColor Yellow
-
-    if (Test-DashboardStatusOk -Port $localPort -Token $token) {
-        $openUrl = Build-DashboardUrl -Port $localPort -Token $token
-        $dispUrl = Format-DisplayUrl -Port $localPort -Token $token
-        Write-Host "[复用] 检测到已有可用的 Funding-Arb 隧道（/api/status 返回 200），无需重复建立连接！" -ForegroundColor Green
-        Write-Host "[打开] 正在默认浏览器打开控制台: $dispUrl" -ForegroundColor Cyan
-        Start-Process $openUrl | Out-Null
-        if (-not $NonInteractive) {
-            Start-Sleep -Seconds 2
-        }
-        exit 0
-    }
-
     $owner = Get-PortOwnerSummary -Port $localPort
     $suggestedPort = Find-NextFreeLocalPort -StartPort $localPort
     Write-Host ""
-    Write-Host "[警告] 本地端口 $localPort 已被其他进程占用 [$owner]，或旧隧道未正常响应 /api/status。" -ForegroundColor Yellow
+    Write-Host "[提示] 本地端口 $localPort 已被占用 [$owner]。" -ForegroundColor Yellow
 
     if ($NonInteractive) {
         $localPort = $suggestedPort
@@ -270,7 +260,7 @@ try {
             exit $sshProc.ExitCode
         }
 
-        if (Test-TcpPortListening -Port $localPort) {
+        if (Test-OwnedSshListener -Port $localPort -SshProcess $sshProc) {
             $portReady = $true
             if (Test-DashboardStatusOk -Port $localPort -Token $token) {
                 $apiReady = $true
@@ -286,7 +276,7 @@ try {
         $elapsedMs += $stepMs
     }
 
-    if (-not $portReady) {
+    if (-not $portReady -or -not (Test-OwnedSshListener -Port $localPort -SshProcess $sshProc)) {
         Write-Host "[超时] 等待 15 秒后本地端口 127.0.0.1:$localPort 仍未就绪，正在中止隧道..." -ForegroundColor Red
         exit 1
     }
@@ -308,6 +298,9 @@ try {
     Write-Host "  退出方式   : 按 Ctrl+C 或直接关闭此窗口即可断开本地映射" -ForegroundColor Gray
     Write-Host ""
 
+    if (-not (Test-OwnedSshListener -Port $localPort -SshProcess $sshProc)) {
+        throw "SSH 已失去本地监听端口，已取消打开控制台。"
+    }
     Start-Process $openUrl | Out-Null
 
     # 持续阻塞保持隧道存活，直至用户按 Ctrl+C 或远端连接断开

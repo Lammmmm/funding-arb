@@ -237,6 +237,12 @@ class ArbitrageExecutionEngine:
             self._perp_meta = await self.gateway.get_instrument_meta(
                 perp_leg.symbol, perp_leg.inst_type
             )
+            task = self.config.task
+            for leg, meta in ((spot_leg, self._spot_meta), (perp_leg, self._perp_meta)):
+                if (meta.symbol, meta.inst_type, meta.base_ccy, meta.quote_ccy) != (
+                    leg.symbol, leg.inst_type, task.symbol_base, task.symbol_quote
+                ):
+                    raise PreTradeCheckError(f"Instrument metadata mismatch for {leg.symbol}")
 
             if self.leg_plan.maker_leg.symbol == spot_leg.symbol:
                 self._maker_meta = self._spot_meta

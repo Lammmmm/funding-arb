@@ -324,6 +324,7 @@
     targetBaseQty,
     targetNotionalUsdt,
     taskId,
+    sourceOpenTaskId,
     singleSliceUsdt,
     hedgeThresholdUsdt,
     maxUnhedgedSec,
@@ -359,6 +360,7 @@
       document.getElementById("f-target-notional").value = targetNotionalUsdt;
     }
     document.getElementById("f-task-id").value = taskId || "";
+    document.getElementById("task-form").dataset.sourceOpenTaskId = sourceOpenTaskId || "";
     document.getElementById("task-form").scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 
@@ -400,6 +402,8 @@
     if (taskId) {
       payload.task_id = taskId;
     }
+    const source = document.getElementById("task-form").dataset.sourceOpenTaskId;
+    if (payload.action === "close" && source) payload.source_open_task_id = source;
     return payload;
   }
 
@@ -623,6 +627,7 @@
           const d = resp.draft;
           prefillTaskForm({
             taskId: d.task_id,
+            sourceOpenTaskId: d.source_open_task_id,
             spotSymbol: d.spot_symbol,
             perpSymbol: d.perp_symbol,
             direction: d.direction,

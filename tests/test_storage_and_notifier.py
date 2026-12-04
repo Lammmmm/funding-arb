@@ -33,6 +33,31 @@ from funding_arb.monitor.notifier import (
 from funding_arb.storage.state_store import SqliteStateStore
 
 
+def test_halted_task_reserves_pair_until_last_order_settles(tmp_path: Path) -> None:
+    async def run() -> None:
+        store = SqliteStateStore(tmp_path / "locks.db")
+        await store.initialize()
+        pair = ("BTC-USDT", "BTC-USDT-SWAP")
+        await store.save_task_config("old", "{}", state=TaskState.HALTED,
+                                     spot_symbol=pair[0], perp_symbol=pair[1])
+        order = OrderState(
+            client_order_id="m1", exchange_order_id="e1", venue=VenueId.OKX,
+            symbol=pair[0], inst_type=InstrumentType.SPOT, side=OrderSide.BUY,
+            order_type=OrderType.LIMIT, price=Decimal("50000"), qty_base=Decimal("1"),
+            status=OrderStatus.CANCELING,
+        )
+        await store.save_order("old", order)
+        assert await store.find_unsettled_task(*pair, excluding="new") == "old"
+        assert await store.find_unsettled_task(pair[0], "ETH-USDT-SWAP", excluding="new") == "old"
+        assert await store.find_unsettled_task(*pair, excluding="old") is None
+        order.status = OrderStatus.CANCELED
+        await store.save_order("old", order)
+        assert await store.find_unsettled_task(*pair, excluding="new") is None
+        await store.close()
+
+    asyncio.run(run())
+
+
 def test_sqlite_state_store_wal_50_fills_idempotent_crash_recovery(tmp_path: Path) -> None:
     db_file = tmp_path / "nested" / "arb_state.sqlite3"
     hedging_cfg = HedgingConfig(compensate_base_fee=True)

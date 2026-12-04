@@ -203,7 +203,7 @@ def parse_okx_instrument_meta(raw: dict[str, Any], inst_type: InstrumentType) ->
     is_contract = inst_type == InstrumentType.PERP
     ct_val = Decimal(raw["ctVal"]) if is_contract and raw.get("ctVal") else Decimal("1")
     base_ccy = raw.get("ctValCcy") or raw.get("baseCcy") or ""
-    quote_ccy = raw.get("settleCcy") or raw.get("quoteCcy") or "USDT"
+    quote_ccy = raw.get("settleCcy") or raw.get("quoteCcy") or ""
 
     return InstrumentMeta(
         venue=VenueId.OKX,

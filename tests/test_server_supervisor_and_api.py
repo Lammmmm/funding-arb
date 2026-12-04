@@ -743,7 +743,7 @@ def test_supervisor_symbol_mutex_concurrent_tasks_ws_stop_and_create_close(tmp_p
         assert cd["source_gross_maker_filled_base"] == "0.012"
         assert cd["draft"]["action"] == "close"
         assert cd["draft"]["direction"] == "positive"
-        assert cd["draft"]["target_base_qty"] == "0.012"
+        assert cd["draft"]["target_base_qty"] == "0.01"
         assert cd["draft"]["target_notional_usdt"] is None
         assert cd["preview"]["maker_leg"]["side"] == "sell"
         assert cd["preview"]["taker_leg"]["side"] == "buy"
@@ -755,6 +755,28 @@ def test_supervisor_symbol_mutex_concurrent_tasks_ws_stop_and_create_close(tmp_p
         stopped = r_stop.json()
         assert stopped["state"] == "HALTED"
         assert stopped["is_active"] is False
+        historical = client.post("/api/tasks/task-btc-open-1/create-close")
+        assert historical.status_code == 200
+        assert historical.json()["draft"]["target_base_qty"] == cd["draft"]["target_base_qty"]
+        # A filled linked close consumes inventory before another draft can be confirmed.
+        filled_close = historical.json()["draft"]
+        assert filled_close["source_open_task_id"] == "task-btc-open-1"
+        closing = client.post("/api/tasks", json=filled_close)
+        assert closing.status_code == 201
+        close_gw = gateways_by_symbol["latest_2"]
+        deadline = time.time() + 3
+        while not close_gw.placed_orders and time.time() < deadline:
+            time.sleep(0.02)
+        assert close_gw.placed_orders
+        close_managed = sup._active_tasks[filled_close["task_id"]]
+        asyncio.run_coroutine_threadsafe(
+            close_gw.emit_maker_fill(close_gw.placed_orders[0].client_order_id, Decimal("0.01")),
+            close_managed.runner.get_loop(),
+        ).result(timeout=2)
+        assert client.post(f"/api/tasks/{filled_close['task_id']}/stop").status_code == 200
+        stale = client.post("/api/tasks", json=cd["draft"])
+        assert stale.status_code == 400
+        assert "remaining paired quantity" in stale.json()["detail"]
 
         # Symbol lock released: new BTC task can now start
         r_btc2 = client.post(
@@ -772,7 +794,8 @@ def test_supervisor_symbol_mutex_concurrent_tasks_ws_stop_and_create_close(tmp_p
     assert eth_gw.closed is True
 
 
-def test_server_restart_reload_and_resume_endpoint(tmp_path: Path) -> None:
+@pytest.mark.parametrize("checkpoint", [TaskState.HALTED, TaskState.RUNNING])
+def test_server_restart_reload_and_resume_endpoint(tmp_path: Path, checkpoint: TaskState) -> None:
     db_file = tmp_path / "restart.sqlite3"
     creds = ExchangeCredentials("k", "s", "p", simulated=True)
 
@@ -812,7 +835,7 @@ def test_server_restart_reload_and_resume_endpoint(tmp_path: Path) -> None:
             baseline_perp_base=Decimal("0"),
         )
         await store.save_task_state(
-            "task-resume-1", TaskState.HALTED, json.dumps({"halt_reason": "server_shutdown"})
+            "task-resume-1", checkpoint, json.dumps({"halt_reason": "server_shutdown"})
         )
         await store.close()
 
@@ -830,6 +853,16 @@ def test_server_restart_reload_and_resume_endpoint(tmp_path: Path) -> None:
         assert len(tasks) == 1
         assert tasks[0]["task_id"] == "task-resume-1"
         assert tasks[0]["can_resume"] is True
+
+        if checkpoint == TaskState.RUNNING:
+            blocked = client.post("/api/tasks", json=_sample_task_payload(task_id="other-btc"))
+            assert blocked.status_code == 409
+            assert "task-resume-1" in blocked.json()["detail"]
+
+        wrong = _sample_task_payload(task_id="review-wrong-pair")
+        wrong["perp_symbol"] = "ETH-USDT-SWAP"
+        for endpoint in ("/api/tasks/preview", "/api/tasks"):
+            assert client.post(endpoint, json=wrong).status_code == 400
 
         r_res = client.post("/api/tasks/task-resume-1/resume")
         assert r_res.status_code == 200, r_res.text

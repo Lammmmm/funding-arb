@@ -149,6 +149,20 @@ class AppConfig(BaseModel):
     risk: RiskConfig = Field(default_factory=RiskConfig)
 
     @model_validator(mode="after")
+    def validate_instrument_pair(self) -> "AppConfig":
+        t = self.task
+        if self.exchange.venue == VenueId.OKX:
+            spot = f"{t.symbol_base}-{t.symbol_quote}"
+            perp = f"{spot}-SWAP"
+        elif self.exchange.venue == VenueId.BINANCE:
+            spot = perp = f"{t.symbol_base}{t.symbol_quote}"
+        else:
+            return self
+        if (t.spot_symbol, t.perp_symbol) != (spot, perp):
+            raise ValueError(f"Expected {spot} and {perp} for {t.symbol_base}/{t.symbol_quote}")
+        return self
+
+    @model_validator(mode="after")
     def validate_exposure_invariants(self) -> "AppConfig":
         if self.risk.hard_max_unhedged_usdt <= self.hedging.hedge_threshold_usdt:
             raise ValueError(

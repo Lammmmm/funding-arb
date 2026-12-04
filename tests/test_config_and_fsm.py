@@ -24,6 +24,15 @@ def test_example_yaml_configs_load_cleanly() -> None:
     assert bn_cfg.task.direction == ArbDirection.NEGATIVE
 
 
+@pytest.mark.parametrize("venue,wrong_perp", [("okx", "ETH-USDT-SWAP"), ("binance", "BTCUSDT")])
+def test_config_rejects_cross_asset_legs(venue: str, wrong_perp: str) -> None:
+    path = Path(__file__).resolve().parents[1] / "configs" / f"{venue}_arb.example.yaml"
+    raw = load_app_config(path).model_dump()
+    raw["task"]["perp_symbol"] = wrong_perp
+    with pytest.raises(ValueError, match="Expected"):
+        AppConfig.model_validate(raw)
+
+
 def test_config_rejects_unsafe_exposure_hierarchy() -> None:
     with pytest.raises(ValueError, match="strictly greater"):
         AppConfig(

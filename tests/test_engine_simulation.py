@@ -1,6 +1,7 @@
 """Simulation tests for WP-03: ArbitrageExecutionEngine closed-loop execution."""
 
 import asyncio
+from dataclasses import replace
 from contextlib import suppress
 from decimal import Decimal
 from pathlib import Path
@@ -524,6 +525,24 @@ def _book(symbol: str, bid: str, ask: str) -> OrderBookSnapshot:
         bids=(PriceLevel(Decimal(bid), Decimal("5")),),
         asks=(PriceLevel(Decimal(ask), Decimal("5")),),
     )
+
+
+def test_engine_checks_exchange_currency_before_trading(
+    okx_btc_spot_meta: InstrumentMeta, okx_btc_perp_meta: InstrumentMeta
+) -> None:
+    cfg = _make_config(direction=ArbDirection.POSITIVE)
+    bus = AsyncEventBus()
+    gw = SimulatedExchangeGateway(
+        cfg.exchange, ExchangeCredentials("k", "s", "p", simulated=True), bus,
+        spot_meta=okx_btc_spot_meta, perp_meta=replace(okx_btc_perp_meta, base_ccy="ETH"),
+        initial_spot_book=_book("BTC-USDT", "60000", "60001"),
+        initial_perp_book=_book("BTC-USDT-SWAP", "60010", "60011"),
+    )
+    engine = ArbitrageExecutionEngine(cfg, gw, bus)
+    with pytest.raises(PreTradeCheckError, match="metadata mismatch"):
+        asyncio.run(engine.start())
+    assert engine.fsm.state == TaskState.HALTED
+    assert not gw.placed_orders
 
 
 def test_engine_positive_open_20000_usdt_simulation(

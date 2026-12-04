@@ -134,6 +134,7 @@ class TaskCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     task_id: str | None = Field(default=None, min_length=3, max_length=64)
+    source_open_task_id: str | None = Field(default=None, min_length=3)
     env: Environment | None = None
     symbol_base: str | None = None
     symbol_quote: str = Field(default="USDT", min_length=1)
@@ -152,6 +153,8 @@ class TaskCreateRequest(BaseModel):
 
     @model_validator(mode="after")
     def _validate_target_pair(self) -> "TaskCreateRequest":
+        if self.source_open_task_id and (self.action != ArbAction.CLOSE or self.target_base_qty is None):
+            raise ValueError("A linked close requires action=close and target_base_qty.")
         has_notional = self.target_notional_usdt is not None
         has_base = self.target_base_qty is not None
         if not has_notional and not has_base:

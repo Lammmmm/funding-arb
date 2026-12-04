@@ -94,6 +94,7 @@ class BaseStateStore(ABC):
         direction: ArbDirection | None = None,
         action: ArbAction | None = None,
         maker_leg: LegType | None = None,
+        source_open_task_id: str | None = None,
     ) -> None:
         return None
 
@@ -207,11 +208,13 @@ class SqliteStateStore(BaseStateStore):
             ("baseline_perp_base", "TEXT"),
             ("baseline_captured_ts_ms", "INTEGER"),
             ("config_json", "TEXT NOT NULL DEFAULT ''"),
+            ("source_open_task_id", "TEXT"),
         ]
         for col_name, col_def in task_additions:
             if col_name not in task_cols:
                 conn.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_def}")
 
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_source ON tasks (source_open_task_id)")
         order_cols = {
             row[1] for row in conn.execute("PRAGMA table_info(orders)").fetchall()
         }
@@ -425,6 +428,7 @@ class SqliteStateStore(BaseStateStore):
         direction: ArbDirection | None = None,
         action: ArbAction | None = None,
         maker_leg: LegType | None = None,
+        source_open_task_id: str | None = None,
     ) -> None:
         """Persist serialized task configuration & identity without overwriting baselines or active state."""
         ts = now_ms()
@@ -435,9 +439,9 @@ class SqliteStateStore(BaseStateStore):
                 INSERT INTO tasks (
                     task_id, state, metadata_json, updated_ts_ms,
                     venue, spot_symbol, perp_symbol, direction, action, maker_leg,
-                    config_json
+                    config_json, source_open_task_id
                 )
-                VALUES (?, ?, '{}', ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, '{}', ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     venue = COALESCE(tasks.venue, excluded.venue),
                     spot_symbol = COALESCE(NULLIF(tasks.spot_symbol, ''), excluded.spot_symbol),
@@ -462,6 +466,7 @@ class SqliteStateStore(BaseStateStore):
                     action.value if action is not None else None,
                     maker_leg.value if maker_leg is not None else None,
                     config_json,
+                    source_open_task_id,
                 ),
             )
             conn.commit()
@@ -483,6 +488,50 @@ class SqliteStateStore(BaseStateStore):
                 (limit,),
             ).fetchall()
             return [self._row_to_task_record(r) for r in rows]
+
+    async def linked_close_task_ids(self, task_id: str) -> list[str]:
+        async with self._lock:
+            rows = self._require_conn().execute(
+                "SELECT task_id FROM tasks WHERE source_open_task_id = ?", (task_id,)
+            ).fetchall()
+            return [row[0] for row in rows]
+
+    async def has_newer_linked_execution(self, task_id: str) -> bool:
+        """Older close targets can be stale after a sibling starts trading."""
+        async with self._lock:
+            row = self._require_conn().execute(
+                """
+                SELECT 1 FROM tasks old JOIN tasks newer
+                  ON newer.source_open_task_id = old.source_open_task_id
+                WHERE old.task_id = ? AND newer.rowid > old.rowid
+                  AND (EXISTS (SELECT 1 FROM fills WHERE task_id = newer.task_id)
+                       OR EXISTS (SELECT 1 FROM orders WHERE task_id = newer.task_id))
+                LIMIT 1
+                """, (task_id,)
+            ).fetchone()
+            return row is not None
+
+    async def find_unsettled_task(
+        self, spot_symbol: str, perp_symbol: str, *, excluding: str
+    ) -> str | None:
+        """Read the durable pair reservation, including live orders on halted tasks."""
+        terminal_orders = tuple(status.value for status in OrderStatus if status.is_terminal)
+        placeholders = ", ".join("?" for _ in terminal_orders)
+        async with self._lock:
+            row = self._require_conn().execute(
+                f"""
+                SELECT t.task_id FROM tasks AS t
+                WHERE (t.spot_symbol = ? OR t.perp_symbol = ?) AND t.task_id != ?
+                  AND (t.state NOT IN (?, ?) OR EXISTS (
+                      SELECT 1 FROM orders AS o WHERE o.task_id = t.task_id
+                        AND (o.submission_unknown != 0 OR o.status NOT IN ({placeholders}))
+                  ))
+                ORDER BY t.updated_ts_ms, t.task_id LIMIT 1
+                """,
+                (spot_symbol, perp_symbol, excluding, TaskState.COMPLETED.value,
+                 TaskState.HALTED.value, *terminal_orders),
+            ).fetchone()
+            return str(row[0]) if row else None
 
     def _upsert_order_locked(
         self,
