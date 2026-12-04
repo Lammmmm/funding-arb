@@ -167,9 +167,9 @@ def scan_cmd(
     fee_bps: str,
     holding_days: str,
 ) -> None:
-    """Scan USDT perpetual funding rates and rank net APR opportunities."""
+    """Scan live public OKX funding rates without exchange credentials."""
     venue_id = VenueId(venue.lower())
-    creds = load_credentials(venue_id)
+    creds = ExchangeCredentials("", "", simulated=False)
     exch_cfg = ExchangeConfig(venue=venue_id)
     bus = AsyncEventBus()
     gateway = OkxExchangeGateway(exch_cfg, creds, bus)

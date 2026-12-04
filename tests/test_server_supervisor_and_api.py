@@ -467,6 +467,8 @@ def _mock_okx_portfolio_transport(
             )
 
         if path == "/api/v5/public/funding-rate":
+            assert "x-simulated-trading" not in request.headers
+            assert "OK-ACCESS-KEY" not in request.headers
             rates = [
                 {
                     "instId": "BTC-USDT-SWAP",
@@ -490,6 +492,13 @@ def _mock_okx_portfolio_transport(
                 json={"code": "0", "data": [r for r in rates if r["instId"] == q.get("instId")]},
             )
 
+        if path == "/api/v5/public/interest-rate-loan-quota":
+            assert "x-simulated-trading" not in request.headers
+            assert "OK-ACCESS-KEY" not in request.headers
+            return httpx.Response(200, json={"code": "0", "data": [{"basic": [
+                {"ccy": "SOL", "rate": "0.00024", "quota": "500"}
+            ]}]})
+
         if path == "/api/v5/account/interest-limits":
             return httpx.Response(
                 200,
@@ -509,6 +518,23 @@ def _mock_okx_portfolio_transport(
         raise AssertionError(f"Unexpected HTTP request: {request.method} {request.url}")
 
     return httpx.MockTransport(handler)
+
+
+def test_scan_uses_public_live_market_without_account_credentials(tmp_path: Path) -> None:
+    def no_trading_credentials() -> ExchangeCredentials:
+        pytest.fail("Market scan must not read trading credentials")
+
+    app = create_app(
+        db_path=tmp_path / "public.sqlite3", dashboard_token="", server_env=Environment.DEMO,
+        credentials_provider=no_trading_credentials, risk_alert_enabled=False,
+        portfolio_gateway_factory=lambda cfg, c, bus: OkxExchangeGateway(
+            cfg, c, bus, http_transport=_mock_okx_portfolio_transport()
+        ),
+    )
+    with TestClient(app) as client:
+        response = client.get("/api/scan?top=5&min_volume=1000000")
+        assert response.status_code == 200, response.text
+        assert response.json()[0]["perp_symbol"] == "SOL-USDT-SWAP"
 
 
 def _sample_task_payload(
@@ -625,7 +651,8 @@ def test_auth_token_env_guard_and_secret_non_leakage(tmp_path: Path) -> None:
         # Static UI index & assets served
         r_html = client.get(f"/?token={sentinel_token}")
         assert r_html.status_code == 200
-        assert "OKX DEMO" in r_html.text
+        assert "正在读取交易环境" in r_html.text
+        assert "OKX 实盘公开资金费率" in r_html.text
         assert client.get("/static/styles.css").status_code == 200
         assert client.get("/static/app.js").status_code == 200
 

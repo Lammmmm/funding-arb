@@ -274,6 +274,7 @@ class OkxPortfolioService:
 
         self._bus = AsyncEventBus()
         self._gateway: OkxExchangeGateway | None = None
+        self._market_gateway: OkxExchangeGateway | None = None
         self._gateway_lock = asyncio.Lock()
         self._monitor_task: asyncio.Task[None] | None = None
 
@@ -297,6 +298,17 @@ class OkxPortfolioService:
             await self._gateway.connect()
         return self._gateway
 
+    async def _get_market_gateway(self) -> OkxExchangeGateway:
+        """Public live data never inherits trading keys or the simulated-trading header."""
+        if self._market_gateway is None:
+            gateway = self._gateway_factory(
+                ExchangeConfig(venue=VenueId.OKX), ExchangeCredentials("", "", simulated=False),
+                AsyncEventBus(),
+            )
+            await gateway.connect()
+            self._market_gateway = gateway
+        return self._market_gateway
+
     async def start(self) -> None:
         if self.risk_alert_enabled and (self._monitor_task is None or self._monitor_task.done()):
             self._monitor_task = asyncio.create_task(
@@ -313,6 +325,9 @@ class OkxPortfolioService:
             with suppress(Exception):
                 await self._gateway.close()
             self._gateway = None
+        if self._market_gateway is not None:
+            await self._market_gateway.close()
+            self._market_gateway = None
 
     def set_risk_monitor(self, enabled: bool) -> bool:
         self.risk_alert_enabled = enabled
@@ -415,7 +430,8 @@ class OkxPortfolioService:
             fallback_prices: dict[str, Decimal] = {}
 
             if perp_symbols:
-                funding_map = await gw.get_all_funding_snapshots(symbols=perp_symbols)
+                market = await self._get_market_gateway()
+                funding_map = await market.get_all_funding_snapshots(symbols=perp_symbols)
                 borrow_map = await gw.get_all_borrow_rates()
                 # Fill mark price fallbacks for spot-liability-only rows without SWAP position
                 pos_bases = {p.base_ccy.upper() for p in swap_positions}
@@ -453,7 +469,7 @@ class OkxPortfolioService:
         holding_days: Decimal = Decimal("7"),
     ) -> list[ScanOpportunityResponse]:
         async with self._gateway_lock:
-            gw = await self._get_gateway()
+            gw = await self._get_market_gateway()
             items = await scan_okx_funding_opportunities(
                 gw,
                 min_volume_24h_usdt=min_volume,

@@ -6,6 +6,7 @@ from typing import Any
 
 from click.testing import CliRunner
 import httpx
+import pytest
 
 from funding_arb.cli import main as cli_main
 from funding_arb.config.loader import ExchangeCredentials
@@ -190,13 +191,14 @@ def test_cli_scan_command_renders_table(monkeypatch: Any) -> None:
     def _patched_gateway(
         config: ExchangeConfig, creds: ExchangeCredentials, bus: AsyncEventBus
     ) -> OkxExchangeGateway:
+        assert creds == ExchangeCredentials("", "", simulated=False)
         return OkxExchangeGateway(config, creds, bus, http_transport=transport)
 
     monkeypatch.setattr(cli_mod, "OkxExchangeGateway", _patched_gateway)
     monkeypatch.setattr(
         cli_mod,
         "load_credentials",
-        lambda _venue: ExchangeCredentials("", "", "", simulated=True),
+        lambda *_: pytest.fail("Public scan attempted to load trading credentials"),
     )
 
     runner = CliRunner()

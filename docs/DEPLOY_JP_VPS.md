@@ -19,10 +19,12 @@ cp .env.example .env
 ```
 
 编辑 `/root/funding-arb/.env`（切勿提交至 Git）：
-- 填入 `OKX_API_KEY`、`OKX_API_SECRET`、`OKX_PASSPHRASE`；
+- 仅查看资金费率时，将 `OKX_API_KEY`、`OKX_API_SECRET`、`OKX_PASSPHRASE` 留空。控制台扫描和 `funding-arb scan` 使用 OKX 实盘公开行情。私有账户查询和下单使用单独配置的交易凭据。
 - 设置 `OKX_SIMULATED="1"`（模拟盘）或 `OKX_SIMULATED="0"`（实盘，服务启动后会严格校验并在控制台顶部高亮警示）；
 - 建议设置 `DASHBOARD_TOKEN="你的强随机密钥"`，开启 Web/API/WS 访问二次鉴权；
 - 可选开启持仓巡检告警：`PORTFOLIO_RISK_ALERT_ENABLED="true"`，并配置 `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` / `WXPUSHER_*` / `WEBHOOK_URL`。
+
+2026-12-04 东京实例已将 `OKX_SIMULATED` 从 `1` 调为 `0` 并重启现有服务。切换时交易凭据为空，任务数为零。北京时间 11:12 对照未签名的 OKX 实盘接口，扫描榜前五项的费率及结算周期全部一致。本次线上切换仅修改运行配置，部署目录的 Git 提交为 `ce833035ecec3bd9ac5acf35874a34a1d75c203a`。
 
 ---
 
