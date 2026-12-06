@@ -20,6 +20,7 @@ from funding_arb.config.schema import (
     TaskTargetConfig,
 )
 from funding_arb.core.enums import (
+    AccountMode,
     ArbAction,
     ArbDirection,
     Environment,
@@ -30,11 +31,19 @@ from funding_arb.core.enums import (
 )
 from funding_arb.core.events import AsyncEventBus
 from funding_arb.core.exceptions import ConfigValidationError
-from funding_arb.core.types import FillEvent, OrderState, TaskRecord, now_ms
+from funding_arb.core.types import (
+    FillEvent,
+    OrderState,
+    TaskRecord,
+    extract_base_ccy,
+    format_perp_symbol,
+    format_spot_symbol,
+    now_ms,
+)
 from funding_arb.execution.accumulator import ExposureAccumulator
 from funding_arb.execution.engine import ArbitrageExecutionEngine
 from funding_arb.gateways.base import BaseExchangeGateway
-from funding_arb.gateways.okx.gateway import OkxExchangeGateway
+from funding_arb.gateways.registry import create_gateway
 from funding_arb.monitor.notifier import BaseNotifier, NoopNotifier
 from funding_arb.server.schemas import (
     CloseDraftResponse,
@@ -216,7 +225,7 @@ class _ManagedTask:
 
 
 class TaskSupervisor:
-    """Persistent multi-task coordinator running OKX execution engines in background."""
+    """Persistent multi-task coordinator running single-venue execution engines in background."""
 
     def __init__(
         self,
@@ -226,6 +235,8 @@ class TaskSupervisor:
         simulated: bool,
         state_db_path: str,
         credentials_provider: Callable[[], ExchangeCredentials],
+        venue: VenueId = VenueId.OKX,
+        default_account_mode: AccountMode | None = None,
         notifier: BaseNotifier | None = None,
         gateway_factory: Callable[
             [ExchangeConfig, ExchangeCredentials, AsyncEventBus], BaseExchangeGateway
@@ -234,15 +245,15 @@ class TaskSupervisor:
         engine_factory: Callable[..., ArbitrageExecutionEngine] | None = None,
         on_event: Callable[[], Awaitable[None] | None] | None = None,
     ) -> None:
+        self.venue = venue
+        self.default_account_mode = default_account_mode
         self.state_store = state_store
         self.server_env = server_env
         self.simulated = simulated
         self.state_db_path = state_db_path
         self._credentials_provider = credentials_provider
         self.notifier: BaseNotifier = notifier or NoopNotifier()
-        self._gateway_factory = gateway_factory or (
-            lambda cfg, creds, bus: OkxExchangeGateway(cfg, creds, bus)
-        )
+        self._gateway_factory = gateway_factory or create_gateway
         self._engine_factory = engine_factory or ArbitrageExecutionEngine
         self._on_event = on_event
 
@@ -306,17 +317,19 @@ class TaskSupervisor:
 
     def _validate_request_env(self, req_env: Environment | None) -> None:
         if req_env is not None and req_env != self.server_env:
+            env_key = "BINANCE_TESTNET" if self.venue == VenueId.BINANCE else "OKX_SIMULATED"
             raise ConfigValidationError(
-                f"Requested env={req_env.value!r} conflicts with server OKX_SIMULATED "
+                f"Requested env={req_env.value!r} conflicts with server {env_key} "
                 f"environment ({self.server_env.value!r})."
             )
 
     def _generate_task_id(self, req: TaskCreateRequest) -> str:
+        prefix = "bn" if self.venue == VenueId.BINANCE else "okx"
         base = req.resolved_symbol_base().lower()
         dir_short = "pos" if req.direction == ArbDirection.POSITIVE else "neg"
         act_short = "open" if req.action == ArbAction.OPEN else "close"
         suffix = uuid.uuid4().hex[:6]
-        return f"okx-{base}-{dir_short}-{act_short}-{suffix}"
+        return f"{prefix}-{base}-{dir_short}-{act_short}-{suffix}"
 
     def preview_task(self, req: TaskCreateRequest) -> TaskPreviewResponse:
         """Validate task parameters and return the exact Maker/Taker two-leg blueprint."""
@@ -326,6 +339,8 @@ class TaskSupervisor:
             resolved_env=self.server_env,
             state_db_path=self.state_db_path,
             resolved_task_id=task_id,
+            venue=self.venue,
+            default_account_mode=self.default_account_mode,
         )
         return _build_preview_response(cfg, self.simulated)
 
@@ -348,6 +363,8 @@ class TaskSupervisor:
                 resolved_env=self.server_env,
                 state_db_path=self.state_db_path,
                 resolved_task_id=task_id,
+                venue=self.venue,
+                default_account_mode=self.default_account_mode,
             )
 
             if task_id in self._active_tasks:
@@ -391,7 +408,7 @@ class TaskSupervisor:
                 task_id,
                 cfg.model_dump_json(),
                 state=TaskState.IDLE,
-                venue=VenueId.OKX,
+                venue=self.venue,
                 spot_symbol=cfg.task.spot_symbol,
                 perp_symbol=cfg.task.perp_symbol,
                 direction=cfg.task.direction,
@@ -435,6 +452,11 @@ class TaskSupervisor:
                 raise ConfigValidationError(
                     f"Task {task_id!r} belongs to env={cfg.system.env.value!r}, "
                     f"cannot resume in server env={self.server_env.value!r}."
+                )
+            if cfg.exchange.venue != self.venue:
+                raise ConfigValidationError(
+                    f"Task {task_id!r} belongs to venue={cfg.exchange.venue.value!r}, "
+                    f"cannot resume in {self.venue.value!r} server."
                 )
 
             fills = await self.state_store.load_task_fills(task_id)
@@ -628,14 +650,14 @@ class TaskSupervisor:
             }
         else:
             assert rec is not None
-            base_ccy = rec.spot_symbol.split("-")[0].upper() if rec.spot_symbol else "BTC"
+            base_ccy = extract_base_ccy(rec.spot_symbol) if rec.spot_symbol else "BTC"
             draft = {
                 "task_id": close_task_id,
                 "env": self.server_env.value,
                 "symbol_base": base_ccy,
                 "symbol_quote": "USDT",
-                "spot_symbol": rec.spot_symbol or f"{base_ccy}-USDT",
-                "perp_symbol": rec.perp_symbol or f"{base_ccy}-USDT-SWAP",
+                "spot_symbol": rec.spot_symbol or format_spot_symbol(self.venue, base_ccy),
+                "perp_symbol": rec.perp_symbol or format_perp_symbol(self.venue, base_ccy),
                 "direction": direction.value,
                 "action": ArbAction.CLOSE.value,
                 "maker_leg": (rec.maker_leg or LegType.SPOT).value,
@@ -738,7 +760,7 @@ class TaskSupervisor:
             )
         else:
             base_ccy = (
-                rec.spot_symbol.split("-")[0].upper()
+                extract_base_ccy(rec.spot_symbol)
                 if rec is not None and rec.spot_symbol
                 else "BTC"
             )
@@ -749,13 +771,13 @@ class TaskSupervisor:
             maker_leg = rec.maker_leg if rec is not None and rec.maker_leg else LegType.SPOT
             synth_cfg = AppConfig(
                 system=SystemConfig(env=self.server_env, state_db_path=self.state_db_path),
-                exchange=ExchangeConfig(venue=VenueId.OKX),
+                exchange=ExchangeConfig(venue=self.venue),
                 task=TaskTargetConfig(
                     task_id=task_id,
                     symbol_base=base_ccy,
                     # Only the leg sides are used for read-only replay of legacy records.
-                    spot_symbol=f"{base_ccy}-USDT",
-                    perp_symbol=f"{base_ccy}-USDT-SWAP",
+                    spot_symbol=format_spot_symbol(self.venue, base_ccy),
+                    perp_symbol=format_perp_symbol(self.venue, base_ccy),
                     direction=direction,
                     action=action,
                     target_base_qty=Decimal("1"),
@@ -779,8 +801,8 @@ class TaskSupervisor:
         maker_meta = engine._maker_meta
         if maker_meta is None:
             return None
-        maker_book = engine._books.get(engine.leg_plan.maker_leg.symbol)
-        taker_book = engine._books.get(engine.leg_plan.taker_leg.symbol)
+        maker_book = engine.get_book_for_leg(engine.leg_plan.maker_leg)
+        taker_book = engine.get_book_for_leg(engine.leg_plan.taker_leg)
         if maker_book is None or taker_book is None:
             return None
         if (
@@ -931,7 +953,7 @@ class TaskSupervisor:
             env_val = self.server_env.value
             spot_symbol = rec.spot_symbol or "-"
             perp_symbol = rec.perp_symbol or "-"
-            base_ccy = spot_symbol.split("-")[0].upper() if "-" in spot_symbol else "-"
+            base_ccy = extract_base_ccy(spot_symbol) if spot_symbol != "-" else "-"
             quote_ccy = "USDT"
             direction_val = rec.direction.value if rec.direction else "positive"
             action_val = rec.action.value if rec.action else "open"
@@ -962,7 +984,7 @@ class TaskSupervisor:
         ) > 0
         return TaskSnapshotResponse(
             task_id=rec.task_id,
-            venue=(rec.venue.value if rec.venue else "okx"),
+            venue=(rec.venue.value if rec.venue else self.venue.value),
             env=env_val,
             spot_symbol=spot_symbol,
             perp_symbol=perp_symbol,

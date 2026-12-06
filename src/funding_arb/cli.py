@@ -11,7 +11,7 @@ from funding_arb.config.loader import (
     resolve_runtime_environment,
 )
 from funding_arb.config.schema import ExchangeConfig
-from funding_arb.core.enums import VenueId
+from funding_arb.core.enums import AccountMode, VenueId
 from funding_arb.core.events import AsyncEventBus
 from funding_arb.execution.engine import ArbitrageExecutionEngine
 from funding_arb.gateways.okx.gateway import OkxExchangeGateway
@@ -22,6 +22,7 @@ from funding_arb.storage.state_store import SqliteStateStore
 from funding_arb.strategy.leg_planner import build_leg_plan
 from funding_arb.strategy.scanner import (
     format_opportunities_table,
+    scan_funding_opportunities,
     scan_okx_funding_opportunities,
 )
 
@@ -127,7 +128,7 @@ def run_cmd(config_path: str) -> None:
 @click.option(
     "--venue",
     default="okx",
-    type=click.Choice(["okx"], case_sensitive=False),
+    type=click.Choice(["okx", "binance"], case_sensitive=False),
     help="Target exchange venue to scan.",
 )
 @click.option("--top", default=15, show_default=True, type=int, help="Top N opportunities.")
@@ -167,18 +168,23 @@ def scan_cmd(
     fee_bps: str,
     holding_days: str,
 ) -> None:
-    """Scan live public OKX funding rates without exchange credentials."""
+    """Scan live public exchange funding rates without credentials."""
     venue_id = VenueId(venue.lower())
     creds = ExchangeCredentials("", "", simulated=False)
     exch_cfg = ExchangeConfig(venue=venue_id)
     bus = AsyncEventBus()
-    gateway = OkxExchangeGateway(exch_cfg, creds, bus)
+    gateway = (
+        OkxExchangeGateway(exch_cfg, creds, bus)
+        if venue_id == VenueId.OKX
+        else create_gateway(exch_cfg, creds, bus)
+    )
 
     async def _scan() -> str:
         await gateway.connect()
         try:
-            items = await scan_okx_funding_opportunities(
+            items = await scan_funding_opportunities(
                 gateway,
+                venue=venue_id,
                 min_volume_24h_usdt=Decimal(min_volume),
                 direction_filter=direction,
                 top_n=top,
@@ -195,6 +201,22 @@ def scan_cmd(
 
 @main.command("serve")
 @click.option(
+    "--venue",
+    default="all",
+    show_default=True,
+    type=click.Choice(["all", "okx", "binance"], case_sensitive=False),
+    help="Exchange venue(s) to host (`all` enables OKX + Binance in one switchable dashboard).",
+)
+@click.option(
+    "--account-mode",
+    default=None,
+    type=click.Choice(
+        ["unified_single_ccy", "unified_multi_ccy", "portfolio_margin", "classic_split"],
+        case_sensitive=False,
+    ),
+    help="Optional account mode override (unified_* for OKX; portfolio_margin/classic_split for Binance).",
+)
+@click.option(
     "--host",
     default="127.0.0.1",
     show_default=True,
@@ -203,17 +225,21 @@ def scan_cmd(
 )
 @click.option(
     "--port",
-    default=8787,
-    show_default=True,
+    default=None,
     type=int,
-    help="HTTP/WebSocket listening port.",
+    help="HTTP/WebSocket listening port (default: 8787 for all/OKX, 8788 for Binance-only).",
 )
 @click.option(
     "--db-path",
-    default="data/okx_state.sqlite3",
-    show_default=True,
+    default=None,
     type=str,
-    help="SQLite WAL state database path.",
+    help="Primary SQLite WAL state database path (OKX DB when hosting all, or single-venue DB).",
+)
+@click.option(
+    "--binance-db-path",
+    default=None,
+    type=str,
+    help="Binance SQLite WAL state database path when hosting `all` (default: data/binance_state.sqlite3).",
 )
 @click.option(
     "--log-level",
@@ -222,25 +248,81 @@ def scan_cmd(
     type=str,
     help="Logging verbosity level.",
 )
-def serve_cmd(host: str, port: int, db_path: str, log_level: str) -> None:
-    """Start the 24/7 OKX daemon backend and real-time Web dashboard."""
+def serve_cmd(
+    venue: str,
+    account_mode: str | None,
+    host: str,
+    port: int | None,
+    db_path: str | None,
+    binance_db_path: str | None,
+    log_level: str,
+) -> None:
+    """Start the 24/7 daemon backend and real-time switchable Web dashboard."""
     import uvicorn
 
-    from funding_arb.server.app import create_app, resolve_server_okx_env
+    from funding_arb.server.app import create_app, resolve_server_venue_env
 
     setup_logging(log_level)
-    resolved_env, simulated = resolve_server_okx_env()
+    venue_norm = venue.lower()
+    mode_enum = AccountMode(account_mode.lower()) if account_mode else None
+
     if host not in {"127.0.0.1", "localhost", "::1"}:
         click.echo(
             f"WARNING: binding to non-loopback host {host!r}; ensure firewall/DASHBOARD_TOKEN are enabled.",
             err=True,
         )
-    click.echo(
-        f"Starting funding-arb OKX dashboard server on http://{host}:{port} "
-        f"[env={resolved_env.value.upper()} simulated={simulated}]"
+
+    if venue_norm == "all":
+        effective_port = port if port is not None else 8787
+        okx_db = db_path if db_path is not None else "data/okx_state.sqlite3"
+        bn_db = binance_db_path if binance_db_path is not None else "data/binance_state.sqlite3"
+        okx_env, okx_sim = resolve_server_venue_env(VenueId.OKX)
+        bn_env, bn_sim = resolve_server_venue_env(VenueId.BINANCE)
+        modes: dict[VenueId, AccountMode] | None = None
+        if mode_enum in {AccountMode.PORTFOLIO_MARGIN, AccountMode.CLASSIC_SPLIT}:
+            modes = {VenueId.BINANCE: mode_enum}
+        elif mode_enum is not None:
+            modes = {VenueId.OKX: mode_enum}
+        click.echo(
+            f"Starting funding-arb MULTI-VENUE (OKX + Binance) dashboard on http://{host}:{effective_port} "
+            f"[OKX env={okx_env.value.upper()} simulated={okx_sim} db={okx_db} | "
+            f"BINANCE env={bn_env.value.upper()} simulated={bn_sim} db={bn_db}]"
+        )
+        app = create_app(
+            venues=[VenueId.OKX, VenueId.BINANCE],
+            account_modes=modes,
+            db_path=okx_db,
+            binance_db_path=bn_db,
+            server_envs={VenueId.OKX: okx_env, VenueId.BINANCE: bn_env},
+        )
+        uvicorn.run(app, host=host, port=effective_port, log_level=log_level.lower())
+        return
+
+    venue_id = VenueId(venue_norm)
+    effective_port = (
+        port if port is not None else (8788 if venue_id == VenueId.BINANCE else 8787)
     )
-    app = create_app(db_path=db_path, server_env=resolved_env)
-    uvicorn.run(app, host=host, port=port, log_level=log_level.lower())
+    effective_db_path = (
+        db_path
+        if db_path is not None
+        else (
+            binance_db_path
+            if venue_id == VenueId.BINANCE and binance_db_path is not None
+            else ("data/binance_state.sqlite3" if venue_id == VenueId.BINANCE else "data/okx_state.sqlite3")
+        )
+    )
+    resolved_env, simulated = resolve_server_venue_env(venue_id)
+    click.echo(
+        f"Starting funding-arb {venue_id.value.upper()} dashboard server on http://{host}:{effective_port} "
+        f"[env={resolved_env.value.upper()} simulated={simulated} db={effective_db_path}]"
+    )
+    app = create_app(
+        venue=venue_id,
+        account_mode=mode_enum,
+        db_path=effective_db_path,
+        server_env=resolved_env,
+    )
+    uvicorn.run(app, host=host, port=effective_port, log_level=log_level.lower())
 
 
 if __name__ == "__main__":

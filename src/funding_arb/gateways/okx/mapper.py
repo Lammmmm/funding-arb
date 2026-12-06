@@ -8,7 +8,7 @@ Handles OKX's critical nuances so strategy/execution layers never touch raw stri
    (or `SPOT` with `tdMode="cross"` auto-borrow enabled) with `ccy="USDT"` / base margin rules.
 """
 
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import re
 from typing import Any
 
@@ -29,10 +29,13 @@ from funding_arb.core.precision import (
     round_price_to_tick,
 )
 from funding_arb.core.types import (
+    AccountFeeRates,
     AccountHealth,
     AmendOrderRequest,
     BorrowRateSnapshot,
+    CandleBar,
     FillEvent,
+    FundingHistoryPoint,
     FundingSnapshot,
     InstrumentMeta,
     OrderBookSnapshot,
@@ -41,6 +44,7 @@ from funding_arb.core.types import (
     PerpPositionSnapshot,
     PriceLevel,
     SpotBalanceSnapshot,
+    TickerPriceSnapshot,
     now_ms,
 )
 
@@ -244,6 +248,7 @@ def parse_okx_orderbook(raw: dict[str, Any], meta: InstrumentMeta) -> OrderBookS
         bids=bids,
         asks=asks,
         ts_ms=ts_ms,
+        inst_type=meta.inst_type,
     )
 
 
@@ -533,4 +538,160 @@ def parse_okx_fill_event(
         fee_ccy=fee_ccy,
         is_maker=is_maker,
         ts_ms=ts_ms,
+    )
+
+
+def _positive_decimal(raw_val: Any) -> Decimal | None:
+    if raw_val in (None, ""):
+        return None
+    try:
+        val = Decimal(str(raw_val))
+    except (InvalidOperation, ValueError):
+        return None
+    return val if val > Decimal("0") else None
+
+
+def parse_okx_ticker(raw: dict[str, Any]) -> TickerPriceSnapshot | None:
+    """Parse an OKX `/api/v5/market/ticker(s)` entry into `TickerPriceSnapshot`."""
+    inst_id = str(raw.get("instId") or "").strip()
+    if not inst_id:
+        return None
+
+    last = _positive_decimal(raw.get("last"))
+    bid = _positive_decimal(raw.get("bidPx"))
+    ask = _positive_decimal(raw.get("askPx"))
+
+    inst_type = str(raw.get("instType") or "").upper()
+    is_swap = inst_type == "SWAP" or (not inst_type and inst_id.endswith("-SWAP"))
+    vol_ccy = _positive_decimal(raw.get("volCcy24h"))
+    if vol_ccy is not None:
+        if is_swap:
+            vol_usdt = vol_ccy * last if last is not None else Decimal("0")
+        else:
+            vol_usdt = vol_ccy
+    else:
+        vol_usdt = Decimal("0")
+
+    ts_raw = raw.get("ts")
+    try:
+        ts_ms = int(ts_raw) if ts_raw not in (None, "") else now_ms()
+    except (TypeError, ValueError):
+        ts_ms = now_ms()
+
+    return TickerPriceSnapshot(
+        symbol=inst_id,
+        last=last,
+        bid=bid,
+        ask=ask,
+        volume_24h_usdt=vol_usdt,
+        ts_ms=ts_ms,
+    )
+
+
+def parse_okx_candles(rows: list[Any]) -> list[CandleBar]:
+    """
+    Parse OKX `/api/v5/market/candles` rows (`[ts, o, h, l, c, ..., confirm]`)
+    into ascending-sorted `CandleBar` objects.
+    """
+    by_ts: dict[int, CandleBar] = {}
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) < 5:
+            continue
+        try:
+            ts_ms = int(row[0])
+            o = Decimal(str(row[1]))
+            h = Decimal(str(row[2]))
+            l = Decimal(str(row[3]))
+            c = Decimal(str(row[4]))
+        except (TypeError, ValueError, InvalidOperation, IndexError):
+            continue
+        if c <= Decimal("0"):
+            continue
+        confirmed = str(row[8]) != "0" if len(row) > 8 else True
+        by_ts[ts_ms] = CandleBar(
+            ts_ms=ts_ms,
+            open=o,
+            high=h,
+            low=l,
+            close=c,
+            confirmed=confirmed,
+        )
+    return [by_ts[ts] for ts in sorted(by_ts.keys())]
+
+
+def parse_okx_funding_history_point(raw: dict[str, Any]) -> FundingHistoryPoint | None:
+    """Parse one row of OKX `/api/v5/public/funding-rate-history`."""
+    inst_id = str(raw.get("instId") or "").strip()
+    ts_raw = raw.get("fundingTime")
+    rate_raw = raw.get("fundingRate")
+    if not inst_id or ts_raw in (None, "") or rate_raw in (None, ""):
+        return None
+    try:
+        funding_ts_ms = int(ts_raw)
+        funding_rate = Decimal(str(rate_raw))
+        realized_raw = raw.get("realizedRate")
+        realized_rate = (
+            Decimal(str(realized_raw))
+            if realized_raw not in (None, "")
+            else funding_rate
+        )
+    except (TypeError, ValueError, InvalidOperation):
+        return None
+    return FundingHistoryPoint(
+        symbol=inst_id,
+        funding_rate=funding_rate,
+        realized_rate=realized_rate,
+        funding_ts_ms=funding_ts_ms,
+    )
+
+
+def _negate_okx_fee_to_bps(raw_val: Any, fallback_bps: Decimal) -> tuple[Decimal, bool]:
+    """OKX trade-fee uses negative numbers for fees and positive for rebates."""
+    if raw_val in (None, ""):
+        return fallback_bps, False
+    try:
+        rate = Decimal(str(raw_val))
+    except (InvalidOperation, ValueError):
+        return fallback_bps, False
+    bps = -rate * Decimal("10000")
+    if bps == Decimal("0"):
+        bps = Decimal("0")
+    return bps, True
+
+
+def parse_okx_trade_fee_rates(
+    spot_raw: dict[str, Any] | None,
+    swap_raw: dict[str, Any] | None,
+) -> AccountFeeRates:
+    """
+    Parse OKX `/api/v5/account/trade-fee` responses for SPOT and USDT-M SWAP into positive cost bps.
+    Falls back to OKX Lv1 defaults (Spot 8/10 bps, Swap 2/5 bps) for missing fields.
+    """
+    spot_maker, s1 = _negate_okx_fee_to_bps(
+        spot_raw.get("maker") if spot_raw else None, Decimal("8")
+    )
+    spot_taker, s2 = _negate_okx_fee_to_bps(
+        spot_raw.get("taker") if spot_raw else None, Decimal("10")
+    )
+
+    swap_maker_raw = None
+    swap_taker_raw = None
+    if swap_raw:
+        swap_maker_raw = (
+            swap_raw.get("makerU") if swap_raw.get("makerU") not in (None, "") else swap_raw.get("maker")
+        )
+        swap_taker_raw = (
+            swap_raw.get("takerU") if swap_raw.get("takerU") not in (None, "") else swap_raw.get("taker")
+        )
+
+    swap_maker, p1 = _negate_okx_fee_to_bps(swap_maker_raw, Decimal("2"))
+    swap_taker, p2 = _negate_okx_fee_to_bps(swap_taker_raw, Decimal("5"))
+
+    source = "account" if (s1 or s2 or p1 or p2) else "okx_default_lv1"
+    return AccountFeeRates(
+        spot_maker_bps=spot_maker,
+        spot_taker_bps=spot_taker,
+        swap_maker_bps=swap_maker,
+        swap_taker_bps=swap_taker,
+        source=source,
     )

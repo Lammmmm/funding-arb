@@ -45,13 +45,65 @@ def _mock_okx_scan_handler(request: httpx.Request) -> httpx.Response:
             json={
                 "code": "0",
                 "data": [
-                    {"instId": "BTC-USDT-SWAP", "last": "60000", "volCcy24h": "2000"},   # 120M
-                    {"instId": "SOL-USDT-SWAP", "last": "150", "volCcy24h": "400000"},   # 60M
-                    {"instId": "DOGE-USDT-SWAP", "last": "0.2", "volCcy24h": "50000000"},  # 10M
-                    {"instId": "TINY-USDT-SWAP", "last": "1", "volCcy24h": "500000"},    # 0.5M (filtered!)
+                    {"instType": "SWAP", "instId": "BTC-USDT-SWAP", "last": "60000", "bidPx": "60059", "askPx": "60061", "volCcy24h": "2000"},   # 120M, ref=60060 (+0.10%)
+                    {"instType": "SWAP", "instId": "SOL-USDT-SWAP", "last": "150", "bidPx": "149.80", "askPx": "149.90", "volCcy24h": "400000"},   # 60M, ref=149.85 (-0.10%)
+                    {"instType": "SWAP", "instId": "DOGE-USDT-SWAP", "last": "0.2", "volCcy24h": "50000000"},  # 10M (swap-only: no DOGE-USDT spot!)
+                    {"instType": "SWAP", "instId": "TINY-USDT-SWAP", "last": "1", "volCcy24h": "500000"},    # 0.5M (filtered!)
                 ],
             },
         )
+
+    if path == "/api/v5/market/tickers" and q.get("instType") == "SPOT":
+        return httpx.Response(
+            200,
+            json={
+                "code": "0",
+                "data": [
+                    {"instType": "SPOT", "instId": "BTC-USDT", "last": "60000", "bidPx": "59999", "askPx": "60001", "volCcy24h": "100000000"},
+                    {"instType": "SPOT", "instId": "SOL-USDT", "last": "150", "bidPx": "149.95", "askPx": "150.05", "volCcy24h": "40000000"},
+                ],
+            },
+        )
+
+    if path == "/api/v5/market/candles":
+        inst_id = q.get("instId")
+        assert inst_id != "DOGE-USDT", "Swap-only symbol must not query missing spot candles"
+        base_ts = 1700000000000
+        if inst_id == "BTC-USDT":
+            rows = [
+                [str(base_ts + i * 3600_000), "60000", "60000", "60000", "60000", "10", "10", "10", "1"]
+                for i in range(48)
+            ]
+            return httpx.Response(200, json={"code": "0", "data": rows})
+        if inst_id == "BTC-USDT-SWAP":
+            rows = [
+                [
+                    str(base_ts + i * 3600_000),
+                    "60030",
+                    "60030",
+                    "60030",
+                    "60030" if i < 23 else "60060",
+                    "10",
+                    "10",
+                    "10",
+                    "1",
+                ]
+                for i in range(48)
+            ]
+            return httpx.Response(200, json={"code": "0", "data": rows})
+        if inst_id == "SOL-USDT":
+            rows = [
+                [str(base_ts + i * 3600_000), "150", "150", "150", "150", "10", "10", "10", "1"]
+                for i in range(48)
+            ]
+            return httpx.Response(200, json={"code": "0", "data": rows})
+        if inst_id == "SOL-USDT-SWAP":
+            rows = [
+                [str(base_ts + i * 3600_000), "149.70", "149.70", "149.70", "149.70", "10", "10", "10", "1"]
+                for i in range(48)
+            ]
+            return httpx.Response(200, json={"code": "0", "data": rows})
+        return httpx.Response(200, json={"code": "0", "data": []})
 
     if path == "/api/v5/public/funding-rate":
         inst_id = q.get("instId")
@@ -155,11 +207,26 @@ def test_scan_okx_funding_opportunities_filters_ranks_and_falls_back_to_public_b
         assert btc.score.borrow_cost_apr_pct == Decimal("0")
         assert doge.score.borrow_cost_apr_pct == Decimal("26.28")
         assert sol.score.net_apr_pct > btc.score.net_apr_pct > doge.score.net_apr_pct
+        assert btc.premium is not None
+        assert btc.premium.current_premium_pct == Decimal("0.1")
+        assert btc.premium.avg_24h_pct == Decimal("0.1")
+        assert sol.premium is not None
+        assert sol.premium.current_premium_pct == Decimal("-0.1")
+        assert sol.premium.avg_7d_pct == Decimal("-0.2")
+        assert doge.premium is not None
+        assert doge.premium.current_premium_pct is None
+        assert doge.premium.avg_7d_pct is None
 
         # Table formatting check
         table = format_opportunities_table(items)
         assert "SOL-USDT-SWAP" in table
         assert "BTC-USDT-SWAP" in table
+        assert "Prem%" in table
+        assert "24hAvg%" in table
+        assert "7dAvg%" in table
+        assert "+0.10%" in table
+        assert "-0.10%" in table
+        assert "N/A" in table
 
         # 2. Unauthenticated scan falls back cleanly to public interest-rate-loan-quota
         gw_pub = OkxExchangeGateway(
@@ -209,4 +276,5 @@ def test_cli_scan_command_renders_table(monkeypatch: Any) -> None:
     assert result.exit_code == 0, result.output
     assert "SOL-USDT-SWAP" in result.output
     assert "BTC-USDT-SWAP" in result.output
+    assert "Prem%" in result.output
     assert "NetAPR%" in result.output

@@ -5,39 +5,107 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from decimal import Decimal
+from typing import Any
 
 from loguru import logger
 
 from funding_arb.config.loader import ExchangeCredentials
 from funding_arb.config.schema import ExchangeConfig
-from funding_arb.core.enums import Environment, InstrumentType, VenueId
+from funding_arb.core.enums import (
+    AccountMode,
+    ArbDirection,
+    Environment,
+    InstrumentType,
+    LegType,
+    VenueId,
+)
 from funding_arb.core.events import AsyncEventBus
 from funding_arb.core.types import (
+    AccountFeeRates,
     AccountHealth,
     BorrowRateSnapshot,
+    FundingHistoryPoint,
     FundingSnapshot,
+    OrderBookSnapshot,
     PerpPositionSnapshot,
+    PremiumHistorySeries,
+    PremiumStats,
     SpotBalanceSnapshot,
+    TickerPriceSnapshot,
+    extract_base_ccy,
+    format_perp_symbol,
+    format_spot_symbol,
     now_ms,
 )
+from funding_arb.gateways.binance.gateway import BinanceExchangeGateway
 from funding_arb.gateways.okx.gateway import OkxExchangeGateway
+from funding_arb.gateways.registry import create_gateway
 from funding_arb.monitor.notifier import AlertSeverity, BaseNotifier, NoopNotifier
 from funding_arb.server.schemas import (
     AccountHealthResponse,
+    BreakevenScenarioResponse,
+    ExecutionCostResponse,
+    FundingHistoryItemResponse,
+    FundingWindowStatsResponse,
+    OpportunityDetailResponse,
     PortfolioPairResponse,
     PortfolioSummaryResponse,
+    PremiumHistoryPointResponse,
+    PremiumHistoryResponse,
     ScanOpportunityResponse,
     dec_to_str,
     quantize_str,
 )
-from funding_arb.strategy.scanner import scan_okx_funding_opportunities
+from funding_arb.core.exceptions import GatewayError
+from funding_arb.strategy.funding_analysis import (
+    compute_breakeven_scenarios,
+    default_fee_rates_for_venue,
+    estimate_maker_taker_costs,
+    summarize_funding_window,
+)
+from funding_arb.strategy.premium import (
+    PREMIUM_WINDOW_SPECS,
+    compute_premium_rate,
+    compute_series_stats,
+    fetch_premium_history,
+    summarize_7d_premium,
+)
+from funding_arb.strategy.scanner import scan_funding_opportunities
 
 _STABLECOINS = frozenset({"USDT", "USDC", "USD", "FDUSD", "TUSD", "DAI"})
 _PCT_MULTIPLIER = Decimal("100")
+_BPS_MULTIPLIER = Decimal("10000")
+
+
+def _serialize_premium_fields(stats: PremiumStats | None) -> dict[str, str | None]:
+    if stats is None:
+        return {
+            "spot_price": None,
+            "perp_price": None,
+            "premium_pct": None,
+            "premium_bps": None,
+            "premium_24h_avg_pct": None,
+            "premium_7d_avg_pct": None,
+            "premium_7d_min_pct": None,
+            "premium_7d_max_pct": None,
+            "premium_7d_percentile": None,
+        }
+    return {
+        "spot_price": dec_to_str(stats.spot_price),
+        "perp_price": dec_to_str(stats.perp_price),
+        "premium_pct": quantize_str(stats.current_premium_pct, 4),
+        "premium_bps": quantize_str(stats.current_premium_bps, 2),
+        "premium_24h_avg_pct": quantize_str(stats.avg_24h_pct, 4),
+        "premium_7d_avg_pct": quantize_str(stats.avg_7d_pct, 4),
+        "premium_7d_min_pct": quantize_str(stats.min_7d_pct, 4),
+        "premium_7d_max_pct": quantize_str(stats.max_7d_pct, 4),
+        "premium_7d_percentile": quantize_str(stats.percentile_7d, 1),
+    }
 
 
 def aggregate_arb_portfolio(
     *,
+    venue: VenueId = VenueId.OKX,
     env: Environment,
     simulated: bool,
     health: AccountHealth | None,
@@ -46,13 +114,14 @@ def aggregate_arb_portfolio(
     funding_map: dict[str, FundingSnapshot],
     borrow_map: dict[str, BorrowRateSnapshot],
     fallback_prices: dict[str, Decimal] | None = None,
+    premium_map: dict[str, PremiumStats] | None = None,
     delta_warning_usdt: Decimal = Decimal("500"),
     credentials_configured: bool = True,
     risk_monitor_enabled: bool = False,
     warning: str | None = None,
     ts_ms: int | None = None,
 ) -> PortfolioSummaryResponse:
-    """Pair OKX Spot/Margin balances with USDT SWAP positions and evaluate net delta & net APR."""
+    """Pair single-venue Spot/Margin balances with USDT perp positions and evaluate delta & APR."""
     pos_by_base: dict[str, PerpPositionSnapshot] = {}
     for pos in swap_positions:
         if pos.position_base != Decimal("0"):
@@ -76,8 +145,8 @@ def aggregate_arb_portfolio(
     for base_ccy in sorted(target_bases):
         pos = pos_by_base.get(base_ccy)
         bal = balances.get(base_ccy)
-        spot_symbol = f"{base_ccy}-USDT"
-        perp_symbol = pos.symbol if pos is not None else f"{base_ccy}-USDT-SWAP"
+        spot_symbol = format_spot_symbol(venue, base_ccy)
+        perp_symbol = pos.symbol if pos is not None else format_perp_symbol(venue, base_ccy)
 
         spot_base = bal.equity_base if bal is not None else Decimal("0")
         spot_cash_base = bal.cash_balance_base if bal is not None else Decimal("0")
@@ -160,6 +229,9 @@ def aggregate_arb_portfolio(
             weighted_apr_numer += arb_notional * net_apr
             weighted_apr_denom += arb_notional
 
+        prem_fields = _serialize_premium_fields(
+            premium_map.get(base_ccy) if premium_map is not None else None
+        )
         pairs.append(
             PortfolioPairResponse(
                 base_ccy=base_ccy,
@@ -194,6 +266,7 @@ def aggregate_arb_portfolio(
                 is_rate_inverted=is_rate_inverted,
                 arb_notional_usdt=quantize_str(arb_notional, 2) or "0.00",
                 recommended_close_qty_base=dec_to_str(close_qty) or "0",
+                **prem_fields,
             )
         )
 
@@ -203,7 +276,7 @@ def aggregate_arb_portfolio(
 
     health_resp = (
         AccountHealthResponse(
-            venue="okx",
+            venue=venue.value,
             total_equity_usd=quantize_str(health.total_equity_usd, 2),
             available_margin_usd=quantize_str(health.available_margin_usd, 2),
             maintenance_margin_usd=quantize_str(health.maintenance_margin_usd, 2),
@@ -215,14 +288,14 @@ def aggregate_arb_portfolio(
         )
         if health is not None
         else AccountHealthResponse(
-            venue="okx",
+            venue=venue.value,
             credentials_configured=credentials_configured,
             error=warning,
         )
     )
 
     return PortfolioSummaryResponse(
-        venue="okx",
+        venue=venue.value,
         env=env.value,
         simulated=simulated,
         account_health=health_resp,
@@ -237,18 +310,23 @@ def aggregate_arb_portfolio(
     )
 
 
-class OkxPortfolioService:
-    """Read-only OKX account, portfolio pairing, scanner, and optional risk patrol service."""
+VenueGateway = OkxExchangeGateway | BinanceExchangeGateway
+
+
+class VenuePortfolioService:
+    """Single-venue account health, portfolio pairing, scanner, and risk patrol service."""
 
     def __init__(
         self,
         *,
+        venue: VenueId = VenueId.OKX,
+        account_mode: AccountMode | None = None,
         env: Environment,
         simulated: bool,
         credentials_provider: Callable[[], ExchangeCredentials],
         notifier: BaseNotifier | None = None,
         gateway_factory: Callable[
-            [ExchangeConfig, ExchangeCredentials, AsyncEventBus], OkxExchangeGateway
+            [ExchangeConfig, ExchangeCredentials, AsyncEventBus], Any
         ]
         | None = None,
         risk_alert_enabled: bool = False,
@@ -257,62 +335,115 @@ class OkxPortfolioService:
         inverted_rate_checks_threshold: int = 3,
         alert_cooldown_sec: float = 900.0,
         cache_ttl_sec: float = 5.0,
+        premium_history_cache_ttl_sec: float = 60.0,
     ) -> None:
+        self.venue = venue
+        self.account_mode = account_mode or (
+            AccountMode.PORTFOLIO_MARGIN
+            if venue == VenueId.BINANCE
+            else AccountMode.UNIFIED_MULTI_CCY
+        )
         self.env = env
         self.simulated = simulated
         self._credentials_provider = credentials_provider
         self.notifier: BaseNotifier = notifier or NoopNotifier()
-        self._gateway_factory = gateway_factory or (
-            lambda cfg, creds, bus: OkxExchangeGateway(cfg, creds, bus)
-        )
+        self._gateway_factory = gateway_factory or create_gateway
         self.risk_alert_enabled = risk_alert_enabled
         self.risk_check_interval_sec = risk_check_interval_sec
         self.min_margin_ratio_alert = min_margin_ratio_alert
         self.inverted_rate_checks_threshold = max(1, inverted_rate_checks_threshold)
         self.alert_cooldown_sec = alert_cooldown_sec
         self.cache_ttl_sec = cache_ttl_sec
+        self.premium_history_cache_ttl_sec = premium_history_cache_ttl_sec
 
         self._bus = AsyncEventBus()
-        self._gateway: OkxExchangeGateway | None = None
-        self._market_gateway: OkxExchangeGateway | None = None
+        self._gateway: VenueGateway | None = None
+        self._market_gateway: VenueGateway | None = None
         self._gateway_lock = asyncio.Lock()
+        self._market_gateway_lock = asyncio.Lock()
         self._monitor_task: asyncio.Task[None] | None = None
 
         self._cached_portfolio: PortfolioSummaryResponse | None = None
         self._cached_portfolio_mono: float = 0.0
         self._cached_health: AccountHealthResponse | None = None
         self._cached_health_mono: float = 0.0
+        self._premium_history_cache: dict[
+            tuple[str, str, str], tuple[float, PremiumHistorySeries]
+        ] = {}
+        self._funding_history_cache: dict[str, tuple[float, list[FundingHistoryPoint]]] = {}
+        self._account_fee_cache: tuple[float, AccountFeeRates] | None = None
+        self.funding_history_cache_ttl_sec: float = 60.0
+        self.account_fee_cache_ttl_sec: float = 300.0
 
         self._inverted_streaks: dict[str, int] = {}
         self._last_alert_mono: dict[str, float] = {}
 
     def _has_credentials(self) -> bool:
         creds = self._credentials_provider()
+        if self.venue == VenueId.BINANCE:
+            return bool(creds.api_key and creds.api_secret)
         return bool(creds.api_key and creds.api_secret and creds.passphrase)
 
-    async def _get_gateway(self) -> OkxExchangeGateway:
+    async def _get_gateway(self) -> VenueGateway:
         if self._gateway is None:
             creds = self._credentials_provider()
-            cfg = ExchangeConfig(venue=VenueId.OKX)
+            cfg = ExchangeConfig(venue=self.venue, account_mode=self.account_mode)
             self._gateway = self._gateway_factory(cfg, creds, self._bus)
             await self._gateway.connect()
         return self._gateway
 
-    async def _get_market_gateway(self) -> OkxExchangeGateway:
-        """Public live data never inherits trading keys or the simulated-trading header."""
+    async def _get_market_gateway(self) -> VenueGateway:
+        """Public live data never inherits trading keys or testnet/simulated flags."""
         if self._market_gateway is None:
-            gateway = self._gateway_factory(
-                ExchangeConfig(venue=VenueId.OKX), ExchangeCredentials("", "", simulated=False),
-                AsyncEventBus(),
-            )
-            await gateway.connect()
-            self._market_gateway = gateway
+            async with self._market_gateway_lock:
+                if self._market_gateway is None:
+                    gateway = self._gateway_factory(
+                        ExchangeConfig(venue=self.venue, account_mode=self.account_mode),
+                        ExchangeCredentials("", "", simulated=False),
+                        AsyncEventBus(),
+                    )
+                    await gateway.connect()
+                    self._market_gateway = gateway
         return self._market_gateway
+
+    async def _get_7d_stats_cached(
+        self,
+        market: VenueGateway,
+        spot_symbol: str,
+        perp_symbol: str,
+        spot_price: Decimal | None,
+        perp_price: Decimal | None,
+    ) -> PremiumStats | None:
+        key = (spot_symbol.upper(), perp_symbol.upper(), "7d")
+        now_mono = time.monotonic()
+        cached = self._premium_history_cache.get(key)
+        if cached is not None and (now_mono - cached[0]) < self.premium_history_cache_ttl_sec:
+            return summarize_7d_premium(
+                cached[1].points,
+                spot_price=spot_price,
+                perp_price=perp_price,
+            )
+
+        series = await fetch_premium_history(
+            market,
+            spot_symbol=key[0],
+            perp_symbol=key[1],
+            window="7d",
+            spot_price=spot_price,
+            perp_price=perp_price,
+        )
+        self._premium_history_cache[key] = (time.monotonic(), series)
+        return summarize_7d_premium(
+            series.points,
+            spot_price=spot_price,
+            perp_price=perp_price,
+        )
 
     async def start(self) -> None:
         if self.risk_alert_enabled and (self._monitor_task is None or self._monitor_task.done()):
             self._monitor_task = asyncio.create_task(
-                self._risk_monitor_loop(), name="okx-portfolio-risk-monitor"
+                self._risk_monitor_loop(),
+                name=f"{self.venue.value}-portfolio-risk-monitor",
             )
 
     async def close(self) -> None:
@@ -342,11 +473,12 @@ class OkxPortfolioService:
         return self.risk_alert_enabled
 
     async def get_account_health(self, *, force_refresh: bool = False) -> AccountHealthResponse:
+        venue_label = self.venue.value.upper()
         if not self._has_credentials():
             return AccountHealthResponse(
-                venue="okx",
+                venue=self.venue.value,
                 credentials_configured=False,
-                error="OKX API credentials are not configured in .env",
+                error=f"{venue_label} API credentials are not configured in .env",
             )
         now_mono = time.monotonic()
         if (
@@ -361,7 +493,7 @@ class OkxPortfolioService:
             try:
                 health = await gw.get_account_health()
                 resp = AccountHealthResponse(
-                    venue="okx",
+                    venue=self.venue.value,
                     total_equity_usd=quantize_str(health.total_equity_usd, 2),
                     available_margin_usd=quantize_str(health.available_margin_usd, 2),
                     maintenance_margin_usd=quantize_str(health.maintenance_margin_usd, 2),
@@ -374,9 +506,9 @@ class OkxPortfolioService:
                     ts_ms=health.ts_ms,
                 )
             except Exception as exc:
-                logger.warning(f"Failed fetching OKX account health: {exc}")
+                logger.warning(f"Failed fetching {venue_label} account health: {exc}")
                 resp = AccountHealthResponse(
-                    venue="okx",
+                    venue=self.venue.value,
                     credentials_configured=True,
                     error=str(exc),
                 )
@@ -387,8 +519,10 @@ class OkxPortfolioService:
     async def get_portfolio_snapshot(
         self, *, force_refresh: bool = True
     ) -> PortfolioSummaryResponse:
+        venue_label = self.venue.value.upper()
         if not self._has_credentials():
             return aggregate_arb_portfolio(
+                venue=self.venue,
                 env=self.env,
                 simulated=self.simulated,
                 health=None,
@@ -398,7 +532,7 @@ class OkxPortfolioService:
                 borrow_map={},
                 credentials_configured=False,
                 risk_monitor_enabled=self.risk_alert_enabled,
-                warning="OKX API credentials are not configured in .env",
+                warning=f"{venue_label} API credentials are not configured in .env",
             )
 
         now_mono = time.monotonic()
@@ -423,25 +557,77 @@ class OkxPortfolioService:
                     target_bases.add(up_ccy)
 
             perp_symbols = sorted(
-                {p.symbol for p in swap_positions} | {f"{base}-USDT-SWAP" for base in target_bases}
+                {p.symbol for p in swap_positions}
+                | {format_perp_symbol(self.venue, base) for base in target_bases}
             )
             funding_map: dict[str, FundingSnapshot] = {}
             borrow_map: dict[str, BorrowRateSnapshot] = {}
             fallback_prices: dict[str, Decimal] = {}
+            premium_map: dict[str, PremiumStats] = {}
 
             if perp_symbols:
                 market = await self._get_market_gateway()
-                funding_map = await market.get_all_funding_snapshots(symbols=perp_symbols)
-                borrow_map = await gw.get_all_borrow_rates()
-                # Fill mark price fallbacks for spot-liability-only rows without SWAP position
+
+                async def _safe_tickers(inst_type: InstrumentType) -> dict[str, TickerPriceSnapshot]:
+                    with suppress(GatewayError):
+                        return await market.get_tickers(inst_type)
+                    return {}
+
+                async def _safe_borrow_map() -> dict[str, BorrowRateSnapshot]:
+                    with suppress(Exception):
+                        if self.venue == VenueId.BINANCE:
+                            return await gw.get_all_borrow_rates(assets=sorted(target_bases))  # type: ignore[call-arg]
+                        return await gw.get_all_borrow_rates()
+                    return {}
+
+                funding_map, borrow_map, spot_tickers, swap_tickers = await asyncio.gather(
+                    market.get_all_funding_snapshots(symbols=perp_symbols),
+                    _safe_borrow_map(),
+                    _safe_tickers(InstrumentType.SPOT),
+                    _safe_tickers(InstrumentType.PERP),
+                )
+
                 pos_bases = {p.base_ccy.upper() for p in swap_positions}
                 for base in target_bases - pos_bases:
+                    spot_sym = format_spot_symbol(self.venue, base)
+                    spot_tick = spot_tickers.get(spot_sym)
+                    if spot_tick is not None and spot_tick.ref_price is not None:
+                        fallback_prices[base] = spot_tick.ref_price
+                        continue
                     with suppress(Exception):
-                        book = await gw.get_orderbook(f"{base}-USDT", InstrumentType.SPOT, depth=1)
+                        book = await gw.get_orderbook(spot_sym, InstrumentType.SPOT, depth=1)
                         if book.mid_price is not None:
                             fallback_prices[base] = book.mid_price
 
+                sem = asyncio.Semaphore(4)
+
+                async def _enrich_pair_premium(base_ccy: str) -> None:
+                    pos = next((p for p in swap_positions if p.base_ccy.upper() == base_ccy), None)
+                    spot_symbol = format_spot_symbol(self.venue, base_ccy)
+                    perp_symbol = (
+                        pos.symbol if pos is not None else format_perp_symbol(self.venue, base_ccy)
+                    )
+                    spot_tick = spot_tickers.get(spot_symbol)
+                    swap_tick = swap_tickers.get(perp_symbol)
+                    spot_px = spot_tick.ref_price if spot_tick is not None else None
+                    perp_px = swap_tick.ref_price if swap_tick is not None else None
+
+                    stats: PremiumStats | None = None
+                    if spot_symbol in spot_tickers:
+                        async with sem:
+                            with suppress(GatewayError):
+                                stats = await self._get_7d_stats_cached(
+                                    market, spot_symbol, perp_symbol, spot_px, perp_px
+                                )
+                    if stats is None and (spot_px is not None or perp_px is not None):
+                        stats = summarize_7d_premium((), spot_price=spot_px, perp_price=perp_px)
+                    if stats is not None:
+                        premium_map[base_ccy] = stats
+
+                await asyncio.gather(*(_enrich_pair_premium(base) for base in target_bases))
+
             summary = aggregate_arb_portfolio(
+                venue=self.venue,
                 env=self.env,
                 simulated=self.simulated,
                 health=health,
@@ -450,6 +636,7 @@ class OkxPortfolioService:
                 funding_map=funding_map,
                 borrow_map=borrow_map,
                 fallback_prices=fallback_prices,
+                premium_map=premium_map,
                 credentials_configured=True,
                 risk_monitor_enabled=self.risk_alert_enabled,
             )
@@ -468,16 +655,20 @@ class OkxPortfolioService:
         fee_bps: Decimal = Decimal("12"),
         holding_days: Decimal = Decimal("7"),
     ) -> list[ScanOpportunityResponse]:
-        async with self._gateway_lock:
-            gw = await self._get_market_gateway()
-            items = await scan_okx_funding_opportunities(
-                gw,
-                min_volume_24h_usdt=min_volume,
-                direction_filter=direction,
-                top_n=top,
-                round_trip_fee_bps=fee_bps,
-                holding_days_assumption=holding_days,
-            )
+        gw = await self._get_market_gateway()
+        items = await scan_funding_opportunities(
+            gw,
+            venue=self.venue,
+            min_volume_24h_usdt=min_volume,
+            direction_filter=direction,
+            top_n=top,
+            round_trip_fee_bps=fee_bps,
+            holding_days_assumption=holding_days,
+            include_premium_history=True,
+            history_fetcher=lambda spot_sym, perp_sym, spot_px, perp_px: (
+                self._get_7d_stats_cached(gw, spot_sym, perp_sym, spot_px, perp_px)
+            ),
+        )
 
         results: list[ScanOpportunityResponse] = []
         for idx, item in enumerate(items, start=1):
@@ -485,11 +676,12 @@ class OkxPortfolioService:
             pred_pct = (
                 item.predicted_rate * _PCT_MULTIPLIER if item.predicted_rate is not None else None
             )
+            prem_fields = _serialize_premium_fields(item.premium)
             results.append(
                 ScanOpportunityResponse(
                     rank=idx,
                     perp_symbol=item.symbol,
-                    spot_symbol=f"{item.base_ccy}-USDT",
+                    spot_symbol=format_spot_symbol(self.venue, item.base_ccy),
                     base_ccy=item.base_ccy,
                     direction=item.score.recommended_direction.value,
                     funding_rate=dec_to_str(item.funding_rate) or "0",
@@ -507,9 +699,436 @@ class OkxPortfolioService:
                         else None
                     ),
                     volume_24h_usdt=quantize_str(item.volume_24h_usdt, 0) or "0",
+                    **prem_fields,
                 )
             )
         return results
+
+    async def get_premium_history(
+        self,
+        *,
+        spot_symbol: str,
+        perp_symbol: str,
+        window: str = "7d",
+        force_refresh: bool = False,
+    ) -> PremiumHistoryResponse:
+        window_norm = window.strip().lower()
+        if window_norm not in PREMIUM_WINDOW_SPECS:
+            raise ValueError(
+                f"Unsupported window {window!r}; expected one of: {', '.join(PREMIUM_WINDOW_SPECS)}"
+            )
+        spot_sym = spot_symbol.strip().upper()
+        perp_sym = perp_symbol.strip().upper()
+        if not spot_sym or not perp_sym:
+            raise ValueError("spot_symbol and perp_symbol are required")
+
+        market = await self._get_market_gateway()
+        key = (spot_sym, perp_sym, window_norm)
+        now_mono = time.monotonic()
+        cached = self._premium_history_cache.get(key)
+
+        if (
+            not force_refresh
+            and cached is not None
+            and (now_mono - cached[0]) < self.premium_history_cache_ttl_sec
+        ):
+            base_series = cached[1]
+
+            async def _safe_tick(symbol: str, inst_type: InstrumentType) -> TickerPriceSnapshot | None:
+                with suppress(GatewayError):
+                    return await market.get_ticker(symbol, inst_type=inst_type)
+                return None
+
+            spot_tick, perp_tick = await asyncio.gather(
+                _safe_tick(spot_sym, InstrumentType.SPOT),
+                _safe_tick(perp_sym, InstrumentType.PERP),
+            )
+            eff_spot = (
+                spot_tick.ref_price
+                if spot_tick is not None and spot_tick.ref_price is not None
+                else base_series.current_spot_price
+            )
+            eff_perp = (
+                perp_tick.ref_price
+                if perp_tick is not None and perp_tick.ref_price is not None
+                else base_series.current_perp_price
+            )
+            current_rate = compute_premium_rate(eff_spot, eff_perp)
+            avg_rate, median_rate, min_rate, max_rate, percentile = compute_series_stats(
+                base_series.points, current_rate
+            )
+            series = PremiumHistorySeries(
+                spot_symbol=base_series.spot_symbol,
+                perp_symbol=base_series.perp_symbol,
+                window=base_series.window,
+                bar=base_series.bar,
+                current_spot_price=eff_spot,
+                current_perp_price=eff_perp,
+                current_premium_rate=current_rate,
+                avg_rate=avg_rate,
+                median_rate=median_rate,
+                min_rate=min_rate,
+                max_rate=max_rate,
+                percentile=percentile,
+                points=base_series.points,
+            )
+        else:
+            series = await fetch_premium_history(
+                market,
+                spot_symbol=spot_sym,
+                perp_symbol=perp_sym,
+                window=window_norm,
+            )
+            self._premium_history_cache[key] = (time.monotonic(), series)
+
+        def _pct(rate: Decimal | None) -> str | None:
+            return quantize_str(rate * _PCT_MULTIPLIER, 4) if rate is not None else None
+
+        def _bps(rate: Decimal | None) -> str | None:
+            return quantize_str(rate * _BPS_MULTIPLIER, 2) if rate is not None else None
+
+        return PremiumHistoryResponse(
+            spot_symbol=series.spot_symbol,
+            perp_symbol=series.perp_symbol,
+            window=series.window,
+            bar=series.bar,
+            current_spot_price=dec_to_str(series.current_spot_price),
+            current_perp_price=dec_to_str(series.current_perp_price),
+            current_premium_pct=_pct(series.current_premium_rate),
+            current_premium_bps=_bps(series.current_premium_rate),
+            avg_premium_pct=_pct(series.avg_rate),
+            avg_premium_bps=_bps(series.avg_rate),
+            median_premium_pct=_pct(series.median_rate),
+            median_premium_bps=_bps(series.median_rate),
+            min_premium_pct=_pct(series.min_rate),
+            min_premium_bps=_bps(series.min_rate),
+            max_premium_pct=_pct(series.max_rate),
+            max_premium_bps=_bps(series.max_rate),
+            current_percentile=quantize_str(series.percentile, 1),
+            sample_count=len(series.points),
+            points=[
+                PremiumHistoryPointResponse(
+                    ts_ms=pt.ts_ms,
+                    spot_price=dec_to_str(pt.spot_price) or "0",
+                    perp_price=dec_to_str(pt.perp_price) or "0",
+                    premium_pct=quantize_str(pt.premium_pct, 4) or "0.0000",
+                    premium_bps=quantize_str(pt.premium_bps, 2) or "0.00",
+                )
+                for pt in series.points
+            ],
+            ts_ms=now_ms(),
+        )
+
+    async def _get_effective_fee_rates(
+        self, *, use_account_fees: bool, symbol: str = "BTCUSDT"
+    ) -> AccountFeeRates:
+        defaults = default_fee_rates_for_venue(self.venue)
+        if not use_account_fees:
+            return defaults
+        now_mono = time.monotonic()
+        if (
+            self._account_fee_cache is not None
+            and (now_mono - self._account_fee_cache[0]) < self.account_fee_cache_ttl_sec
+        ):
+            return self._account_fee_cache[1]
+        if not self._has_credentials():
+            return defaults
+        async with self._gateway_lock:
+            gw = await self._get_gateway()
+            try:
+                if self.venue == VenueId.BINANCE:
+                    rates = await gw.get_account_trade_fee_rates(symbol=symbol)  # type: ignore[call-arg]
+                else:
+                    rates = await gw.get_account_trade_fee_rates()
+            except Exception as exc:
+                logger.warning(
+                    f"Failed fetching {self.venue.value.upper()} account trade fees, using defaults: {exc}"
+                )
+                return defaults
+        self._account_fee_cache = (time.monotonic(), rates)
+        return rates
+
+    async def get_opportunity_detail(
+        self,
+        *,
+        perp_symbol: str,
+        spot_symbol: str | None = None,
+        direction: ArbDirection | None = None,
+        maker_leg: LegType = LegType.SPOT,
+        notional_usdt: Decimal = Decimal("2000"),
+        slice_usdt: Decimal = Decimal("500"),
+        maker_fee_bps: Decimal | None = None,
+        taker_fee_bps: Decimal | None = None,
+        use_account_fees: bool = True,
+        force_refresh: bool = False,
+    ) -> OpportunityDetailResponse:
+        perp_sym = perp_symbol.strip().upper()
+        if not perp_sym:
+            raise ValueError("perp_symbol is required")
+        base_ccy = extract_base_ccy(perp_sym)
+        spot_sym = (
+            spot_symbol.strip().upper()
+            if spot_symbol and spot_symbol.strip()
+            else format_spot_symbol(self.venue, base_ccy)
+        )
+        if notional_usdt <= Decimal("0") or slice_usdt <= Decimal("0"):
+            raise ValueError("notional_usdt and slice_usdt must be > 0")
+
+        market = await self._get_market_gateway()
+        ref_now = now_ms()
+        since_7d_ms = ref_now - 7 * 24 * 3600 * 1000
+
+        async def _load_history() -> list[FundingHistoryPoint]:
+            now_mono = time.monotonic()
+            cached = self._funding_history_cache.get(perp_sym)
+            if (
+                not force_refresh
+                and cached is not None
+                and (now_mono - cached[0]) < self.funding_history_cache_ttl_sec
+            ):
+                return cached[1]
+            pts = await market.get_funding_rate_history(perp_sym, since_ts_ms=since_7d_ms)
+            self._funding_history_cache[perp_sym] = (time.monotonic(), pts)
+            return pts
+
+        async def _safe_borrow_rates() -> dict[str, BorrowRateSnapshot]:
+            with suppress(Exception):
+                if self.venue == VenueId.BINANCE:
+                    if use_account_fees and self._has_credentials():
+                        async with self._gateway_lock:
+                            gw = await self._get_gateway()
+                            return await gw.get_all_borrow_rates(assets=[base_ccy])  # type: ignore[call-arg]
+                    return {}
+                return await market.get_all_borrow_rates()
+            return {}
+
+        async def _safe_spot_book() -> OrderBookSnapshot | None:
+            with suppress(GatewayError):
+                return await market.get_orderbook(spot_sym, InstrumentType.SPOT, depth=20)
+            return None
+
+        async def _safe_perp_book() -> OrderBookSnapshot | None:
+            with suppress(GatewayError):
+                return await market.get_orderbook(perp_sym, InstrumentType.PERP, depth=20)
+            return None
+
+        need_account_fees = use_account_fees and not (
+            maker_fee_bps is not None and taker_fee_bps is not None
+        )
+        funding_snap, history_pts, borrow_rates, spot_book, perp_book, fee_rates = (
+            await asyncio.gather(
+                market.get_funding_snapshot(perp_sym),
+                _load_history(),
+                _safe_borrow_rates(),
+                _safe_spot_book(),
+                _safe_perp_book(),
+                self._get_effective_fee_rates(
+                    use_account_fees=need_account_fees, symbol=perp_sym
+                ),
+            )
+        )
+
+        recommended_dir = (
+            ArbDirection.POSITIVE
+            if funding_snap.funding_rate >= Decimal("0")
+            else ArbDirection.NEGATIVE
+        )
+        eff_dir = direction if direction is not None else recommended_dir
+
+        borrow_snap = borrow_rates.get(base_ccy)
+        raw_borrow_apr = borrow_snap.annualized_apr_pct if borrow_snap is not None else Decimal("0")
+        eff_borrow_apr = raw_borrow_apr if eff_dir == ArbDirection.NEGATIVE else Decimal("0")
+
+        windows = [
+            summarize_funding_window(
+                history_pts,
+                window=win_label,
+                window_days=win_days,
+                direction=eff_dir,
+                borrow_apr_pct=raw_borrow_apr,
+                default_interval_hours=funding_snap.interval_hours,
+                ref_ts_ms=ref_now,
+            )
+            for win_label, win_days in (("1d", 1), ("3d", 3), ("7d", 7))
+        ]
+
+        cost_est = estimate_maker_taker_costs(
+            direction=eff_dir,
+            maker_leg=maker_leg,
+            notional_usdt=notional_usdt,
+            slice_usdt=slice_usdt,
+            spot_book=spot_book,
+            perp_book=perp_book,
+            fee_rates=fee_rates,
+            venue=self.venue,
+            maker_fee_bps_override=maker_fee_bps,
+            taker_fee_bps_override=taker_fee_bps,
+        )
+
+        scenarios = compute_breakeven_scenarios(
+            current_funding_rate=funding_snap.funding_rate,
+            interval_hours=funding_snap.interval_hours,
+            direction=eff_dir,
+            borrow_apr_pct=raw_borrow_apr,
+            windows=windows,
+            cost_estimate=cost_est,
+        )
+
+        pred_pct = (
+            funding_snap.predicted_rate * _PCT_MULTIPLIER
+            if funding_snap.predicted_rate is not None
+            else None
+        )
+
+        return OpportunityDetailResponse(
+            spot_symbol=spot_sym,
+            perp_symbol=perp_sym,
+            base_ccy=base_ccy,
+            direction=eff_dir.value,
+            recommended_direction=recommended_dir.value,
+            has_spot_market=cost_est.has_spot_market,
+            current_funding_rate_pct=quantize_str(
+                funding_snap.funding_rate * _PCT_MULTIPLIER, 4
+            )
+            or "0.0000",
+            predicted_funding_rate_pct=quantize_str(pred_pct, 4),
+            interval_hours=dec_to_str(funding_snap.interval_hours) or "8",
+            next_funding_ts_ms=funding_snap.next_funding_ts_ms,
+            borrow_apr_pct=quantize_str(eff_borrow_apr, 2) or "0.00",
+            fee_rates_spot_maker_bps=dec_to_str(fee_rates.spot_maker_bps) or "8",
+            fee_rates_spot_taker_bps=dec_to_str(fee_rates.spot_taker_bps) or "10",
+            fee_rates_swap_maker_bps=dec_to_str(fee_rates.swap_maker_bps) or "2",
+            fee_rates_swap_taker_bps=dec_to_str(fee_rates.swap_taker_bps) or "5",
+            fee_source=cost_est.fee_source,
+            windows=[
+                FundingWindowStatsResponse(
+                    window=w.window,
+                    window_days=w.window_days,
+                    settlement_count=w.settlement_count,
+                    covered_days=quantize_str(w.covered_days, 2) or "0.00",
+                    cumulative_rate_pct=quantize_str(w.cumulative_rate * _PCT_MULTIPLIER, 4)
+                    or "0.0000",
+                    directional_cumulative_rate_pct=quantize_str(
+                        w.directional_cumulative_rate * _PCT_MULTIPLIER, 4
+                    )
+                    or "0.0000",
+                    avg_rate_pct=quantize_str(w.avg_rate * _PCT_MULTIPLIER, 4) or "0.0000",
+                    min_rate_pct=quantize_str(w.min_rate * _PCT_MULTIPLIER, 4) or "0.0000",
+                    max_rate_pct=quantize_str(w.max_rate * _PCT_MULTIPLIER, 4) or "0.0000",
+                    positive_count=w.positive_count,
+                    negative_count=w.negative_count,
+                    favorable_count=w.favorable_count,
+                    consistency_pct=quantize_str(w.consistency_pct, 1) or "0.0",
+                    daily_net_rate_pct=quantize_str(w.daily_net_rate * _PCT_MULTIPLIER, 4)
+                    or "0.0000",
+                    daily_net_bps=quantize_str(w.daily_net_rate * _BPS_MULTIPLIER, 2)
+                    or "0.00",
+                    daily_net_profit_usdt=quantize_str(
+                        notional_usdt * w.daily_net_rate, 2
+                    )
+                    or "0.00",
+                    gross_apr_pct=quantize_str(w.gross_apr_pct, 2) or "0.00",
+                    net_apr_pct=quantize_str(w.net_apr_pct, 2) or "0.00",
+                )
+                for w in windows
+            ],
+            cost_estimate=ExecutionCostResponse(
+                direction=cost_est.direction.value,
+                maker_leg=cost_est.maker_leg.value,
+                notional_usdt=dec_to_str(cost_est.notional_usdt) or "0",
+                slice_usdt=dec_to_str(cost_est.slice_usdt) or "0",
+                clip_usdt=dec_to_str(cost_est.clip_usdt) or "0",
+                has_spot_market=cost_est.has_spot_market,
+                fee_source=cost_est.fee_source,
+                maker_fee_bps=quantize_str(cost_est.maker_fee_bps, 2) or "0.00",
+                taker_fee_bps=quantize_str(cost_est.taker_fee_bps, 2) or "0.00",
+                open_fee_bps=quantize_str(cost_est.open_fee_bps, 2) or "0.00",
+                open_fee_usdt=quantize_str(cost_est.open_fee_usdt, 2) or "0.00",
+                spot_best_bid=dec_to_str(cost_est.spot_best_bid),
+                spot_best_ask=dec_to_str(cost_est.spot_best_ask),
+                spot_spread_bps=quantize_str(cost_est.spot_spread_bps, 2),
+                perp_best_bid=dec_to_str(cost_est.perp_best_bid),
+                perp_best_ask=dec_to_str(cost_est.perp_best_ask),
+                perp_spread_bps=quantize_str(cost_est.perp_spread_bps, 2),
+                maker_quote_price=dec_to_str(cost_est.maker_quote_price),
+                taker_vwap_price=dec_to_str(cost_est.taker_vwap_price),
+                taker_depth_sufficient=cost_est.taker_depth_sufficient,
+                taker_half_spread_bps=quantize_str(cost_est.taker_half_spread_bps, 2)
+                or "0.00",
+                taker_depth_slippage_bps=quantize_str(cost_est.taker_depth_slippage_bps, 2)
+                or "0.00",
+                open_taker_slippage_bps=quantize_str(cost_est.open_taker_slippage_bps, 2)
+                or "0.00",
+                open_taker_slippage_usdt=quantize_str(cost_est.open_taker_slippage_usdt, 2)
+                or "0.00",
+                close_taker_slippage_bps=quantize_str(cost_est.close_taker_slippage_bps, 2)
+                or "0.00",
+                open_friction_cost_bps=quantize_str(cost_est.open_friction_cost_bps, 2)
+                or "0.00",
+                open_friction_cost_usdt=quantize_str(cost_est.open_friction_cost_usdt, 2)
+                or "0.00",
+                mid_premium_bps=quantize_str(cost_est.mid_premium_bps, 2),
+                entry_basis_bps=quantize_str(cost_est.entry_basis_bps, 2),
+                open_net_with_basis_bps=quantize_str(cost_est.open_net_with_basis_bps, 2),
+                open_net_with_basis_usdt=quantize_str(cost_est.open_net_with_basis_usdt, 2),
+                round_trip_fee_bps=quantize_str(cost_est.round_trip_fee_bps, 2) or "0.00",
+                round_trip_friction_cost_bps=quantize_str(
+                    cost_est.round_trip_friction_cost_bps, 2
+                )
+                or "0.00",
+                round_trip_friction_cost_usdt=quantize_str(
+                    cost_est.round_trip_friction_cost_usdt, 2
+                )
+                or "0.00",
+                round_trip_with_basis_bps=quantize_str(
+                    cost_est.round_trip_with_basis_bps, 2
+                ),
+                round_trip_with_basis_usdt=quantize_str(
+                    cost_est.round_trip_with_basis_usdt, 2
+                ),
+                warning=cost_est.warning,
+            ),
+            breakeven_scenarios=[
+                BreakevenScenarioResponse(
+                    basis=s.basis,
+                    label=s.label,
+                    daily_net_rate_pct=quantize_str(s.daily_net_rate * _PCT_MULTIPLIER, 4)
+                    or "0.0000",
+                    daily_net_bps=quantize_str(s.daily_net_rate * _BPS_MULTIPLIER, 2)
+                    or "0.00",
+                    daily_net_profit_usdt=quantize_str(s.daily_net_profit_usdt, 2)
+                    or "0.00",
+                    net_apr_pct=quantize_str(s.net_apr_pct, 2) or "0.00",
+                    open_breakeven_days=quantize_str(s.open_breakeven_days, 2),
+                    open_breakeven_hours=quantize_str(s.open_breakeven_hours, 1),
+                    open_breakeven_periods=quantize_str(s.open_breakeven_periods, 1),
+                    open_with_basis_breakeven_days=quantize_str(
+                        s.open_with_basis_breakeven_days, 2
+                    ),
+                    round_trip_breakeven_days=quantize_str(s.round_trip_breakeven_days, 2),
+                    round_trip_breakeven_hours=quantize_str(
+                        s.round_trip_breakeven_hours, 1
+                    ),
+                    round_trip_breakeven_periods=quantize_str(
+                        s.round_trip_breakeven_periods, 1
+                    ),
+                )
+                for s in scenarios
+            ],
+            history_points=[
+                FundingHistoryItemResponse(
+                    ts_ms=pt.funding_ts_ms,
+                    funding_rate=dec_to_str(pt.funding_rate) or "0",
+                    funding_rate_pct=quantize_str(pt.funding_rate * _PCT_MULTIPLIER, 4)
+                    or "0.0000",
+                    realized_rate=dec_to_str(pt.realized_rate) or "0",
+                    realized_rate_pct=quantize_str(pt.realized_rate * _PCT_MULTIPLIER, 4)
+                    or "0.0000",
+                )
+                for pt in history_pts
+            ],
+            ts_ms=ref_now,
+        )
 
     async def check_risk_and_alert_once(self) -> None:
         """Inspect account margin ratio & funding inversion and emit alerts when needed."""
@@ -518,13 +1137,14 @@ class OkxPortfolioService:
         summary = await self.get_portfolio_snapshot(force_refresh=True)
         now_mono = time.monotonic()
 
+        venue_label = self.venue.value.upper()
         margin_str = summary.account_health.margin_ratio
         if margin_str is not None:
             margin_ratio = Decimal(margin_str)
             if margin_ratio < self.min_margin_ratio_alert:
                 if self._can_alert("margin_ratio", now_mono):
                     await self.notifier.send_alert(
-                        title="OKX Margin Ratio Alert",
+                        title=f"{venue_label} Margin Ratio Alert",
                         message=(
                             f"Unified account margin_ratio={margin_ratio} < "
                             f"threshold={self.min_margin_ratio_alert} (env={self.env.value})"
@@ -542,7 +1162,7 @@ class OkxPortfolioService:
                     alert_key = f"invert:{pair.perp_symbol}"
                     if self._can_alert(alert_key, now_mono):
                         await self.notifier.send_alert(
-                            title="OKX Funding Rate Inversion Alert",
+                            title=f"{venue_label} Funding Rate Inversion Alert",
                             message=(
                                 f"{pair.perp_symbol} ({pair.direction}) net APR inverted at "
                                 f"{pair.net_apr_pct}% for {streak} consecutive checks."
@@ -573,3 +1193,11 @@ class OkxPortfolioService:
                 raise
             except Exception as exc:
                 logger.warning(f"Portfolio risk monitor cycle error: {exc}")
+
+
+class OkxPortfolioService(VenuePortfolioService):
+    """Backwards-compatible OKX alias for `VenuePortfolioService`."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        kwargs.setdefault("venue", VenueId.OKX)
+        super().__init__(**kwargs)

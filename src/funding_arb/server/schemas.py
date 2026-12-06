@@ -14,6 +14,7 @@ from funding_arb.config.schema import (
     SystemConfig,
     TaskTargetConfig,
 )
+from funding_arb.core.types import extract_base_ccy
 from funding_arb.core.enums import (
     AccountMode,
     ArbAction,
@@ -82,7 +83,7 @@ SafeDecimal = Annotated[Decimal, BeforeValidator(_parse_safe_decimal)]
 class ExchangeCreateParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    account_mode: AccountMode = AccountMode.UNIFIED_MULTI_CCY
+    account_mode: AccountMode | None = None
     margin_mode: MarginMode = MarginMode.CROSS
     leverage: int = Field(default=3, ge=1, le=20)
     pos_mode: PositionMode = PositionMode.NET
@@ -168,7 +169,7 @@ class TaskCreateRequest(BaseModel):
     def resolved_symbol_base(self) -> str:
         if self.symbol_base and self.symbol_base.strip():
             return self.symbol_base.strip().upper()
-        return self.spot_symbol.strip().split("-")[0].upper()
+        return extract_base_ccy(self.spot_symbol, self.symbol_quote)
 
     def to_app_config(
         self,
@@ -176,10 +177,21 @@ class TaskCreateRequest(BaseModel):
         resolved_env: Environment,
         state_db_path: str,
         resolved_task_id: str,
+        venue: VenueId = VenueId.OKX,
+        default_account_mode: AccountMode | None = None,
     ) -> AppConfig:
-        """Convert API request into a fully validated `AppConfig` pinned to OKX."""
+        """Convert API request into a fully validated `AppConfig` pinned to a single venue."""
         base_ccy = self.resolved_symbol_base()
         quote_ccy = self.symbol_quote.strip().upper()
+        eff_account_mode = (
+            self.exchange.account_mode
+            or default_account_mode
+            or (
+                AccountMode.PORTFOLIO_MARGIN
+                if venue == VenueId.BINANCE
+                else AccountMode.UNIFIED_MULTI_CCY
+            )
+        )
         return AppConfig(
             system=SystemConfig(
                 env=resolved_env,
@@ -187,8 +199,8 @@ class TaskCreateRequest(BaseModel):
                 reconcile_interval_sec=self.reconcile_interval_sec,
             ),
             exchange=ExchangeConfig(
-                venue=VenueId.OKX,
-                account_mode=self.exchange.account_mode,
+                venue=venue,
+                account_mode=eff_account_mode,
                 margin_mode=self.exchange.margin_mode,
                 leverage=self.exchange.leverage,
                 pos_mode=self.exchange.pos_mode,
@@ -263,6 +275,7 @@ class AccountHealthResponse(BaseModel):
 class ServiceStatusResponse(BaseModel):
     status: str = "ok"
     venue: str = "okx"
+    available_venues: list[str] = Field(default_factory=lambda: ["okx"])
     env: str
     simulated: bool
     auth_required: bool
@@ -396,6 +409,15 @@ class ScanOpportunityResponse(BaseModel):
     net_apr_pct: str
     breakeven_days: str | None = None
     volume_24h_usdt: str
+    spot_price: str | None = None
+    perp_price: str | None = None
+    premium_pct: str | None = None
+    premium_bps: str | None = None
+    premium_24h_avg_pct: str | None = None
+    premium_7d_avg_pct: str | None = None
+    premium_7d_min_pct: str | None = None
+    premium_7d_max_pct: str | None = None
+    premium_7d_percentile: str | None = None
 
 
 class PortfolioPairResponse(BaseModel):
@@ -427,6 +449,46 @@ class PortfolioPairResponse(BaseModel):
     is_rate_inverted: bool = False
     arb_notional_usdt: str
     recommended_close_qty_base: str
+    spot_price: str | None = None
+    perp_price: str | None = None
+    premium_pct: str | None = None
+    premium_bps: str | None = None
+    premium_24h_avg_pct: str | None = None
+    premium_7d_avg_pct: str | None = None
+    premium_7d_min_pct: str | None = None
+    premium_7d_max_pct: str | None = None
+    premium_7d_percentile: str | None = None
+
+
+class PremiumHistoryPointResponse(BaseModel):
+    ts_ms: int
+    spot_price: str
+    perp_price: str
+    premium_pct: str
+    premium_bps: str
+
+
+class PremiumHistoryResponse(BaseModel):
+    spot_symbol: str
+    perp_symbol: str
+    window: str
+    bar: str
+    current_spot_price: str | None = None
+    current_perp_price: str | None = None
+    current_premium_pct: str | None = None
+    current_premium_bps: str | None = None
+    avg_premium_pct: str | None = None
+    avg_premium_bps: str | None = None
+    median_premium_pct: str | None = None
+    median_premium_bps: str | None = None
+    min_premium_pct: str | None = None
+    min_premium_bps: str | None = None
+    max_premium_pct: str | None = None
+    max_premium_bps: str | None = None
+    current_percentile: str | None = None
+    sample_count: int
+    points: list[PremiumHistoryPointResponse]
+    ts_ms: int
 
 
 class PortfolioSummaryResponse(BaseModel):
@@ -442,3 +504,112 @@ class PortfolioSummaryResponse(BaseModel):
     risk_monitor_enabled: bool
     ts_ms: int
     warning: str | None = None
+
+
+class FundingHistoryItemResponse(BaseModel):
+    ts_ms: int
+    funding_rate: str
+    funding_rate_pct: str
+    realized_rate: str
+    realized_rate_pct: str
+
+
+class FundingWindowStatsResponse(BaseModel):
+    window: str
+    window_days: int
+    settlement_count: int
+    covered_days: str
+    cumulative_rate_pct: str
+    directional_cumulative_rate_pct: str
+    avg_rate_pct: str
+    min_rate_pct: str
+    max_rate_pct: str
+    positive_count: int
+    negative_count: int
+    favorable_count: int
+    consistency_pct: str
+    daily_net_rate_pct: str
+    daily_net_bps: str
+    daily_net_profit_usdt: str
+    gross_apr_pct: str
+    net_apr_pct: str
+
+
+class ExecutionCostResponse(BaseModel):
+    direction: str
+    maker_leg: str
+    notional_usdt: str
+    slice_usdt: str
+    clip_usdt: str
+    has_spot_market: bool
+    fee_source: str
+    maker_fee_bps: str
+    taker_fee_bps: str
+    open_fee_bps: str
+    open_fee_usdt: str
+    spot_best_bid: str | None = None
+    spot_best_ask: str | None = None
+    spot_spread_bps: str | None = None
+    perp_best_bid: str | None = None
+    perp_best_ask: str | None = None
+    perp_spread_bps: str | None = None
+    maker_quote_price: str | None = None
+    taker_vwap_price: str | None = None
+    taker_depth_sufficient: bool
+    taker_half_spread_bps: str
+    taker_depth_slippage_bps: str
+    open_taker_slippage_bps: str
+    open_taker_slippage_usdt: str
+    close_taker_slippage_bps: str
+    open_friction_cost_bps: str
+    open_friction_cost_usdt: str
+    mid_premium_bps: str | None = None
+    entry_basis_bps: str | None = None
+    open_net_with_basis_bps: str | None = None
+    open_net_with_basis_usdt: str | None = None
+    round_trip_fee_bps: str
+    round_trip_friction_cost_bps: str
+    round_trip_friction_cost_usdt: str
+    round_trip_with_basis_bps: str | None = None
+    round_trip_with_basis_usdt: str | None = None
+    warning: str | None = None
+
+
+class BreakevenScenarioResponse(BaseModel):
+    basis: str
+    label: str
+    daily_net_rate_pct: str
+    daily_net_bps: str
+    daily_net_profit_usdt: str
+    net_apr_pct: str
+    open_breakeven_days: str | None = None
+    open_breakeven_hours: str | None = None
+    open_breakeven_periods: str | None = None
+    open_with_basis_breakeven_days: str | None = None
+    round_trip_breakeven_days: str | None = None
+    round_trip_breakeven_hours: str | None = None
+    round_trip_breakeven_periods: str | None = None
+
+
+class OpportunityDetailResponse(BaseModel):
+    spot_symbol: str
+    perp_symbol: str
+    base_ccy: str
+    direction: str
+    recommended_direction: str
+    has_spot_market: bool
+    current_funding_rate_pct: str
+    predicted_funding_rate_pct: str | None = None
+    interval_hours: str
+    next_funding_ts_ms: int
+    borrow_apr_pct: str
+    fee_rates_spot_maker_bps: str
+    fee_rates_spot_taker_bps: str
+    fee_rates_swap_maker_bps: str
+    fee_rates_swap_taker_bps: str
+    fee_source: str
+    windows: list[FundingWindowStatsResponse]
+    cost_estimate: ExecutionCostResponse
+    breakeven_scenarios: list[BreakevenScenarioResponse]
+    history_points: list[FundingHistoryItemResponse]
+    ts_ms: int

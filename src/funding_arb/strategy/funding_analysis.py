@@ -1,0 +1,515 @@
+"""
+Pure-Decimal Funding History Analytics (1d / 3d / 7d), Maker+Taker L2 Orderbook Cost
+Decomposition, and Breakeven Period Estimator.
+"""
+
+from decimal import Decimal
+
+from funding_arb.core.enums import ArbAction, ArbDirection, LegType, OrderSide, VenueId
+from funding_arb.core.types import (
+    AccountFeeRates,
+    BreakevenScenario,
+    ExecutionCostEstimate,
+    FundingHistoryPoint,
+    FundingWindowStats,
+    OrderBookSnapshot,
+    PriceLevel,
+)
+from funding_arb.strategy.quoter import BPS_DIVISOR, compute_effective_basis_bps
+
+_DAY_MS = 24 * 3600 * 1000
+_PCT_MULTIPLIER = Decimal("100")
+_DAYS_PER_YEAR = Decimal("365")
+
+# OKX regular Lv1 fee baseline (bps): Spot 0.08% / 0.10%, USDT-M Swap 0.02% / 0.05%
+DEFAULT_OKX_FEE_RATES = AccountFeeRates(
+    spot_maker_bps=Decimal("8"),
+    spot_taker_bps=Decimal("10"),
+    swap_maker_bps=Decimal("2"),
+    swap_taker_bps=Decimal("5"),
+    source="okx_default_lv1",
+)
+
+# Binance regular Lv0 fee baseline (bps): Spot 0.10% / 0.10%, USD-M Perp 0.02% / 0.05%
+DEFAULT_BINANCE_FEE_RATES = AccountFeeRates(
+    spot_maker_bps=Decimal("10"),
+    spot_taker_bps=Decimal("10"),
+    swap_maker_bps=Decimal("2"),
+    swap_taker_bps=Decimal("5"),
+    source="binance_default_lv0",
+)
+
+
+def default_fee_rates_for_venue(venue: VenueId) -> AccountFeeRates:
+    if venue == VenueId.BINANCE:
+        return DEFAULT_BINANCE_FEE_RATES
+    return DEFAULT_OKX_FEE_RATES
+
+
+def summarize_funding_window(
+    points: list[FundingHistoryPoint],
+    *,
+    window: str,
+    window_days: int,
+    direction: ArbDirection,
+    borrow_apr_pct: Decimal,
+    default_interval_hours: Decimal,
+    ref_ts_ms: int,
+) -> FundingWindowStats:
+    """Summarize realized funding history over the trailing `window_days` days."""
+    cutoff_ms = ref_ts_ms - window_days * _DAY_MS
+    sub = sorted(
+        (p for p in points if p.funding_ts_ms >= cutoff_ms),
+        key=lambda p: p.funding_ts_ms,
+    )
+    daily_borrow_rate = (
+        (borrow_apr_pct / _PCT_MULTIPLIER) / _DAYS_PER_YEAR
+        if direction == ArbDirection.NEGATIVE and borrow_apr_pct > Decimal("0")
+        else Decimal("0")
+    )
+
+    if not sub:
+        return FundingWindowStats(
+            window=window,
+            window_days=window_days,
+            settlement_count=0,
+            covered_days=Decimal("0"),
+            cumulative_rate=Decimal("0"),
+            directional_cumulative_rate=Decimal("0"),
+            avg_rate=Decimal("0"),
+            min_rate=Decimal("0"),
+            max_rate=Decimal("0"),
+            positive_count=0,
+            negative_count=0,
+            favorable_count=0,
+            consistency_pct=Decimal("0"),
+            daily_gross_rate=Decimal("0"),
+            daily_borrow_rate=daily_borrow_rate,
+            daily_net_rate=Decimal("0"),
+            gross_apr_pct=Decimal("0"),
+            net_apr_pct=Decimal("0"),
+        )
+
+    n = len(sub)
+    default_period_days = default_interval_hours / Decimal("24")
+    if n == 1:
+        covered_days = default_period_days
+    else:
+        last_gap_ms = sub[-1].funding_ts_ms - sub[-2].funding_ts_ms
+        span_ms = (sub[-1].funding_ts_ms - sub[0].funding_ts_ms) + last_gap_ms
+        raw_days = Decimal(span_ms) / Decimal(_DAY_MS)
+        covered_days = raw_days if raw_days > default_period_days else default_period_days
+
+    rates = [p.realized_rate for p in sub]
+    cumulative_rate = sum(rates, Decimal("0"))
+    directional_cumulative_rate = (
+        cumulative_rate if direction == ArbDirection.POSITIVE else -cumulative_rate
+    )
+    avg_rate = cumulative_rate / Decimal(n)
+    min_rate = min(rates)
+    max_rate = max(rates)
+
+    positive_count = sum(1 for r in rates if r > Decimal("0"))
+    negative_count = sum(1 for r in rates if r < Decimal("0"))
+    favorable_count = (
+        positive_count if direction == ArbDirection.POSITIVE else negative_count
+    )
+    consistency_pct = (Decimal(favorable_count) / Decimal(n)) * _PCT_MULTIPLIER
+
+    daily_gross_rate = directional_cumulative_rate / covered_days
+    daily_net_rate = daily_gross_rate - daily_borrow_rate
+    gross_apr_pct = daily_gross_rate * _DAYS_PER_YEAR * _PCT_MULTIPLIER
+    net_apr_pct = daily_net_rate * _DAYS_PER_YEAR * _PCT_MULTIPLIER
+
+    return FundingWindowStats(
+        window=window,
+        window_days=window_days,
+        settlement_count=n,
+        covered_days=covered_days,
+        cumulative_rate=cumulative_rate,
+        directional_cumulative_rate=directional_cumulative_rate,
+        avg_rate=avg_rate,
+        min_rate=min_rate,
+        max_rate=max_rate,
+        positive_count=positive_count,
+        negative_count=negative_count,
+        favorable_count=favorable_count,
+        consistency_pct=consistency_pct,
+        daily_gross_rate=daily_gross_rate,
+        daily_borrow_rate=daily_borrow_rate,
+        daily_net_rate=daily_net_rate,
+        gross_apr_pct=gross_apr_pct,
+        net_apr_pct=net_apr_pct,
+    )
+
+
+def walk_orderbook_vwap_usdt(
+    levels: tuple[PriceLevel, ...],
+    target_usdt: Decimal,
+) -> tuple[Decimal | None, Decimal, Decimal, bool]:
+    """
+    Walk one side of a normalized orderbook until `target_usdt` notional is filled.
+    Returns `(vwap_price, filled_usdt, filled_base, depth_sufficient)`.
+    """
+    if target_usdt <= Decimal("0") or not levels:
+        return None, Decimal("0"), Decimal("0"), False
+
+    remaining_usdt = target_usdt
+    filled_usdt = Decimal("0")
+    filled_base = Decimal("0")
+
+    for level in levels:
+        if level.price <= Decimal("0") or level.qty_base <= Decimal("0"):
+            continue
+        level_usdt = level.price * level.qty_base
+        take_usdt = remaining_usdt if remaining_usdt <= level_usdt else level_usdt
+        take_base = take_usdt / level.price
+        filled_usdt += take_usdt
+        filled_base += take_base
+        remaining_usdt -= take_usdt
+        if remaining_usdt <= Decimal("0"):
+            break
+
+    if filled_base <= Decimal("0"):
+        return None, Decimal("0"), Decimal("0"), False
+
+    vwap = filled_usdt / filled_base
+    return vwap, filled_usdt, filled_base, remaining_usdt <= Decimal("0")
+
+
+def _leg_sides_for_direction(
+    direction: ArbDirection,
+    action: ArbAction,
+) -> tuple[OrderSide, OrderSide]:
+    """Return `(spot_side, perp_side)` for the requested direction and action."""
+    if direction == ArbDirection.POSITIVE:
+        if action == ArbAction.OPEN:
+            return OrderSide.BUY, OrderSide.SELL
+        return OrderSide.SELL, OrderSide.BUY
+    if action == ArbAction.OPEN:
+        return OrderSide.SELL, OrderSide.BUY
+    return OrderSide.BUY, OrderSide.SELL
+
+
+def _book_top_spread_bps(
+    book: OrderBookSnapshot | None,
+) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+    if book is None or book.best_bid is None or book.best_ask is None:
+        return None, None, None
+    bid_px = book.best_bid.price
+    ask_px = book.best_ask.price
+    mid_px = book.mid_price
+    if mid_px is None or mid_px <= Decimal("0"):
+        return bid_px, ask_px, None
+    spread_bps = ((ask_px - bid_px) / mid_px) * BPS_DIVISOR
+    return bid_px, ask_px, spread_bps
+
+
+def _taker_slippage_from_book(
+    book: OrderBookSnapshot | None,
+    side: OrderSide,
+    clip_usdt: Decimal,
+) -> tuple[Decimal | None, Decimal, Decimal, Decimal, bool]:
+    """
+    Compute `(vwap_price, half_spread_bps, depth_slippage_bps, total_slippage_bps, sufficient)`
+    relative to `book.mid_price`.
+    """
+    if (
+        book is None
+        or book.best_bid is None
+        or book.best_ask is None
+        or book.mid_price is None
+        or book.mid_price <= Decimal("0")
+    ):
+        return None, Decimal("0"), Decimal("0"), Decimal("0"), False
+
+    mid = book.mid_price
+    if side == OrderSide.BUY:
+        levels = book.asks
+        touch_px = book.best_ask.price
+        vwap, _, _, sufficient = walk_orderbook_vwap_usdt(levels, clip_usdt)
+        half_spread = max(Decimal("0"), ((touch_px - mid) / mid) * BPS_DIVISOR)
+        if vwap is None:
+            return None, half_spread, Decimal("0"), half_spread, False
+        depth_slip = max(Decimal("0"), ((vwap - touch_px) / mid) * BPS_DIVISOR)
+        total_slip = max(Decimal("0"), ((vwap - mid) / mid) * BPS_DIVISOR)
+        return vwap, half_spread, depth_slip, total_slip, sufficient
+
+    levels = book.bids
+    touch_px = book.best_bid.price
+    vwap, _, _, sufficient = walk_orderbook_vwap_usdt(levels, clip_usdt)
+    half_spread = max(Decimal("0"), ((mid - touch_px) / mid) * BPS_DIVISOR)
+    if vwap is None:
+        return None, half_spread, Decimal("0"), half_spread, False
+    depth_slip = max(Decimal("0"), ((touch_px - vwap) / mid) * BPS_DIVISOR)
+    total_slip = max(Decimal("0"), ((mid - vwap) / mid) * BPS_DIVISOR)
+    return vwap, half_spread, depth_slip, total_slip, sufficient
+
+
+def estimate_maker_taker_costs(
+    *,
+    direction: ArbDirection,
+    maker_leg: LegType,
+    notional_usdt: Decimal,
+    slice_usdt: Decimal,
+    spot_book: OrderBookSnapshot | None,
+    perp_book: OrderBookSnapshot | None,
+    fee_rates: AccountFeeRates,
+    venue: VenueId = VenueId.OKX,
+    maker_fee_bps_override: Decimal | None = None,
+    taker_fee_bps_override: Decimal | None = None,
+) -> ExecutionCostEstimate:
+    """
+    Estimate Maker+Taker opening & round-trip execution costs from real L2 orderbooks.
+
+    - `open_friction_cost_bps = open_fee_bps + open_taker_slippage_bps`
+    - `open_net_with_basis_bps = open_fee_bps - entry_basis_bps` (when both spot & perp books exist,
+      already incorporating spread & depth impact via Maker touch + Taker VWAP).
+    """
+    clip_usdt = notional_usdt if notional_usdt <= slice_usdt else slice_usdt
+    if maker_leg == LegType.SPOT:
+        default_maker_fee = fee_rates.spot_maker_bps
+        default_taker_fee = fee_rates.swap_taker_bps
+    else:
+        default_maker_fee = fee_rates.swap_maker_bps
+        default_taker_fee = fee_rates.spot_taker_bps
+
+    maker_fee_bps = (
+        maker_fee_bps_override if maker_fee_bps_override is not None else default_maker_fee
+    )
+    taker_fee_bps = (
+        taker_fee_bps_override if taker_fee_bps_override is not None else default_taker_fee
+    )
+    fee_source = (
+        "custom"
+        if (maker_fee_bps_override is not None or taker_fee_bps_override is not None)
+        else fee_rates.source
+    )
+
+    open_fee_bps = maker_fee_bps + taker_fee_bps
+    open_fee_usdt = (notional_usdt * open_fee_bps) / BPS_DIVISOR
+    round_trip_fee_bps = open_fee_bps * Decimal("2")
+
+    spot_bid, spot_ask, spot_spread_bps = _book_top_spread_bps(spot_book)
+    perp_bid, perp_ask, perp_spread_bps = _book_top_spread_bps(perp_book)
+    has_spot_market = spot_bid is not None and spot_ask is not None
+
+    open_spot_side, open_perp_side = _leg_sides_for_direction(direction, ArbAction.OPEN)
+    close_spot_side, close_perp_side = _leg_sides_for_direction(direction, ArbAction.CLOSE)
+
+    if maker_leg == LegType.SPOT:
+        maker_book = spot_book
+        taker_book = perp_book
+        open_maker_side = open_spot_side
+        open_taker_side = open_perp_side
+        close_taker_side = close_perp_side
+    else:
+        maker_book = perp_book
+        taker_book = spot_book
+        open_maker_side = open_perp_side
+        open_taker_side = open_spot_side
+        close_taker_side = close_spot_side
+
+    (
+        taker_vwap_price,
+        taker_half_spread_bps,
+        taker_depth_slippage_bps,
+        open_taker_slippage_bps,
+        taker_depth_sufficient,
+    ) = _taker_slippage_from_book(taker_book, open_taker_side, clip_usdt)
+
+    _, _, _, close_taker_slippage_bps, close_depth_sufficient = _taker_slippage_from_book(
+        taker_book, close_taker_side, clip_usdt
+    )
+
+    open_taker_slippage_usdt = (notional_usdt * open_taker_slippage_bps) / BPS_DIVISOR
+    open_friction_cost_bps = open_fee_bps + open_taker_slippage_bps
+    open_friction_cost_usdt = (notional_usdt * open_friction_cost_bps) / BPS_DIVISOR
+
+    round_trip_friction_cost_bps = (
+        round_trip_fee_bps + open_taker_slippage_bps + close_taker_slippage_bps
+    )
+    round_trip_friction_cost_usdt = (notional_usdt * round_trip_friction_cost_bps) / BPS_DIVISOR
+
+    maker_quote_price: Decimal | None = None
+    if maker_book is not None and maker_book.best_bid is not None and maker_book.best_ask is not None:
+        maker_quote_price = (
+            maker_book.best_bid.price
+            if open_maker_side == OrderSide.BUY
+            else maker_book.best_ask.price
+        )
+
+    mid_premium_bps: Decimal | None = None
+    entry_basis_bps: Decimal | None = None
+    open_net_with_basis_bps: Decimal | None = None
+    open_net_with_basis_usdt: Decimal | None = None
+    round_trip_with_basis_bps: Decimal | None = None
+    round_trip_with_basis_usdt: Decimal | None = None
+
+    if (
+        has_spot_market
+        and spot_book is not None
+        and spot_book.mid_price is not None
+        and spot_book.mid_price > Decimal("0")
+        and perp_book is not None
+        and perp_book.mid_price is not None
+    ):
+        mid_premium_bps = (
+            (perp_book.mid_price - spot_book.mid_price) / spot_book.mid_price
+        ) * BPS_DIVISOR
+
+    if has_spot_market and maker_quote_price is not None and taker_vwap_price is not None:
+        if open_taker_side == OrderSide.BUY:
+            buy_px = taker_vwap_price
+            sell_px = maker_quote_price
+        else:
+            buy_px = maker_quote_price
+            sell_px = taker_vwap_price
+        entry_basis_bps = compute_effective_basis_bps(
+            buy_leg_price=buy_px,
+            sell_leg_price=sell_px,
+        )
+        open_net_with_basis_bps = open_fee_bps - entry_basis_bps
+        open_net_with_basis_usdt = (notional_usdt * open_net_with_basis_bps) / BPS_DIVISOR
+        round_trip_with_basis_bps = (
+            open_net_with_basis_bps + open_fee_bps + close_taker_slippage_bps
+        )
+        round_trip_with_basis_usdt = (notional_usdt * round_trip_with_basis_bps) / BPS_DIVISOR
+
+    warning: str | None = None
+    if not has_spot_market:
+        venue_label = "Binance" if venue == VenueId.BINANCE else "OKX"
+        warning = (
+            f"该永续合约在 {venue_label} 无现货交易对，无法进行期现双腿下单；"
+            "以下仅展示手续费与合约盘口参考，基差项置空。"
+        )
+    elif not taker_depth_sufficient or not close_depth_sufficient:
+        warning = "吃单侧当前 20 档盘口深度不足单次切片规模，已按可用深度估算滑点。"
+
+    return ExecutionCostEstimate(
+        direction=direction,
+        maker_leg=maker_leg,
+        notional_usdt=notional_usdt,
+        slice_usdt=slice_usdt,
+        clip_usdt=clip_usdt,
+        has_spot_market=has_spot_market,
+        fee_source=fee_source,
+        maker_fee_bps=maker_fee_bps,
+        taker_fee_bps=taker_fee_bps,
+        open_fee_bps=open_fee_bps,
+        open_fee_usdt=open_fee_usdt,
+        spot_best_bid=spot_bid,
+        spot_best_ask=spot_ask,
+        spot_spread_bps=spot_spread_bps,
+        perp_best_bid=perp_bid,
+        perp_best_ask=perp_ask,
+        perp_spread_bps=perp_spread_bps,
+        maker_quote_price=maker_quote_price,
+        taker_vwap_price=taker_vwap_price,
+        taker_depth_sufficient=taker_depth_sufficient,
+        taker_half_spread_bps=taker_half_spread_bps,
+        taker_depth_slippage_bps=taker_depth_slippage_bps,
+        open_taker_slippage_bps=open_taker_slippage_bps,
+        open_taker_slippage_usdt=open_taker_slippage_usdt,
+        close_taker_slippage_bps=close_taker_slippage_bps,
+        open_friction_cost_bps=open_friction_cost_bps,
+        open_friction_cost_usdt=open_friction_cost_usdt,
+        mid_premium_bps=mid_premium_bps,
+        entry_basis_bps=entry_basis_bps,
+        open_net_with_basis_bps=open_net_with_basis_bps,
+        open_net_with_basis_usdt=open_net_with_basis_usdt,
+        round_trip_fee_bps=round_trip_fee_bps,
+        round_trip_friction_cost_bps=round_trip_friction_cost_bps,
+        round_trip_friction_cost_usdt=round_trip_friction_cost_usdt,
+        round_trip_with_basis_bps=round_trip_with_basis_bps,
+        round_trip_with_basis_usdt=round_trip_with_basis_usdt,
+        warning=warning,
+    )
+
+
+def _solve_breakeven(
+    cost_bps: Decimal | None,
+    daily_net_bps: Decimal,
+    interval_hours: Decimal,
+) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+    if cost_bps is None or daily_net_bps <= Decimal("0"):
+        return None, None, None
+    if cost_bps <= Decimal("0"):
+        return Decimal("0"), Decimal("0"), Decimal("0")
+    days = cost_bps / daily_net_bps
+    hours = days * Decimal("24")
+    periods = hours / interval_hours if interval_hours > Decimal("0") else None
+    return days, hours, periods
+
+
+def compute_breakeven_scenarios(
+    *,
+    current_funding_rate: Decimal,
+    interval_hours: Decimal,
+    direction: ArbDirection,
+    borrow_apr_pct: Decimal,
+    windows: list[FundingWindowStats],
+    cost_estimate: ExecutionCostEstimate,
+) -> list[BreakevenScenario]:
+    """Compute breakeven timelines across `current`, `1d`, `3d`, and `7d` funding baselines."""
+    periods_per_day = Decimal("24") / interval_hours
+    directional_current = (
+        current_funding_rate if direction == ArbDirection.POSITIVE else -current_funding_rate
+    )
+    daily_borrow_rate = (
+        (borrow_apr_pct / _PCT_MULTIPLIER) / _DAYS_PER_YEAR
+        if direction == ArbDirection.NEGATIVE and borrow_apr_pct > Decimal("0")
+        else Decimal("0")
+    )
+    current_daily_net = (directional_current * periods_per_day) - daily_borrow_rate
+    current_net_apr_pct = current_daily_net * _DAYS_PER_YEAR * _PCT_MULTIPLIER
+
+    window_labels = {
+        "1d": "近 1 天均值",
+        "3d": "近 3 天均值",
+        "7d": "近 7 天均值",
+    }
+    baselines: list[tuple[str, str, Decimal, Decimal]] = [
+        ("current", "当期费率", current_daily_net, current_net_apr_pct),
+    ]
+    for win_stat in windows:
+        baselines.append(
+            (
+                win_stat.window,
+                window_labels.get(win_stat.window, win_stat.window),
+                win_stat.daily_net_rate,
+                win_stat.net_apr_pct,
+            )
+        )
+
+    scenarios: list[BreakevenScenario] = []
+    for basis_key, label, daily_net_rate, net_apr_pct in baselines:
+        daily_net_bps = daily_net_rate * BPS_DIVISOR
+        daily_net_profit_usdt = cost_estimate.notional_usdt * daily_net_rate
+
+        open_days, open_hours, open_periods = _solve_breakeven(
+            cost_estimate.open_friction_cost_bps, daily_net_bps, interval_hours
+        )
+        basis_days, _, _ = _solve_breakeven(
+            cost_estimate.open_net_with_basis_bps, daily_net_bps, interval_hours
+        )
+        rt_days, rt_hours, rt_periods = _solve_breakeven(
+            cost_estimate.round_trip_friction_cost_bps, daily_net_bps, interval_hours
+        )
+        scenarios.append(
+            BreakevenScenario(
+                basis=basis_key,
+                label=label,
+                daily_net_rate=daily_net_rate,
+                daily_net_profit_usdt=daily_net_profit_usdt,
+                net_apr_pct=net_apr_pct,
+                open_breakeven_days=open_days,
+                open_breakeven_hours=open_hours,
+                open_breakeven_periods=open_periods,
+                open_with_basis_breakeven_days=basis_days,
+                round_trip_breakeven_days=rt_days,
+                round_trip_breakeven_hours=rt_hours,
+                round_trip_breakeven_periods=rt_periods,
+            )
+        )
+    return scenarios

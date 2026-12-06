@@ -1,5 +1,5 @@
 [Unit]
-Description=Funding-Arb OKX 24/7 Arbitrage Backend & Web Dashboard
+Description=Funding-Arb Multi-Venue (OKX & Binance) 24/7 Arbitrage Backend & Web Dashboard
 After=network-online.target
 Wants=network-online.target
 
@@ -8,7 +8,7 @@ Type=simple
 User=root
 WorkingDirectory=/root/funding-arb
 EnvironmentFile=/root/funding-arb/.env
-ExecStart=/root/funding-arb/.venv/bin/funding-arb serve --host 127.0.0.1 --port 8787 --db-path data/okx_state.sqlite3 --log-level INFO
+ExecStart=/root/funding-arb/.venv/bin/funding-arb serve --venue all --host 127.0.0.1 --port 8787 --db-path data/okx_state.sqlite3 --binance-db-path data/binance_state.sqlite3 --log-level INFO
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGTERM

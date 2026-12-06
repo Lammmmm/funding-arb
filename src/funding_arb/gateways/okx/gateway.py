@@ -29,10 +29,13 @@ from funding_arb.core.exceptions import (
 )
 from funding_arb.core.precision import base_qty_to_exchange_size, exchange_size_to_base_qty
 from funding_arb.core.types import (
+    AccountFeeRates,
     AccountHealth,
     AmendOrderRequest,
     BorrowRateSnapshot,
+    CandleBar,
     FillEvent,
+    FundingHistoryPoint,
     FundingSnapshot,
     InstrumentMeta,
     OrderBookSnapshot,
@@ -40,6 +43,7 @@ from funding_arb.core.types import (
     OrderState,
     PerpPositionSnapshot,
     SpotBalanceSnapshot,
+    TickerPriceSnapshot,
     now_ms,
 )
 from funding_arb.gateways.base import BaseExchangeGateway, GatewayCapabilities
@@ -58,13 +62,17 @@ from funding_arb.gateways.okx.mapper import (
     parse_okx_account_health,
     parse_okx_balance_details,
     parse_okx_borrow_rate,
+    parse_okx_candles,
     parse_okx_fill_event,
+    parse_okx_funding_history_point,
     parse_okx_funding_snapshot,
     parse_okx_instrument_meta,
     parse_okx_order_state,
     parse_okx_orderbook,
     parse_okx_public_borrow_rates,
     parse_okx_swap_position,
+    parse_okx_ticker,
+    parse_okx_trade_fee_rates,
 )
 from funding_arb.gateways.okx.ws_manager import OkxWsManager
 
@@ -418,25 +426,58 @@ class OkxExchangeGateway(BaseExchangeGateway):
             and str(item.get("state", "live")).lower() == "live"
         ]
 
-    async def get_swap_tickers_volume_usdt(self) -> dict[str, Decimal]:
-        """Fetch 24h USDT quote volume for all OKX SWAP pairs using exact Decimal math."""
+    async def get_tickers(
+        self, inst_type: InstrumentType
+    ) -> dict[str, TickerPriceSnapshot]:
+        """Batch-fetch public tickers (`SPOT` or `SWAP`) normalized into `TickerPriceSnapshot`."""
+        okx_inst_type = OKX_INST_TYPE_MAP[inst_type]
         data = await self.http.get(
             "/api/v5/market/tickers",
-            params={"instType": "SWAP"},
+            params={"instType": okx_inst_type},
             auth=False,
         )
-        volumes: dict[str, Decimal] = {}
+        tickers: dict[str, TickerPriceSnapshot] = {}
         for item in data:
-            inst_id = str(item.get("instId") or "")
-            if not inst_id:
-                continue
-            vol_ccy_raw = item.get("volCcy24h")
-            last_raw = item.get("last")
-            if vol_ccy_raw not in (None, "") and last_raw not in (None, ""):
-                volumes[inst_id] = Decimal(str(vol_ccy_raw)) * Decimal(str(last_raw))
-            else:
-                volumes[inst_id] = Decimal("0")
-        return volumes
+            snap = parse_okx_ticker(item)
+            if snap is not None:
+                tickers[snap.symbol] = snap
+        return tickers
+
+    async def get_ticker(
+        self, symbol: str, inst_type: InstrumentType | None = None
+    ) -> TickerPriceSnapshot | None:
+        """Fetch a single public ticker (`SPOT` or `SWAP`) by `instId`."""
+        _ = inst_type
+        data = await self.http.get(
+            "/api/v5/market/ticker",
+            params={"instId": symbol},
+            auth=False,
+        )
+        if not data:
+            return None
+        return parse_okx_ticker(data[0])
+
+    async def get_candles(
+        self,
+        symbol: str,
+        *,
+        bar: str = "1H",
+        limit: int = 168,
+        inst_type: InstrumentType | None = None,
+    ) -> list[CandleBar]:
+        """Fetch public OHLCV candles from `/api/v5/market/candles` sorted ascending by timestamp."""
+        _ = inst_type
+        data = await self.http.get(
+            "/api/v5/market/candles",
+            params={"instId": symbol, "bar": bar, "limit": str(limit)},
+            auth=False,
+        )
+        return parse_okx_candles(data)
+
+    async def get_swap_tickers_volume_usdt(self) -> dict[str, Decimal]:
+        """Fetch 24h USDT quote volume for all OKX SWAP pairs using exact Decimal math."""
+        tickers = await self.get_tickers(InstrumentType.PERP)
+        return {sym: snap.volume_24h_usdt for sym, snap in tickers.items()}
 
     async def get_all_funding_snapshots(
         self, symbols: list[str] | None = None
@@ -496,6 +537,79 @@ class OkxExchangeGateway(BaseExchangeGateway):
         if not pub_data:
             return rates
         return parse_okx_public_borrow_rates(pub_data[0])
+
+    async def get_funding_rate_history(
+        self,
+        perp_symbol: str,
+        *,
+        since_ts_ms: int | None = None,
+        limit_per_page: int = 100,
+        max_pages: int = 3,
+    ) -> list[FundingHistoryPoint]:
+        """
+        Paginate `/api/v5/public/funding-rate-history` back to `since_ts_ms`
+        (supporting 1h-interval contracts with up to 168 settlements per 7d).
+        Returns points sorted ascending by `funding_ts_ms`.
+        """
+        by_ts: dict[int, FundingHistoryPoint] = {}
+        after: str | None = None
+
+        for _ in range(max(1, max_pages)):
+            params: dict[str, Any] = {
+                "instId": perp_symbol,
+                "limit": str(limit_per_page),
+            }
+            if after is not None:
+                params["after"] = after
+
+            rows = await self.http.get(
+                "/api/v5/public/funding-rate-history",
+                params=params,
+                auth=False,
+            )
+            if not rows:
+                break
+
+            oldest_ts: int | None = None
+            for row in rows:
+                pt = parse_okx_funding_history_point(row)
+                if pt is None:
+                    continue
+                by_ts[pt.funding_ts_ms] = pt
+                if oldest_ts is None or pt.funding_ts_ms < oldest_ts:
+                    oldest_ts = pt.funding_ts_ms
+
+            if oldest_ts is None or len(rows) < limit_per_page:
+                break
+            if since_ts_ms is not None and oldest_ts <= since_ts_ms:
+                break
+            next_after = str(oldest_ts)
+            if next_after == after:
+                break
+            after = next_after
+
+        ordered = [by_ts[ts] for ts in sorted(by_ts.keys())]
+        if since_ts_ms is not None:
+            ordered = [pt for pt in ordered if pt.funding_ts_ms >= since_ts_ms]
+        return ordered
+
+    async def get_account_trade_fee_rates(self) -> AccountFeeRates:
+        """Query authenticated SPOT and USDT-SWAP trading fee tiers from OKX."""
+        spot_data, swap_data = await asyncio.gather(
+            self.http.get(
+                "/api/v5/account/trade-fee",
+                params={"instType": "SPOT"},
+                auth=True,
+            ),
+            self.http.get(
+                "/api/v5/account/trade-fee",
+                params={"instType": "SWAP"},
+                auth=True,
+            ),
+        )
+        spot_raw = spot_data[0] if spot_data else None
+        swap_raw = swap_data[0] if swap_data else None
+        return parse_okx_trade_fee_rates(spot_raw, swap_raw)
 
     @staticmethod
     def _ensure_okx_item_ok(data: list[dict[str, Any]], context: str) -> dict[str, Any]:

@@ -25,6 +25,7 @@ from loguru import logger
 from funding_arb.config.schema import AppConfig
 from funding_arb.core.enums import (
     Environment,
+    InstrumentType,
     LegRole,
     LegType,
     OrderPurpose,
@@ -48,6 +49,7 @@ from funding_arb.core.types import (
     AmendOrderRequest,
     FillEvent,
     InstrumentMeta,
+    LegSpec,
     OrderBookSnapshot,
     OrderRequest,
     OrderState,
@@ -143,6 +145,7 @@ class ArbitrageExecutionEngine:
         self._taker_meta: InstrumentMeta | None = None
 
         self._books: dict[str, OrderBookSnapshot] = {}
+        self._books_by_leg: dict[tuple[str, InstrumentType], OrderBookSnapshot] = {}
         self._active_maker_order: OrderState | None = None
         self._terminal_order_ids: set[str] = set()
         self._owned_orders: dict[str, PersistedOrderRecord] = {}
@@ -244,7 +247,7 @@ class ArbitrageExecutionEngine:
                 ):
                     raise PreTradeCheckError(f"Instrument metadata mismatch for {leg.symbol}")
 
-            if self.leg_plan.maker_leg.symbol == spot_leg.symbol:
+            if self.leg_plan.maker_leg.leg_type == LegType.SPOT:
                 self._maker_meta = self._spot_meta
                 self._taker_meta = self._perp_meta
             else:
@@ -257,8 +260,8 @@ class ArbitrageExecutionEngine:
             perp_book = await self.gateway.get_orderbook(
                 perp_leg.symbol, perp_leg.inst_type, depth=5
             )
-            self._books[spot_leg.symbol] = spot_book
-            self._books[perp_leg.symbol] = perp_book
+            self._store_orderbook(spot_book, fallback_inst_type=spot_leg.inst_type)
+            self._store_orderbook(perp_book, fallback_inst_type=perp_leg.inst_type)
 
             ref_price = self._get_ref_price()
             if ref_price is None:
@@ -1039,7 +1042,16 @@ class ArbitrageExecutionEngine:
             raise asyncio.CancelledError
 
     async def _on_orderbook(self, snapshot: OrderBookSnapshot) -> None:
-        self._books[snapshot.symbol] = snapshot
+        inferred_inst: InstrumentType | None = None
+        if (
+            snapshot.inst_type is None
+            and self.leg_plan.spot_leg.symbol != self.leg_plan.perp_leg.symbol
+        ):
+            if snapshot.symbol == self.leg_plan.spot_leg.symbol:
+                inferred_inst = self.leg_plan.spot_leg.inst_type
+            elif snapshot.symbol == self.leg_plan.perp_leg.symbol:
+                inferred_inst = self.leg_plan.perp_leg.inst_type
+        self._store_orderbook(snapshot, fallback_inst_type=inferred_inst)
         self._wake_event.set()
         if self.fsm.is_terminal or self._done_event.is_set():
             return
@@ -1274,8 +1286,8 @@ class ArbitrageExecutionEngine:
 
             maker_leg = self.leg_plan.maker_leg
             taker_leg = self.leg_plan.taker_leg
-            maker_book = self._books.get(maker_leg.symbol)
-            taker_book = self._books.get(taker_leg.symbol)
+            maker_book = self.get_book_for_leg(maker_leg)
+            taker_book = self.get_book_for_leg(taker_leg)
             if maker_book is None or taker_book is None:
                 return
             if (
@@ -1655,7 +1667,7 @@ class ArbitrageExecutionEngine:
             if not decision.should_hedge or decision.hedge_qty_base <= Decimal("0"):
                 return False
 
-            taker_book = self._books.get(self.leg_plan.taker_leg.symbol)
+            taker_book = self.get_book_for_leg(self.leg_plan.taker_leg)
             entered_hedging = False
             if self.fsm.state in {TaskState.RUNNING, TaskState.PAUSED_BASIS}:
                 await self._transition_to(TaskState.HEDGING, decision.reason.value)
@@ -2217,9 +2229,33 @@ class ArbitrageExecutionEngine:
             f"(task_id={self.config.task.task_id}, state_db={self.config.system.state_db_path})"
         )
 
+    @staticmethod
+    def _norm_book_inst_type(inst_type: InstrumentType) -> InstrumentType:
+        return InstrumentType.SPOT if inst_type == InstrumentType.MARGIN else inst_type
+
+    def _store_orderbook(
+        self,
+        snapshot: OrderBookSnapshot,
+        *,
+        fallback_inst_type: InstrumentType | None = None,
+    ) -> None:
+        self._books[snapshot.symbol] = snapshot
+        inst_type = snapshot.inst_type or fallback_inst_type
+        if inst_type is not None:
+            self._books_by_leg[(snapshot.symbol, self._norm_book_inst_type(inst_type))] = snapshot
+
+    def get_book_for_leg(self, leg: LegSpec) -> OrderBookSnapshot | None:
+        norm_inst = self._norm_book_inst_type(leg.inst_type)
+        book = self._books_by_leg.get((leg.symbol, norm_inst))
+        if book is not None:
+            return book
+        if self.leg_plan.spot_leg.symbol != self.leg_plan.perp_leg.symbol:
+            return self._books.get(leg.symbol)
+        return None
+
     def _get_ref_price(self) -> Decimal | None:
-        taker_book = self._books.get(self.leg_plan.taker_leg.symbol)
-        maker_book = self._books.get(self.leg_plan.maker_leg.symbol)
+        taker_book = self.get_book_for_leg(self.leg_plan.taker_leg)
+        maker_book = self.get_book_for_leg(self.leg_plan.maker_leg)
         for book in (taker_book, maker_book):
             if book is None:
                 continue

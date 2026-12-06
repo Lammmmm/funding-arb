@@ -700,6 +700,179 @@ body {
   justify-content: flex-end;
 }
 
+.modal-card-wide {
+  width: min(980px, 95vw);
+  max-height: 92vh;
+  overflow-y: auto;
+  gap: 12px;
+}
+
+.premium-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.premium-modal-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.premium-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+
+.premium-chart-box {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.premium-hover-bar {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+  min-height: 16px;
+}
+
+.premium-chart-wrap {
+  width: 100%;
+  overflow: hidden;
+}
+
+.premium-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.premium-sub {
+  font-size: 10px;
+  color: var(--text-muted);
+  margin-top: 2px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+.btn-xs {
+  padding: 1px 6px;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.percentile-badge {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  font-size: 10px;
+}
+
+.modal-card-xl {
+  width: min(1140px, 96vw);
+  max-height: 94vh;
+  overflow-y: auto;
+  gap: 12px;
+}
+
+.detail-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.detail-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.detail-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.detail-section-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.detail-param-bar {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin-bottom: 4px;
+}
+
+.detail-param-bar input,
+.detail-param-bar select {
+  min-width: 110px;
+}
+
+.dm-chart-box {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+
+/* Multi-venue topbar switcher */
+.venue-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+}
+
+.venue-tab {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  padding: 4px 12px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.venue-tab:hover {
+  color: var(--text);
+}
+
+.venue-tab.active[data-venue="okx"] {
+  background: rgba(56, 189, 248, 0.16);
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.45);
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.15);
+}
+
+.venue-tab.active[data-venue="binance"] {
+  background: rgba(240, 185, 11, 0.18);
+  color: #f0b90b;
+  border-color: rgba(240, 185, 11, 0.5);
+  box-shadow: 0 0 10px rgba(240, 185, 11, 0.15);
+}
+
 @media (max-width: 1120px) {
   .dashboard-grid {
     grid-template-columns: 1fr;

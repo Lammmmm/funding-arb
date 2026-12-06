@@ -11,7 +11,11 @@
     <div class="topbar-left">
       <div class="brand">
         <span class="brand-title">FUNDING-ARB</span>
-        <span class="brand-sub">OKX V5 低敞口正反套执行终端</span>
+        <span id="brand-sub" class="brand-sub">OKX V5 低敞口正反套执行终端</span>
+      </div>
+      <div id="venue-switcher" class="venue-switcher hidden" role="tablist" aria-label="交易所切换">
+        <button type="button" class="venue-tab active" data-venue="okx" role="tab" aria-selected="true">OKX</button>
+        <button type="button" class="venue-tab" data-venue="binance" role="tab" aria-selected="false">Binance</button>
       </div>
       <span id="env-badge" class="badge">正在读取交易环境</span>
       <span id="ws-status" class="ws-pill ws-connecting">
@@ -49,18 +53,18 @@
   </header>
 
   <div id="live-warning-banner" class="live-banner hidden">
-    当前连接为 <strong>OKX LIVE 实盘环境</strong>！所有下单、撤单、对冲与平仓均将作用于真实资金账户，请务必先预览双腿计划并核对风控参数。
+    当前连接为 <strong id="live-banner-venue">OKX LIVE 实盘环境</strong>！所有下单、撤单、对冲与平仓均将作用于真实资金账户，请务必先预览双腿计划并核对风控参数。
   </div>
 
   <div id="toast-container" class="toast-container"></div>
 
   <main class="dashboard-grid">
-    <!-- 1. OKX 套利持仓看板 -->
+    <!-- 1. 单交易所套利持仓看板 -->
     <section class="panel panel-portfolio">
       <div class="panel-header">
         <div>
-          <h2>当前 OKX 套利持仓对冲看板</h2>
-          <p class="panel-desc">自动配对 Spot/Margin 净持仓（含借币负债）与 USDT-SWAP 合约仓位（折合基础币），实时检查双腿净敞口偏差</p>
+          <h2 id="portfolio-title">当前 OKX 套利持仓对冲看板</h2>
+          <p id="portfolio-desc" class="panel-desc">自动配对 Spot/Margin 净持仓（含借币负债）与 USDT-SWAP 合约仓位（折合基础币），实时检查双腿净敞口偏差</p>
         </div>
         <div class="panel-actions">
           <div class="portfolio-summary-pills">
@@ -84,6 +88,8 @@
               <th class="num">借币负债 (币)</th>
               <th class="num">永续持仓 (币)</th>
               <th class="num">双腿净偏差 (币 / U)</th>
+              <th class="num">合约-现货溢价</th>
+              <th class="num">历史溢价 (24h / 7d)</th>
               <th class="num">当期 / 预测费率</th>
               <th class="num">下次结算倒计时</th>
               <th class="num">借币年化</th>
@@ -92,7 +98,7 @@
             </tr>
           </thead>
           <tbody id="portfolio-tbody">
-            <tr><td colspan="11" class="empty-cell">正在加载 OKX 统一账户持仓...</td></tr>
+            <tr><td id="portfolio-empty-cell" colspan="13" class="empty-cell">正在加载账户持仓...</td></tr>
           </tbody>
         </table>
       </div>
@@ -102,7 +108,7 @@
     <section class="panel panel-scanner">
       <div class="panel-header">
         <div>
-          <h2>OKX 实盘公开资金费率</h2>
+          <h2 id="scan-title">OKX 实盘公开资金费率</h2>
           <p class="panel-desc">点击任意行自动填充右侧任务下单表单（已扣除反套借币成本与往返手续费摊销）</p>
         </div>
       </div>
@@ -144,15 +150,18 @@
               <th>推荐方向</th>
               <th class="num">当期费率</th>
               <th class="num">周期</th>
+              <th class="num">合约-现货溢价</th>
+              <th class="num">历史溢价 (24h / 7d)</th>
               <th class="num">毛APR%</th>
               <th class="num">借币APR%</th>
               <th class="num">净APR%</th>
               <th class="num">回本(天)</th>
               <th class="num">24h成交额(M)</th>
+              <th>详情</th>
             </tr>
           </thead>
           <tbody id="scan-tbody">
-            <tr><td colspan="10" class="empty-cell">点击「扫描机会」获取 OKX 全市场排行</td></tr>
+            <tr><td id="scan-empty-cell" colspan="13" class="empty-cell">点击「扫描机会」获取全市场排行</td></tr>
           </tbody>
         </table>
       </div>
@@ -175,6 +184,16 @@
           <label>
             永续合约交易对
             <input id="f-perp-symbol" type="text" value="BTC-USDT-SWAP" required />
+          </label>
+        </div>
+
+        <div id="account-mode-wrap" class="hidden">
+          <label>
+            账户模式 (Binance)
+            <select id="f-account-mode">
+              <option value="portfolio_margin">portfolio_margin (统一账户 PAPI · 推荐)</option>
+              <option value="classic_split">classic_split (经典分仓 Spot + UM)</option>
+            </select>
           </label>
         </div>
 
@@ -275,6 +294,8 @@
         </label>
 
         <div class="form-actions">
+          <button id="btn-view-form-detail" class="btn btn-ghost" type="button">费率与开仓成本测算</button>
+          <button id="btn-view-form-premium" class="btn btn-ghost" type="button">查看溢价曲线</button>
           <button id="btn-preview-task" class="btn btn-secondary" type="button">预览双腿计划</button>
           <button id="btn-start-task" class="btn btn-primary" type="submit">启动后台执行</button>
         </div>
@@ -328,6 +349,259 @@
       </div>
     </section>
   </main>
+
+  <!-- 资金费率历史与开仓成本详情弹窗 -->
+  <div id="detail-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-card-xl">
+      <div class="premium-modal-head">
+        <div class="detail-title-wrap">
+          <h3 id="dm-title" style="margin:0">资金费率与成本测算详情</h3>
+          <div id="dm-badges" class="detail-badges"></div>
+        </div>
+        <div class="premium-modal-controls">
+          <button id="btn-dm-premium" class="btn btn-ghost btn-sm" type="button">查看溢价曲线</button>
+          <button id="btn-dm-prefill" class="btn btn-secondary btn-sm" type="button">带入下单表单</button>
+          <button id="btn-dm-refresh" class="btn btn-secondary btn-sm" type="button">刷新</button>
+          <button id="btn-dm-close" class="btn btn-ghost btn-sm" type="button">关闭</button>
+        </div>
+      </div>
+
+      <div id="dm-error" class="inline-alert hidden"></div>
+
+      <!-- 1. 顶部实时费率概况 -->
+      <div class="premium-kpis">
+        <div class="metric-cell">
+          <div class="metric-label">当期资金费率 / 预测</div>
+          <div id="dm-kpi-rate" class="metric-val">--</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-label">结算周期 / 倒计时</div>
+          <div id="dm-kpi-interval" class="metric-val">--</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-label">反套借币年化成本</div>
+          <div id="dm-kpi-borrow" class="metric-val">--</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-label">手续费率来源</div>
+          <div id="dm-kpi-fee-source" class="metric-val">--</div>
+        </div>
+      </div>
+
+      <!-- 2. 最近 1d / 3d / 7d 资金费率统计表 -->
+      <div class="detail-section">
+        <div class="detail-section-title">最近 1d / 3d / 7d 实际结算资金费率统计</div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>窗口</th>
+                <th class="num">结算期数</th>
+                <th class="num">方向累计费率</th>
+                <th class="num">期均费率</th>
+                <th class="num">最低 ~ 最高</th>
+                <th class="num">同向占比</th>
+                <th class="num">净年化 APR%</th>
+                <th class="num">预计日净收益 (U)</th>
+              </tr>
+            </thead>
+            <tbody id="dm-windows-tbody">
+              <tr><td colspan="8" class="empty-cell">正在加载 1d / 3d / 7d 统计...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 3. 近 7 天资金费率柱状图 -->
+      <div class="detail-section">
+        <div class="detail-section-title">近 7 天实际结算资金费率走势</div>
+        <div class="dm-chart-box">
+          <div id="dm-funding-hover" class="premium-hover-bar mono">移动鼠标查看各期结算费率</div>
+          <div id="dm-funding-chart-wrap" class="premium-chart-wrap"></div>
+        </div>
+      </div>
+
+      <!-- 4. 一腿挂单 + 一腿吃单 开仓成本与回本测算 -->
+      <div class="detail-section">
+        <div class="detail-section-title">一腿挂单 + 一腿吃单 开仓成本与回本周期测算</div>
+        <form id="dm-cost-form" class="inline-filter-bar detail-param-bar">
+          <label>
+            套利方向
+            <select id="dm-direction">
+              <option value="positive">正套 (买现+空永续)</option>
+              <option value="negative">反套 (借卖现+多永续)</option>
+            </select>
+          </label>
+          <label>
+            Maker 挂单腿
+            <select id="dm-maker-leg">
+              <option value="spot">spot (挂现货 / 吃永续)</option>
+              <option value="perp">perp (挂永续 / 吃现货)</option>
+            </select>
+          </label>
+          <label>
+            计划规模 (USDT)
+            <input id="dm-notional" type="text" value="2000" />
+          </label>
+          <label>
+            单次吃单切片 (U)
+            <input id="dm-slice" type="text" value="500" />
+          </label>
+          <label>
+            挂单费率 (bps)
+            <input id="dm-maker-fee" type="text" placeholder="自动" />
+          </label>
+          <label>
+            吃单费率 (bps)
+            <input id="dm-taker-fee" type="text" placeholder="自动" />
+          </label>
+          <button id="btn-dm-recalc" class="btn btn-primary btn-sm" type="submit">重新测算</button>
+        </form>
+
+        <div id="dm-cost-warning" class="inline-alert hidden"></div>
+
+        <div class="premium-kpis" id="dm-cost-kpis">
+          <div class="metric-cell">
+            <div class="metric-label">现货最优盘口 / 点差</div>
+            <div id="dm-cost-spot-book" class="metric-val">--</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-label">永续最优盘口 / 点差</div>
+            <div id="dm-cost-perp-book" class="metric-val">--</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-label">开仓手续费 (1挂+1吃)</div>
+            <div id="dm-cost-open-fee" class="metric-val">--</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-label">吃单冲击 (半价差+深度)</div>
+            <div id="dm-cost-slippage" class="metric-val">--</div>
+          </div>
+          <div class="metric-cell exposure-highlight">
+            <div class="metric-label">单边开仓摩擦成本</div>
+            <div id="dm-cost-open-friction" class="metric-val">--</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-label">含当前基差开仓净成本</div>
+            <div id="dm-cost-open-basis" class="metric-val">--</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-label">一开一平往返摩擦总成本</div>
+            <div id="dm-cost-roundtrip" class="metric-val">--</div>
+          </div>
+        </div>
+
+        <div class="table-wrap" style="margin-top:8px">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>测算基准</th>
+                <th class="num">净年化 APR%</th>
+                <th class="num">日净收益 (bps / U)</th>
+                <th class="num">开仓摩擦回本 (天 / 期)</th>
+                <th class="num">含当前基差开仓回本</th>
+                <th class="num">一开一平往返摩擦回本 (天 / 期)</th>
+              </tr>
+            </thead>
+            <tbody id="dm-breakeven-tbody">
+              <tr><td colspan="6" class="empty-cell">等待测算...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 5. 近期结算明细 -->
+      <div class="detail-section">
+        <div class="detail-section-title">近 7 天资金费率结算明细（最新 30 期）</div>
+        <div class="table-wrap table-scroll-sm">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>结算时间 (本地)</th>
+                <th class="num">资金费率 (%)</th>
+                <th class="num">实际结算费率 (%)</th>
+              </tr>
+            </thead>
+            <tbody id="dm-history-tbody">
+              <tr><td colspan="3" class="empty-cell">暂无结算记录</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 历史溢价曲线弹窗 -->
+  <div id="premium-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-card-wide">
+      <div class="premium-modal-head">
+        <div>
+          <h3 id="pm-title" style="margin:0">合约-现货历史溢价</h3>
+          <div id="pm-subtitle" class="kpi-label mono">(--)</div>
+        </div>
+        <div class="premium-modal-controls">
+          <div class="target-tabs" style="margin-bottom:0">
+            <button type="button" class="tab-btn pm-win-btn" data-window="24h">24H (15m)</button>
+            <button type="button" class="tab-btn pm-win-btn active" data-window="7d">7D (1H)</button>
+            <button type="button" class="tab-btn pm-win-btn" data-window="30d">30D (4H)</button>
+          </div>
+          <button id="btn-pm-refresh" class="btn btn-secondary btn-sm" type="button">刷新</button>
+          <button id="btn-pm-close" class="btn btn-ghost btn-sm" type="button">关闭</button>
+        </div>
+      </div>
+
+      <div id="pm-error" class="inline-alert hidden"></div>
+
+      <div class="premium-kpis">
+        <div class="metric-cell">
+          <div class="metric-label">实时溢价 (升贴水)</div>
+          <div id="pm-kpi-current" class="metric-val">--</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-label">现货 / 合约参考价</div>
+          <div id="pm-kpi-prices" class="metric-val">--</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-label">区间均值</div>
+          <div id="pm-kpi-avg" class="metric-val">--</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-label">区间中位数</div>
+          <div id="pm-kpi-median" class="metric-val">--</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-label">区间极值 (Min / Max)</div>
+          <div id="pm-kpi-minmax" class="metric-val">--</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-label">当前历史分位 / 参考</div>
+          <div id="pm-kpi-percentile" class="metric-val">--</div>
+        </div>
+      </div>
+
+      <div class="premium-chart-box">
+        <div id="pm-hover-readout" class="premium-hover-bar mono">移动鼠标查看历史时间点溢价详情</div>
+        <div id="premium-chart-wrap" class="premium-chart-wrap"></div>
+      </div>
+
+      <div class="table-wrap table-scroll-sm">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>时间 (本地)</th>
+              <th class="num">现货收盘价</th>
+              <th class="num">合约收盘价</th>
+              <th class="num">溢价率 (%)</th>
+              <th class="num">溢价 (bps)</th>
+            </tr>
+          </thead>
+          <tbody id="premium-history-tbody">
+            <tr><td colspan="5" class="empty-cell">暂无历史数据</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
 
   <!-- Token 鉴权弹窗 -->
   <div id="auth-modal" class="modal-backdrop hidden">

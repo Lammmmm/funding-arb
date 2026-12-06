@@ -1,12 +1,13 @@
 """FastAPI application, authentication guard, REST endpoints, and live WebSocket dashboard."""
 
 import asyncio
-import os
-import secrets
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+import os
 from pathlib import Path
+import secrets
 from typing import Any
 
 from dotenv import find_dotenv, load_dotenv
@@ -31,19 +32,20 @@ from funding_arb.config.loader import (
     load_credentials,
 )
 from funding_arb.config.schema import ExchangeConfig
-from funding_arb.core.enums import Environment, VenueId
+from funding_arb.core.enums import AccountMode, ArbDirection, Environment, LegType, VenueId
 from funding_arb.core.events import AsyncEventBus
 from funding_arb.core.exceptions import ConfigValidationError, GatewayError, PreTradeCheckError
 from funding_arb.core.types import now_ms
 from funding_arb.execution.engine import ArbitrageExecutionEngine
 from funding_arb.gateways.base import BaseExchangeGateway
-from funding_arb.gateways.okx.gateway import OkxExchangeGateway
 from funding_arb.monitor.notifier import BaseNotifier, build_notifier_from_env
-from funding_arb.server.portfolio import OkxPortfolioService
+from funding_arb.server.portfolio import OkxPortfolioService, VenuePortfolioService
 from funding_arb.server.schemas import (
     CloseDraftResponse,
     FillItemResponse,
+    OpportunityDetailResponse,
     PortfolioSummaryResponse,
+    PremiumHistoryResponse,
     RiskMonitorToggleRequest,
     ScanOpportunityResponse,
     ServiceStatusResponse,
@@ -69,14 +71,20 @@ def _load_cwd_dotenv() -> None:
         load_dotenv(dotenv_path=found, override=False)
 
 
-def resolve_server_okx_env() -> tuple[Environment, bool]:
-    """Resolve OKX runtime mode (`demo` vs `live`) strictly from `OKX_SIMULATED`."""
+def resolve_server_venue_env(venue: VenueId = VenueId.OKX) -> tuple[Environment, bool]:
+    """Resolve venue runtime mode (`demo` vs `live`) strictly from its env switch."""
     _load_cwd_dotenv()
-    raw_val = os.environ.get("OKX_SIMULATED")
+    env_var = "BINANCE_TESTNET" if venue == VenueId.BINANCE else "OKX_SIMULATED"
+    raw_val = os.environ.get(env_var)
     if raw_val is None:
         return Environment.DEMO, True
-    simulated = _parse_strict_bool_env("OKX_SIMULATED", raw_val)
+    simulated = _parse_strict_bool_env(env_var, raw_val)
     return (Environment.DEMO if simulated else Environment.LIVE), simulated
+
+
+def resolve_server_okx_env() -> tuple[Environment, bool]:
+    """Resolve OKX runtime mode (`demo` vs `live`) strictly from `OKX_SIMULATED`."""
+    return resolve_server_venue_env(VenueId.OKX)
 
 
 def _parse_optional_bool_env(name: str, default: bool = False) -> bool:
@@ -100,11 +108,13 @@ class _DashboardWsHub:
         self,
         supervisor: TaskSupervisor,
         *,
+        venue: VenueId = VenueId.OKX,
         server_env: Environment,
         simulated: bool,
         push_interval_sec: float = 1.0,
     ) -> None:
         self._supervisor = supervisor
+        self._venue = venue
         self._server_env = server_env
         self._simulated = simulated
         self._push_interval_sec = push_interval_sec
@@ -135,6 +145,7 @@ class _DashboardWsHub:
         return {
             "type": "dashboard_snapshot",
             "server_ts_ms": now_ms(),
+            "venue": self._venue.value,
             "env": self._server_env.value,
             "simulated": self._simulated,
             "active_task_count": self._supervisor.active_task_count(),
@@ -173,32 +184,55 @@ class _DashboardWsHub:
                 logger.warning(f"WebSocket broadcast loop error: {exc}")
 
 
+@dataclass
+class _VenueRuntime:
+    venue: VenueId
+    env: Environment
+    simulated: bool
+    db_path: str
+    account_mode: AccountMode
+    store: SqliteStateStore
+    supervisor: TaskSupervisor
+    portfolio: VenuePortfolioService
+    ws_hub: _DashboardWsHub
+
+
 def create_app(
     *,
-    db_path: str | Path = "data/okx_state.sqlite3",
+    venue: VenueId = VenueId.OKX,
+    venues: Sequence[VenueId] | None = None,
+    account_mode: AccountMode | None = None,
+    account_modes: dict[VenueId, AccountMode] | None = None,
+    db_path: str | Path | None = None,
+    binance_db_path: str | Path | None = None,
+    db_paths: dict[VenueId, str | Path] | None = None,
     dashboard_token: str | None = None,
     server_env: Environment | None = None,
+    server_envs: dict[VenueId, Environment] | None = None,
     credentials_provider: Callable[[], ExchangeCredentials] | None = None,
+    credentials_providers: dict[VenueId, Callable[[], ExchangeCredentials]] | None = None,
     notifier: BaseNotifier | None = None,
     gateway_factory: Callable[
         [ExchangeConfig, ExchangeCredentials, AsyncEventBus], BaseExchangeGateway
     ]
     | None = None,
     portfolio_gateway_factory: Callable[
-        [ExchangeConfig, ExchangeCredentials, AsyncEventBus], OkxExchangeGateway
+        [ExchangeConfig, ExchangeCredentials, AsyncEventBus], BaseExchangeGateway
     ]
     | None = None,
     engine_factory: Callable[..., ArbitrageExecutionEngine] | None = None,
     ws_push_interval_sec: float = 1.0,
     risk_alert_enabled: bool | None = None,
 ) -> FastAPI:
-    """Create the FastAPI app hosting OKX task orchestration, portfolio monitor, and web UI."""
+    """Create the FastAPI app hosting single- or multi-venue switchable task orchestration and web UI."""
     _load_cwd_dotenv()
-    if server_env is None:
-        resolved_env, simulated = resolve_server_okx_env()
-    else:
-        resolved_env = server_env
-        simulated = resolved_env == Environment.DEMO
+    raw_venues = [venue] if venues is None else list(dict.fromkeys(venues))
+    if not raw_venues:
+        raise ValueError("At least one venue must be configured.")
+    for v in raw_venues:
+        if v not in {VenueId.OKX, VenueId.BINANCE}:
+            raise ValueError(f"Unsupported server venue: {v.value}")
+    default_venue = raw_venues[0]
 
     auth_token = (
         dashboard_token.strip()
@@ -206,13 +240,7 @@ def create_app(
         else os.environ.get("DASHBOARD_TOKEN", "").strip()
     )
 
-    def _default_creds() -> ExchangeCredentials:
-        return load_credentials(VenueId.OKX, expected_env=resolved_env)
-
-    creds_fn = credentials_provider or _default_creds
     effective_notifier = notifier or build_notifier_from_env()
-    db_path_str = str(db_path)
-
     effective_risk_alert = (
         risk_alert_enabled
         if risk_alert_enabled is not None
@@ -222,57 +250,164 @@ def create_app(
     min_margin_alert = _parse_optional_decimal_env("PORTFOLIO_MIN_MARGIN_RATIO_ALERT", "1.60")
     inverted_checks = int(os.environ.get("PORTFOLIO_INVERTED_RATE_CHECKS", "3") or "3")
 
-    store = SqliteStateStore(db_path_str)
-    supervisor = TaskSupervisor(
-        state_store=store,
-        server_env=resolved_env,
-        simulated=simulated,
-        state_db_path=db_path_str,
-        credentials_provider=creds_fn,
-        notifier=effective_notifier,
-        gateway_factory=gateway_factory,
-        engine_factory=engine_factory,
-    )
-    portfolio_service = OkxPortfolioService(
-        env=resolved_env,
-        simulated=simulated,
-        credentials_provider=creds_fn,
-        notifier=effective_notifier,
-        gateway_factory=portfolio_gateway_factory,
-        risk_alert_enabled=effective_risk_alert,
-        risk_check_interval_sec=risk_interval_sec,
-        min_margin_ratio_alert=min_margin_alert,
-        inverted_rate_checks_threshold=inverted_checks,
-    )
-    ws_hub = _DashboardWsHub(
-        supervisor,
-        server_env=resolved_env,
-        simulated=simulated,
-        push_interval_sec=ws_push_interval_sec,
-    )
-    supervisor.set_on_event(ws_hub.notify_change)
+    runtimes: dict[VenueId, _VenueRuntime] = {}
+    for v in raw_venues:
+        if server_envs is not None and v in server_envs:
+            v_env = server_envs[v]
+        elif venues is None and server_env is not None:
+            v_env = server_env
+        else:
+            v_env, _ = resolve_server_venue_env(v)
+        v_simulated = v_env == Environment.DEMO
+
+        if account_modes is not None and v in account_modes:
+            v_account_mode = account_modes[v]
+        elif venues is None and account_mode is not None:
+            v_account_mode = account_mode
+        else:
+            v_account_mode = (
+                AccountMode.PORTFOLIO_MARGIN
+                if v == VenueId.BINANCE
+                else AccountMode.UNIFIED_MULTI_CCY
+            )
+
+        if db_paths is not None and v in db_paths:
+            v_db_path = str(db_paths[v])
+        elif v == VenueId.OKX:
+            v_db_path = str(db_path if db_path is not None else "data/okx_state.sqlite3")
+        else:
+            if binance_db_path is not None:
+                v_db_path = str(binance_db_path)
+            elif venues is None and db_path is not None:
+                v_db_path = str(db_path)
+            else:
+                v_db_path = "data/binance_state.sqlite3"
+
+        if credentials_providers is not None and v in credentials_providers:
+            v_creds_fn = credentials_providers[v]
+        elif credentials_provider is not None:
+            v_creds_fn = credentials_provider
+        else:
+            v_creds_fn = lambda _v=v, _env=v_env: load_credentials(_v, expected_env=_env)
+
+        v_store = SqliteStateStore(v_db_path)
+        v_supervisor = TaskSupervisor(
+            state_store=v_store,
+            venue=v,
+            default_account_mode=v_account_mode,
+            server_env=v_env,
+            simulated=v_simulated,
+            state_db_path=v_db_path,
+            credentials_provider=v_creds_fn,
+            notifier=effective_notifier,
+            gateway_factory=gateway_factory,
+            engine_factory=engine_factory,
+        )
+        if v == VenueId.OKX:
+            v_portfolio: VenuePortfolioService = OkxPortfolioService(
+                env=v_env,
+                simulated=v_simulated,
+                credentials_provider=v_creds_fn,
+                notifier=effective_notifier,
+                gateway_factory=portfolio_gateway_factory,
+                risk_alert_enabled=effective_risk_alert,
+                risk_check_interval_sec=risk_interval_sec,
+                min_margin_ratio_alert=min_margin_alert,
+                inverted_rate_checks_threshold=inverted_checks,
+            )
+        else:
+            v_portfolio = VenuePortfolioService(
+                venue=v,
+                account_mode=v_account_mode,
+                env=v_env,
+                simulated=v_simulated,
+                credentials_provider=v_creds_fn,
+                notifier=effective_notifier,
+                gateway_factory=portfolio_gateway_factory,
+                risk_alert_enabled=effective_risk_alert,
+                risk_check_interval_sec=risk_interval_sec,
+                min_margin_ratio_alert=min_margin_alert,
+                inverted_rate_checks_threshold=inverted_checks,
+            )
+        v_ws_hub = _DashboardWsHub(
+            v_supervisor,
+            venue=v,
+            server_env=v_env,
+            simulated=v_simulated,
+            push_interval_sec=ws_push_interval_sec,
+        )
+        v_supervisor.set_on_event(v_ws_hub.notify_change)
+        runtimes[v] = _VenueRuntime(
+            venue=v,
+            env=v_env,
+            simulated=v_simulated,
+            db_path=v_db_path,
+            account_mode=v_account_mode,
+            store=v_store,
+            supervisor=v_supervisor,
+            portfolio=v_portfolio,
+            ws_hub=v_ws_hub,
+        )
+
+    default_rt = runtimes[default_venue]
+    available_venue_values = [v.value for v in runtimes.keys()]
 
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
-        await supervisor.startup()
-        await portfolio_service.start()
-        ws_hub.start()
-        app_instance.state.supervisor = supervisor
-        app_instance.state.portfolio = portfolio_service
+        for rt in runtimes.values():
+            await rt.supervisor.startup()
+            await rt.portfolio.start()
+            rt.ws_hub.start()
+        app_instance.state.runtimes = runtimes
+        app_instance.state.default_venue = default_venue
+        app_instance.state.supervisor = default_rt.supervisor
+        app_instance.state.portfolio = default_rt.portfolio
         try:
             yield
         finally:
-            await ws_hub.stop()
-            await supervisor.shutdown()
-            await portfolio_service.close()
+            for rt in reversed(list(runtimes.values())):
+                with suppress(Exception):
+                    await rt.ws_hub.stop()
+                with suppress(Exception):
+                    await rt.supervisor.shutdown()
+                with suppress(Exception):
+                    await rt.portfolio.close()
 
+    title = (
+        "Funding-Arb Multi-Venue Console"
+        if len(runtimes) > 1
+        else f"Funding-Arb {'Binance' if default_venue == VenueId.BINANCE else 'OKX'} Console"
+    )
     app = FastAPI(
-        title="Funding-Arb OKX Console",
+        title=title,
         version="0.1.0",
         lifespan=lifespan,
     )
-    app.state.supervisor = supervisor
-    app.state.portfolio = portfolio_service
+    app.state.runtimes = runtimes
+    app.state.default_venue = default_venue
+    app.state.supervisor = default_rt.supervisor
+    app.state.portfolio = default_rt.portfolio
+
+    def _resolve_runtime(venue_param: str | None) -> _VenueRuntime:
+        if venue_param is None or not venue_param.strip():
+            return default_rt
+        raw_v = venue_param.strip().lower()
+        try:
+            v_enum = VenueId(raw_v)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail=f"Unsupported venue: {venue_param!r}"
+            ) from exc
+        rt = runtimes.get(v_enum)
+        if rt is None:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Venue {v_enum.value!r} is not enabled on this server "
+                    f"(enabled: {available_venue_values})"
+                ),
+            )
+        return rt
 
     if _STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
@@ -326,18 +461,20 @@ def create_app(
     @app.get(
         "/api/status", response_model=ServiceStatusResponse, dependencies=[Depends(require_auth)]
     )
-    async def get_status() -> ServiceStatusResponse:
-        health = await portfolio_service.get_account_health(force_refresh=False)
-        all_tasks = await supervisor.list_tasks()
+    async def get_status(venue: str | None = Query(default=None)) -> ServiceStatusResponse:
+        rt = _resolve_runtime(venue)
+        health = await rt.portfolio.get_account_health(force_refresh=False)
+        all_tasks = await rt.supervisor.list_tasks()
         return ServiceStatusResponse(
             status="ok",
-            venue="okx",
-            env=resolved_env.value,
-            simulated=simulated,
+            venue=rt.venue.value,
+            available_venues=available_venue_values,
+            env=rt.env.value,
+            simulated=rt.simulated,
             auth_required=bool(auth_token),
-            active_task_count=supervisor.active_task_count(),
+            active_task_count=rt.supervisor.active_task_count(),
             total_task_count=len(all_tasks),
-            risk_monitor_enabled=portfolio_service.risk_alert_enabled,
+            risk_monitor_enabled=rt.portfolio.risk_alert_enabled,
             account_health=health,
             server_ts_ms=now_ms(),
         )
@@ -347,15 +484,23 @@ def create_app(
         response_model=PortfolioSummaryResponse,
         dependencies=[Depends(require_auth)],
     )
-    async def get_portfolio(refresh: bool = Query(default=True)) -> PortfolioSummaryResponse:
+    async def get_portfolio(
+        venue: str | None = Query(default=None),
+        refresh: bool = Query(default=True),
+    ) -> PortfolioSummaryResponse:
+        rt = _resolve_runtime(venue)
         try:
-            return await portfolio_service.get_portfolio_snapshot(force_refresh=refresh)
+            return await rt.portfolio.get_portfolio_snapshot(force_refresh=refresh)
         except GatewayError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.post("/api/portfolio/risk-monitor", dependencies=[Depends(require_auth)])
-    async def toggle_risk_monitor(payload: RiskMonitorToggleRequest) -> dict[str, Any]:
-        enabled = portfolio_service.set_risk_monitor(payload.enabled)
+    async def toggle_risk_monitor(
+        payload: RiskMonitorToggleRequest,
+        venue: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        rt = _resolve_runtime(venue)
+        enabled = rt.portfolio.set_risk_monitor(payload.enabled)
         return {"risk_monitor_enabled": enabled}
 
     @app.get(
@@ -364,12 +509,14 @@ def create_app(
         dependencies=[Depends(require_auth)],
     )
     async def scan_opportunities(
+        venue: str | None = Query(default=None),
         top: int = Query(default=15, ge=1, le=100),
         min_volume: str = Query(default="5000000"),
         direction: str = Query(default="all"),
         fee_bps: str = Query(default="12"),
         holding_days: str = Query(default="7"),
     ) -> list[ScanOpportunityResponse]:
+        rt = _resolve_runtime(venue)
         dir_norm = direction.strip().lower()
         if dir_norm not in {"all", "positive", "negative"}:
             raise HTTPException(
@@ -393,7 +540,7 @@ def create_app(
                 detail="min_volume and fee_bps must be >= 0, holding_days must be > 0",
             )
         try:
-            return await portfolio_service.scan_opportunities(
+            return await rt.portfolio.scan_opportunities(
                 top=top,
                 min_volume=min_vol_dec,
                 direction=dir_norm,
@@ -403,14 +550,141 @@ def create_app(
         except GatewayError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
+    @app.get(
+        "/api/premium/history",
+        response_model=PremiumHistoryResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def get_premium_history(
+        spot_symbol: str = Query(..., min_length=3),
+        perp_symbol: str = Query(..., min_length=3),
+        window: str = Query(default="7d"),
+        refresh: bool = Query(default=False),
+        venue: str | None = Query(default=None),
+    ) -> PremiumHistoryResponse:
+        rt = _resolve_runtime(venue)
+        window_norm = window.strip().lower()
+        if window_norm not in {"24h", "7d", "30d"}:
+            raise HTTPException(
+                status_code=400, detail="window must be one of: 24h, 7d, 30d"
+            )
+        spot_clean = spot_symbol.strip().upper()
+        perp_clean = perp_symbol.strip().upper()
+        if not spot_clean or not perp_clean:
+            raise HTTPException(
+                status_code=400, detail="spot_symbol and perp_symbol must be non-empty"
+            )
+        try:
+            return await rt.portfolio.get_premium_history(
+                spot_symbol=spot_clean,
+                perp_symbol=perp_clean,
+                window=window_norm,
+                force_refresh=refresh,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get(
+        "/api/opportunity/detail",
+        response_model=OpportunityDetailResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def get_opportunity_detail(
+        perp_symbol: str = Query(..., min_length=3),
+        spot_symbol: str | None = Query(default=None),
+        direction: str | None = Query(default=None),
+        maker_leg: str = Query(default="spot"),
+        notional_usdt: str = Query(default="2000"),
+        slice_usdt: str = Query(default="500"),
+        maker_fee_bps: str | None = Query(default=None),
+        taker_fee_bps: str | None = Query(default=None),
+        use_account_fees: bool = Query(default=True),
+        refresh: bool = Query(default=False),
+        venue: str | None = Query(default=None),
+    ) -> OpportunityDetailResponse:
+        rt = _resolve_runtime(venue)
+        dir_enum: ArbDirection | None = None
+        if direction is not None and direction.strip():
+            dir_norm = direction.strip().lower()
+            if dir_norm not in {"positive", "negative"}:
+                raise HTTPException(
+                    status_code=400,
+                    detail="direction must be one of: positive, negative",
+                )
+            dir_enum = ArbDirection(dir_norm)
+
+        leg_norm = maker_leg.strip().lower()
+        if leg_norm not in {"spot", "perp"}:
+            raise HTTPException(
+                status_code=400, detail="maker_leg must be one of: spot, perp"
+            )
+        leg_enum = LegType(leg_norm)
+
+        try:
+            notional_dec = Decimal(notional_usdt.strip())
+            slice_dec = Decimal(slice_usdt.strip())
+            maker_fee_dec = (
+                Decimal(maker_fee_bps.strip())
+                if maker_fee_bps is not None and maker_fee_bps.strip()
+                else None
+            )
+            taker_fee_dec = (
+                Decimal(taker_fee_bps.strip())
+                if taker_fee_bps is not None and taker_fee_bps.strip()
+                else None
+            )
+        except (InvalidOperation, ValueError) as exc:
+            raise HTTPException(
+                status_code=400, detail=f"Invalid numeric parameter: {exc}"
+            ) from exc
+
+        if not (
+            notional_dec.is_finite()
+            and slice_dec.is_finite()
+            and notional_dec > Decimal("0")
+            and slice_dec > Decimal("0")
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="notional_usdt and slice_usdt must be finite numbers > 0",
+            )
+        if maker_fee_dec is not None and not maker_fee_dec.is_finite():
+            raise HTTPException(status_code=400, detail="maker_fee_bps must be finite")
+        if taker_fee_dec is not None and not taker_fee_dec.is_finite():
+            raise HTTPException(status_code=400, detail="taker_fee_bps must be finite")
+
+        try:
+            return await rt.portfolio.get_opportunity_detail(
+                perp_symbol=perp_symbol,
+                spot_symbol=spot_symbol,
+                direction=dir_enum,
+                maker_leg=leg_enum,
+                notional_usdt=notional_dec,
+                slice_usdt=slice_dec,
+                maker_fee_bps=maker_fee_dec,
+                taker_fee_bps=taker_fee_dec,
+                use_account_fees=use_account_fees,
+                force_refresh=refresh,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
     @app.post(
         "/api/tasks/preview",
         response_model=TaskPreviewResponse,
         dependencies=[Depends(require_auth)],
     )
-    async def preview_task(payload: TaskCreateRequest) -> TaskPreviewResponse:
+    async def preview_task(
+        payload: TaskCreateRequest,
+        venue: str | None = Query(default=None),
+    ) -> TaskPreviewResponse:
+        rt = _resolve_runtime(venue)
         try:
-            return supervisor.preview_task(payload)
+            return rt.supervisor.preview_task(payload)
         except (ConfigValidationError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -420,10 +694,14 @@ def create_app(
         status_code=status.HTTP_201_CREATED,
         dependencies=[Depends(require_auth)],
     )
-    async def create_task(payload: TaskCreateRequest) -> TaskSnapshotResponse:
+    async def create_task(
+        payload: TaskCreateRequest,
+        venue: str | None = Query(default=None),
+    ) -> TaskSnapshotResponse:
+        rt = _resolve_runtime(venue)
         try:
-            snap = await supervisor.start_task(payload)
-            ws_hub.notify_change()
+            snap = await rt.supervisor.start_task(payload)
+            rt.ws_hub.notify_change()
             return snap
         except (ConfigValidationError, PreTradeCheckError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -436,12 +714,15 @@ def create_app(
         dependencies=[Depends(require_auth)],
     )
     async def stop_task(
-        task_id: str, payload: TaskStopRequest | None = None
+        task_id: str,
+        payload: TaskStopRequest | None = None,
+        venue: str | None = Query(default=None),
     ) -> TaskSnapshotResponse:
+        rt = _resolve_runtime(venue)
         reason = payload.reason if payload is not None else "manual_stop"
         try:
-            snap = await supervisor.stop_task(task_id, reason=reason)
-            ws_hub.notify_change()
+            snap = await rt.supervisor.stop_task(task_id, reason=reason)
+            rt.ws_hub.notify_change()
             return snap
         except TaskNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -451,10 +732,14 @@ def create_app(
         response_model=TaskSnapshotResponse,
         dependencies=[Depends(require_auth)],
     )
-    async def resume_task(task_id: str) -> TaskSnapshotResponse:
+    async def resume_task(
+        task_id: str,
+        venue: str | None = Query(default=None),
+    ) -> TaskSnapshotResponse:
+        rt = _resolve_runtime(venue)
         try:
-            snap = await supervisor.resume_task(task_id)
-            ws_hub.notify_change()
+            snap = await rt.supervisor.resume_task(task_id)
+            rt.ws_hub.notify_change()
             return snap
         except TaskNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -468,9 +753,13 @@ def create_app(
         response_model=CloseDraftResponse,
         dependencies=[Depends(require_auth)],
     )
-    async def create_close_draft(task_id: str) -> CloseDraftResponse:
+    async def create_close_draft(
+        task_id: str,
+        venue: str | None = Query(default=None),
+    ) -> CloseDraftResponse:
+        rt = _resolve_runtime(venue)
         try:
-            return await supervisor.create_close_draft(task_id)
+            return await rt.supervisor.create_close_draft(task_id)
         except TaskNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ConfigValidationError, ValueError) as exc:
@@ -481,17 +770,22 @@ def create_app(
         response_model=list[TaskSnapshotResponse],
         dependencies=[Depends(require_auth)],
     )
-    async def list_tasks() -> list[TaskSnapshotResponse]:
-        return await supervisor.list_tasks()
+    async def list_tasks(venue: str | None = Query(default=None)) -> list[TaskSnapshotResponse]:
+        rt = _resolve_runtime(venue)
+        return await rt.supervisor.list_tasks()
 
     @app.get(
         "/api/tasks/{task_id}/fills",
         response_model=list[FillItemResponse],
         dependencies=[Depends(require_auth)],
     )
-    async def list_task_fills(task_id: str) -> list[FillItemResponse]:
+    async def list_task_fills(
+        task_id: str,
+        venue: str | None = Query(default=None),
+    ) -> list[FillItemResponse]:
+        rt = _resolve_runtime(venue)
         try:
-            return await supervisor.get_task_fills(task_id)
+            return await rt.supervisor.get_task_fills(task_id)
         except TaskNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -512,9 +806,16 @@ def create_app(
             await websocket.close(code=4401, reason="Unauthorized")
             return
 
+        venue_param = websocket.query_params.get("venue")
+        try:
+            rt = _resolve_runtime(venue_param)
+        except HTTPException:
+            await websocket.close(code=4400, reason="Unsupported venue")
+            return
+
         await websocket.accept()
         try:
-            await ws_hub.add_client(websocket)
+            await rt.ws_hub.add_client(websocket)
             while True:
                 msg = await websocket.receive_text()
                 if msg.strip().lower() == "ping":
@@ -524,6 +825,6 @@ def create_app(
         except Exception:
             pass
         finally:
-            ws_hub.remove_client(websocket)
+            rt.ws_hub.remove_client(websocket)
 
     return app

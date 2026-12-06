@@ -338,13 +338,19 @@ class _FakeExecutionGateway(BaseExchangeGateway):
 
 
 def _mock_okx_portfolio_transport(
-    *, margin_ratio: str = "4.25", sol_funding_rate: str = "-0.0005"
+    *,
+    margin_ratio: str = "4.25",
+    sol_funding_rate: str = "-0.0005",
+    request_counts: dict[str, int] | None = None,
 ) -> httpx.MockTransport:
     next_ts = str(int(time.time() * 1000) + 3600_000)
+    base_candle_ts = 1700000000000
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         q = request.url.params
+        if request_counts is not None:
+            request_counts[path] = request_counts.get(path, 0) + 1
 
         if path == "/api/v5/account/balance":
             return httpx.Response(
@@ -445,6 +451,36 @@ def _mock_okx_portfolio_transport(
                     "ctVal": "1",
                     "state": "live",
                 },
+                {
+                    "instId": "CRCL-USDT-SWAP",
+                    "ctValCcy": "CRCL",
+                    "settleCcy": "USDT",
+                    "tickSz": "0.01",
+                    "lotSz": "1",
+                    "minSz": "1",
+                    "ctVal": "1",
+                    "state": "live",
+                },
+            ]
+            spot_rows = [
+                {
+                    "instId": "BTC-USDT",
+                    "baseCcy": "BTC",
+                    "quoteCcy": "USDT",
+                    "tickSz": "0.1",
+                    "lotSz": "0.0001",
+                    "minSz": "0.0001",
+                    "state": "live",
+                },
+                {
+                    "instId": "SOL-USDT",
+                    "baseCcy": "SOL",
+                    "quoteCcy": "USDT",
+                    "tickSz": "0.01",
+                    "lotSz": "0.01",
+                    "minSz": "0.01",
+                    "state": "live",
+                },
             ]
             if inst_type == "SWAP" and inst_id:
                 return httpx.Response(
@@ -452,19 +488,116 @@ def _mock_okx_portfolio_transport(
                     json={"code": "0", "data": [r for r in swap_rows if r["instId"] == inst_id]},
                 )
             if inst_type == "SWAP":
-                return httpx.Response(200, json={"code": "0", "data": swap_rows})
+                # Existing portfolio/scan tests expect BTC and SOL in SWAP list; CRCL only queried by instId
+                return httpx.Response(200, json={"code": "0", "data": swap_rows[:2]})
+            if inst_type == "SPOT" and inst_id:
+                return httpx.Response(
+                    200,
+                    json={"code": "0", "data": [r for r in spot_rows if r["instId"] == inst_id]},
+                )
+            if inst_type == "SPOT":
+                return httpx.Response(200, json={"code": "0", "data": spot_rows})
 
         if path == "/api/v5/market/tickers" and q.get("instType") == "SWAP":
+            assert "x-simulated-trading" not in request.headers
+            assert "OK-ACCESS-KEY" not in request.headers
             return httpx.Response(
                 200,
                 json={
                     "code": "0",
                     "data": [
-                        {"instId": "BTC-USDT-SWAP", "last": "60000", "volCcy24h": "2000"},
-                        {"instId": "SOL-USDT-SWAP", "last": "150", "volCcy24h": "400000"},
+                        {
+                            "instType": "SWAP",
+                            "instId": "BTC-USDT-SWAP",
+                            "last": "60060",
+                            "bidPx": "60059",
+                            "askPx": "60061",
+                            "volCcy24h": "2000",
+                        },
+                        {
+                            "instType": "SWAP",
+                            "instId": "SOL-USDT-SWAP",
+                            "last": "149.85",
+                            "bidPx": "149.80",
+                            "askPx": "149.90",
+                            "volCcy24h": "400000",
+                        },
                     ],
                 },
             )
+
+        if path == "/api/v5/market/tickers" and q.get("instType") == "SPOT":
+            assert "x-simulated-trading" not in request.headers
+            assert "OK-ACCESS-KEY" not in request.headers
+            return httpx.Response(
+                200,
+                json={
+                    "code": "0",
+                    "data": [
+                        {
+                            "instType": "SPOT",
+                            "instId": "BTC-USDT",
+                            "last": "60000",
+                            "bidPx": "59999",
+                            "askPx": "60001",
+                            "volCcy24h": "120000000",
+                        },
+                        {
+                            "instType": "SPOT",
+                            "instId": "SOL-USDT",
+                            "last": "150",
+                            "bidPx": "149.95",
+                            "askPx": "150.05",
+                            "volCcy24h": "60000000",
+                        },
+                    ],
+                },
+            )
+
+        if path == "/api/v5/market/ticker":
+            assert "x-simulated-trading" not in request.headers
+            assert "OK-ACCESS-KEY" not in request.headers
+            inst_id = q.get("instId")
+            ticker_map = {
+                "BTC-USDT": {"instType": "SPOT", "instId": "BTC-USDT", "last": "60000", "bidPx": "59999", "askPx": "60001"},
+                "BTC-USDT-SWAP": {"instType": "SWAP", "instId": "BTC-USDT-SWAP", "last": "60060", "bidPx": "60059", "askPx": "60061"},
+                "SOL-USDT": {"instType": "SPOT", "instId": "SOL-USDT", "last": "150", "bidPx": "149.95", "askPx": "150.05"},
+                "SOL-USDT-SWAP": {"instType": "SWAP", "instId": "SOL-USDT-SWAP", "last": "149.85", "bidPx": "149.80", "askPx": "149.90"},
+            }
+            row = ticker_map.get(inst_id or "")
+            return httpx.Response(200, json={"code": "0", "data": [row] if row else []})
+
+        if path == "/api/v5/market/candles":
+            assert "x-simulated-trading" not in request.headers
+            assert "OK-ACCESS-KEY" not in request.headers
+            inst_id = q.get("instId")
+            bar = q.get("bar", "1H")
+            step_ms = {"15m": 900_000, "1H": 3600_000, "4H": 14400_000}.get(bar, 3600_000)
+            if inst_id == "BTC-USDT":
+                rows = [
+                    [str(base_candle_ts + i * step_ms), "60000", "60000", "60000", "60000", "10", "10", "10", "1"]
+                    for i in range(48)
+                ]
+                return httpx.Response(200, json={"code": "0", "data": rows})
+            if inst_id == "BTC-USDT-SWAP":
+                rows = [
+                    [str(base_candle_ts + i * step_ms), "60030", "60030", "60030", "60030" if i < 23 else "60060", "10", "10", "10", "1"]
+                    for i in range(48)
+                ]
+                return httpx.Response(200, json={"code": "0", "data": rows})
+            if inst_id == "SOL-USDT":
+                rows = [
+                    [str(base_candle_ts + i * step_ms), "150", "150", "150", "150", "10", "10", "10", "1"]
+                    for i in range(48)
+                ]
+                return httpx.Response(200, json={"code": "0", "data": rows})
+            if inst_id == "SOL-USDT-SWAP":
+                rows = [
+                    [str(base_candle_ts + i * step_ms), "149.70", "149.70", "149.70", "149.70", "10", "10", "10", "1"]
+                    for i in range(48)
+                ]
+                return httpx.Response(200, json={"code": "0", "data": rows})
+            return httpx.Response(200, json={"code": "0", "data": []})
 
         if path == "/api/v5/public/funding-rate":
             assert "x-simulated-trading" not in request.headers
@@ -484,12 +617,87 @@ def _mock_okx_portfolio_transport(
                     "fundingTime": next_ts,
                     "nextFundingTime": str(int(next_ts) + 28800_000),
                 },
+                {
+                    "instId": "CRCL-USDT-SWAP",
+                    "fundingRate": "0.0007",
+                    "nextFundingRate": "0.0007",
+                    "fundingTime": next_ts,
+                    "nextFundingTime": str(int(next_ts) + 28800_000),
+                },
             ]
             if q.get("instId") == "ANY":
-                return httpx.Response(200, json={"code": "0", "data": rates})
+                return httpx.Response(200, json={"code": "0", "data": rates[:2]})
             return httpx.Response(
                 200,
                 json={"code": "0", "data": [r for r in rates if r["instId"] == q.get("instId")]},
+            )
+
+        if path == "/api/v5/public/funding-rate-history":
+            assert "x-simulated-trading" not in request.headers
+            assert "OK-ACCESS-KEY" not in request.headers
+            inst_id = q.get("instId")
+            now_anchor = int(time.time() * 1000) - 3600_000
+            rate_val = (
+                sol_funding_rate
+                if inst_id == "SOL-USDT-SWAP"
+                else ("0.0007" if inst_id == "CRCL-USDT-SWAP" else "0.0002")
+            )
+            rows = [
+                {
+                    "instId": inst_id,
+                    "fundingRate": rate_val,
+                    "realizedRate": rate_val,
+                    "fundingTime": str(now_anchor - i * 8 * 3600_000),
+                }
+                for i in range(21)  # 7 days at 8h
+            ]
+            after = int(q["after"]) if "after" in q else None
+            filtered = [r for r in rows if after is None or int(r["fundingTime"]) < after]
+            limit = int(q.get("limit", "100"))
+            return httpx.Response(200, json={"code": "0", "data": filtered[:limit]})
+
+        if path == "/api/v5/market/books":
+            assert "x-simulated-trading" not in request.headers
+            assert "OK-ACCESS-KEY" not in request.headers
+            inst_id = q.get("instId")
+            books_map = {
+                "BTC-USDT": {
+                    "bids": [["59999", "2", "0", "1"]],
+                    "asks": [["60001", "2", "0", "1"]],
+                    "ts": "1700000000000",
+                },
+                "BTC-USDT-SWAP": {
+                    "bids": [["60059", "50", "0", "1"], ["60050", "200", "0", "1"]],
+                    "asks": [["60061", "50", "0", "1"], ["60070", "200", "0", "1"]],
+                    "ts": "1700000000000",
+                },
+                "SOL-USDT": {
+                    "bids": [["149.95", "100", "0", "1"]],
+                    "asks": [["150.05", "100", "0", "1"]],
+                    "ts": "1700000000000",
+                },
+                "SOL-USDT-SWAP": {
+                    "bids": [["149.80", "100", "0", "1"]],
+                    "asks": [["149.90", "100", "0", "1"]],
+                    "ts": "1700000000000",
+                },
+                "CRCL-USDT-SWAP": {
+                    "bids": [["42.60", "200", "0", "1"]],
+                    "asks": [["42.70", "200", "0", "1"]],
+                    "ts": "1700000000000",
+                },
+            }
+            book_row = books_map.get(inst_id or "")
+            return httpx.Response(200, json={"code": "0", "data": [book_row] if book_row else []})
+
+        if path == "/api/v5/account/trade-fee":
+            inst_type = q.get("instType")
+            if inst_type == "SPOT":
+                return httpx.Response(
+                    200, json={"code": "0", "data": [{"maker": "-0.0006", "taker": "-0.0008"}]}
+                )
+            return httpx.Response(
+                200, json={"code": "0", "data": [{"makerU": "-0.0001", "takerU": "-0.0004"}]}
             )
 
         if path == "/api/v5/public/interest-rate-loan-quota":
@@ -534,7 +742,169 @@ def test_scan_uses_public_live_market_without_account_credentials(tmp_path: Path
     with TestClient(app) as client:
         response = client.get("/api/scan?top=5&min_volume=1000000")
         assert response.status_code == 200, response.text
-        assert response.json()[0]["perp_symbol"] == "SOL-USDT-SWAP"
+        rows = response.json()
+        assert rows[0]["perp_symbol"] == "SOL-USDT-SWAP"
+        assert rows[0]["premium_pct"] == "-0.1000"
+        assert rows[0]["premium_bps"] == "-10.00"
+        assert rows[0]["premium_24h_avg_pct"] == "-0.2000"
+        assert rows[0]["premium_7d_avg_pct"] == "-0.2000"
+
+
+def test_premium_history_api_and_cache(tmp_path: Path) -> None:
+    counts: dict[str, int] = {}
+
+    def no_trading_credentials() -> ExchangeCredentials:
+        pytest.fail("Premium history must not read trading credentials")
+
+    app = create_app(
+        db_path=tmp_path / "prem.sqlite3",
+        dashboard_token="",
+        server_env=Environment.DEMO,
+        credentials_provider=no_trading_credentials,
+        risk_alert_enabled=False,
+        portfolio_gateway_factory=lambda cfg, c, bus: OkxExchangeGateway(
+            cfg, c, bus, http_transport=_mock_okx_portfolio_transport(request_counts=counts)
+        ),
+    )
+    with TestClient(app) as client:
+        bad = client.get(
+            "/api/premium/history?spot_symbol=BTC-USDT&perp_symbol=BTC-USDT-SWAP&window=99d"
+        )
+        assert bad.status_code == 400
+
+        r1 = client.get(
+            "/api/premium/history?spot_symbol=BTC-USDT&perp_symbol=BTC-USDT-SWAP&window=24h"
+        )
+        assert r1.status_code == 200, r1.text
+        body1 = r1.json()
+        assert body1["window"] == "24h"
+        assert body1["bar"] == "15m"
+        assert body1["current_premium_pct"] == "0.1000"
+        assert body1["current_premium_bps"] == "10.00"
+        assert body1["sample_count"] == 48
+        assert len(body1["points"]) == 48
+        assert counts.get("/api/v5/market/candles") == 2
+
+        # Second request within TTL reuses cached aligned candle series
+        r2 = client.get(
+            "/api/premium/history?spot_symbol=BTC-USDT&perp_symbol=BTC-USDT-SWAP&window=24h"
+        )
+        assert r2.status_code == 200
+        assert counts.get("/api/v5/market/candles") == 2
+
+        # Force refresh bypasses cache
+        r3 = client.get(
+            "/api/premium/history?spot_symbol=BTC-USDT&perp_symbol=BTC-USDT-SWAP&window=24h&refresh=true"
+        )
+        assert r3.status_code == 200
+        assert counts.get("/api/v5/market/candles") == 4
+
+
+def test_dashboard_html_contains_premium_elements(tmp_path: Path) -> None:
+    app = create_app(
+        db_path=tmp_path / "ui.sqlite3",
+        dashboard_token="",
+        server_env=Environment.DEMO,
+        credentials_provider=lambda: ExchangeCredentials("", "", simulated=False),
+        risk_alert_enabled=False,
+    )
+    with TestClient(app) as client:
+        res = client.get("/")
+        assert res.status_code == 200
+        assert "合约-现货溢价" in res.text
+        assert "历史溢价 (24h / 7d)" in res.text
+        assert 'id="premium-modal"' in res.text
+        assert 'id="btn-view-form-premium"' in res.text
+        assert 'id="detail-modal"' in res.text
+        assert 'id="btn-view-form-detail"' in res.text
+
+
+def test_opportunity_detail_api_spot_and_swap_only_and_cache(tmp_path: Path) -> None:
+    counts: dict[str, int] = {}
+
+    def no_trading_credentials() -> ExchangeCredentials:
+        pytest.fail("Public opportunity detail must not read trading credentials when use_account_fees=false")
+
+    app_pub = create_app(
+        db_path=tmp_path / "detail_pub.sqlite3",
+        dashboard_token="",
+        server_env=Environment.DEMO,
+        credentials_provider=no_trading_credentials,
+        risk_alert_enabled=False,
+        portfolio_gateway_factory=lambda cfg, c, bus: OkxExchangeGateway(
+            cfg, c, bus, http_transport=_mock_okx_portfolio_transport(request_counts=counts)
+        ),
+    )
+    with TestClient(app_pub) as client:
+        # Invalid parameter validation
+        assert client.get("/api/opportunity/detail?perp_symbol=BTC-USDT-SWAP&maker_leg=bad").status_code == 400
+        assert client.get("/api/opportunity/detail?perp_symbol=BTC-USDT-SWAP&notional_usdt=-1").status_code == 400
+
+        # 1. BTC spot+perp with public Lv1 default fees (use_account_fees=false)
+        r1 = client.get(
+            "/api/opportunity/detail?perp_symbol=BTC-USDT-SWAP&spot_symbol=BTC-USDT&notional_usdt=2000&slice_usdt=500&use_account_fees=false"
+        )
+        assert r1.status_code == 200, r1.text
+        d1 = r1.json()
+        assert d1["has_spot_market"] is True
+        assert d1["direction"] == "positive"
+        assert d1["fee_source"] == "okx_default_lv1"
+        assert [w["window"] for w in d1["windows"]] == ["1d", "3d", "7d"]
+        assert d1["windows"][2]["settlement_count"] == 21
+        assert d1["cost_estimate"]["open_fee_bps"] == "13.00"
+        assert len(d1["breakeven_scenarios"]) == 4
+        assert len(d1["history_points"]) == 21
+        assert counts.get("/api/v5/public/funding-rate-history") == 1
+
+        # 2. Second call reuses 60s funding history cache and tests maker_leg=perp + custom fees
+        r2 = client.get(
+            "/api/opportunity/detail?perp_symbol=BTC-USDT-SWAP&maker_leg=perp&maker_fee_bps=1.5&taker_fee_bps=9.0&use_account_fees=false"
+        )
+        assert r2.status_code == 200
+        d2 = r2.json()
+        assert counts.get("/api/v5/public/funding-rate-history") == 1
+        assert d2["fee_source"] == "custom"
+        assert d2["cost_estimate"]["maker_leg"] == "perp"
+        assert d2["cost_estimate"]["open_fee_bps"] == "10.50"
+
+        # 3. Swap-only symbol (CRCL-USDT-SWAP) degrades gracefully without crashing
+        r_swap = client.get(
+            "/api/opportunity/detail?perp_symbol=CRCL-USDT-SWAP&use_account_fees=false"
+        )
+        assert r_swap.status_code == 200, r_swap.text
+        ds = r_swap.json()
+        assert ds["has_spot_market"] is False
+        assert ds["cost_estimate"]["entry_basis_bps"] is None
+        assert ds["cost_estimate"]["warning"] is not None
+        assert len(ds["windows"]) == 3
+        assert len(ds["breakeven_scenarios"]) == 4
+
+    # 4. Authenticated mode loads account trade fees from /api/v5/account/trade-fee
+    creds = ExchangeCredentials("ak", "sec", "pass", simulated=True)
+    app_auth = create_app(
+        db_path=tmp_path / "detail_auth.sqlite3",
+        dashboard_token="",
+        server_env=Environment.DEMO,
+        credentials_provider=lambda: creds,
+        risk_alert_enabled=False,
+        gateway_factory=lambda cfg, c, bus: OkxExchangeGateway(
+            cfg, c, bus, http_transport=_mock_okx_portfolio_transport()
+        ),
+        portfolio_gateway_factory=lambda cfg, c, bus: OkxExchangeGateway(
+            cfg, c, bus, http_transport=_mock_okx_portfolio_transport()
+        ),
+    )
+    with TestClient(app_auth) as client:
+        r_auth = client.get(
+            "/api/opportunity/detail?perp_symbol=SOL-USDT-SWAP&spot_symbol=SOL-USDT"
+        )
+        assert r_auth.status_code == 200, r_auth.text
+        da = r_auth.json()
+        assert da["fee_source"] == "account"
+        assert da["direction"] == "negative"
+        assert da["cost_estimate"]["maker_fee_bps"] == "6.00"  # spot maker from account
+        assert da["cost_estimate"]["taker_fee_bps"] == "4.00"  # swap taker from account
+        assert da["cost_estimate"]["open_fee_bps"] == "10.00"
 
 
 def _sample_task_payload(
@@ -927,6 +1297,10 @@ def test_portfolio_aggregation_scan_and_risk_alerts(tmp_path: Path) -> None:
         assert btc["net_delta_base"] == "0.0005"
         assert btc["net_delta_usdt"] == "30.00"
         assert btc["is_rate_inverted"] is False
+        assert btc["premium_pct"] == "0.1000"
+        assert btc["premium_bps"] == "10.00"
+        assert btc["premium_24h_avg_pct"] == "0.1000"
+        assert btc["premium_7d_percentile"] == "100.0"
 
         sol = next(p for p in pf["pairs"] if p["base_ccy"] == "SOL")
         assert sol["direction"] == "negative"
@@ -937,6 +1311,9 @@ def test_portfolio_aggregation_scan_and_risk_alerts(tmp_path: Path) -> None:
         assert Decimal(sol["borrow_apr_pct"]) == Decimal("8.76")
         assert Decimal(sol["funding_apr_pct"]) == Decimal("54.75")
         assert Decimal(sol["net_apr_pct"]) == Decimal("45.99")
+        assert sol["premium_pct"] == "-0.1000"
+        assert sol["premium_bps"] == "-10.00"
+        assert sol["premium_7d_avg_pct"] == "-0.2000"
 
         # Scan endpoint
         r_scan = client.get("/api/scan?top=5&min_volume=1000000")
@@ -944,6 +1321,8 @@ def test_portfolio_aggregation_scan_and_risk_alerts(tmp_path: Path) -> None:
         scan_rows = r_scan.json()
         assert scan_rows[0]["perp_symbol"] == "SOL-USDT-SWAP"
         assert scan_rows[0]["spot_symbol"] == "SOL-USDT"
+        assert scan_rows[0]["premium_pct"] == "-0.1000"
+        assert scan_rows[0]["premium_7d_avg_pct"] == "-0.2000"
 
     # Risk monitor alert test (low margin + inverted negative-arb funding rate)
     spy = _SpyNotifier()
