@@ -53,6 +53,10 @@ from funding_arb.gateways.base import BaseExchangeGateway
 from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
 from funding_arb.monitor.alerts_v2 import ArbitrageAlertDispatcher, build_daily_arbitrage_report
 from funding_arb.monitor.notifier import BaseNotifier, build_notifier_from_env
+from pydantic import TypeAdapter
+from funding_arb.risk.admission import Simulation, assess
+from funding_arb.risk.ledger import RiskLedger
+from funding_arb.risk.v2 import PRESETS, RiskPolicy
 from funding_arb.risk.capital import CapitalSizingParams
 from funding_arb.risk.global_risk import (
     CapitalReservationManager,
@@ -62,6 +66,7 @@ from funding_arb.risk.global_risk import (
 )
 from funding_arb.risk.position_manager import PositionRiskManager
 from funding_arb.server.portfolio import OkxPortfolioService, VenuePortfolioService
+from funding_arb.server.risk_monitor import AccountRiskMonitor
 from funding_arb.server.schemas import (
     AccountCapitalMonitorResponse,
     CloseDraftResponse,
@@ -565,6 +570,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
+        monitors = []
         for rt in runtimes.values():
             await rt.supervisor.startup()
             await rt.portfolio.start()
@@ -583,6 +589,8 @@ def create_app(
             rt.snipe_engine.start()
             rt.position_manager.start()
             rt.ws_hub.start()
+            if rt.venue == VenueId.OKX and not rt.simulated and rt.portfolio._has_credentials():
+                monitors.append(asyncio.create_task(AccountRiskMonitor(rt).run()))
         app_instance.state.runtimes = runtimes
         app_instance.state.default_venue = default_venue
         app_instance.state.supervisor = default_rt.supervisor
@@ -590,6 +598,9 @@ def create_app(
         try:
             yield
         finally:
+            for job in monitors:
+                job.cancel()
+            await asyncio.gather(*monitors, return_exceptions=True)
             for rt in reversed(list(runtimes.values())):
                 with suppress(Exception):
                     await rt.position_manager.stop()
@@ -727,6 +738,69 @@ def create_app(
             )
         except GatewayError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    def okx_risk_runtime(venue):
+        rt = _resolve_runtime(venue)
+        if rt.venue != VenueId.OKX or rt.simulated:
+            raise HTTPException(409, "V2 逐币模型仅用于 OKX 实盘跨币种全仓")
+        return rt
+
+    @app.get("/api/risk/v2/policy", dependencies=[Depends(require_auth)])
+    async def get_risk_policy(venue: str | None = None):
+        okx_risk_runtime(venue)
+        state = RiskLedger().snapshot()
+        return {"policy": state["policy"], "presets": PRESETS, "reducing": bool(state["reducing"]),
+                "reserved_usd": state["reserved_usd"]}
+
+    @app.get("/api/risk/v2/status", dependencies=[Depends(require_auth)])
+    async def get_risk_status(venue: str | None = None):
+        rt = okx_risk_runtime(venue)
+        ledger = RiskLedger()
+        state = ledger.snapshot()
+        policy = state["policy"]
+        try:
+            if not rt.portfolio._has_credentials():
+                raise ValueError("尚未配置实盘只读账户访问")
+            async with rt.portfolio._gateway_lock:
+                gw = await rt.portfolio._get_gateway()
+                cfg = await gw.http.get("/api/v5/account/config", auth=True)
+                if not cfg or cfg[0].get("acctLv") != "3":
+                    raise ValueError("账户模式与 OKX 跨币种全仓模型不符")
+                health = await gw.get_account_health()
+            equity = health.adjusted_equity_usd
+            if (not equity or equity <= 0 or health.initial_margin_usd is None
+                    or not 0 <= now_ms()-health.ts_ms <= 20000):
+                raise ValueError("账户数据缺失或过期")
+            if health.margin_ratio is None and (health.initial_margin_usd or health.maintenance_margin_usd):
+                raise ValueError("官方 MM 缺失")
+            result = dict(valid=True, mm=health.margin_ratio,
+                          level=policy.level(health.margin_ratio) if health.margin_ratio is not None else "normal",
+                          imr_pct=100*health.initial_margin_usd/equity, equity=equity,
+                          available=health.available_margin_usd,reserve=equity*policy.reserve_pct/100,
+                          reducing=bool(state["reducing"]), ts_ms=health.ts_ms)
+            return TypeAdapter(dict).dump_python(result,mode="json")
+        except Exception as exc:
+            return {"valid": False, "reason": str(exc) if isinstance(exc,ValueError) else type(exc).__name__}
+
+    @app.put("/api/risk/v2/policy", dependencies=[Depends(require_auth)])
+    async def save_risk_policy(policy: RiskPolicy, venue: str | None = None):
+        okx_risk_runtime(venue)
+        RiskLedger().save(policy)
+        return policy
+
+    @app.post("/api/risk/v2/simulate", dependencies=[Depends(require_auth)])
+    async def simulate_risk(payload: Simulation, venue: str | None = None):
+        rt = okx_risk_runtime(venue)
+        try:
+            if not rt.portfolio._has_credentials():
+                raise ValueError("未配置只读账户访问")
+            async with rt.portfolio._gateway_lock:
+                gateway = await rt.portfolio._get_gateway()
+                result = await assess(gateway, RiskLedger(), payload, Decimal("20"), compare=True)
+            return TypeAdapter(dict).dump_python(result, mode="json")
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+            return {"valid": False, "max_open_usdt": "0", "complete_pairs": 0, "reasons": [reason]}
 
     @app.get(
         "/api/account/capital",

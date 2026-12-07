@@ -68,10 +68,10 @@
             <span id="cap-safety-badge" class="badge safety-unknown">检测中</span>
             <span id="cap-mode-badge" class="tag tag-info">--</span>
           </div>
-          <p class="panel-desc">实时监测全仓维持保证金安全垫、初始保证金占用与极端行情抗压能力，精准测算剩余可套利额度</p>
+          <p class="panel-desc">实时监测全仓维持保证金安全垫、初始保证金占用与极端行情抗压能力，逐币风控面板显示当前账户的合规开仓额度</p>
         </div>
         <div class="panel-actions">
-          <div class="capital-presets" role="group" aria-label="资金利用率预设">
+          <div class="capital-presets" role="group" aria-label="理论估算参数"><span>理论估算</span>
             <button type="button" class="tab-btn cap-preset-btn" data-preset="conservative" title="目标维持率 3.00x · 对冲预留 15% · 抗压 +50%">保守 3.0x</button>
             <button type="button" class="tab-btn cap-preset-btn active" data-preset="balanced" title="目标维持率 2.00x · 对冲预留 10% · 抗压 +30%">均衡 2.0x</button>
             <button type="button" class="tab-btn cap-preset-btn" data-preset="aggressive" title="目标维持率 1.50x · 对冲预留 5% · 抗压 +20%">榨干 1.5x</button>
@@ -154,6 +154,26 @@
         </div>
       </div>
 
+      <section id="v2-panel" class="capital-sizing-section" aria-label="逐币开仓风控">
+        <h3>逐币开仓风控</h3>
+        <p id="v2-status" class="panel-desc" aria-live="polite"></p>
+        <details><summary>账户风控配置</summary>
+          <div class="inline-filter-bar"><label>模式 <select id="v2-preset"><option value="balanced">均衡</option><option value="conservative">保守</option><option value="aggressive">激进</option><option value="custom">自定义</option></select></label>
+          <button type="button" id="v2-save" class="btn btn-secondary">保存账户规则</button></div>
+          <div id="v2-fields" class="capital-advanced-inputs"></div>
+        </details>
+        <form id="v2-form" class="inline-filter-bar">
+          <label>基础币<input name="symbol" placeholder="BTC" required pattern="[A-Za-z0-9]+" maxlength="24"></label>
+          <label>方向<select name="direction"><option value="negative">反向</option><option value="positive">正向</option></select></label>
+          <label>新增单边 USDT<input name="amount_usdt" type="number" min="0" step="any" value="1000" required></label>
+          <label>模拟永续杠杆<input name="perp_leverage" type="number" min="1" step="any" placeholder="实际值"></label>
+          <label>模拟借币杠杆<input name="borrow_leverage" type="number" min="1" step="any" placeholder="实际值"></label>
+          <label>借币年化 %<input name="borrow_apr_pct" type="number" min="0" step="any" placeholder="实际值"></label>
+          <label>资金费年化 %（带符号）<input name="funding_apr_pct" type="number" step="any" placeholder="实际值"></label>
+          <button class="btn btn-primary" type="submit">计算容量</button>
+        </form>
+        <div id="v2-output" aria-live="polite"></div>
+      </section>
       <div class="capital-sizing-section">
         <form id="capital-params-form" class="inline-filter-bar capital-param-bar">
           <label title="新增套利仓位后仍需维持的最低维持保证金倍数（强平线为 1.00x~1.05x）">
@@ -207,7 +227,7 @@
           <div class="capacity-card" id="cap-neg-card">
             <div class="capacity-head">
               <div>
-                <div class="capacity-title">反向套利剩余可开规模 <span class="tag tag-neg">借币卖现 + 多永续</span></div>
+                <div class="capacity-title">反向套利理论估算 <span class="tag tag-neg">借币卖现 + 多永续</span></div>
                 <div id="cap-neg-sub" class="capacity-sub mono">毛上限 -- · 扣减在途 --</div>
               </div>
               <div class="capacity-actions">
@@ -223,7 +243,7 @@
           <div class="capacity-card" id="cap-pos-card">
             <div class="capacity-head">
               <div>
-                <div class="capacity-title">正向套利剩余可开规模 <span class="tag tag-pos">买现 + 空永续</span></div>
+                <div class="capacity-title">正向套利理论估算 <span class="tag tag-pos">买现 + 空永续</span></div>
                 <div id="cap-pos-sub" class="capacity-sub mono">毛上限 -- · 扣减在途 --</div>
               </div>
               <div class="capacity-actions">

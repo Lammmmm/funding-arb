@@ -20,6 +20,12 @@ from funding_arb.core.types import (
 from funding_arb.gateways.base import BaseExchangeGateway, GatewayCapabilities
 
 
+@pytest.fixture(autouse=True)
+def isolated_risk_ledger(tmp_path, monkeypatch):
+    monkeypatch.setenv("FUNDING_ARB_OKX_RISK_DB", str(tmp_path / "okx-risk.sqlite3"))
+    monkeypatch.delenv("FUNDING_ARB_OKX_AUTO_REDUCE_LIVE", raising=False)
+
+
 class InMemoryMockGateway(BaseExchangeGateway):
     """In-memory fake gateway allowing full execution & risk testing without network calls."""
 
