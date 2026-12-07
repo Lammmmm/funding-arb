@@ -80,6 +80,13 @@ class InsufficientMarginError(GatewayError):
     """Insufficient available collateral or borrow quota."""
 
 
+class PermissionDeniedError(GatewayError):
+    """Non-recoverable API key permission, signature, IP, or account-mode error."""
+
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message, code=code, retryable=False, outcome_unknown=False)
+
+
 class PrecisionConstraintError(FundingArbError):
     """Order quantity is below exchange min_qty or min_notional after rounding."""
 

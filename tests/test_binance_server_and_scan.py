@@ -694,3 +694,164 @@ def test_unified_multi_venue_app_switches_okx_and_binance_in_isolation(
             snap_bn = ws_bn.receive_json()
             assert snap_bn["venue"] == "binance"
             assert snap_bn["env"] == "demo"
+
+        # 7. Scan borrow filter params & validation
+        scan_filtered = client.get(
+            "/api/scan?venue=okx&only_borrowable=true&min_borrow_usdt=100&check_borrow=true"
+        )
+        assert scan_filtered.status_code == 200, scan_filtered.text
+        assert scan_filtered.json()[0]["borrow_quota_source"] == "not_needed"
+
+        bad_min_borrow = client.get("/api/scan?venue=okx&min_borrow_usdt=-5")
+        assert bad_min_borrow.status_code == 400
+
+
+def test_binance_scan_borrow_quota_filtering_no_key_and_live_inventory() -> None:
+    def _bn_borrow_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        cur = now_ms()
+        if path == "/fapi/v1/exchangeInfo":
+            return httpx.Response(
+                200,
+                json={
+                    "symbols": [
+                        {"symbol": "ETHUSDT", "baseAsset": "ETH", "quoteAsset": "USDT", "contractType": "PERPETUAL", "status": "TRADING", "filters": []},
+                        {"symbol": "LOWUSDT", "baseAsset": "LOW", "quoteAsset": "USDT", "contractType": "PERPETUAL", "status": "TRADING", "filters": []},
+                        {"symbol": "NOBORRUSDT", "baseAsset": "NOBORR", "quoteAsset": "USDT", "contractType": "PERPETUAL", "status": "TRADING", "filters": []},
+                        {"symbol": "FUTONLYUSDT", "baseAsset": "FUTONLY", "quoteAsset": "USDT", "contractType": "PERPETUAL", "status": "TRADING", "filters": []},
+                    ]
+                },
+            )
+        if path == "/api/v3/exchangeInfo":
+            return httpx.Response(
+                200,
+                json={
+                    "symbols": [
+                        {"symbol": "ETHUSDT", "baseAsset": "ETH", "quoteAsset": "USDT", "status": "TRADING", "isMarginTradingAllowed": True, "filters": []},
+                        {"symbol": "LOWUSDT", "baseAsset": "LOW", "quoteAsset": "USDT", "status": "TRADING", "isMarginTradingAllowed": True, "filters": []},
+                        {"symbol": "NOBORRUSDT", "baseAsset": "NOBORR", "quoteAsset": "USDT", "status": "TRADING", "isMarginTradingAllowed": True, "filters": []},
+                        {"symbol": "FUTONLYUSDT", "baseAsset": "FUTONLY", "quoteAsset": "USDT", "status": "TRADING", "isMarginTradingAllowed": False, "filters": []},
+                    ]
+                },
+            )
+        if path == "/fapi/v1/fundingInfo":
+            return httpx.Response(200, json=[])
+        if path == "/fapi/v1/premiumIndex":
+            return httpx.Response(
+                200,
+                json=[
+                    {"symbol": "ETHUSDT", "lastFundingRate": "-0.0003", "nextFundingTime": cur + 3600000, "time": cur},
+                    {"symbol": "LOWUSDT", "lastFundingRate": "-0.0006", "nextFundingTime": cur + 3600000, "time": cur},
+                    {"symbol": "NOBORRUSDT", "lastFundingRate": "-0.0007", "nextFundingTime": cur + 3600000, "time": cur},
+                    {"symbol": "FUTONLYUSDT", "lastFundingRate": "-0.0009", "nextFundingTime": cur + 3600000, "time": cur},
+                ],
+            )
+        if path == "/fapi/v1/ticker/bookTicker":
+            return httpx.Response(
+                200,
+                json=[
+                    {"symbol": "ETHUSDT", "bidPrice": "3000", "askPrice": "3001", "time": cur},
+                    {"symbol": "LOWUSDT", "bidPrice": "10", "askPrice": "10", "time": cur},
+                    {"symbol": "NOBORRUSDT", "bidPrice": "5", "askPrice": "5", "time": cur},
+                    {"symbol": "FUTONLYUSDT", "bidPrice": "2", "askPrice": "2", "time": cur},
+                ],
+            )
+        if path == "/fapi/v1/ticker/24hr":
+            return httpx.Response(
+                200,
+                json=[
+                    {"symbol": "ETHUSDT", "lastPrice": "3000", "quoteVolume": "10000000", "closeTime": cur},
+                    {"symbol": "LOWUSDT", "lastPrice": "10", "quoteVolume": "10000000", "closeTime": cur},
+                    {"symbol": "NOBORRUSDT", "lastPrice": "5", "quoteVolume": "10000000", "closeTime": cur},
+                    {"symbol": "FUTONLYUSDT", "lastPrice": "2", "quoteVolume": "10000000", "closeTime": cur},
+                ],
+            )
+        if path == "/api/v3/ticker/bookTicker":
+            return httpx.Response(
+                200,
+                json=[
+                    {"symbol": "ETHUSDT", "bidPrice": "3000", "askPrice": "3000"},
+                    {"symbol": "LOWUSDT", "bidPrice": "10", "askPrice": "10"},
+                    {"symbol": "NOBORRUSDT", "bidPrice": "5", "askPrice": "5"},
+                ],
+            )
+        if path == "/sapi/v1/margin/next-hourly-interest-rate":
+            return httpx.Response(
+                200,
+                json=[
+                    {"asset": "ETH", "nextHourlyInterestRate": "0.00001"},
+                    {"asset": "LOW", "nextHourlyInterestRate": "0.00001"},
+                    {"asset": "NOBORR", "nextHourlyInterestRate": "0.00001"},
+                ],
+            )
+        if path == "/sapi/v1/margin/available-inventory":
+            return httpx.Response(
+                200,
+                json={"assets": {"ETH": "10", "LOW": "0.5", "NOBORR": "1000"}, "updateTime": cur},
+            )
+        if path == "/sapi/v1/margin/allAssets":
+            return httpx.Response(
+                200,
+                json=[
+                    {"assetName": "ETH", "isBorrowable": True},
+                    {"assetName": "LOW", "isBorrowable": True},
+                    {"assetName": "NOBORR", "isBorrowable": False},
+                ],
+            )
+        raise AssertionError(f"Unhandled Binance borrow mock: {path}")
+
+    async def _run() -> None:
+        transport = httpx.MockTransport(_bn_borrow_handler)
+        pub_gw = BinanceExchangeGateway(
+            ExchangeConfig(venue=VenueId.BINANCE),
+            ExchangeCredentials("", "", simulated=False),
+            AsyncEventBus(),
+            http_transport=transport,
+        )
+        auth_gw = BinanceExchangeGateway(
+            ExchangeConfig(venue=VenueId.BINANCE),
+            ExchangeCredentials("k", "s", simulated=False),
+            AsyncEventBus(),
+            http_transport=transport,
+        )
+        await pub_gw.connect()
+        await auth_gw.connect()
+        try:
+            # Without API key: non-margin FUTONLYUSDT excluded, margin-allowed coins kept
+            no_key_items = await scan_funding_opportunities(
+                pub_gw,
+                venue=VenueId.BINANCE,
+                min_volume_24h_usdt=Decimal("5000000"),
+                direction_filter="negative",
+                top_n=10,
+                include_premium_history=False,
+                only_borrowable=True,
+                min_borrow_usdt=Decimal("100"),
+                check_borrow_availability=True,
+            )
+            assert [i.symbol for i in no_key_items] == ["NOBORRUSDT", "LOWUSDT", "ETHUSDT"]
+            assert all(i.borrow_quota_source == "margin_supported_no_key" for i in no_key_items)
+
+            # With live SAPI credentials: FUTONLY (unsupported), NOBORR (isBorrowable=False),
+            # LOW (0.5 * 10 = 5 U < 100 U) are filtered out; only ETH (10 * 3000 = 30000 U) remains.
+            live_items = await scan_funding_opportunities(
+                pub_gw,
+                venue=VenueId.BINANCE,
+                min_volume_24h_usdt=Decimal("5000000"),
+                direction_filter="negative",
+                top_n=10,
+                include_premium_history=False,
+                only_borrowable=True,
+                min_borrow_usdt=Decimal("100"),
+                check_borrow_availability=True,
+                auth_gateway=auth_gw,
+            )
+            assert [i.symbol for i in live_items] == ["ETHUSDT"]
+            assert live_items[0].borrow_quota_source == "platform_inventory"
+            assert live_items[0].borrow_available_base == Decimal("10")
+            assert live_items[0].borrow_available_usdt == Decimal("30000")
+        finally:
+            await auth_gw.close()
+            await pub_gw.close()
+
+    asyncio.run(_run())

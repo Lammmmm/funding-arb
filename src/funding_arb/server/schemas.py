@@ -123,7 +123,7 @@ class RiskCreateParams(BaseModel):
 
     hard_max_unhedged_usdt: SafeDecimal = Field(default=Decimal("2500"), gt=Decimal("0"))
     min_margin_ratio: SafeDecimal = Field(default=Decimal("1.50"), gt=Decimal("1.05"))
-    max_borrow_apr_pct: SafeDecimal = Field(default=Decimal("15.0"), ge=Decimal("0"))
+    max_borrow_apr_pct: SafeDecimal | None = Field(default=None, ge=Decimal("0"))
     min_net_funding_apr_pct: SafeDecimal = Decimal("5.0")
     max_consecutive_api_errors: int = Field(default=5, ge=1)
     auto_unwind_on_hedge_fail: bool = True
@@ -267,6 +267,12 @@ class AccountHealthResponse(BaseModel):
     available_margin_usd: str | None = None
     maintenance_margin_usd: str | None = None
     margin_ratio: str | None = None
+    adjusted_equity_usd: str | None = None
+    initial_margin_usd: str | None = None
+    order_frozen_margin_usd: str | None = None
+    position_notional_usd: str | None = None
+    unrealized_pnl_usd: str | None = None
+    isolated_equity_usd: str | None = None
     credentials_configured: bool = False
     ts_ms: int | None = None
     error: str | None = None
@@ -320,7 +326,7 @@ class TaskPreviewResponse(BaseModel):
     min_acceptable_basis_bps: str
     hard_max_unhedged_usdt: str
     min_margin_ratio: str
-    max_borrow_apr_pct: str
+    max_borrow_apr_pct: str | None = None
     taker_order_type: str
     max_slippage_bps: str
 
@@ -344,6 +350,35 @@ class FillItemResponse(BaseModel):
     ts_ms: int
 
 
+class OrderBookLevelResponse(BaseModel):
+    price: str
+    qty_base: str
+    notional_usdt: str
+
+
+class LegOrderBookResponse(BaseModel):
+    symbol: str
+    inst_type: str
+    leg_type: str
+    leg_role: str
+    side: str
+    best_bid: str | None = None
+    best_ask: str | None = None
+    mid_price: str | None = None
+    spread_bps: str | None = None
+    ts_ms: int | None = None
+    bids: list[OrderBookLevelResponse] = Field(default_factory=list)
+    asks: list[OrderBookLevelResponse] = Field(default_factory=list)
+
+
+class TaskEventItemResponse(BaseModel):
+    ts_ms: int
+    level: str
+    event_type: str
+    message: str
+    count: int = 1
+
+
 class TaskSnapshotResponse(BaseModel):
     task_id: str
     venue: str
@@ -356,6 +391,7 @@ class TaskSnapshotResponse(BaseModel):
     action: str
     maker_leg: str
     state: str
+    state_reason: str | None = None
     is_active: bool
     is_terminal: bool
     can_resume: bool
@@ -372,6 +408,11 @@ class TaskSnapshotResponse(BaseModel):
     taker_avg_price: str | None = None
     active_maker_order_price: str | None = None
     active_maker_order_qty_base: str | None = None
+    active_maker_order_side: str | None = None
+    active_maker_order_status: str | None = None
+    target_quote_price: str | None = None
+    quote_basis_allowed: bool | None = None
+    quote_basis_reason: str | None = None
     current_basis_bps: str | None = None
     ref_price: str | None = None
     unhedged_net_base: str
@@ -382,7 +423,24 @@ class TaskSnapshotResponse(BaseModel):
     fill_count: int
     last_error: str | None = None
     updated_ts_ms: int
+    spot_orderbook: LegOrderBookResponse | None = None
+    perp_orderbook: LegOrderBookResponse | None = None
+    recent_events: list[TaskEventItemResponse] = Field(default_factory=list)
     recent_fills: list[FillItemResponse] = Field(default_factory=list)
+    source_open_task_id: str | None = None
+    remaining_close_qty_base: str | None = None
+
+
+class PortfolioCloseNowRequest(BaseModel):
+    """REST payload for one-click direct close from the portfolio table."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    spot_symbol: str = Field(min_length=3)
+    perp_symbol: str = Field(min_length=3)
+    direction: ArbDirection
+    target_base_qty: SafeDecimal = Field(gt=Decimal("0"))
+    notional_usdt: SafeDecimal | None = Field(default=None, gt=Decimal("0"))
 
 
 class CloseDraftResponse(BaseModel):
@@ -406,6 +464,9 @@ class ScanOpportunityResponse(BaseModel):
     interval_hours: str
     gross_funding_apr_pct: str
     borrow_cost_apr_pct: str
+    borrow_available_base: str | None = None
+    borrow_available_usdt: str | None = None
+    borrow_quota_source: str | None = None
     net_apr_pct: str
     breakeven_days: str | None = None
     volume_24h_usdt: str
@@ -491,11 +552,114 @@ class PremiumHistoryResponse(BaseModel):
     ts_ms: int
 
 
+class CapacityConstraintResponse(BaseModel):
+    key: str
+    label: str
+    max_new_notional_usdt: str
+    is_bottleneck: bool
+    detail: str
+
+
+class DirectionCapacityResponse(BaseModel):
+    direction: str
+    gross_max_new_usdt: str
+    net_max_new_usdt: str
+    bottleneck_key: str
+    bottleneck_label: str
+    per_usdt_margin_cost: str
+    per_usdt_mmr_add: str
+    projected_total_arb_usdt: str
+    projected_margin_ratio: str | None = None
+    projected_imr_utilization_pct: str
+    projected_arb_leverage: str
+    constraints: list[CapacityConstraintResponse] = Field(default_factory=list)
+
+
+class StressScenarioResponse(BaseModel):
+    label: str
+    price_move_pct: str
+    basis_shock_pct: str
+    projected_adjusted_equity_usd: str
+    projected_mmr_usd: str
+    projected_margin_ratio: str | None = None
+    survives: bool
+    status: str
+
+
+class CapitalSizingParamsResponse(BaseModel):
+    target_margin_ratio: str = "2.00"
+    planned_perp_leverage: str = "3"
+    planned_margin_leverage: str = "3"
+    reserve_margin_pct: str = "10"
+    spot_collateral_discount: str = "0.85"
+    assumed_perp_mmr_pct: str | None = None
+    assumed_margin_mmr_pct: str | None = None
+    stress_price_move_pct: str = "30"
+    stress_basis_shock_pct: str = "2"
+    max_arb_leverage_cap: str | None = None
+
+
+class AccountCapitalMonitorResponse(BaseModel):
+    venue: str = "okx"
+    env: str
+    simulated: bool
+    credentials_configured: bool = False
+    account_mode: str
+    account_mode_label: str
+    liquidation_margin_ratio: str = "1.00"
+    safety_level: str = "unknown"
+    safety_label: str = "未检测"
+    safety_reasons: list[str] = Field(default_factory=list)
+    total_equity_usd: str | None = None
+    adjusted_equity_usd: str | None = None
+    collateral_haircut_usd: str | None = None
+    collateral_ratio_pct: str | None = None
+    available_margin_usd: str | None = None
+    initial_margin_usd: str | None = None
+    maintenance_margin_usd: str | None = None
+    order_frozen_margin_usd: str | None = None
+    margin_ratio: str | None = None
+    imr_utilization_pct: str | None = None
+    mmr_utilization_pct: str | None = None
+    liquidation_buffer_usd: str | None = None
+    liquidation_drawdown_pct: str | None = None
+    reserve_margin_usd: str | None = None
+    deployable_margin_usd: str | None = None
+    free_usdt_usd: str | None = None
+    total_spot_long_usd: str | None = None
+    total_spot_liability_usd: str | None = None
+    total_perp_notional_usd: str | None = None
+    total_arb_notional_usd: str | None = None
+    gross_exposure_usd: str | None = None
+    net_delta_usd: str | None = None
+    abs_net_delta_usd: str | None = None
+    arb_leverage: str | None = None
+    gross_leverage: str | None = None
+    net_delta_leverage: str | None = None
+    liability_leverage: str | None = None
+    empirical_portfolio_mmr_pct: str | None = None
+    empirical_portfolio_imr_pct: str | None = None
+    effective_perp_mmr_pct: str | None = None
+    effective_margin_mmr_pct: str | None = None
+    mmr_rate_source: str = "default"
+    active_open_tasks_remaining_usdt: str = "0.00"
+    max_survivable_pump_pct: str | None = None
+    suggested_deleverage_usdt: str = "0.00"
+    negative_capacity: DirectionCapacityResponse | None = None
+    positive_capacity: DirectionCapacityResponse | None = None
+    stress_scenarios: list[StressScenarioResponse] = Field(default_factory=list)
+    params: CapitalSizingParamsResponse = Field(default_factory=CapitalSizingParamsResponse)
+    ts_ms: int | None = None
+    warning: str | None = None
+    error: str | None = None
+
+
 class PortfolioSummaryResponse(BaseModel):
     venue: str = "okx"
     env: str
     simulated: bool
     account_health: AccountHealthResponse
+    capital_monitor: AccountCapitalMonitorResponse | None = None
     pairs: list[PortfolioPairResponse]
     total_arb_notional_usdt: str
     total_net_delta_usdt: str

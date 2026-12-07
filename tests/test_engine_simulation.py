@@ -33,7 +33,13 @@ from funding_arb.core.enums import (
     VenueId,
 )
 from funding_arb.core.events import AsyncEventBus
-from funding_arb.core.exceptions import GatewayError, OrderNotFoundError, PreTradeCheckError
+from funding_arb.core.exceptions import (
+    GatewayError,
+    OrderNotFoundError,
+    PermissionDeniedError,
+    PreTradeCheckError,
+)
+from funding_arb.storage.state_store import SqliteStateStore
 from funding_arb.core.types import (
     AccountHealth,
     AmendOrderRequest,
@@ -1303,6 +1309,7 @@ def test_cli_run_handles_keyboard_interrupt_gracefully(monkeypatch: Any) -> None
         fake_store_holder.append(st)
         return st
 
+    monkeypatch.setenv("OKX_SIMULATED", "1")
     monkeypatch.setattr(cli_mod, "SqliteStateStore", _make_store)
     monkeypatch.setattr(cli_mod, "ArbitrageExecutionEngine", InterruptEngine)
     monkeypatch.setattr(cli_mod, "create_gateway", lambda *_a, **_kw: object())
@@ -1316,5 +1323,200 @@ def test_cli_run_handles_keyboard_interrupt_gracefully(monkeypatch: Any) -> None
     assert res.exit_code == 0, res.output
     assert "stopped gracefully" in res.output.lower()
     assert fake_store_holder and fake_store_holder[0].closed
+
+
+def test_engine_permission_denied_halts_immediately_without_retry_loop(
+    okx_btc_spot_meta: InstrumentMeta,
+    okx_btc_perp_meta: InstrumentMeta,
+    tmp_path: Path,
+) -> None:
+    """PermissionDeniedError (e.g. OKX 50124) must circuit-break to HALTED on first rejection."""
+    import json
+
+    class PermissionDeniedGateway(SimulatedExchangeGateway):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.place_attempts = 0
+
+        async def place_order(self, req: OrderRequest) -> OrderState:
+            self.place_attempts += 1
+            raise PermissionDeniedError(
+                "OKX API error [50124]: This API Key does not have trading permission for the market",
+                code="50124",
+            )
+
+    cfg = _make_config(
+        direction=ArbDirection.NEGATIVE,
+        action=ArbAction.OPEN,
+    )
+    cfg = cfg.model_copy(
+        update={
+            "system": cfg.system.model_copy(
+                update={"state_db_path": str(tmp_path / "perm_halt.sqlite3")}
+            ),
+        }
+    )
+    bus = AsyncEventBus()
+    gw = PermissionDeniedGateway(
+        cfg.exchange,
+        ExchangeCredentials("k", "s", "p", simulated=True),
+        bus,
+        spot_meta=okx_btc_spot_meta,
+        perp_meta=okx_btc_perp_meta,
+        initial_spot_book=_book("BTC-USDT", "60000.0", "60002.0"),
+        initial_perp_book=_book("BTC-USDT-SWAP", "59990.0", "59992.0"),
+    )
+    store = SqliteStateStore(tmp_path / "perm_halt.sqlite3")
+    eng = ArbitrageExecutionEngine(
+        cfg,
+        gw,
+        bus,
+        state_store=store,
+        tick_interval_sec=0.02,
+        risk_recovery_backoff_sec=0.02,
+    )
+
+    async def _run() -> None:
+        await asyncio.wait_for(eng.start(), timeout=2.0)
+        rec = await store.load_task_record(cfg.task.task_id)
+        await store.close()
+        assert rec is not None
+        assert rec.state == TaskState.HALTED
+        meta = json.loads(rec.metadata_json)
+        assert "50124" in meta["halt_reason"]
+        assert "50124" in meta["last_error"]
+
+    asyncio.run(_run())
+    assert gw.place_attempts == 1
+    assert eng.fsm.state == TaskState.HALTED
+    assert eng.last_error is not None and "50124" in eng.last_error
+    assert TaskState.PAUSED_RISK not in [t.to_state for t in eng.fsm.history]
+
+
+def test_engine_repeated_api_pause_cycles_escalate_to_halt(
+    okx_btc_spot_meta: InstrumentMeta,
+    okx_btc_perp_meta: InstrumentMeta,
+) -> None:
+    """Repeated PAUSED_RISK -> RUNNING loops from persistent write errors must escalate to HALTED."""
+
+    class PersistentWriteFailGateway(SimulatedExchangeGateway):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.place_attempts = 0
+
+        async def place_order(self, req: OrderRequest) -> OrderState:
+            self.place_attempts += 1
+            raise GatewayError("OKX API error [51000]: Persistent order reject", code="51000", retryable=False)
+
+    cfg = _make_config(direction=ArbDirection.POSITIVE)
+    cfg = cfg.model_copy(
+        update={
+            "risk": cfg.risk.model_copy(update={"max_consecutive_api_errors": 2}),
+        }
+    )
+    bus = AsyncEventBus()
+    clock = [100_000]
+    gw = PersistentWriteFailGateway(
+        cfg.exchange,
+        ExchangeCredentials("k", "s", "p", simulated=True),
+        bus,
+        spot_meta=okx_btc_spot_meta,
+        perp_meta=okx_btc_perp_meta,
+        initial_spot_book=_book("BTC-USDT", "60000.0", "60002.0"),
+        initial_perp_book=_book("BTC-USDT-SWAP", "60010.0", "60012.0"),
+    )
+    eng = ArbitrageExecutionEngine(
+        cfg,
+        gw,
+        bus,
+        tick_interval_sec=0.01,
+        clock_ms=lambda: clock[0],
+        risk_recovery_backoff_sec=0.02,
+        max_consecutive_api_pause_cycles=2,
+    )
+
+    async def _run() -> None:
+        task = asyncio.create_task(eng.start())
+        for _ in range(100):
+            clock[0] += 50
+            if eng.fsm.state == TaskState.HALTED:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.wait_for(task, timeout=2.0)
+
+    asyncio.run(_run())
+    assert eng.fsm.state == TaskState.HALTED
+    assert TaskState.PAUSED_RISK in [t.to_state for t in eng.fsm.history]
+    assert gw.place_attempts == 4
+    assert eng.last_error is not None and "51000" in eng.last_error
+
+
+def test_engine_okx_51503_on_amend_reconciles_instead_of_pausing(
+    okx_btc_spot_meta: InstrumentMeta,
+    okx_btc_perp_meta: InstrumentMeta,
+) -> None:
+    """OrderNotFoundError (51503) when amending an already-filled Maker order reconciles cleanly."""
+
+    class Amend51503FilledGateway(SimulatedExchangeGateway):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.amend_raised_51503 = False
+
+        async def amend_order(self, req: AmendOrderRequest) -> OrderState:
+            if not self.amend_raised_51503:
+                self.amend_raised_51503 = True
+                await self.fill_open_maker_order(Decimal("1"), ts_ms=5000)
+                raise OrderNotFoundError(
+                    "OKX API error [51503]: Your order has already been filled or canceled.",
+                    code="51503",
+                )
+            return await super().amend_order(req)
+
+    cfg = _make_config(direction=ArbDirection.POSITIVE)
+    cfg = cfg.model_copy(
+        update={
+            "risk": cfg.risk.model_copy(update={"max_consecutive_api_errors": 1}),
+        }
+    )
+    bus = AsyncEventBus()
+    clock = [100_000]
+    gw = Amend51503FilledGateway(
+        cfg.exchange,
+        ExchangeCredentials("k", "s", "p", simulated=True),
+        bus,
+        spot_meta=okx_btc_spot_meta,
+        perp_meta=okx_btc_perp_meta,
+        initial_spot_book=_book("BTC-USDT", "60000.0", "60002.0"),
+        initial_perp_book=_book("BTC-USDT-SWAP", "60010.0", "60012.0"),
+    )
+    eng = ArbitrageExecutionEngine(
+        cfg,
+        gw,
+        bus,
+        tick_interval_sec=0.02,
+        clock_ms=lambda: clock[0],
+    )
+
+    async def _run() -> None:
+        task = asyncio.create_task(eng.start())
+        for _ in range(40):
+            if eng.fsm.state == TaskState.RUNNING and gw.open_orders:
+                break
+            await asyncio.sleep(0.01)
+
+        clock[0] += 500
+        await gw.push_orderbook(_book("BTC-USDT", "60020.0", "60022.0"))
+        await gw.push_orderbook(_book("BTC-USDT-SWAP", "60030.0", "60032.0"))
+        await asyncio.sleep(0.03)
+
+        assert gw.amend_raised_51503
+        assert eng.fsm.state == TaskState.RUNNING
+        assert TaskState.PAUSED_RISK not in [t.to_state for t in eng.fsm.history]
+        assert eng.accumulator.gross_maker_filled_base > Decimal("0")
+
+        await eng.stop_gracefully("test_done")
+        await task
+
+    asyncio.run(_run())
 
 

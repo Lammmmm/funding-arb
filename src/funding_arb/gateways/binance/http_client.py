@@ -17,12 +17,14 @@ from funding_arb.core.exceptions import (
     InsufficientMarginError,
     NetworkTransientError,
     OrderNotFoundError,
+    PermissionDeniedError,
     PostOnlyRejectedError,
     RateLimitError,
 )
 from funding_arb.gateways.binance.constants import (
     BINANCE_ERR_INSUFFICIENT_MARGIN_CODES,
     BINANCE_ERR_ORDER_NOT_FOUND_CODES,
+    BINANCE_ERR_PERMISSION_DENIED_CODES,
     BINANCE_ERR_POST_ONLY_CODES,
     BINANCE_ERR_RATE_LIMIT_CODES,
     BINANCE_ERR_TRANSIENT_CODES,
@@ -62,6 +64,8 @@ def raise_for_binance_error(code: int, msg: str, *, outcome_unknown: bool = Fals
         raise InsufficientMarginError(text, code=str(code))
     if code in BINANCE_ERR_ORDER_NOT_FOUND_CODES:
         raise OrderNotFoundError(text, code=str(code))
+    if code in BINANCE_ERR_PERMISSION_DENIED_CODES:
+        raise PermissionDeniedError(text, code=str(code))
     if code in BINANCE_ERR_TRANSIENT_CODES:
         raise NetworkTransientError(text, code=str(code), outcome_unknown=outcome_unknown)
     raise GatewayError(
@@ -204,6 +208,11 @@ class BinanceHttpClient:
         try:
             payload = resp.json()
         except ValueError as exc:
+            if resp.status_code in {401, 403}:
+                raise PermissionDeniedError(
+                    f"Binance HTTP {resp.status_code} on {verb} {path}: {resp.text}",
+                    code=str(resp.status_code),
+                ) from exc
             if resp.status_code >= 400:
                 raise GatewayError(
                     f"Binance HTTP {resp.status_code} on {verb} {path}: {resp.text}",
@@ -220,6 +229,11 @@ class BinanceHttpClient:
                 outcome_unknown=False,
             )
 
+        if resp.status_code in {401, 403}:
+            raise PermissionDeniedError(
+                f"Binance HTTP {resp.status_code} on {verb} {path}: {resp.text}",
+                code=str(resp.status_code),
+            )
         if resp.status_code >= 400:
             raise GatewayError(
                 f"Binance HTTP {resp.status_code} on {verb} {path}: {resp.text}",

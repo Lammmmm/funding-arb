@@ -115,6 +115,17 @@ def _dec(raw_val: Any, default: str = "0") -> Decimal:
     return Decimal(str(raw_val))
 
 
+def _opt_dec(raw_val: Any) -> Decimal | None:
+    """Safely parse an optional numeric string into Decimal, returning None if empty/invalid."""
+    if raw_val is None or raw_val == "":
+        return None
+    try:
+        val = Decimal(str(raw_val))
+    except (InvalidOperation, ValueError):
+        return None
+    return val if val.is_finite() else None
+
+
 def build_okx_order_payload(req: OrderRequest, meta: InstrumentMeta) -> dict[str, Any]:
     """
     Build an exact OKX V5 `POST /api/v5/trade/order` JSON payload from `OrderRequest`.
@@ -148,7 +159,13 @@ def build_okx_order_payload(req: OrderRequest, meta: InstrumentMeta) -> dict[str
     if req.inst_type == InstrumentType.MARGIN:
         payload["ccy"] = meta.quote_ccy
 
-    if req.reduce_only and req.inst_type in {InstrumentType.PERP, InstrumentType.MARGIN}:
+    # OKX Multi-Currency / Portfolio Margin (acctLv=3/4) settles cross-margin spot trades
+    # directly against currency liabilities without a separate MARGIN position object;
+    # sending `reduceOnly=True` on cross MARGIN orders raises OKX 51205 ("Reduce Only is not available").
+    if req.reduce_only and (
+        req.inst_type == InstrumentType.PERP
+        or (req.inst_type == InstrumentType.MARGIN and req.margin_mode == MarginMode.ISOLATED)
+    ):
         payload["reduceOnly"] = True
 
     if req.order_type in {OrderType.LIMIT, OrderType.POST_ONLY, OrderType.IOC, OrderType.FOK}:
@@ -268,6 +285,50 @@ def parse_okx_account_health(raw: dict[str, Any]) -> AccountHealth:
     margin_ratio = (
         Decimal(str(raw_mgn_ratio)) if raw_mgn_ratio not in (None, "") else None
     )
+    adjusted_equity_usd = _opt_dec(raw.get("adjEq"))
+    initial_margin_usd = _opt_dec(raw.get("imr"))
+    order_frozen_margin_usd = _opt_dec(raw.get("ordFroz"))
+    position_notional_usd = _opt_dec(raw.get("notionalUsd"))
+    unrealized_pnl_usd = _opt_dec(raw.get("upl"))
+    isolated_equity_usd = _opt_dec(raw.get("isoEq"))
+
+    # Single-Currency Margin (acctLv=2) leaves top-level adjEq/imr/mmr/mgnRatio/availEq empty
+    # and reports them inside details[] for the settle currency (e.g. USDT).
+    if all(
+        raw.get(k) in (None, "")
+        for k in ("adjEq", "imr", "mmr", "mgnRatio", "availEq")
+    ):
+        for detail in raw.get("details", []):
+            if not isinstance(detail, dict):
+                continue
+            if str(detail.get("ccy") or "").upper() != "USDT":
+                continue
+            if any(
+                detail.get(k) not in (None, "")
+                for k in ("imr", "mmr", "mgnRatio", "availEq")
+            ):
+                adjusted_equity_usd = (
+                    _opt_dec(detail.get("eqUsd"))
+                    if detail.get("eqUsd") not in (None, "")
+                    else _opt_dec(detail.get("eq"))
+                )
+                initial_margin_usd = _opt_dec(detail.get("imr"))
+                mmr = _dec(detail.get("mmr"))
+                margin_ratio = _opt_dec(detail.get("mgnRatio"))
+                if detail.get("availEq") not in (None, ""):
+                    avail_eq = _dec(detail.get("availEq"))
+                elif detail.get("availBal") not in (None, ""):
+                    avail_eq = _dec(detail.get("availBal"))
+                else:
+                    avail_eq = max(
+                        Decimal("0"),
+                        (adjusted_equity_usd or total_eq)
+                        - (initial_margin_usd or Decimal("0")),
+                    )
+                if order_frozen_margin_usd is None:
+                    order_frozen_margin_usd = _opt_dec(detail.get("ordFrozen"))
+            break
+
     ts_ms = int(raw["uTime"]) if raw.get("uTime") else now_ms()
 
     return AccountHealth(
@@ -277,6 +338,12 @@ def parse_okx_account_health(raw: dict[str, Any]) -> AccountHealth:
         maintenance_margin_usd=mmr,
         margin_ratio=margin_ratio,
         ts_ms=ts_ms,
+        adjusted_equity_usd=adjusted_equity_usd,
+        initial_margin_usd=initial_margin_usd,
+        order_frozen_margin_usd=order_frozen_margin_usd,
+        position_notional_usd=position_notional_usd,
+        unrealized_pnl_usd=unrealized_pnl_usd,
+        isolated_equity_usd=isolated_equity_usd,
     )
 
 
@@ -297,6 +364,13 @@ def parse_okx_balance_details(raw: dict[str, Any]) -> dict[str, SpotBalanceSnaps
         else:
             eq_base = cash_bal - liab
         eq_usd = _dec(detail.get("eqUsd"))
+        dis_eq_usd = _opt_dec(detail.get("disEq"))
+        avail_bal = (
+            _opt_dec(detail.get("availBal"))
+            if detail.get("availBal") not in (None, "")
+            else _opt_dec(detail.get("availEq"))
+        )
+        frozen_bal = _dec(detail.get("frozenBal"))
         balances[ccy] = SpotBalanceSnapshot(
             venue=VenueId.OKX,
             ccy=ccy,
@@ -305,6 +379,9 @@ def parse_okx_balance_details(raw: dict[str, Any]) -> dict[str, SpotBalanceSnaps
             liability_base=liab,
             interest_base=interest,
             equity_usd=eq_usd,
+            discount_equity_usd=dis_eq_usd,
+            available_balance_base=avail_bal,
+            frozen_balance_base=frozen_bal,
         )
     return balances
 
@@ -331,6 +408,15 @@ def parse_okx_swap_position(
     leverage = Decimal(str(lever_raw)) if lever_raw not in (None, "") else None
     ts_raw = raw.get("uTime") or raw.get("cTime")
     ts_ms = int(ts_raw) if ts_raw not in (None, "") else now_ms()
+    raw_notional = _opt_dec(raw.get("notionalUsd"))
+    notional_usd = abs(raw_notional) if raw_notional is not None else None
+    initial_margin_usd = (
+        _opt_dec(raw.get("imr"))
+        if raw.get("imr") not in (None, "")
+        else _opt_dec(raw.get("margin"))
+    )
+    maintenance_margin_usd = _opt_dec(raw.get("mmr"))
+    liquidation_price = _positive_decimal(raw.get("liqPx"))
 
     return PerpPositionSnapshot(
         venue=VenueId.OKX,
@@ -344,6 +430,10 @@ def parse_okx_swap_position(
         leverage=leverage,
         margin_mode=str(raw.get("mgnMode") or "cross").lower(),
         ts_ms=ts_ms,
+        notional_usd=notional_usd,
+        initial_margin_usd=initial_margin_usd,
+        maintenance_margin_usd=maintenance_margin_usd,
+        liquidation_price=liquidation_price,
     )
 
 

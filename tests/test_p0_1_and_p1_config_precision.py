@@ -528,6 +528,35 @@ def test_p1_1_okx_private_and_public_borrow_rates_match_and_pretrade_uses_correc
         with pytest.raises(PreTradeCheckError, match="18.25%"):
             await PreTradeChecker(sol_cfg, gw_priv).verify_all(ref_price=Decimal("150"))
 
+        # Default RiskConfig() removes the max_borrow_apr_pct block while keeping quota check
+        sol_default_cfg = AppConfig(
+            task=TaskTargetConfig(
+                task_id="neg-sol-default-ok",
+                symbol_base="SOL",
+                spot_symbol="SOL-USDT",
+                perp_symbol="SOL-USDT-SWAP",
+                direction=ArbDirection.NEGATIVE,
+                action=ArbAction.OPEN,
+                target_notional_usdt=Decimal("1500"),
+            ),
+        )
+        assert sol_default_cfg.risk.max_borrow_apr_pct is None
+        await PreTradeChecker(sol_default_cfg, gw_priv).verify_all(ref_price=Decimal("150"))
+
+        sol_too_big_cfg = AppConfig(
+            task=TaskTargetConfig(
+                task_id="neg-sol-quota-fail",
+                symbol_base="SOL",
+                spot_symbol="SOL-USDT",
+                perp_symbol="SOL-USDT-SWAP",
+                direction=ArbDirection.NEGATIVE,
+                action=ArbAction.OPEN,
+                target_notional_usdt=Decimal("1500000"),
+            ),
+        )
+        with pytest.raises(PreTradeCheckError, match="Insufficient borrow quota"):
+            await PreTradeChecker(sol_too_big_cfg, gw_priv).verify_all(ref_price=Decimal("150"))
+
         await gw_priv.close()
         await gw_pub.close()
 
@@ -841,3 +870,43 @@ def test_p1_3_single_target_modes_match_between_preview_and_execution(
         asyncio.run(_run())
         assert eng.fsm.state == TaskState.COMPLETED, label
         assert eng.accumulator.gross_maker_filled_base >= expected_maker_qty - Decimal("0.001"), label
+
+
+def test_load_credentials_reads_systemd_credentials_directory_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cred_dir = tmp_path / "creds"
+    cred_dir.mkdir()
+    (cred_dir / "okx-api-key").write_text("dummy-okx-key\n", encoding="utf-8")
+    (cred_dir / "okx-api-secret").write_text("dummy-okx-secret\n", encoding="utf-8")
+    (cred_dir / "okx-api-passphrase").write_text("dummy-okx-pass\n", encoding="utf-8")
+    (cred_dir / "binance-api-key").write_text("dummy-bn-key\n", encoding="utf-8")
+    (cred_dir / "binance-api-secret").write_text("dummy-bn-secret\n", encoding="utf-8")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(cred_dir))
+    for k in (
+        "OKX_API_KEY",
+        "OKX_API_SECRET",
+        "OKX_PASSPHRASE",
+        "OKX_SIMULATED",
+        "BINANCE_API_KEY",
+        "BINANCE_API_SECRET",
+        "BINANCE_TESTNET",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    okx_creds = load_credentials(VenueId.OKX)
+    assert okx_creds.api_key == "dummy-okx-key"
+    assert okx_creds.api_secret == "dummy-okx-secret"
+    assert okx_creds.passphrase == "dummy-okx-pass"
+
+    # Explicit env var / .env takes precedence over systemd CREDENTIALS_DIRECTORY
+    monkeypatch.setenv("OKX_API_KEY", "override-env-key")
+    okx_override = load_credentials(VenueId.OKX)
+    assert okx_override.api_key == "override-env-key"
+    assert okx_override.api_secret == "dummy-okx-secret"
+
+    bn_creds = load_credentials(VenueId.BINANCE)
+    assert bn_creds.api_key == "dummy-bn-key"
+    assert bn_creds.api_secret == "dummy-bn-secret"

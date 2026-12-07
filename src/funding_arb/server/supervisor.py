@@ -33,6 +33,8 @@ from funding_arb.core.events import AsyncEventBus
 from funding_arb.core.exceptions import ConfigValidationError
 from funding_arb.core.types import (
     FillEvent,
+    LegSpec,
+    OrderBookSnapshot,
     OrderState,
     TaskRecord,
     extract_base_ccy,
@@ -48,8 +50,15 @@ from funding_arb.monitor.notifier import BaseNotifier, NoopNotifier
 from funding_arb.server.schemas import (
     CloseDraftResponse,
     FillItemResponse,
+    HedgingCreateParams,
     LegBlueprintResponse,
+    LegOrderBookResponse,
+    OrderBookLevelResponse,
+    PortfolioCloseNowRequest,
+    QuotingCreateParams,
+    RiskCreateParams,
     TaskCreateRequest,
+    TaskEventItemResponse,
     TaskPreviewResponse,
     TaskSnapshotResponse,
     dec_to_str,
@@ -101,6 +110,78 @@ def _compute_avg_price(notional_usdt: Decimal, qty_base: Decimal) -> Decimal | N
     if qty_base <= Decimal("0") or notional_usdt <= Decimal("0"):
         return None
     return notional_usdt / qty_base
+
+
+def _extract_persisted_error_and_reason(rec: TaskRecord) -> tuple[str | None, str | None]:
+    if rec.state == TaskState.COMPLETED or not rec.metadata_json:
+        return None, None
+    with suppress(Exception):
+        meta = json.loads(rec.metadata_json)
+        if isinstance(meta, dict):
+            last_err = (
+                str(meta["last_error"])
+                if meta.get("last_error")
+                else (str(meta["halt_reason"]) if meta.get("halt_reason") else None)
+            )
+            reason = (
+                str(meta["state_reason"])
+                if meta.get("state_reason")
+                else (str(meta["halt_reason"]) if meta.get("halt_reason") else None)
+            )
+            return last_err, reason
+    return None, None
+
+
+def _serialize_leg_orderbook(
+    leg: LegSpec,
+    book: OrderBookSnapshot | None,
+    *,
+    max_levels: int = 5,
+) -> LegOrderBookResponse | None:
+    if book is None:
+        return None
+    best_bid = book.best_bid.price if book.best_bid is not None else None
+    best_ask = book.best_ask.price if book.best_ask is not None else None
+    mid = book.mid_price
+    spread_bps: Decimal | None = None
+    if (
+        best_bid is not None
+        and best_ask is not None
+        and mid is not None
+        and mid > Decimal("0")
+    ):
+        spread_bps = ((best_ask - best_bid) / mid) * Decimal("10000")
+
+    bids = [
+        OrderBookLevelResponse(
+            price=dec_to_str(lv.price) or "0",
+            qty_base=dec_to_str(lv.qty_base) or "0",
+            notional_usdt=quantize_str(lv.price * lv.qty_base, 2) or "0.00",
+        )
+        for lv in book.bids[:max_levels]
+    ]
+    asks = [
+        OrderBookLevelResponse(
+            price=dec_to_str(lv.price) or "0",
+            qty_base=dec_to_str(lv.qty_base) or "0",
+            notional_usdt=quantize_str(lv.price * lv.qty_base, 2) or "0.00",
+        )
+        for lv in book.asks[:max_levels]
+    ]
+    return LegOrderBookResponse(
+        symbol=leg.symbol,
+        inst_type=leg.inst_type.value,
+        leg_type=leg.leg_type.value,
+        leg_role=leg.role.value,
+        side=leg.side.value,
+        best_bid=dec_to_str(best_bid),
+        best_ask=dec_to_str(best_ask),
+        mid_price=dec_to_str(mid),
+        spread_bps=quantize_str(spread_bps, 2) if spread_bps is not None else None,
+        ts_ms=book.ts_ms,
+        bids=bids,
+        asks=asks,
+    )
 
 
 def _compute_progress_pct(
@@ -167,7 +248,7 @@ def _build_preview_response(cfg: AppConfig, simulated: bool) -> TaskPreviewRespo
         min_acceptable_basis_bps=dec_to_str(cfg.quoting.min_acceptable_basis_bps) or "0",
         hard_max_unhedged_usdt=dec_to_str(cfg.risk.hard_max_unhedged_usdt) or "0",
         min_margin_ratio=dec_to_str(cfg.risk.min_margin_ratio) or "0",
-        max_borrow_apr_pct=dec_to_str(cfg.risk.max_borrow_apr_pct) or "0",
+        max_borrow_apr_pct=dec_to_str(cfg.risk.max_borrow_apr_pct),
         taker_order_type=cfg.hedging.taker_order_type.value,
         max_slippage_bps=dec_to_str(cfg.hedging.max_slippage_bps) or "0",
     )
@@ -183,12 +264,14 @@ class _ManagedTask:
         config: AppConfig,
         engine: ArbitrageExecutionEngine,
         symbol_key: tuple[str, str],
+        source_open_task_id: str | None = None,
         on_event: Callable[[], Awaitable[None] | None] | None = None,
     ) -> None:
         self.task_id = task_id
         self.config = config
         self.engine = engine
         self.symbol_key = symbol_key
+        self.source_open_task_id = source_open_task_id
         self._on_event = on_event
         self.recent_fills: list[FillEvent] = []
         self.updated_ts_ms: int = now_ms()
@@ -261,6 +344,7 @@ class TaskSupervisor:
         self._active_tasks: dict[str, _ManagedTask] = {}
         self._symbol_locks: dict[tuple[str, str], str] = {}
         self._history_configs: dict[str, AppConfig] = {}
+        self._source_open_task_ids: dict[str, str] = {}
         self._last_errors: dict[str, str] = {}
 
     async def startup(self) -> None:
@@ -273,11 +357,11 @@ class TaskSupervisor:
                     self._history_configs[rec.task_id] = AppConfig.model_validate_json(
                         rec.config_json
                     )
-            if rec.state == TaskState.HALTED and rec.metadata_json:
-                with suppress(Exception):
-                    meta = json.loads(rec.metadata_json)
-                    if isinstance(meta, dict) and meta.get("halt_reason"):
-                        self._last_errors[rec.task_id] = str(meta["halt_reason"])
+            if rec.source_open_task_id:
+                self._source_open_task_ids[rec.task_id] = rec.source_open_task_id
+            persisted_err, _ = _extract_persisted_error_and_reason(rec)
+            if persisted_err:
+                self._last_errors[rec.task_id] = persisted_err
 
     async def shutdown(self) -> None:
         """Gracefully stop all running engines (cancel Makers & sweep tail) before closing DB."""
@@ -417,9 +501,16 @@ class TaskSupervisor:
                 source_open_task_id=req.source_open_task_id,
             )
             self._history_configs[task_id] = cfg
+            if req.source_open_task_id:
+                self._source_open_task_ids[task_id] = req.source_open_task_id
             self._last_errors.pop(task_id, None)
 
-            managed = self._launch_engine_locked(cfg, creds, sym_key)
+            managed = self._launch_engine_locked(
+                cfg,
+                creds,
+                sym_key,
+                source_open_task_id=req.source_open_task_id,
+            )
 
         return await self._snapshot_from_managed(managed)
 
@@ -483,7 +574,16 @@ class TaskSupervisor:
                 )
 
             self._last_errors.pop(task_id, None)
-            managed = self._launch_engine_locked(cfg, creds, sym_key, preloaded_fills=fills)
+            src_open = rec.source_open_task_id or self._source_open_task_ids.get(task_id)
+            if src_open:
+                self._source_open_task_ids[task_id] = src_open
+            managed = self._launch_engine_locked(
+                cfg,
+                creds,
+                sym_key,
+                preloaded_fills=fills,
+                source_open_task_id=src_open,
+            )
 
         return await self._snapshot_from_managed(managed)
 
@@ -494,6 +594,7 @@ class TaskSupervisor:
         sym_key: tuple[str, str],
         *,
         preloaded_fills: list[FillEvent] | None = None,
+        source_open_task_id: str | None = None,
     ) -> _ManagedTask:
         bus = AsyncEventBus()
         gateway = self._gateway_factory(cfg.exchange, creds, bus)
@@ -509,6 +610,7 @@ class TaskSupervisor:
             config=cfg,
             engine=engine,
             symbol_key=sym_key,
+            source_open_task_id=source_open_task_id,
             on_event=self._on_event,
         )
         if preloaded_fills:
@@ -533,6 +635,11 @@ class TaskSupervisor:
             self._last_errors[task_id] = str(exc)
         finally:
             async with self._lock:
+                if managed.engine.fsm.state == TaskState.COMPLETED:
+                    self._last_errors.pop(task_id, None)
+                elif managed.engine.last_error:
+                    managed.last_error = managed.engine.last_error
+                    self._last_errors[task_id] = managed.engine.last_error
                 managed.done = True
                 if self._active_tasks.get(task_id) is managed:
                     self._active_tasks.pop(task_id, None)
@@ -676,6 +783,137 @@ class TaskSupervisor:
             preview=preview,
         )
 
+    async def close_task_now(self, task_id: str) -> TaskSnapshotResponse:
+        """One-click close: stop active open task if needed and immediately start its close task."""
+        async with self._lock:
+            managed = self._active_tasks.get(task_id)
+            active_linked = [
+                m.task_id
+                for m in self._active_tasks.values()
+                if m.source_open_task_id == task_id
+            ]
+
+        if active_linked:
+            raise TaskConflictError(
+                f"Task {task_id!r} already has an active close task running ({active_linked[0]})."
+            )
+
+        rec = await self.state_store.load_task_record(task_id)
+        if managed is None and rec is None:
+            raise TaskNotFoundError(f"Task {task_id!r} not found.")
+
+        if managed is not None:
+            await self.stop_task(task_id, reason="one_click_close")
+
+        draft_resp = await self.create_close_draft(task_id)
+        draft = dict(draft_resp.draft)
+        quoting = dict(draft.get("quoting") or {})
+        raw_basis = quoting.get("min_acceptable_basis_bps")
+        try:
+            cur_basis = Decimal(str(raw_basis)) if raw_basis not in (None, "") else Decimal("-5.0")
+        except Exception:
+            cur_basis = Decimal("-5.0")
+        quoting["min_acceptable_basis_bps"] = dec_to_str(min(cur_basis, Decimal("-50.0"))) or "-50"
+        draft["quoting"] = quoting
+
+        req = TaskCreateRequest.model_validate(draft)
+        return await self.start_task(req)
+
+    async def close_portfolio_position_now(
+        self, payload: PortfolioCloseNowRequest
+    ) -> TaskSnapshotResponse:
+        """One-click close from the portfolio table: attach to matching open task or launch standalone close."""
+        spot_sym = payload.spot_symbol.strip().upper()
+        perp_sym = payload.perp_symbol.strip().upper()
+        sym_key = _symbol_pair_key(spot_sym, perp_sym)
+
+        candidate_open_ids: list[str] = []
+        async with self._lock:
+            for tid, managed in self._active_tasks.items():
+                if (
+                    managed.config.task.action == ArbAction.OPEN
+                    and managed.config.task.direction == payload.direction
+                    and managed.symbol_key == sym_key
+                ):
+                    candidate_open_ids.append(tid)
+
+        records = await self.state_store.list_task_records(limit=200)
+        for rec in records:
+            if rec.task_id in candidate_open_ids:
+                continue
+            cfg = self._resolve_config_for_record(rec)
+            r_action = cfg.task.action if cfg is not None else rec.action
+            r_dir = cfg.task.direction if cfg is not None else rec.direction
+            r_spot = cfg.task.spot_symbol if cfg is not None else rec.spot_symbol
+            r_perp = cfg.task.perp_symbol if cfg is not None else rec.perp_symbol
+            if (
+                r_action == ArbAction.OPEN
+                and r_dir == payload.direction
+                and _symbol_pair_key(r_spot, r_perp) == sym_key
+            ):
+                candidate_open_ids.append(rec.task_id)
+
+        for open_id in candidate_open_ids:
+            async with self._lock:
+                managed_open = self._active_tasks.get(open_id)
+                active_linked = [
+                    m.task_id
+                    for m in self._active_tasks.values()
+                    if m.source_open_task_id == open_id
+                ]
+            if active_linked:
+                raise TaskConflictError(
+                    f"Task {open_id!r} already has an active close task running ({active_linked[0]})."
+                )
+            if managed_open is not None:
+                rem_qty = await self._remaining_close_qty(
+                    open_id, managed_open.engine.accumulator, payload.direction
+                )
+            else:
+                rec_open = await self.state_store.load_task_record(open_id)
+                cfg_open = self._resolve_config_for_record(rec_open)
+                acc_open = await self._replay_accumulator(open_id, cfg_open, rec_open)
+                rem_qty = await self._remaining_close_qty(open_id, acc_open, payload.direction)
+            if rem_qty > Decimal("0"):
+                return await self.close_task_now(open_id)
+
+        est_notional = (
+            payload.notional_usdt
+            if payload.notional_usdt is not None and payload.notional_usdt > Decimal("0")
+            else Decimal("1000")
+        )
+        hard_max = min(
+            Decimal("1000"),
+            max(Decimal("150"), (est_notional * Decimal("0.30")).quantize(Decimal("1"))),
+        )
+        single_slice = max(
+            Decimal("50"),
+            min(hard_max, (hard_max / Decimal("3")).quantize(Decimal("1"))),
+        )
+        hedge_threshold = max(
+            Decimal("10"),
+            min(
+                (single_slice * Decimal("0.60")).quantize(Decimal("1")),
+                (hard_max * Decimal("0.45")).quantize(Decimal("1")),
+            ),
+        )
+        req = TaskCreateRequest(
+            env=self.server_env,
+            spot_symbol=spot_sym,
+            perp_symbol=perp_sym,
+            direction=payload.direction,
+            action=ArbAction.CLOSE,
+            maker_leg=LegType.SPOT,
+            target_base_qty=payload.target_base_qty,
+            quoting=QuotingCreateParams(
+                single_slice_usdt=single_slice,
+                min_acceptable_basis_bps=Decimal("-50.0"),
+            ),
+            hedging=HedgingCreateParams(hedge_threshold_usdt=hedge_threshold),
+            risk=RiskCreateParams(hard_max_unhedged_usdt=hard_max),
+        )
+        return await self.start_task(req)
+
     async def _remaining_close_qty(
         self, task_id: str, acc: ExposureAccumulator, direction: ArbDirection,
     ) -> Decimal:
@@ -723,7 +961,9 @@ class TaskSupervisor:
         snapshots.sort(key=lambda item: (not item.is_active, -item.updated_ts_ms))
         return snapshots
 
-    async def get_task_fills(self, task_id: str) -> list[FillItemResponse]:
+    async def get_task_fills(
+        self, task_id: str, *, include_linked: bool = False
+    ) -> list[FillItemResponse]:
         async with self._lock:
             managed = self._active_tasks.get(task_id)
         rec = await self.state_store.load_task_record(task_id)
@@ -733,7 +973,25 @@ class TaskSupervisor:
         fills = await self.state_store.load_task_fills(task_id)
         if not fills and managed is not None:
             fills = list(managed.recent_fills)
-        return [_fill_to_response(task_id, f) for f in fills]
+        items = [_fill_to_response(task_id, f) for f in fills]
+
+        if include_linked:
+            linked_ids = await self.state_store.linked_close_task_ids(task_id)
+            async with self._lock:
+                for tid, m in self._active_tasks.items():
+                    if m.source_open_task_id == task_id and tid not in linked_ids:
+                        linked_ids.append(tid)
+            for close_id in linked_ids:
+                c_fills = await self.state_store.load_task_fills(close_id)
+                if not c_fills:
+                    async with self._lock:
+                        c_managed = self._active_tasks.get(close_id)
+                    if c_managed is not None:
+                        c_fills = list(c_managed.recent_fills)
+                items.extend(_fill_to_response(close_id, f) for f in c_fills)
+            items.sort(key=lambda item: (item.ts_ms, item.fill_id))
+
+        return items
 
     def _resolve_config_for_record(self, rec: TaskRecord | None) -> AppConfig | None:
         if rec is None:
@@ -862,9 +1120,33 @@ class TaskSupervisor:
 
         state = engine.fsm.state
         is_terminal = engine.fsm.is_terminal
-        can_close = cfg.task.action == ArbAction.OPEN and await self._remaining_close_qty(
-            cfg.task.task_id, engine.accumulator, cfg.task.direction
-        ) > 0
+        rem_close_qty = (
+            await self._remaining_close_qty(
+                cfg.task.task_id, engine.accumulator, cfg.task.direction
+            )
+            if cfg.task.action == ArbAction.OPEN
+            else Decimal("0")
+        )
+        can_close = cfg.task.action == ArbAction.OPEN and rem_close_qty > Decimal("0")
+        src_open_id = managed.source_open_task_id or self._source_open_task_ids.get(
+            cfg.task.task_id
+        )
+        rem_close_str = (
+            (dec_to_str(rem_close_qty) or "0")
+            if cfg.task.action == ArbAction.OPEN
+            else None
+        )
+        spot_book = engine.get_book_for_leg(engine.leg_plan.spot_leg)
+        perp_book = engine.get_book_for_leg(engine.leg_plan.perp_leg)
+        events = engine.recent_events
+        ts_candidates = [managed.updated_ts_ms]
+        for book in (spot_book, perp_book):
+            if book is not None and book.ts_ms:
+                ts_candidates.append(book.ts_ms)
+        if events:
+            ts_candidates.append(int(events[-1]["ts_ms"]))
+        effective_updated_ts = max(ts_candidates)
+
         return TaskSnapshotResponse(
             task_id=cfg.task.task_id,
             venue=cfg.exchange.venue.value,
@@ -877,6 +1159,7 @@ class TaskSupervisor:
             action=cfg.task.action.value,
             maker_leg=cfg.task.maker_leg.value,
             state=state.value.upper(),
+            state_reason=engine.last_state_reason or None,
             is_active=not is_terminal and not managed.done,
             is_terminal=is_terminal,
             can_resume=False,
@@ -897,6 +1180,15 @@ class TaskSupervisor:
             active_maker_order_qty_base=(
                 dec_to_str(active_order.remaining_qty_base) if active_order is not None else None
             ),
+            active_maker_order_side=(
+                active_order.side.value if active_order is not None else None
+            ),
+            active_maker_order_status=(
+                active_order.status.value if active_order is not None else None
+            ),
+            target_quote_price=dec_to_str(engine.last_quote_target_price),
+            quote_basis_allowed=engine.last_quote_allowed,
+            quote_basis_reason=engine.last_quote_reason or None,
             current_basis_bps=quantize_str(basis_bps, 2) if basis_bps is not None else None,
             ref_price=dec_to_str(ref_price),
             unhedged_net_base=dec_to_str(unhedged_base) or "0",
@@ -907,9 +1199,16 @@ class TaskSupervisor:
             projected_unhedged_base=dec_to_str(snap.projected_unhedged_signed_base) or "0",
             total_fees_by_ccy=fees,
             fill_count=len(fills),
-            last_error=managed.last_error or self._last_errors.get(cfg.task.task_id),
-            updated_ts_ms=managed.updated_ts_ms,
+            last_error=(
+                engine.last_error or managed.last_error or self._last_errors.get(cfg.task.task_id)
+            ),
+            updated_ts_ms=effective_updated_ts,
+            spot_orderbook=_serialize_leg_orderbook(engine.leg_plan.spot_leg, spot_book),
+            perp_orderbook=_serialize_leg_orderbook(engine.leg_plan.perp_leg, perp_book),
+            recent_events=[TaskEventItemResponse(**ev) for ev in events[-20:]],
             recent_fills=[_fill_to_response(cfg.task.task_id, f) for f in fills[-15:]],
+            source_open_task_id=src_open_id,
+            remaining_close_qty_base=rem_close_str,
         )
 
     async def _snapshot_from_record(self, rec: TaskRecord) -> TaskSnapshotResponse:
@@ -961,12 +1260,11 @@ class TaskSupervisor:
 
         fees = {ccy: (dec_to_str(val) or "0") for ccy, val in sorted(acc.total_fees_by_ccy.items())}
 
-        last_err = self._last_errors.get(rec.task_id)
-        if not last_err and rec.state == TaskState.HALTED and rec.metadata_json:
-            with suppress(Exception):
-                meta = json.loads(rec.metadata_json)
-                if isinstance(meta, dict) and meta.get("halt_reason"):
-                    last_err = str(meta["halt_reason"])
+        persisted_err, persisted_reason = _extract_persisted_error_and_reason(rec)
+        if rec.state == TaskState.COMPLETED:
+            last_err = None
+        else:
+            last_err = self._last_errors.get(rec.task_id) or persisted_err
 
         has_baseline = rec.baseline_spot_base is not None and rec.baseline_perp_base is not None
         traded_before = bool(fills) or rec.state not in {TaskState.IDLE, TaskState.PRE_CHECKING}
@@ -979,9 +1277,20 @@ class TaskSupervisor:
 
         if can_resume and await self.state_store.has_newer_linked_execution(rec.task_id):
             can_resume = False
-        can_close = action_val == ArbAction.OPEN.value and await self._remaining_close_qty(
-            rec.task_id, acc, ArbDirection(direction_val)
-        ) > 0
+        rem_close_qty = (
+            await self._remaining_close_qty(
+                rec.task_id, acc, ArbDirection(direction_val)
+            )
+            if action_val == ArbAction.OPEN.value
+            else Decimal("0")
+        )
+        can_close = action_val == ArbAction.OPEN.value and rem_close_qty > Decimal("0")
+        src_open_id = rec.source_open_task_id or self._source_open_task_ids.get(rec.task_id)
+        rem_close_str = (
+            (dec_to_str(rem_close_qty) or "0")
+            if action_val == ArbAction.OPEN.value
+            else None
+        )
         return TaskSnapshotResponse(
             task_id=rec.task_id,
             venue=(rec.venue.value if rec.venue else self.venue.value),
@@ -994,6 +1303,7 @@ class TaskSupervisor:
             action=action_val,
             maker_leg=maker_leg_val,
             state=rec.state.value.upper(),
+            state_reason=persisted_reason,
             is_active=False,
             is_terminal=rec.state in {TaskState.COMPLETED, TaskState.HALTED},
             can_resume=can_resume,
@@ -1023,4 +1333,6 @@ class TaskSupervisor:
             last_error=last_err,
             updated_ts_ms=rec.updated_ts_ms,
             recent_fills=[_fill_to_response(rec.task_id, f) for f in fills[-15:]],
+            source_open_task_id=src_open_id,
+            remaining_close_qty_base=rem_close_str,
         )

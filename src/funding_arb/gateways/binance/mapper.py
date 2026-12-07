@@ -73,6 +73,16 @@ def _pos_dec(raw_val: Any) -> Decimal | None:
     return d if d > Decimal("0") else None
 
 
+def _opt_dec(raw_val: Any) -> Decimal | None:
+    if raw_val is None or raw_val == "":
+        return None
+    try:
+        d = Decimal(str(raw_val))
+    except (InvalidOperation, ValueError):
+        return None
+    return d if d.is_finite() else None
+
+
 def build_binance_order_payload(
     req: OrderRequest,
     meta: InstrumentMeta,
@@ -349,6 +359,8 @@ def parse_binance_papi_account_health(raw: dict[str, Any]) -> AccountHealth:
         maintenance_margin_usd=maint,
         margin_ratio=margin_ratio,
         ts_ms=ts_ms,
+        adjusted_equity_usd=_opt_dec(raw.get("accountEquity")),
+        initial_margin_usd=_opt_dec(raw.get("accountInitialMargin")),
     )
 
 
@@ -369,6 +381,10 @@ def parse_binance_classic_account_health(
         maintenance_margin_usd=maint,
         margin_ratio=margin_ratio,
         ts_ms=ts_ms,
+        adjusted_equity_usd=um_eq,
+        initial_margin_usd=_opt_dec(fapi_raw.get("totalInitialMargin")),
+        order_frozen_margin_usd=_opt_dec(fapi_raw.get("totalOpenOrderInitialMargin")),
+        unrealized_pnl_usd=_opt_dec(fapi_raw.get("totalUnrealizedProfit")),
     )
 
 
@@ -405,6 +421,7 @@ def parse_binance_papi_balances(rows: list[dict[str, Any]]) -> dict[str, SpotBal
             liability_base=liability,
             interest_base=interest,
             equity_usd=eq_base if ccy in {"USDT", "USDC", "FDUSD"} else Decimal("0"),
+            available_balance_base=_opt_dec(row.get("crossMarginFree")),
         )
     return out
 
@@ -417,26 +434,36 @@ def parse_binance_classic_balances(
     cash_by_ccy: dict[str, Decimal] = {}
     liab_by_ccy: dict[str, Decimal] = {}
     int_by_ccy: dict[str, Decimal] = {}
+    free_by_ccy: dict[str, Decimal] = {}
+    locked_by_ccy: dict[str, Decimal] = {}
 
     if spot_raw:
         for b in spot_raw.get("balances", []):
             ccy = str(b.get("asset") or "").upper()
             if not ccy:
                 continue
-            tot = _dec(b.get("free")) + _dec(b.get("locked"))
+            free = _dec(b.get("free"))
+            locked = _dec(b.get("locked"))
+            tot = free + locked
             if tot != Decimal("0"):
                 cash_by_ccy[ccy] = cash_by_ccy.get(ccy, Decimal("0")) + tot
+                free_by_ccy[ccy] = free_by_ccy.get(ccy, Decimal("0")) + free
+                locked_by_ccy[ccy] = locked_by_ccy.get(ccy, Decimal("0")) + locked
 
     if margin_raw:
         for u in margin_raw.get("userAssets", []):
             ccy = str(u.get("asset") or "").upper()
             if not ccy:
                 continue
-            tot = _dec(u.get("free")) + _dec(u.get("locked"))
+            free = _dec(u.get("free"))
+            locked = _dec(u.get("locked"))
+            tot = free + locked
             borrowed = abs(_dec(u.get("borrowed")))
             interest = abs(_dec(u.get("interest")))
             if tot != Decimal("0"):
                 cash_by_ccy[ccy] = cash_by_ccy.get(ccy, Decimal("0")) + tot
+                free_by_ccy[ccy] = free_by_ccy.get(ccy, Decimal("0")) + free
+                locked_by_ccy[ccy] = locked_by_ccy.get(ccy, Decimal("0")) + locked
             if borrowed != Decimal("0"):
                 liab_by_ccy[ccy] = liab_by_ccy.get(ccy, Decimal("0")) + borrowed
             if interest != Decimal("0"):
@@ -457,6 +484,8 @@ def parse_binance_classic_balances(
             liability_base=liab,
             interest_base=interest,
             equity_usd=eq if ccy in {"USDT", "USDC", "FDUSD"} else Decimal("0"),
+            available_balance_base=free_by_ccy.get(ccy) if ccy in free_by_ccy else None,
+            frozen_balance_base=locked_by_ccy.get(ccy, Decimal("0")),
         )
     return out
 
@@ -473,6 +502,8 @@ def parse_binance_um_position(
         pos_amt = -pos_amt
     ts_raw = raw.get("updateTime")
     ts_ms = int(ts_raw) if ts_raw not in (None, "") and int(ts_raw) > 0 else now_ms()
+    raw_notional = _opt_dec(raw.get("notional"))
+    notional_usd = abs(raw_notional) if raw_notional is not None else None
     return PerpPositionSnapshot(
         venue=VenueId.BINANCE,
         symbol=meta.symbol,
@@ -485,6 +516,10 @@ def parse_binance_um_position(
         leverage=_pos_dec(raw.get("leverage")),
         margin_mode=str(raw.get("marginType") or "cross").lower(),
         ts_ms=ts_ms,
+        notional_usd=notional_usd,
+        initial_margin_usd=_opt_dec(raw.get("initialMargin")),
+        maintenance_margin_usd=_opt_dec(raw.get("maintMargin")),
+        liquidation_price=_pos_dec(raw.get("liquidationPrice")),
     )
 
 

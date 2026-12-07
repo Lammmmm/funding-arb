@@ -7,12 +7,18 @@
     venueInitialized: false,
     venueSwitchSeq: 0,
     scanCacheByVenue: {},
+    advancedManual: {
+      singleSlice: false,
+      hedgeThreshold: false,
+    },
+    spotManual: false,
     env: "demo",
     simulated: true,
     authToken: localStorage.getItem("funding_arb_dashboard_token") || "",
     targetMode: "notional", // "notional" | "base"
     tasks: [],
     expandedTaskFills: new Set(),
+    collapsedTaskBooks: new Set(),
     taskFillsCache: new Map(),
     ws: null,
     wsReconnectTimer: null,
@@ -31,7 +37,163 @@
       feesEdited: false,
       lastData: null,
     },
+    capital: {
+      preset: "balanced",
+      params: null,
+      lastData: null,
+      pollTimer: null,
+      debounceTimer: null,
+      inFlight: false,
+    },
   };
+
+  const CAPITAL_STORAGE_KEY = "funding_arb_capital_params_v1";
+  const CAPITAL_PRESETS = {
+    conservative: {
+      target_margin_ratio: "3.00",
+      reserve_margin_pct: "15",
+      stress_price_move_pct: "50",
+      stress_basis_shock_pct: "3",
+    },
+    balanced: {
+      target_margin_ratio: "2.00",
+      reserve_margin_pct: "10",
+      stress_price_move_pct: "30",
+      stress_basis_shock_pct: "2",
+    },
+    aggressive: {
+      target_margin_ratio: "1.50",
+      reserve_margin_pct: "5",
+      stress_price_move_pct: "20",
+      stress_basis_shock_pct: "1.5",
+    },
+  };
+
+  function defaultCapitalParams() {
+    return {
+      target_margin_ratio: "2.00",
+      planned_perp_leverage: "3",
+      planned_margin_leverage: "3",
+      reserve_margin_pct: "10",
+      spot_collateral_discount: "0.85",
+      assumed_perp_mmr_pct: "",
+      assumed_margin_mmr_pct: "",
+      stress_price_move_pct: "30",
+      stress_basis_shock_pct: "2",
+      max_arb_leverage_cap: "",
+    };
+  }
+
+  function loadSavedCapitalParams() {
+    const defaults = defaultCapitalParams();
+    try {
+      const raw = localStorage.getItem(CAPITAL_STORAGE_KEY);
+      if (!raw) {
+        state.capital.params = defaults;
+        state.capital.preset = "balanced";
+        return;
+      }
+      const parsed = JSON.parse(raw);
+      state.capital.params = { ...defaults, ...(parsed.params || {}) };
+      state.capital.preset = parsed.preset || detectCapitalPreset(state.capital.params);
+    } catch {
+      state.capital.params = defaults;
+      state.capital.preset = "balanced";
+    }
+  }
+
+  function detectCapitalPreset(p) {
+    for (const [key, cfg] of Object.entries(CAPITAL_PRESETS)) {
+      if (
+        String(p.target_margin_ratio) === cfg.target_margin_ratio &&
+        String(p.reserve_margin_pct) === cfg.reserve_margin_pct &&
+        String(p.stress_price_move_pct) === cfg.stress_price_move_pct &&
+        String(p.stress_basis_shock_pct) === cfg.stress_basis_shock_pct
+      ) {
+        return key;
+      }
+    }
+    return "custom";
+  }
+
+  function saveCapitalParams() {
+    try {
+      localStorage.setItem(
+        CAPITAL_STORAGE_KEY,
+        JSON.stringify({
+          preset: state.capital.preset,
+          params: state.capital.params,
+        })
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function applyCapitalParamsToDom() {
+    if (!state.capital.params) loadSavedCapitalParams();
+    const p = state.capital.params;
+    const setVal = (id, v) => {
+      const el = document.getElementById(id);
+      if (el) el.value = v ?? "";
+    };
+    setVal("cap-target-mmr", p.target_margin_ratio);
+    setVal("cap-perp-lev", p.planned_perp_leverage);
+    setVal("cap-margin-lev", p.planned_margin_leverage);
+    setVal("cap-reserve-pct", p.reserve_margin_pct);
+    setVal("cap-spot-disc", p.spot_collateral_discount);
+    setVal("cap-perp-mmr", p.assumed_perp_mmr_pct);
+    setVal("cap-margin-mmr", p.assumed_margin_mmr_pct);
+    setVal("cap-stress-pump", p.stress_price_move_pct);
+    setVal("cap-stress-basis", p.stress_basis_shock_pct);
+    setVal("cap-max-lev", p.max_arb_leverage_cap);
+
+    document.querySelectorAll(".cap-preset-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.preset === state.capital.preset);
+    });
+  }
+
+  function readCapitalParamsFromDom() {
+    const getVal = (id, fallback = "") =>
+      (document.getElementById(id)?.value ?? fallback).trim();
+    const params = {
+      target_margin_ratio: getVal("cap-target-mmr", "2.00") || "2.00",
+      planned_perp_leverage: getVal("cap-perp-lev", "3") || "3",
+      planned_margin_leverage: getVal("cap-margin-lev", "3") || "3",
+      reserve_margin_pct: getVal("cap-reserve-pct", "10") || "10",
+      spot_collateral_discount: getVal("cap-spot-disc", "0.85") || "0.85",
+      assumed_perp_mmr_pct: getVal("cap-perp-mmr", ""),
+      assumed_margin_mmr_pct: getVal("cap-margin-mmr", ""),
+      stress_price_move_pct: getVal("cap-stress-pump", "30") || "30",
+      stress_basis_shock_pct: getVal("cap-stress-basis", "2") || "2",
+      max_arb_leverage_cap: getVal("cap-max-lev", ""),
+    };
+    state.capital.params = params;
+    state.capital.preset = detectCapitalPreset(params);
+    document.querySelectorAll(".cap-preset-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.preset === state.capital.preset);
+    });
+    saveCapitalParams();
+    return params;
+  }
+
+  function buildCapitalQueryString(refresh = true) {
+    const p = readCapitalParamsFromDom();
+    const qs = new URLSearchParams({
+      refresh: refresh ? "true" : "false",
+      target_margin_ratio: p.target_margin_ratio,
+      planned_perp_leverage: p.planned_perp_leverage,
+      planned_margin_leverage: p.planned_margin_leverage,
+      reserve_margin_pct: p.reserve_margin_pct,
+      spot_collateral_discount: p.spot_collateral_discount,
+      stress_price_move_pct: p.stress_price_move_pct,
+      stress_basis_shock_pct: p.stress_basis_shock_pct,
+    });
+    if (p.assumed_perp_mmr_pct) qs.set("assumed_perp_mmr_pct", p.assumed_perp_mmr_pct);
+    if (p.assumed_margin_mmr_pct) qs.set("assumed_margin_mmr_pct", p.assumed_margin_mmr_pct);
+    if (p.max_arb_leverage_cap) qs.set("max_arb_leverage_cap", p.max_arb_leverage_cap);
+    return qs.toString();
+  }
 
   function escapeHtml(raw) {
     return String(raw ?? "")
@@ -150,6 +312,10 @@
     if (pfTitle) {
       pfTitle.textContent = `当前 ${label} 套利持仓对冲看板`;
     }
+    const capTitle = document.getElementById("capital-title");
+    if (capTitle) {
+      capTitle.textContent = `${label} 全仓账户资金与杠杆安全监控`;
+    }
     const pfDesc = document.getElementById("portfolio-desc");
     if (pfDesc) {
       pfDesc.textContent =
@@ -203,7 +369,10 @@
           taskIdInput.placeholder = "例如 okx-eth-pos-open-001";
         }
       }
+      state.spotManual = false;
     }
+    updateAdvancedSummaryText();
+    updateTaskBorrowWarning();
   }
 
   function updateEnvUi(env, simulated) {
@@ -223,14 +392,379 @@
     }
   }
 
-  function updateAccountHealthUi(health) {
+  function updateAccountHealthUi(health, safetyLevel = null) {
     if (!health) return;
     document.getElementById("kpi-equity").textContent =
       health.total_equity_usd != null ? `${health.total_equity_usd} U` : "--";
     document.getElementById("kpi-avail").textContent =
       health.available_margin_usd != null ? `${health.available_margin_usd} U` : "--";
-    document.getElementById("kpi-mgn-ratio").textContent =
-      health.margin_ratio != null ? `${health.margin_ratio}x` : "--";
+    const mgnEl = document.getElementById("kpi-mgn-ratio");
+    mgnEl.textContent = health.margin_ratio != null ? `${health.margin_ratio}x` : "--";
+    mgnEl.classList.remove("text-pos", "text-warn", "text-neg");
+    if (safetyLevel === "safe") mgnEl.classList.add("text-pos");
+    else if (safetyLevel === "warning") mgnEl.classList.add("text-warn");
+    else if (safetyLevel === "danger" || safetyLevel === "critical") mgnEl.classList.add("text-neg");
+  }
+
+  function formatUsdNum(val) {
+    if (val == null || val === "") return "--";
+    const n = Number(val);
+    if (!Number.isFinite(n)) return `${val} U`;
+    return `${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} U`;
+  }
+
+  function renderDirectionCapacity(prefix, cap, activeRemStr) {
+    const netEl = document.getElementById(`cap-${prefix}-net`);
+    const subEl = document.getElementById(`cap-${prefix}-sub`);
+    const projEl = document.getElementById(`cap-${prefix}-proj`);
+    const listEl = document.getElementById(`cap-${prefix}-constraints`);
+    const btn100 = document.getElementById(`btn-fill-${prefix}-100`);
+    const btn80 = document.getElementById(`btn-fill-${prefix}-80`);
+
+    if (!cap) {
+      netEl.textContent = "--";
+      netEl.classList.remove("hero-zero");
+      subEl.textContent = "毛上限 -- · 扣减在途 --";
+      projEl.textContent = "开满后预测：--";
+      listEl.innerHTML = "";
+      if (btn100) btn100.disabled = true;
+      if (btn80) btn80.disabled = true;
+      return;
+    }
+
+    const netNum = Number(cap.net_max_new_usdt);
+    const hasCap = Number.isFinite(netNum) && netNum > 0;
+    netEl.textContent = hasCap ? `+${formatUsdNum(cap.net_max_new_usdt)}` : "0.00 U (已满)";
+    netEl.classList.toggle("hero-zero", !hasCap);
+    subEl.textContent = `毛上限 ${formatUsdNum(cap.gross_max_new_usdt)} · 扣减在途 ${formatUsdNum(activeRemStr)} · 瓶颈: ${cap.bottleneck_label}`;
+    projEl.textContent = `开满后预测：总规模 ${formatUsdNum(cap.projected_total_arb_usdt)} | 维持率 ${cap.projected_margin_ratio != null ? `${cap.projected_margin_ratio}x` : "--"} | IMR占用 ${cap.projected_imr_utilization_pct}% | 套利杠杆 ${cap.projected_arb_leverage}x`;
+
+    listEl.innerHTML = (cap.constraints || [])
+      .map(
+        (c) => `
+          <span class="constraint-pill ${c.is_bottleneck ? "is-bottleneck" : ""}" title="${escapeHtml(c.detail)}">
+            ${c.is_bottleneck ? "⚠ 瓶颈 " : ""}${escapeHtml(c.label)}: ${escapeHtml(formatUsdNum(c.max_new_notional_usdt))}
+          </span>
+        `
+      )
+      .join("");
+
+    if (btn100) btn100.disabled = !hasCap;
+    if (btn80) btn80.disabled = !hasCap;
+  }
+
+  function resetCapitalMonitorUi(statusText = "正在检测...") {
+    const panel = document.getElementById("capital-monitor-panel");
+    if (panel) {
+      panel.classList.remove("panel-safety-critical", "panel-safety-danger");
+    }
+    const badge = document.getElementById("cap-safety-badge");
+    if (badge) {
+      badge.className = "badge safety-unknown";
+      badge.textContent = statusText;
+    }
+    document.getElementById("cap-mode-badge").textContent = "--";
+    document.getElementById("cap-sync-meta").textContent = "同步中...";
+    document.getElementById("cap-alert").classList.add("hidden");
+    renderDirectionCapacity("neg", null, "0.00");
+    renderDirectionCapacity("pos", null, "0.00");
+  }
+
+  function renderAccountCapital(data) {
+    if (!data) return;
+    state.capital.lastData = data;
+    const panel = document.getElementById("capital-monitor-panel");
+    const badge = document.getElementById("cap-safety-badge");
+    const modeBadge = document.getElementById("cap-mode-badge");
+    const alertEl = document.getElementById("cap-alert");
+
+    panel.classList.remove("panel-safety-critical", "panel-safety-danger");
+    if (data.safety_level === "critical") panel.classList.add("panel-safety-critical");
+    else if (data.safety_level === "danger") panel.classList.add("panel-safety-danger");
+
+    const badgeCls =
+      data.safety_level === "safe"
+        ? "safety-safe"
+        : data.safety_level === "warning"
+          ? "safety-warning"
+          : data.safety_level === "danger"
+            ? "safety-danger"
+            : data.safety_level === "critical"
+              ? "safety-critical"
+              : "safety-unknown";
+    badge.className = `badge ${badgeCls}`;
+    badge.textContent = data.safety_label || "未知";
+    modeBadge.textContent = `${data.account_mode_label || data.account_mode || "--"}`;
+
+    const tsStr = data.ts_ms ? new Date(Number(data.ts_ms)).toLocaleTimeString() : "--";
+    document.getElementById("cap-sync-meta").textContent = `最近同步 ${tsStr}`;
+
+    if (data.error || !data.credentials_configured) {
+      alertEl.textContent = data.error || "API 密钥未配置，无法获取账户保证金监控";
+      alertEl.className = "inline-alert";
+      alertEl.classList.remove("hidden");
+      document.getElementById("cap-reasons-list").innerHTML =
+        `<li class="reason-warn">${escapeHtml(alertEl.textContent)}</li>`;
+      document.getElementById("cap-stress-tbody").innerHTML =
+        '<tr><td colspan="5" class="empty-cell">暂无账户数据</td></tr>';
+      renderDirectionCapacity("neg", null, "0.00");
+      renderDirectionCapacity("pos", null, "0.00");
+      return;
+    }
+
+    if (data.safety_level === "critical" || data.safety_level === "danger") {
+      alertEl.textContent = (data.safety_reasons || []).join("；") || data.safety_label;
+      alertEl.className = "inline-alert alert-danger";
+      alertEl.classList.remove("hidden");
+    } else if (data.warning) {
+      alertEl.textContent = data.warning;
+      alertEl.className = "inline-alert";
+      alertEl.classList.remove("hidden");
+    } else {
+      alertEl.classList.add("hidden");
+    }
+
+    updateAccountHealthUi(
+      {
+        total_equity_usd: data.total_equity_usd,
+        available_margin_usd: data.available_margin_usd,
+        margin_ratio: data.margin_ratio,
+      },
+      data.safety_level
+    );
+
+    // Gauge 1: Maintenance Margin Load
+    const mmrPct = Math.min(100, Math.max(0, Number(data.mmr_utilization_pct || 0)));
+    document.getElementById("cap-mgn-ratio-val").textContent =
+      data.margin_ratio != null ? `${data.margin_ratio}x` : "无负债 (∞)";
+    document.getElementById("cap-mmr-pct-val").textContent = `${data.mmr_utilization_pct ?? "0.0"}%`;
+    const mmrBar = document.getElementById("cap-mmr-bar");
+    mmrBar.style.width = `${mmrPct.toFixed(1)}%`;
+    mmrBar.className = `gauge-fill ${
+      data.safety_level === "critical" || data.safety_level === "danger"
+        ? "gauge-fill-danger"
+        : data.safety_level === "warning"
+          ? "gauge-fill-warn"
+          : "gauge-fill-ok"
+    }`;
+    const targetRatio = Number(data.params?.target_margin_ratio || 2);
+    const targetPct = targetRatio > 0 ? Math.min(100, Math.max(0, 100 / targetRatio)) : 50;
+    const marker = document.getElementById("cap-mmr-target-marker");
+    marker.style.left = `${targetPct.toFixed(1)}%`;
+    marker.title = `目标安全维持率 ${targetRatio.toFixed(2)}x (MMR负载 ${targetPct.toFixed(1)}%)`;
+
+    document.getElementById("cap-liq-ratio-val").textContent = `${data.liquidation_margin_ratio || "1.00"}x`;
+    document.getElementById("cap-liq-buffer-val").textContent = formatUsdNum(data.liquidation_buffer_usd);
+    document.getElementById("cap-max-pump-val").textContent =
+      data.max_survivable_pump_pct != null ? `+${data.max_survivable_pump_pct}%` : "∞ (无仓位)";
+
+    // Gauge 2: IMR Stacked Bar
+    const adjEq = Number(data.adjusted_equity_usd || 0);
+    const imrUsd = Number(data.initial_margin_usd || 0);
+    const resUsd = Number(data.reserve_margin_usd || 0);
+    const depUsd = Number(data.deployable_margin_usd || 0);
+    let usedPct = 0;
+    let resPct = 0;
+    let freePct = 0;
+    if (adjEq > 0) {
+      usedPct = Math.min(100, Math.max(0, (imrUsd / adjEq) * 100));
+      const remPct = Math.max(0, 100 - usedPct);
+      const availSum = Math.max(0.0001, resUsd + depUsd);
+      const availShare = Math.min(remPct, (Math.max(0, Number(data.available_margin_usd || 0)) / adjEq) * 100);
+      resPct = availShare * (resUsd / availSum);
+      freePct = Math.max(0, availShare - resPct);
+    }
+    document.getElementById("cap-imr-pct-val").textContent = `${data.imr_utilization_pct ?? "0.0"}%`;
+    document.getElementById("cap-avail-margin-val").textContent = formatUsdNum(data.available_margin_usd);
+    document.getElementById("cap-imr-used-bar").style.width = `${usedPct.toFixed(1)}%`;
+    document.getElementById("cap-imr-reserve-bar").style.width = `${resPct.toFixed(1)}%`;
+    document.getElementById("cap-imr-free-bar").style.width = `${freePct.toFixed(1)}%`;
+    document.getElementById("cap-imr-usd-val").textContent = formatUsdNum(data.initial_margin_usd);
+    document.getElementById("cap-reserve-usd-val").textContent = formatUsdNum(data.reserve_margin_usd);
+    document.getElementById("cap-deployable-margin-val").textContent = formatUsdNum(data.deployable_margin_usd);
+
+    // 4 KPI cells
+    document.getElementById("cap-eq-val").textContent =
+      `${formatUsdNum(data.adjusted_equity_usd)} / ${formatUsdNum(data.total_equity_usd)}`;
+    document.getElementById("cap-haircut-sub").textContent =
+      `有效折算比 ${data.collateral_ratio_pct ?? "100.0"}% · 质押折扣损耗 ${formatUsdNum(data.collateral_haircut_usd)}`;
+
+    document.getElementById("cap-lev-val").textContent =
+      `${data.arb_leverage ?? "0.00"}x / ${data.gross_leverage ?? "0.00"}x`;
+    document.getElementById("cap-lev-sub").textContent =
+      `套利规模 ${formatUsdNum(data.total_arb_notional_usd)} · 借币杠杆 ${data.liability_leverage ?? "0.00"}x`;
+
+    const deltaEl = document.getElementById("cap-delta-lev-val");
+    deltaEl.textContent = `${data.net_delta_leverage ?? "0.00"}x (${formatUsdNum(data.abs_net_delta_usd)})`;
+    deltaEl.className = `metric-val ${
+      Number(data.net_delta_leverage || 0) >= 0.3
+        ? "text-neg"
+        : Number(data.net_delta_leverage || 0) >= 0.1
+          ? "text-warn"
+          : "text-pos"
+    }`;
+    document.getElementById("cap-delta-sub").textContent = `净有向偏差 ${formatUsdNum(data.net_delta_usd)}`;
+
+    document.getElementById("cap-mmr-usd-val").textContent =
+      `${formatUsdNum(data.maintenance_margin_usd)} (${data.empirical_portfolio_mmr_pct != null ? `${data.empirical_portfolio_mmr_pct}%` : "--"})`;
+    const rateSrcLabel =
+      data.mmr_rate_source === "custom"
+        ? "自定义"
+        : data.mmr_rate_source === "empirical"
+          ? "持仓实测"
+          : "默认";
+    document.getElementById("cap-mmr-rate-sub").textContent =
+      `测算费率(${rateSrcLabel}): 永续 ${data.effective_perp_mmr_pct ?? "1.50"}% · 借币 ${data.effective_margin_mmr_pct ?? "5.00"}%`;
+
+    // Reasons list
+    const reasonCls =
+      data.safety_level === "critical" || data.safety_level === "danger"
+        ? "reason-danger"
+        : data.safety_level === "warning"
+          ? "reason-warn"
+          : "reason-safe";
+    const reasons = data.safety_reasons || [];
+    document.getElementById("cap-reasons-list").innerHTML =
+      reasons.length > 0
+        ? reasons.map((r) => `<li class="${reasonCls}">${escapeHtml(r)}</li>`).join("")
+        : '<li class="reason-safe">账户处于安全区间</li>';
+
+    // Capacity cards
+    renderDirectionCapacity("neg", data.negative_capacity, data.active_open_tasks_remaining_usdt);
+    renderDirectionCapacity("pos", data.positive_capacity, data.active_open_tasks_remaining_usdt);
+
+    // Stress table
+    const stressTbody = document.getElementById("cap-stress-tbody");
+    const scenarios = data.stress_scenarios || [];
+    if (scenarios.length === 0) {
+      stressTbody.innerHTML = '<tr><td colspan="5" class="empty-cell">暂无压测数据</td></tr>';
+    } else {
+      stressTbody.innerHTML = scenarios
+        .map((s) => {
+          const tagCls =
+            s.status === "safe"
+              ? "tag-pos"
+              : s.status === "warning"
+                ? "tag-warn"
+                : "tag-danger";
+          const statusLabel =
+            s.status === "safe"
+              ? "安全存活"
+              : s.status === "warning"
+                ? "低于目标线"
+                : s.status === "danger"
+                  ? "濒临强平"
+                  : "触发强平";
+          return `
+            <tr>
+              <td>${escapeHtml(s.label)}</td>
+              <td class="num">${escapeHtml(formatUsdNum(s.projected_adjusted_equity_usd))}</td>
+              <td class="num">${escapeHtml(formatUsdNum(s.projected_mmr_usd))}</td>
+              <td class="num">${s.projected_margin_ratio != null ? `${escapeHtml(s.projected_margin_ratio)}x` : "∞"}</td>
+              <td><span class="tag ${tagCls}">${statusLabel}</span></td>
+            </tr>
+          `;
+        })
+        .join("");
+    }
+
+    // Breakdown grid
+    document.getElementById("cap-usdt-free").textContent = formatUsdNum(data.free_usdt_usd);
+    document.getElementById("cap-spot-long").textContent = formatUsdNum(data.total_spot_long_usd);
+    document.getElementById("cap-spot-liab").textContent = formatUsdNum(data.total_spot_liability_usd);
+    document.getElementById("cap-perp-notional").textContent = formatUsdNum(data.total_perp_notional_usd);
+    document.getElementById("cap-ord-froz").textContent = formatUsdNum(data.order_frozen_margin_usd);
+    document.getElementById("cap-active-rem").textContent = formatUsdNum(data.active_open_tasks_remaining_usdt);
+  }
+
+  async function loadAccountCapital(refresh = true) {
+    const authModal = document.getElementById("auth-modal");
+    if (authModal && !authModal.classList.contains("hidden")) {
+      return null;
+    }
+    const reqVenue = state.venue;
+    const reqSeq = state.venueSwitchSeq;
+    let query;
+    try {
+      query = buildCapitalQueryString(refresh);
+    } catch {
+      return null;
+    }
+    state.capital.inFlight = true;
+    try {
+      const data = await apiFetch(withVenue(`/api/account/capital?${query}`, reqVenue));
+      if (reqVenue !== state.venue || reqSeq !== state.venueSwitchSeq) {
+        return null;
+      }
+      renderAccountCapital(data);
+      return data;
+    } catch (err) {
+      if (reqVenue === state.venue && reqSeq === state.venueSwitchSeq) {
+        const alertEl = document.getElementById("cap-alert");
+        if (alertEl) {
+          alertEl.textContent = `资金监控更新失败: ${err.message}`;
+          alertEl.className = "inline-alert alert-danger";
+          alertEl.classList.remove("hidden");
+        }
+      }
+      return null;
+    } finally {
+      state.capital.inFlight = false;
+    }
+  }
+
+  function scheduleCapitalPoll() {
+    if (state.capital.pollTimer) {
+      clearTimeout(state.capital.pollTimer);
+    }
+    const hasActive = (state.tasks || []).some((t) => t.is_active);
+    const delayMs = hasActive ? 5000 : 10000;
+    state.capital.pollTimer = setTimeout(async () => {
+      if (!document.hidden) {
+        await loadAccountCapital(true);
+      }
+      scheduleCapitalPoll();
+    }, delayMs);
+  }
+
+  async function fillCapacityIntoForm(direction, ratio) {
+    const data = state.capital.lastData;
+    if (!data) {
+      showToast("请先完成一次资金安全检测", "error");
+      return;
+    }
+    const cap = direction === "negative" ? data.negative_capacity : data.positive_capacity;
+    if (!cap) {
+      showToast("当前暂无可用套利额度数据", "error");
+      return;
+    }
+    const rawNet = Number(cap.net_max_new_usdt);
+    if (!Number.isFinite(rawNet) || rawNet <= 0) {
+      showToast("当前剩余可套利额度为 0，请先减仓或调整安全参数", "error");
+      return;
+    }
+    const scaled = rawNet * ratio;
+    const formatted =
+      scaled >= 10
+        ? String(Math.floor(scaled))
+        : (Math.floor(scaled * 100) / 100).toFixed(2);
+    if (Number(formatted) <= 0) {
+      showToast("折算后金额过小，无法填入下单表单", "error");
+      return;
+    }
+    const lev = Math.max(
+      1,
+      Math.min(20, Math.round(Number(document.getElementById("cap-perp-lev")?.value || 3)))
+    );
+    prefillTaskForm({
+      direction,
+      action: "open",
+      targetNotionalUsdt: formatted,
+      leverage: lev,
+    });
+    await previewCurrentForm();
+    const dirLabel = direction === "negative" ? "反套" : "正套";
+    showToast(`已按 ${Math.round(ratio * 100)}% ${dirLabel}剩余额度填入 ${formatted} USDT，请核对双腿计划`);
   }
 
   function applyStatusSnapshot(data) {
@@ -962,7 +1496,8 @@
         return;
       }
       updateEnvUi(data.env, data.simulated);
-      updateAccountHealthUi(data.account_health);
+      updateAccountHealthUi(data.account_health, data.capital_monitor?.safety_level || null);
+      loadAccountCapital(false);
       document.getElementById("pf-total-notional").textContent = data.total_arb_notional_usdt;
       document.getElementById("pf-total-delta").textContent = data.total_net_delta_usdt;
       document.getElementById("pf-weighted-apr").textContent =
@@ -1028,12 +1563,13 @@
                   >详情</button>
                   <button
                     type="button"
-                    class="btn btn-warn btn-sm btn-prefill-close"
+                    class="btn btn-warn btn-sm btn-portfolio-close-now"
                     data-spot="${escapeHtml(p.spot_symbol)}"
                     data-perp="${escapeHtml(p.perp_symbol)}"
                     data-dir="${escapeHtml(p.direction)}"
                     data-qty="${escapeHtml(p.recommended_close_qty_base)}"
-                  >一键带入平仓</button>
+                    data-notional="${escapeHtml(p.arb_notional_usdt || "1000")}"
+                  >一键平仓</button>
                 </div>
               </td>
             </tr>
@@ -1043,17 +1579,39 @@
 
       bindPremiumButtons(tbody);
       bindDetailButtons(tbody);
-      tbody.querySelectorAll(".btn-prefill-close").forEach((btn) => {
+      tbody.querySelectorAll(".btn-portfolio-close-now").forEach((btn) => {
         btn.addEventListener("click", async () => {
-          prefillTaskForm({
-            spotSymbol: btn.dataset.spot,
-            perpSymbol: btn.dataset.perp,
-            direction: btn.dataset.dir,
-            action: "close",
-            targetBaseQty: btn.dataset.qty,
-          });
-          await previewCurrentForm();
-          showToast(`已带入 ${btn.dataset.perp} 平仓数量 ${btn.dataset.qty}，请确认预览后启动`);
+          const spotSymbol = btn.dataset.spot;
+          const perpSymbol = btn.dataset.perp;
+          const direction = btn.dataset.dir;
+          const qty = btn.dataset.qty;
+          const notional = btn.dataset.notional;
+          const dirLabel = direction === "positive" ? "正套" : "反套";
+          if (!state.simulated) {
+            const ok = window.confirm(
+              `[实盘一键平仓] 立即平仓 ${spotSymbol} / ${perpSymbol} (${dirLabel} · 数量 ${qty})？\n\n无需填写参数，确认后将直接挂单平仓。`
+            );
+            if (!ok) return;
+          }
+          btn.disabled = true;
+          try {
+            const snap = await apiFetch(withVenue("/api/portfolio/close-now"), {
+              method: "POST",
+              body: JSON.stringify({
+                spot_symbol: spotSymbol,
+                perp_symbol: perpSymbol,
+                direction,
+                target_base_qty: qty,
+                notional_usdt: Number(notional) > 0 ? notional : null,
+              }),
+            });
+            showToast(`已启动一键平仓 (${perpSymbol}) · 任务 ${snap.task_id}`);
+            await Promise.all([loadTasks(), loadAccountCapital(true), loadPortfolio(true)]);
+          } catch (err) {
+            showToast(`一键平仓失败: ${err.message}`, "error");
+          } finally {
+            btn.disabled = false;
+          }
         });
       });
     } catch (err) {
@@ -1061,10 +1619,39 @@
     }
   }
 
+  function renderBorrowAvailabilityCell(r) {
+    const src = r.borrow_quota_source || "";
+    if (r.direction === "positive" || src === "not_needed") {
+      return '<span class="text-muted" title="正向套利无需借币">--</span>';
+    }
+    if (src === "unsupported") {
+      return '<span class="text-neg" title="无全仓杠杆交易对或当前不支持借币">不可借</span>';
+    }
+    if (src === "margin_supported_no_key") {
+      return '<span class="text-muted" title="支持杠杆借币；配置实盘 API 密钥后可查实时借币池余量">支持杠杆</span>';
+    }
+    if (r.borrow_available_usdt != null) {
+      const usdtVal = Number(r.borrow_available_usdt);
+      const cls = usdtVal >= 100 ? "text-pos" : usdtVal > 0 ? "text-warn" : "text-neg";
+      const srcLabel =
+        src === "account_max_loan"
+          ? "账户实时最大可借 (max-loan)"
+          : src === "platform_inventory"
+            ? "平台可借库存 (available-inventory)"
+            : "公开借币额度上限";
+      const baseText =
+        r.borrow_available_base != null ? `${r.borrow_available_base} ${r.base_ccy}` : "--";
+      const tip = `${srcLabel}: ${baseText} (约 ${r.borrow_available_usdt} U)`;
+      const displayVal = usdtVal >= 1000 ? usdtVal.toFixed(0) : r.borrow_available_usdt;
+      return `<span class="${cls}" title="${escapeHtml(tip)}">${escapeHtml(displayVal)} U</span>`;
+    }
+    return '<span class="text-muted">--</span>';
+  }
+
   function renderScanRows(rows) {
     const tbody = document.getElementById("scan-tbody");
     if (!rows || rows.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="13" class="empty-cell">未找到符合筛选条件的套利机会</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="14" class="empty-cell">未找到符合筛选条件的套利机会</td></tr>';
       return;
     }
     tbody.innerHTML = rows
@@ -1090,6 +1677,7 @@
               <td class="num">${renderHistoricalPremiumCell(r)}</td>
               <td class="num">${escapeHtml(r.gross_funding_apr_pct)}%</td>
               <td class="num">${escapeHtml(r.borrow_cost_apr_pct)}%</td>
+              <td class="num">${renderBorrowAvailabilityCell(r)}</td>
               <td class="num ${netCls}"><strong>${escapeHtml(r.net_apr_pct)}%</strong></td>
               <td class="num">${escapeHtml(r.breakeven_days ?? "--")}</td>
               <td class="num">${escapeHtml(volM)}</td>
@@ -1120,6 +1708,7 @@
         showToast(`已填充 ${tr.dataset.perp} (${tr.dataset.dir === "positive" ? "正套" : "反套"})`);
       });
     });
+    updateTaskBorrowWarning();
   }
 
   async function runScanner() {
@@ -1129,10 +1718,12 @@
     const holdingDays = document.getElementById("scan-holding-days").value.trim();
     const feeBps = document.getElementById("scan-fee-bps").value.trim();
     const top = document.getElementById("scan-top").value;
+    const onlyBorrowable = Boolean(document.getElementById("scan-only-borrowable")?.checked);
+    const minBorrowUsdt = (document.getElementById("scan-min-borrow-usdt")?.value || "").trim();
     const reqVenue = state.venue;
     const reqSeq = state.venueSwitchSeq;
 
-    tbody.innerHTML = `<tr><td colspan="13" class="empty-cell">正在扫描 ${escapeHtml(venueLabel())} 全市场资金费率与溢价...</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="14" class="empty-cell">正在扫描 ${escapeHtml(venueLabel())} 全市场资金费率、溢价与可借币额度...</td></tr>`;
     try {
       const params = new URLSearchParams({
         top: String(top),
@@ -1140,7 +1731,12 @@
         direction,
         fee_bps: feeBps,
         holding_days: holdingDays,
+        check_borrow: "true",
+        only_borrowable: onlyBorrowable ? "true" : "false",
       });
+      if (onlyBorrowable && minBorrowUsdt !== "") {
+        params.set("min_borrow_usdt", minBorrowUsdt);
+      }
       const rows = await apiFetch(withVenue(`/api/scan?${params.toString()}`, reqVenue));
       if (reqVenue !== state.venue || reqSeq !== state.venueSwitchSeq) {
         return;
@@ -1149,9 +1745,93 @@
       renderScanRows(rows);
     } catch (err) {
       if (reqVenue === state.venue && reqSeq === state.venueSwitchSeq) {
-        tbody.innerHTML = `<tr><td colspan="13" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="14" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
       }
     }
+  }
+
+  function roundCleanUsdt(val) {
+    if (!Number.isFinite(val) || val <= 0) return "10";
+    if (val >= 100) return String(Math.round(val / 10) * 10);
+    if (val >= 20) return String(Math.round(val / 5) * 5);
+    if (val >= 2) return String(Math.round(val));
+    return (Math.round(val * 100) / 100).toFixed(2);
+  }
+
+  function updateAdvancedSummaryText() {
+    const el = document.getElementById("advanced-summary-text");
+    if (!el) return;
+    const slice = document.getElementById("f-single-slice")?.value.trim() || "--";
+    const thresh = document.getElementById("f-hedge-threshold")?.value.trim() || "--";
+    const maxSec = document.getElementById("f-max-unhedged-sec")?.value.trim() || "--";
+    const advBps = document.getElementById("f-adverse-bps")?.value.trim() || "--";
+    const makerLeg = document.getElementById("f-maker-leg")?.value || "spot";
+    const lev = document.getElementById("f-leverage")?.value.trim() || "--";
+    let text = `切片 ${slice}U · 满 ${thresh}U 对冲 · ${maxSec}s/${advBps}bps · ${makerLeg} 挂单 · ${lev}x`;
+    if (state.venue === "binance") {
+      const modeVal = document.getElementById("f-account-mode")?.value || "portfolio_margin";
+      text += modeVal === "classic_split" ? " · Classic" : " · PAPI";
+    }
+    el.textContent = text;
+  }
+
+  function syncSmartAdvancedDefaults({ force = false } = {}) {
+    const hardMax = Number(document.getElementById("f-hard-max")?.value);
+    const targetUsdt =
+      state.targetMode === "notional"
+        ? Number(document.getElementById("f-target-notional")?.value)
+        : 0;
+    const sliceEl = document.getElementById("f-single-slice");
+    const threshEl = document.getElementById("f-hedge-threshold");
+    if (!sliceEl || !threshEl) return;
+
+    if (Number.isFinite(hardMax) && hardMax > 0) {
+      const drawerClosed = !document.getElementById("advanced-options")?.open;
+      const rawSlice = targetUsdt > 0 ? Math.min(hardMax / 3, targetUsdt) : hardMax / 3;
+      let effSlice = Number(roundCleanUsdt(rawSlice));
+      if (!Number.isFinite(effSlice) || effSlice <= 0 || effSlice > hardMax) {
+        effSlice = hardMax >= 2 ? Math.floor(hardMax) : hardMax;
+      }
+      const effSliceStr = effSlice >= 1 ? String(effSlice) : effSlice.toFixed(2);
+
+      const curSlice = Number(sliceEl.value);
+      if (
+        force ||
+        !state.advancedManual.singleSlice ||
+        (drawerClosed && (!Number.isFinite(curSlice) || curSlice <= 0 || curSlice > hardMax))
+      ) {
+        sliceEl.value = effSliceStr;
+      }
+
+      const activeSlice = Number(sliceEl.value);
+      const safeCap = Number((hardMax * 0.5).toFixed(2));
+      const rawThresh = Math.min((Number.isFinite(activeSlice) && activeSlice > 0 ? activeSlice : effSlice) * 0.6, safeCap);
+      let effThresh = Number(roundCleanUsdt(rawThresh));
+      if (!Number.isFinite(effThresh) || effThresh <= 0 || effThresh >= hardMax) {
+        effThresh = Math.max(0.01, safeCap);
+      }
+      const effThreshStr = effThresh >= 1 ? String(effThresh) : effThresh.toFixed(2);
+
+      const curThresh = Number(threshEl.value);
+      if (
+        force ||
+        !state.advancedManual.hedgeThreshold ||
+        (drawerClosed && (!Number.isFinite(curThresh) || curThresh <= 0 || curThresh >= hardMax))
+      ) {
+        threshEl.value = effThreshStr;
+      }
+    }
+    updateAdvancedSummaryText();
+    updateTaskBorrowWarning();
+  }
+
+  function deriveSpotFromPerp(perpRaw) {
+    const p = String(perpRaw || "").trim().toUpperCase();
+    if (!p) return "";
+    if (state.venue === "binance") {
+      return p;
+    }
+    return p.endsWith("-SWAP") ? p.slice(0, -5) : p;
   }
 
   function setTargetMode(mode) {
@@ -1171,6 +1851,41 @@
       wrapNotional.classList.remove("hidden");
       wrapBase.classList.add("hidden");
     }
+    syncSmartAdvancedDefaults();
+  }
+
+  function getFormBorrowWarningText() {
+    const dir = document.getElementById("f-direction")?.value;
+    const action = document.getElementById("f-action")?.value;
+    if (dir !== "negative" || action !== "open") {
+      return "";
+    }
+    const perp = (document.getElementById("f-perp-symbol")?.value || "").trim().toUpperCase();
+    const rows = state.scanCacheByVenue?.[state.venue] || [];
+    const matched = perp ? rows.find((r) => String(r.perp_symbol || "").toUpperCase() === perp) : null;
+    if (matched && matched.borrow_cost_apr_pct != null) {
+      const apr = Number(matched.borrow_cost_apr_pct);
+      if (Number.isFinite(apr) && apr >= 15) {
+        return `高借币年化警告：${perp} 当前借币年化 ${apr.toFixed(2)}%（已取消 15% 硬上限，仍会按小时持续扣息，请确认净APR足够覆盖成本）。`;
+      }
+      if (Number.isFinite(apr)) {
+        return "";
+      }
+    }
+    return "反套借币提示：已取消最大借币年化硬上限，下单前请留意左侧扫描表的「借币APR%」与「净APR%」。";
+  }
+
+  function updateTaskBorrowWarning() {
+    const el = document.getElementById("task-borrow-warning");
+    if (!el) return;
+    const msg = getFormBorrowWarningText();
+    if (!msg) {
+      el.textContent = "";
+      el.classList.add("hidden");
+      return;
+    }
+    el.textContent = msg;
+    el.classList.remove("hidden");
   }
 
   function prefillTaskForm({
@@ -1193,14 +1908,27 @@
     hardMaxUsdt,
     leverage,
   }) {
-    if (spotSymbol) document.getElementById("f-spot-symbol").value = spotSymbol;
-    if (perpSymbol) document.getElementById("f-perp-symbol").value = perpSymbol;
+    if (spotSymbol) {
+      document.getElementById("f-spot-symbol").value = spotSymbol;
+      state.spotManual = false;
+    }
+    if (perpSymbol) {
+      document.getElementById("f-perp-symbol").value = perpSymbol;
+      if (!spotSymbol) {
+        document.getElementById("f-spot-symbol").value = deriveSpotFromPerp(perpSymbol);
+        state.spotManual = false;
+      }
+    }
     if (direction) document.getElementById("f-direction").value = direction;
     if (action) document.getElementById("f-action").value = action;
     if (makerLeg) document.getElementById("f-maker-leg").value = makerLeg;
-    if (singleSliceUsdt != null) document.getElementById("f-single-slice").value = singleSliceUsdt;
+    if (singleSliceUsdt != null) {
+      document.getElementById("f-single-slice").value = singleSliceUsdt;
+      state.advancedManual.singleSlice = true;
+    }
     if (hedgeThresholdUsdt != null) {
       document.getElementById("f-hedge-threshold").value = hedgeThresholdUsdt;
+      state.advancedManual.hedgeThreshold = true;
     }
     if (maxUnhedgedSec != null) document.getElementById("f-max-unhedged-sec").value = maxUnhedgedSec;
     if (adverseMoveBps != null) document.getElementById("f-adverse-bps").value = adverseMoveBps;
@@ -1219,6 +1947,15 @@
     }
     document.getElementById("f-task-id").value = taskId || "";
     document.getElementById("task-form").dataset.sourceOpenTaskId = sourceOpenTaskId || "";
+    if (singleSliceUsdt == null && hedgeThresholdUsdt == null) {
+      syncSmartAdvancedDefaults();
+    } else {
+      updateAdvancedSummaryText();
+    }
+    if (!sourceOpenTaskId) {
+      document.getElementById("preview-box")?.classList.add("hidden");
+    }
+    updateTaskBorrowWarning();
     document.getElementById("task-form").scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 
@@ -1314,228 +2051,585 @@
     return "tag-info";
   }
 
+  function samePriceStr(a, b) {
+    if (a == null || b == null) return false;
+    const sa = String(a).trim();
+    const sb = String(b).trim();
+    if (!sa || !sb) return false;
+    if (sa === sb) return true;
+    const norm = (s) => (s.includes(".") ? s.replace(/\.?0+$/, "") : s);
+    return norm(sa) === norm(sb);
+  }
+
+  function renderLegOrderBook(book, task) {
+    if (!book) {
+      return `
+        <div class="leg-book-card">
+          <div class="leg-book-head">
+            <span class="leg-book-title text-muted">等待盘口推送...</span>
+          </div>
+        </div>
+      `;
+    }
+    const isMakerLeg = book.leg_role === "maker";
+    const roleBadge = isMakerLeg
+      ? '<span class="tag tag-pos">MAKER</span>'
+      : '<span class="tag tag-info">TAKER</span>';
+    const sideBadge = `<span class="tag ${book.side === "buy" ? "tag-pos" : "tag-neg"}">${escapeHtml(book.side.toUpperCase())}</span>`;
+
+    const asks = Array.isArray(book.asks) ? [...book.asks].slice(0, 5).reverse() : [];
+    const bids = Array.isArray(book.bids) ? [...book.bids].slice(0, 5) : [];
+
+    const allNotionals = [...asks, ...bids]
+      .map((lv) => Number(lv.notional_usdt))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    const maxNotional = allNotionals.length > 0 ? Math.max(...allNotionals) : 1;
+
+    const activePx = isMakerLeg ? task.active_maker_order_price : null;
+    const targetPx = isMakerLeg ? task.target_quote_price : null;
+    let matchedActiveInLevels = false;
+    let matchedTargetInLevels = false;
+
+    const renderSideRows = (levels, sideCls) => {
+      if (levels.length === 0) {
+        return `<div class="empty-cell" style="padding:4px 0">暂无档位</div>`;
+      }
+      return levels
+        .map((lv) => {
+          const isMine = activePx != null && samePriceStr(lv.price, activePx);
+          const isTarget = !isMine && targetPx != null && samePriceStr(lv.price, targetPx);
+          if (isMine) matchedActiveInLevels = true;
+          if (isTarget) matchedTargetInLevels = true;
+          const pct = Math.min(100, Math.max(4, (Number(lv.notional_usdt) / maxNotional) * 100 || 0));
+          const extraCls = isMine ? "book-row-mine" : isTarget ? "book-row-target" : "";
+          const badge = isMine
+            ? '<span class="book-badge book-badge-mine">挂单</span>'
+            : isTarget
+              ? '<span class="book-badge book-badge-target">目标</span>'
+              : "";
+          return `
+            <div class="book-row ${sideCls} ${extraCls}">
+              <div class="book-depth-bar" style="width:${pct.toFixed(1)}%"></div>
+              <span class="book-px-wrap"><span class="book-px">${escapeHtml(lv.price)}</span>${badge}</span>
+              <span>${escapeHtml(lv.qty_base)}</span>
+              <span class="text-muted">${escapeHtml(lv.notional_usdt)}</span>
+            </div>
+          `;
+        })
+        .join("");
+    };
+
+    const asksHtml = renderSideRows(asks, "book-row-ask");
+    const bidsHtml = renderSideRows(bids, "book-row-bid");
+
+    const nowTs = Date.now();
+    const ageSec = book.ts_ms ? Math.max(0, (nowTs - Number(book.ts_ms)) / 1000) : null;
+    const stale = ageSec != null && ageSec > 5.0;
+    const tsLabel = book.ts_ms
+      ? `${new Date(book.ts_ms).toLocaleTimeString()}${ageSec != null ? ` · ${ageSec.toFixed(1)}s前` : ""}`
+      : "--";
+
+    const insideChips = [];
+    if (isMakerLeg && activePx != null && !matchedActiveInLevels) {
+      insideChips.push(`<span class="book-inside-chip mine">★ 挂单 @ ${escapeHtml(activePx)}</span>`);
+    }
+    if (
+      isMakerLeg &&
+      targetPx != null &&
+      !matchedTargetInLevels &&
+      !samePriceStr(targetPx, activePx)
+    ) {
+      insideChips.push(`<span class="book-inside-chip target">目标 @ ${escapeHtml(targetPx)}</span>`);
+    }
+
+    return `
+      <div class="leg-book-card">
+        <div class="leg-book-head">
+          <div class="leg-book-title">
+            <span class="mono">${escapeHtml(book.symbol)}</span>
+            ${roleBadge}
+            ${sideBadge}
+          </div>
+          <div class="leg-book-meta">
+            <span>点差 <strong class="mono">${book.spread_bps != null ? `${escapeHtml(book.spread_bps)} bps` : "--"}</strong></span>
+            <span class="book-live-dot ${stale ? "stale" : ""}"></span>
+            <span class="mono ${stale ? "text-warn" : ""}">${escapeHtml(tsLabel)}</span>
+          </div>
+        </div>
+        <div class="book-cols-head">
+          <span>价格 (${escapeHtml(task.symbol_quote || "USDT")})</span>
+          <span>数量 (${escapeHtml(task.symbol_base || "")})</span>
+          <span>金额 (U)</span>
+        </div>
+        <div class="book-side-list">${asksHtml}</div>
+        <div class="book-mid-bar mono">
+          <span>Mid: <strong>${escapeHtml(book.mid_price ?? "--")}</strong></span>
+          <span>买一/卖一: ${escapeHtml(book.best_bid ?? "--")} / ${escapeHtml(book.best_ask ?? "--")}</span>
+          ${insideChips.join("")}
+        </div>
+        <div class="book-side-list">${bidsHtml}</div>
+      </div>
+    `;
+  }
+
+  function renderTaskLiveOrderBooks(t) {
+    const basisGateHtml =
+      t.quote_basis_allowed === true
+        ? '<span class="tag tag-pos">基差通过</span>'
+        : t.quote_basis_allowed === false
+          ? `<span class="tag tag-warn" title="${escapeHtml(t.quote_basis_reason || "")}">基差拦截</span>`
+          : '<span class="text-muted">--</span>';
+
+    const activeOrderDesc =
+      t.active_maker_order_price != null
+        ? `${escapeHtml(t.active_maker_order_price)}${t.active_maker_order_qty_base != null ? ` × ${escapeHtml(t.active_maker_order_qty_base)}` : ""}${t.active_maker_order_status ? ` (${escapeHtml(t.active_maker_order_status)})` : ""}`
+        : "无挂单";
+
+    const events = Array.isArray(t.recent_events) ? [...t.recent_events].slice(-12).reverse() : [];
+    const eventsHtml =
+      events.length === 0
+        ? '<div class="empty-cell" style="padding:4px 0">等待执行动态...</div>'
+        : events
+            .map((ev) => {
+              const lvl = ev.level === "error" ? "ev-error" : ev.level === "warning" ? "ev-warning" : "ev-info";
+              const countHtml = ev.count && Number(ev.count) > 1 ? `<span class="ev-count">×${escapeHtml(ev.count)}</span>` : "";
+              return `
+                <div class="task-event-item ${lvl}">
+                  <span class="ev-time">${new Date(ev.ts_ms).toLocaleTimeString()}</span>
+                  <span class="ev-pill">${escapeHtml(ev.event_type)}</span>
+                  <span class="ev-msg">${escapeHtml(ev.message)}</span>
+                  ${countHtml}
+                </div>
+              `;
+            })
+            .join("");
+
+    return `
+      <div class="task-book-panel">
+        <div class="task-quote-bar">
+          <span class="quote-kv">Maker 腿: <strong>${escapeHtml(String(t.maker_leg || "spot").toUpperCase())}</strong></span>
+          <span class="quote-kv">当前挂单: <strong>${activeOrderDesc}</strong></span>
+          <span class="quote-kv">策略目标价: <strong>${escapeHtml(t.target_quote_price ?? "--")}</strong></span>
+          <span class="quote-kv">基差门控: ${basisGateHtml}</span>
+          ${t.state_reason ? `<span class="quote-kv">状态原因: <strong class="text-warn">${escapeHtml(t.state_reason)}</strong></span>` : ""}
+        </div>
+        <div class="task-books-grid">
+          ${renderLegOrderBook(t.spot_orderbook, t)}
+          ${renderLegOrderBook(t.perp_orderbook, t)}
+        </div>
+        <div class="task-events-box">
+          <div class="task-events-head">
+            <span>最近运行动态与诊断日志</span>
+            <span class="mono">${events.length} 条</span>
+          </div>
+          <div class="task-events-list">${eventsHtml}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  function groupTasksForDisplay(tasks) {
+    const entriesById = new Map();
+    const standalone = [];
+
+    for (const t of tasks || []) {
+      if (t.action === "open") {
+        entriesById.set(t.task_id, {
+          cardId: t.task_id,
+          primary: t,
+          linkedCloses: [],
+        });
+      }
+    }
+
+    for (const t of tasks || []) {
+      if (t.action === "open") continue;
+      if (t.source_open_task_id && entriesById.has(t.source_open_task_id)) {
+        entriesById.get(t.source_open_task_id).linkedCloses.push(t);
+      } else {
+        standalone.push({
+          cardId: t.task_id,
+          primary: t,
+          linkedCloses: [],
+        });
+      }
+    }
+
+    const allEntries = [...entriesById.values(), ...standalone];
+    for (const entry of allEntries) {
+      entry.linkedCloses.sort((a, b) => {
+        if (Boolean(a.is_active) !== Boolean(b.is_active)) {
+          return a.is_active ? -1 : 1;
+        }
+        return Number(b.updated_ts_ms || 0) - Number(a.updated_ts_ms || 0);
+      });
+      entry.activeClose = entry.linkedCloses.find((c) => c.is_active) || null;
+      entry.latestClose = entry.linkedCloses[0] || null;
+      entry.cardIsActive = Boolean(entry.primary.is_active || entry.activeClose);
+      entry.latestUpdatedTsMs = Math.max(
+        Number(entry.primary.updated_ts_ms || 0),
+        ...entry.linkedCloses.map((c) => Number(c.updated_ts_ms || 0))
+      );
+      entry.combinedFillCount =
+        Number(entry.primary.fill_count || 0) +
+        entry.linkedCloses.reduce((acc, c) => acc + Number(c.fill_count || 0), 0);
+
+      if (entry.activeClose) {
+        entry.mode = "closing";
+        entry.displayTask = entry.activeClose;
+      } else if (entry.linkedCloses.length > 0 && !entry.primary.can_create_close) {
+        entry.mode = "closed";
+        entry.displayTask = entry.latestClose;
+      } else if (entry.linkedCloses.length > 0 && entry.primary.can_create_close) {
+        entry.mode = "close_interrupted";
+        entry.displayTask = entry.primary;
+      } else {
+        entry.mode = "normal";
+        entry.displayTask = entry.primary;
+      }
+    }
+
+    allEntries.sort((a, b) => {
+      if (a.cardIsActive !== b.cardIsActive) {
+        return a.cardIsActive ? -1 : 1;
+      }
+      return b.latestUpdatedTsMs - a.latestUpdatedTsMs;
+    });
+    return allEntries;
+  }
+
+  function taskCardHeaderSignature(entry, isExpanded, bookCollapsed) {
+    const t = entry.primary;
+    const lc = entry.latestClose;
+    return [
+      entry.mode,
+      t.state,
+      t.state_reason || "",
+      t.last_error || "",
+      t.is_active ? "1" : "0",
+      t.can_resume ? "1" : "0",
+      t.can_create_close ? "1" : "0",
+      t.remaining_close_qty_base || "",
+      lc ? `${lc.task_id}:${lc.state}:${lc.last_error || ""}:${lc.is_active ? "1" : "0"}` : "",
+      String(entry.combinedFillCount ?? 0),
+      isExpanded ? "1" : "0",
+      bookCollapsed ? "1" : "0",
+    ].join("|");
+  }
+
+  function renderTaskCardTopHtml(entry, isExpanded, bookCollapsed) {
+    const p = entry.primary;
+    const ac = entry.activeClose;
+    const lc = entry.latestClose;
+    const cardId = entry.cardId;
+
+    if (entry.mode === "closing" && ac) {
+      return `
+        <div class="task-title-group">
+          <span class="task-id-label">${escapeHtml(p.task_id)}</span>
+          <span class="tag tag-info">平仓中 · ${escapeHtml(ac.state)}</span>
+          <span class="tag ${p.direction === "positive" ? "tag-pos" : "tag-neg"}">
+            ${escapeHtml(p.direction.toUpperCase())} · 平仓中
+          </span>
+          <span class="mono">${escapeHtml(p.spot_symbol)} ↔ ${escapeHtml(p.perp_symbol)}</span>
+          <span class="kpi-label">平仓目标: <strong class="mono">${escapeHtml(ac.target_display)}</strong></span>
+          <span class="task-phase-chip mono">原建仓已成 ${escapeHtml(p.gross_maker_filled_base)} @ ${escapeHtml(p.maker_avg_price ?? "--")}</span>
+        </div>
+        <div class="task-actions-group">
+          <button type="button" class="btn btn-secondary btn-sm btn-toggle-book" data-id="${escapeHtml(cardId)}">${bookCollapsed ? "展开盘口" : "收起盘口"}</button>
+          <button type="button" class="btn btn-ghost btn-sm btn-toggle-fills" data-id="${escapeHtml(cardId)}">
+            ${isExpanded ? "收起明细" : `成交明细 (${escapeHtml(entry.combinedFillCount)})`}
+          </button>
+          <button type="button" class="btn btn-danger btn-sm btn-stop-task" data-id="${escapeHtml(ac.task_id)}">停止平仓</button>
+        </div>
+      `;
+    }
+
+    if (entry.mode === "closed" && lc) {
+      return `
+        <div class="task-title-group">
+          <span class="task-id-label">${escapeHtml(p.task_id)}</span>
+          <span class="tag tag-pos">已平仓</span>
+          <span class="tag ${p.direction === "positive" ? "tag-pos" : "tag-neg"}">
+            ${escapeHtml(p.direction.toUpperCase())} · 已平仓
+          </span>
+          <span class="mono">${escapeHtml(p.spot_symbol)} ↔ ${escapeHtml(p.perp_symbol)}</span>
+          <span class="task-phase-chip mono">建仓均价 ${escapeHtml(p.maker_avg_price ?? "--")} · 平仓均价 ${escapeHtml(lc.maker_avg_price ?? "--")}</span>
+        </div>
+        <div class="task-actions-group">
+          <button type="button" class="btn btn-ghost btn-sm btn-toggle-fills" data-id="${escapeHtml(cardId)}">
+            ${isExpanded ? "收起明细" : `成交明细 (${escapeHtml(entry.combinedFillCount)})`}
+          </button>
+        </div>
+      `;
+    }
+
+    if (entry.mode === "close_interrupted" && lc) {
+      return `
+        <div class="task-title-group">
+          <span class="task-id-label">${escapeHtml(p.task_id)}</span>
+          <span class="tag ${stateBadgeClass(lc.state)}">平仓中断 · ${escapeHtml(lc.state)}</span>
+          <span class="tag ${p.direction === "positive" ? "tag-pos" : "tag-neg"}">
+            ${escapeHtml(p.direction.toUpperCase())} · 待继续平仓
+          </span>
+          <span class="mono">${escapeHtml(p.spot_symbol)} ↔ ${escapeHtml(p.perp_symbol)}</span>
+          <span class="task-phase-chip mono">待平 ${escapeHtml(p.remaining_close_qty_base ?? "--")} ${escapeHtml(p.symbol_base)}</span>
+        </div>
+        <div class="task-actions-group">
+          <button type="button" class="btn btn-ghost btn-sm btn-toggle-fills" data-id="${escapeHtml(cardId)}">
+            ${isExpanded ? "收起明细" : `成交明细 (${escapeHtml(entry.combinedFillCount)})`}
+          </button>
+          <button type="button" class="btn btn-warn btn-sm btn-close-now" data-id="${escapeHtml(cardId)}">继续一键平仓</button>
+        </div>
+      `;
+    }
+
+    const t = p;
+    const showHeaderReason = Boolean(t.state_reason && t.state_reason !== t.last_error);
+    const shortReason =
+      showHeaderReason && t.state_reason.length > 48
+        ? `${t.state_reason.slice(0, 48)}...`
+        : t.state_reason || "";
+    return `
+      <div class="task-title-group">
+        <span class="task-id-label">${escapeHtml(t.task_id)}</span>
+        <span class="tag ${stateBadgeClass(t.state)}">${escapeHtml(t.state)}</span>
+        ${
+          showHeaderReason
+            ? `<span class="kpi-label mono" title="${escapeHtml(t.state_reason)}">${escapeHtml(shortReason)}</span>`
+            : ""
+        }
+        <span class="tag ${t.direction === "positive" ? "tag-pos" : "tag-neg"}">
+          ${escapeHtml(t.direction.toUpperCase())} · ${escapeHtml(t.action.toUpperCase())}
+        </span>
+        <span class="mono">${escapeHtml(t.spot_symbol)} ↔ ${escapeHtml(t.perp_symbol)}</span>
+        <span class="kpi-label">目标: <strong class="mono">${escapeHtml(t.target_display)}</strong></span>
+      </div>
+      <div class="task-actions-group">
+        ${
+          t.is_active
+            ? `<button type="button" class="btn btn-secondary btn-sm btn-toggle-book" data-id="${escapeHtml(t.task_id)}">${bookCollapsed ? "展开盘口" : "收起盘口"}</button>`
+            : ""
+        }
+        <button type="button" class="btn btn-ghost btn-sm btn-toggle-fills" data-id="${escapeHtml(t.task_id)}">
+          ${isExpanded ? "收起明细" : `成交明细 (${escapeHtml(t.fill_count)})`}
+        </button>
+        ${
+          t.is_active
+            ? `<button type="button" class="btn btn-danger btn-sm btn-stop-task" data-id="${escapeHtml(t.task_id)}">优雅停止</button>`
+            : ""
+        }
+        ${
+          t.can_resume
+            ? `<button type="button" class="btn btn-primary btn-sm btn-resume-task" data-id="${escapeHtml(t.task_id)}">断点续跑</button>`
+            : ""
+        }
+        ${
+          t.can_create_close
+            ? `<button type="button" class="btn btn-warn btn-sm btn-close-now" data-id="${escapeHtml(t.task_id)}">一键平仓</button>`
+            : ""
+        }
+      </div>
+    `;
+  }
+
+  function renderTaskLiveBodyHtml(entry, isExpanded, bookCollapsed) {
+    const t = entry.displayTask;
+    const p = entry.primary;
+    const lc = entry.latestClose;
+    const cardId = entry.cardId;
+
+    const feesText = Object.entries(t.total_fees_by_ccy || {})
+      .map(([ccy, amt]) => `${amt} ${ccy}`)
+      .join(", ") || "0";
+
+    let cachedFills = state.taskFillsCache.get(cardId);
+    if (!cachedFills) {
+      const merged = [...(p.recent_fills || [])];
+      for (const c of entry.linkedCloses) {
+        if (c.recent_fills) merged.push(...c.recent_fills);
+      }
+      merged.sort((a, b) => Number(a.ts_ms || 0) - Number(b.ts_ms || 0));
+      cachedFills = merged;
+    }
+
+    const drawerHtml = isExpanded
+      ? `
+        <div class="task-fills-drawer">
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Fill ID</th><th>阶段</th><th>角色</th><th>合约</th><th>方向</th>
+                  <th class="num">成交价</th><th class="num">数量</th><th class="num">手续费</th><th>时间</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${
+                  cachedFills.length === 0
+                    ? '<tr><td colspan="9" class="empty-cell">暂无成交流水</td></tr>'
+                    : cachedFills
+                        .map((f) => {
+                          const phaseTag =
+                            entry.linkedCloses.length > 0 && f.task_id !== cardId
+                              ? '<span class="tag tag-info">平仓</span>'
+                              : '<span class="tag tag-pos">建仓</span>';
+                          return `
+                        <tr>
+                          <td class="mono">${escapeHtml(f.fill_id)}</td>
+                          <td>${phaseTag}</td>
+                          <td>${escapeHtml(f.leg_role.toUpperCase())}</td>
+                          <td class="mono">${escapeHtml(f.symbol)}</td>
+                          <td>${escapeHtml(f.side.toUpperCase())}</td>
+                          <td class="num">${escapeHtml(f.fill_price)}</td>
+                          <td class="num">${escapeHtml(f.fill_qty_base)}</td>
+                          <td class="num">${escapeHtml(f.fee)} ${escapeHtml(f.fee_ccy)}</td>
+                          <td class="mono">${new Date(f.ts_ms).toLocaleTimeString()}</td>
+                        </tr>`;
+                        })
+                        .join("")
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `
+      : "";
+
+    const showLiveBooks = t.is_active && !bookCollapsed;
+    const liveBooksHtml = showLiveBooks ? renderTaskLiveOrderBooks(t) : "";
+
+    const alertText =
+      entry.mode === "close_interrupted" && lc && lc.last_error
+        ? lc.last_error
+        : t.last_error;
+    const alertPrefix =
+      entry.mode === "close_interrupted"
+        ? "平仓中断原因："
+        : t.state === "HALTED"
+          ? "任务已熔断/停止："
+          : "风控/接口异常：";
+    const interruptedSummary =
+      entry.mode === "close_interrupted" && lc
+        ? `<div class="task-phase-chip mono" style="margin-top:8px">上次平仓进度：${escapeHtml(lc.gross_maker_filled_base)} / ${escapeHtml(lc.target_display)} · 剩余待平 ${escapeHtml(p.remaining_close_qty_base ?? "--")} ${escapeHtml(p.symbol_base)}</div>`
+        : "";
+
+    return `
+      <div class="progress-row">
+        <div class="progress-track">
+          <div class="progress-fill" style="width: ${Math.min(100, Number(t.progress_pct || 0))}%"></div>
+        </div>
+        <span class="mono">${escapeHtml(t.progress_pct)}%</span>
+      </div>
+
+      <div class="task-metrics-grid">
+        <div class="metric-cell exposure-highlight">
+          <div class="metric-label">未对冲净敞口 (币 / U)</div>
+          <div class="metric-val">${escapeHtml(t.unhedged_net_base)} (${escapeHtml(t.unhedged_net_usdt ?? "--")} U)</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-label">实时跨腿基差</div>
+          <div class="metric-val">${t.current_basis_bps != null ? `${escapeHtml(t.current_basis_bps)} bps` : "--"}</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-label">当前 Maker 挂单价</div>
+          <div class="metric-val">${escapeHtml(t.active_maker_order_price ?? "--")}</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-label">Maker 成交 / 均价</div>
+          <div class="metric-val">${escapeHtml(t.gross_maker_filled_base)} @ ${escapeHtml(t.maker_avg_price ?? "--")}</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-label">Taker 成交 / 均价</div>
+          <div class="metric-val">${escapeHtml(t.gross_taker_filled_base)} @ ${escapeHtml(t.taker_avg_price ?? "--")}</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-label">累计手续费</div>
+          <div class="metric-val">${escapeHtml(feesText)}</div>
+        </div>
+      </div>
+      ${interruptedSummary}
+      ${
+        alertText
+          ? `<div class="inline-alert alert-danger" style="margin-top:8px;margin-bottom:0"><strong>${alertPrefix}</strong>${escapeHtml(alertText)}</div>`
+          : ""
+      }
+      ${liveBooksHtml}
+      ${drawerHtml}
+    `;
+  }
+
   function renderTasks(tasks) {
     state.tasks = tasks || [];
     const activeCount = state.tasks.filter((t) => t.is_active).length;
     document.getElementById("kpi-active-tasks").textContent = String(activeCount);
 
     const container = document.getElementById("tasks-list");
-    if (state.tasks.length === 0) {
+    const entries = groupTasksForDisplay(state.tasks);
+    if (entries.length === 0) {
       container.innerHTML = '<div class="empty-cell">暂无运行中或历史任务</div>';
       renderLiveFillsTape([]);
       return;
     }
 
     const allRecentFills = [];
-    container.innerHTML = state.tasks
-      .map((t) => {
-        if (t.recent_fills) {
-          allRecentFills.push(...t.recent_fills);
+    for (const t of state.tasks) {
+      if (t.recent_fills) {
+        allRecentFills.push(...t.recent_fills);
+      }
+    }
+
+    const existingCards = Array.from(container.children).filter(
+      (el) => el.classList && el.classList.contains("task-card") && el.dataset.taskId
+    );
+    const sameOrder =
+      existingCards.length === entries.length &&
+      entries.every((e, idx) => existingCards[idx].dataset.taskId === e.cardId);
+
+    if (sameOrder) {
+      entries.forEach((entry, idx) => {
+        const card = existingCards[idx];
+        const isExpanded = state.expandedTaskFills.has(entry.cardId);
+        const bookCollapsed = state.collapsedTaskBooks.has(entry.cardId);
+        card.className = `task-card ${entry.cardIsActive ? "task-active" : ""}`;
+
+        const sig = taskCardHeaderSignature(entry, isExpanded, bookCollapsed);
+        const topEl = card.querySelector(".task-card-top");
+        if (topEl && card.dataset.headerSig !== sig) {
+          card.dataset.headerSig = sig;
+          topEl.innerHTML = renderTaskCardTopHtml(entry, isExpanded, bookCollapsed);
         }
-        const feesText = Object.entries(t.total_fees_by_ccy || {})
-          .map(([ccy, amt]) => `${amt} ${ccy}`)
-          .join(", ") || "0";
-        const isExpanded = state.expandedTaskFills.has(t.task_id);
-        const cachedFills = state.taskFillsCache.get(t.task_id) || t.recent_fills || [];
-        const drawerHtml = isExpanded
-          ? `
-            <div class="task-fills-drawer">
-              <div class="table-wrap">
-                <table class="data-table">
-                  <thead>
-                    <tr>
-                      <th>Fill ID</th><th>角色</th><th>合约</th><th>方向</th>
-                      <th class="num">成交价</th><th class="num">数量</th><th class="num">手续费</th><th>时间</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    ${
-                      cachedFills.length === 0
-                        ? '<tr><td colspan="8" class="empty-cell">暂无成交流水</td></tr>'
-                        : cachedFills
-                            .map(
-                              (f) => `
-                            <tr>
-                              <td class="mono">${escapeHtml(f.fill_id)}</td>
-                              <td>${escapeHtml(f.leg_role.toUpperCase())}</td>
-                              <td class="mono">${escapeHtml(f.symbol)}</td>
-                              <td>${escapeHtml(f.side.toUpperCase())}</td>
-                              <td class="num">${escapeHtml(f.fill_price)}</td>
-                              <td class="num">${escapeHtml(f.fill_qty_base)}</td>
-                              <td class="num">${escapeHtml(f.fee)} ${escapeHtml(f.fee_ccy)}</td>
-                              <td class="mono">${new Date(f.ts_ms).toLocaleTimeString()}</td>
-                            </tr>`
-                            )
-                            .join("")
-                    }
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          `
-          : "";
 
-        return `
-          <div class="task-card ${t.is_active ? "task-active" : ""}">
-            <div class="task-card-top">
-              <div class="task-title-group">
-                <span class="task-id-label">${escapeHtml(t.task_id)}</span>
-                <span class="tag ${stateBadgeClass(t.state)}">${escapeHtml(t.state)}</span>
-                <span class="tag ${t.direction === "positive" ? "tag-pos" : "tag-neg"}">
-                  ${escapeHtml(t.direction.toUpperCase())} · ${escapeHtml(t.action.toUpperCase())}
-                </span>
-                <span class="mono">${escapeHtml(t.spot_symbol)} ↔ ${escapeHtml(t.perp_symbol)}</span>
-                <span class="kpi-label">目标: <strong class="mono">${escapeHtml(t.target_display)}</strong></span>
-              </div>
-              <div class="task-actions-group">
-                <button type="button" class="btn btn-ghost btn-sm btn-toggle-fills" data-id="${escapeHtml(t.task_id)}">
-                  ${isExpanded ? "收起明细" : `成交明细 (${escapeHtml(t.fill_count)})`}
-                </button>
-                ${
-                  t.is_active
-                    ? `<button type="button" class="btn btn-danger btn-sm btn-stop-task" data-id="${escapeHtml(t.task_id)}">优雅停止</button>`
-                    : ""
-                }
-                ${
-                  t.can_resume
-                    ? `<button type="button" class="btn btn-primary btn-sm btn-resume-task" data-id="${escapeHtml(t.task_id)}">断点续跑</button>`
-                    : ""
-                }
-                ${
-                  t.can_create_close
-                    ? `<button type="button" class="btn btn-warn btn-sm btn-close-draft" data-id="${escapeHtml(t.task_id)}">一键反手平仓</button>`
-                    : ""
-                }
-              </div>
-            </div>
-
-            <div class="progress-row">
-              <div class="progress-track">
-                <div class="progress-fill" style="width: ${Math.min(100, Number(t.progress_pct || 0))}%"></div>
-              </div>
-              <span class="mono">${escapeHtml(t.progress_pct)}%</span>
-            </div>
-
-            <div class="task-metrics-grid">
-              <div class="metric-cell exposure-highlight">
-                <div class="metric-label">未对冲净敞口 (币 / U)</div>
-                <div class="metric-val">${escapeHtml(t.unhedged_net_base)} (${escapeHtml(t.unhedged_net_usdt ?? "--")} U)</div>
-              </div>
-              <div class="metric-cell">
-                <div class="metric-label">实时跨腿基差</div>
-                <div class="metric-val">${t.current_basis_bps != null ? `${escapeHtml(t.current_basis_bps)} bps` : "--"}</div>
-              </div>
-              <div class="metric-cell">
-                <div class="metric-label">当前 Maker 挂单价</div>
-                <div class="metric-val">${escapeHtml(t.active_maker_order_price ?? "--")}</div>
-              </div>
-              <div class="metric-cell">
-                <div class="metric-label">Maker 成交 / 均价</div>
-                <div class="metric-val">${escapeHtml(t.gross_maker_filled_base)} @ ${escapeHtml(t.maker_avg_price ?? "--")}</div>
-              </div>
-              <div class="metric-cell">
-                <div class="metric-label">Taker 成交 / 均价</div>
-                <div class="metric-val">${escapeHtml(t.gross_taker_filled_base)} @ ${escapeHtml(t.taker_avg_price ?? "--")}</div>
-              </div>
-              <div class="metric-cell">
-                <div class="metric-label">累计手续费</div>
-                <div class="metric-val">${escapeHtml(feesText)}</div>
-              </div>
-            </div>
-            ${t.last_error ? `<div class="inline-alert" style="margin-top:8px;margin-bottom:0">${escapeHtml(t.last_error)}</div>` : ""}
-            ${drawerHtml}
-          </div>
-        `;
-      })
-      .join("");
-
-    container.querySelectorAll(".btn-stop-task").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        try {
-          await apiFetch(withVenue(`/api/tasks/${encodeURIComponent(btn.dataset.id)}/stop`), {
-            method: "POST",
-            body: JSON.stringify({ reason: "manual_stop" }),
-          });
-          showToast(`已触发优雅停止: ${btn.dataset.id}`);
-          await loadTasks();
-        } catch (err) {
-          showToast(err.message, "error");
+        const bodyEl = card.querySelector(".task-live-body");
+        if (bodyEl) {
+          const prevEventsEl = bodyEl.querySelector(".task-events-list");
+          const prevScrollTop = prevEventsEl ? prevEventsEl.scrollTop : 0;
+          bodyEl.innerHTML = renderTaskLiveBodyHtml(entry, isExpanded, bookCollapsed);
+          const nextEventsEl = bodyEl.querySelector(".task-events-list");
+          if (nextEventsEl && prevScrollTop > 0) {
+            nextEventsEl.scrollTop = prevScrollTop;
+          }
         }
       });
-    });
-
-    container.querySelectorAll(".btn-resume-task").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        try {
-          await apiFetch(withVenue(`/api/tasks/${encodeURIComponent(btn.dataset.id)}/resume`), {
-            method: "POST",
-          });
-          showToast(`已启动断点续跑: ${btn.dataset.id}`);
-          await loadTasks();
-        } catch (err) {
-          showToast(err.message, "error");
-        }
-      });
-    });
-
-    container.querySelectorAll(".btn-close-draft").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        try {
-          const resp = await apiFetch(
-            withVenue(`/api/tasks/${encodeURIComponent(btn.dataset.id)}/create-close`),
-            { method: "POST" }
-          );
-          const d = resp.draft;
-          prefillTaskForm({
-            taskId: d.task_id,
-            sourceOpenTaskId: d.source_open_task_id,
-            spotSymbol: d.spot_symbol,
-            perpSymbol: d.perp_symbol,
-            direction: d.direction,
-            action: d.action,
-            makerLeg: d.maker_leg,
-            targetBaseQty: d.target_base_qty,
-            singleSliceUsdt: d.quoting?.single_slice_usdt,
-            hedgeThresholdUsdt: d.hedging?.hedge_threshold_usdt,
-            maxUnhedgedSec: d.hedging?.max_unhedged_sec,
-            adverseMoveBps: d.hedging?.adverse_move_bps,
-            minBasisBps: d.quoting?.min_acceptable_basis_bps,
-            takerMode: d.hedging?.taker_order_type,
-            maxSlippageBps: d.hedging?.max_slippage_bps,
-            hardMaxUsdt: d.risk?.hard_max_unhedged_usdt,
-            leverage: d.exchange?.leverage,
-          });
-          renderPreview(resp.preview);
-          showToast(`已生成 ${btn.dataset.id} 平仓草稿 (${d.target_base_qty})，请确认后启动`);
-        } catch (err) {
-          showToast(err.message, "error");
-        }
-      });
-    });
-
-    container.querySelectorAll(".btn-toggle-fills").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const id = btn.dataset.id;
-        if (state.expandedTaskFills.has(id)) {
-          state.expandedTaskFills.delete(id);
-          renderTasks(state.tasks);
-          return;
-        }
-        state.expandedTaskFills.add(id);
-        const reqVenue = state.venue;
-        const reqSeq = state.venueSwitchSeq;
-        try {
-          const fills = await apiFetch(
-            withVenue(`/api/tasks/${encodeURIComponent(id)}/fills`, reqVenue)
-          );
-          if (reqVenue !== state.venue || reqSeq !== state.venueSwitchSeq) return;
-          state.taskFillsCache.set(id, fills);
-        } catch (err) {
-          showToast(err.message, "error");
-        }
-        renderTasks(state.tasks);
-      });
-    });
+    } else {
+      container.innerHTML = entries
+        .map((entry) => {
+          const isExpanded = state.expandedTaskFills.has(entry.cardId);
+          const bookCollapsed = state.collapsedTaskBooks.has(entry.cardId);
+          const sig = taskCardHeaderSignature(entry, isExpanded, bookCollapsed);
+          return `
+            <div class="task-card ${entry.cardIsActive ? "task-active" : ""}" data-task-id="${escapeHtml(entry.cardId)}" data-header-sig="${escapeHtml(sig)}">
+              <div class="task-card-top">
+                ${renderTaskCardTopHtml(entry, isExpanded, bookCollapsed)}
+              </div>
+              <div class="task-live-body">
+                ${renderTaskLiveBodyHtml(entry, isExpanded, bookCollapsed)}
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+    }
 
     renderLiveFillsTape(allRecentFills);
   }
@@ -1682,6 +2776,7 @@
     previewBox.classList.add("hidden");
 
     state.expandedTaskFills.clear();
+    state.collapsedTaskBooks.clear();
     state.taskFillsCache.clear();
     renderTasks([]);
     document.getElementById("f-task-id").value = "";
@@ -1697,16 +2792,111 @@
       renderScanRows(cachedScan);
     } else {
       document.getElementById("scan-tbody").innerHTML =
-        `<tr><td id="scan-empty-cell" colspan="13" class="empty-cell">点击「扫描机会」获取 ${escapeHtml(venueLabel())} 全市场排行</td></tr>`;
+        `<tr><td id="scan-empty-cell" colspan="14" class="empty-cell">点击「扫描机会」获取 ${escapeHtml(venueLabel())} 全市场排行</td></tr>`;
     }
+
+    state.capital.lastData = null;
+    resetCapitalMonitorUi("切换检测中");
 
     connectDashboardWs();
     await loadStatus(v);
-    await Promise.all([loadPortfolio(true), loadTasks()]);
+    await Promise.all([loadAccountCapital(true), loadPortfolio(true), loadTasks()]);
     showToast(`已切换至 ${venueLabel()} 单所套利控制台`);
   }
 
   function bindEvents() {
+    document.getElementById("tasks-list").addEventListener("click", async (e) => {
+      const btn = e.target.closest("button[data-id]");
+      if (!btn) return;
+      const id = btn.dataset.id;
+      if (!id) return;
+
+      if (btn.classList.contains("btn-toggle-book")) {
+        if (state.collapsedTaskBooks.has(id)) {
+          state.collapsedTaskBooks.delete(id);
+        } else {
+          state.collapsedTaskBooks.add(id);
+        }
+        renderTasks(state.tasks);
+        return;
+      }
+
+      if (btn.classList.contains("btn-toggle-fills")) {
+        if (state.expandedTaskFills.has(id)) {
+          state.expandedTaskFills.delete(id);
+          renderTasks(state.tasks);
+          return;
+        }
+        state.expandedTaskFills.add(id);
+        const reqVenue = state.venue;
+        const reqSeq = state.venueSwitchSeq;
+        try {
+          const fills = await apiFetch(
+            withVenue(`/api/tasks/${encodeURIComponent(id)}/fills?include_linked=true`, reqVenue)
+          );
+          if (reqVenue !== state.venue || reqSeq !== state.venueSwitchSeq) return;
+          state.taskFillsCache.set(id, fills);
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+        renderTasks(state.tasks);
+        return;
+      }
+
+      if (btn.classList.contains("btn-stop-task")) {
+        try {
+          await apiFetch(withVenue(`/api/tasks/${encodeURIComponent(id)}/stop`), {
+            method: "POST",
+            body: JSON.stringify({ reason: "manual_stop" }),
+          });
+          showToast(`已触发优雅停止: ${id}`);
+          await loadTasks();
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+        return;
+      }
+
+      if (btn.classList.contains("btn-resume-task")) {
+        try {
+          await apiFetch(withVenue(`/api/tasks/${encodeURIComponent(id)}/resume`), {
+            method: "POST",
+          });
+          showToast(`已启动断点续跑: ${id}`);
+          await loadTasks();
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+        return;
+      }
+
+      if (btn.classList.contains("btn-close-now")) {
+        const t = state.tasks.find((item) => item.task_id === id);
+        if (!state.simulated && t) {
+          const dirLabel = t.direction === "positive" ? "正套" : "反套";
+          const qty = t.remaining_close_qty_base || t.gross_maker_filled_base;
+          const stopNote = t.is_active ? "\n注意：当前建仓任务仍在运行，将先优雅停止再直接平仓。" : "";
+          const ok = window.confirm(
+            `[实盘一键平仓] 立即平仓 ${t.spot_symbol} / ${t.perp_symbol} (${dirLabel} · 待平 ${qty} ${t.symbol_base})？${stopNote}\n\n确认后将在当前卡片直接开始平仓。`
+          );
+          if (!ok) return;
+        }
+        btn.disabled = true;
+        try {
+          await apiFetch(withVenue(`/api/tasks/${encodeURIComponent(id)}/close-now`), {
+            method: "POST",
+          });
+          state.taskFillsCache.delete(id);
+          showToast(`已启动一键平仓 (${t ? t.perp_symbol : id})`);
+          await Promise.all([loadTasks(), loadAccountCapital(true), loadPortfolio(true)]);
+        } catch (err) {
+          showToast(`一键平仓失败: ${err.message}`, "error");
+        } finally {
+          btn.disabled = false;
+        }
+      }
+    });
+
     document.querySelectorAll("#venue-switcher .venue-tab").forEach((btn) => {
       btn.addEventListener("click", () => {
         switchVenue(btn.dataset.venue);
@@ -1718,14 +2908,136 @@
     document.getElementById("tab-target-base").addEventListener("click", () => {
       setTargetMode("base");
     });
+    document.getElementById("f-target-notional").addEventListener("input", () => {
+      syncSmartAdvancedDefaults();
+    });
+    document.getElementById("f-hard-max").addEventListener("input", () => {
+      syncSmartAdvancedDefaults();
+    });
+    document.getElementById("f-perp-symbol").addEventListener("input", (e) => {
+      if (!state.spotManual) {
+        document.getElementById("f-spot-symbol").value = deriveSpotFromPerp(e.target.value);
+      }
+      updateTaskBorrowWarning();
+    });
+    ["f-direction", "f-action"].forEach((id) => {
+      document.getElementById(id)?.addEventListener("change", updateTaskBorrowWarning);
+    });
+    document.getElementById("f-spot-symbol").addEventListener("input", () => {
+      state.spotManual = true;
+    });
+    document.getElementById("f-single-slice").addEventListener("input", () => {
+      state.advancedManual.singleSlice = true;
+      updateAdvancedSummaryText();
+    });
+    document.getElementById("f-hedge-threshold").addEventListener("input", () => {
+      state.advancedManual.hedgeThreshold = true;
+      updateAdvancedSummaryText();
+    });
+    [
+      "f-maker-leg",
+      "f-max-unhedged-sec",
+      "f-adverse-bps",
+      "f-min-basis-bps",
+      "f-taker-mode",
+      "f-max-slippage",
+      "f-leverage",
+      "f-account-mode",
+    ].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) {
+        el.addEventListener("change", updateAdvancedSummaryText);
+        el.addEventListener("input", updateAdvancedSummaryText);
+      }
+    });
+    document.getElementById("btn-reset-advanced").addEventListener("click", () => {
+      state.advancedManual.singleSlice = false;
+      state.advancedManual.hedgeThreshold = false;
+      document.getElementById("f-maker-leg").value = "spot";
+      document.getElementById("f-max-unhedged-sec").value = "12";
+      document.getElementById("f-adverse-bps").value = "12.0";
+      document.getElementById("f-min-basis-bps").value = "-5.0";
+      document.getElementById("f-taker-mode").value = "market";
+      document.getElementById("f-max-slippage").value = "20.0";
+      document.getElementById("f-leverage").value = "3";
+      syncSmartAdvancedDefaults({ force: true });
+      showToast("已恢复推荐默认参数");
+    });
     document.getElementById("btn-refresh-portfolio").addEventListener("click", () => {
       loadPortfolio(true);
+    });
+    document.getElementById("btn-refresh-capital").addEventListener("click", () => {
+      loadAccountCapital(true);
+    });
+    document.querySelectorAll(".cap-preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const presetKey = btn.dataset.preset;
+        const presetCfg = CAPITAL_PRESETS[presetKey];
+        if (!presetCfg) return;
+        state.capital.preset = presetKey;
+        state.capital.params = {
+          ...(state.capital.params || defaultCapitalParams()),
+          ...presetCfg,
+        };
+        applyCapitalParamsToDom();
+        saveCapitalParams();
+        loadAccountCapital(false);
+      });
+    });
+    [
+      "cap-target-mmr",
+      "cap-perp-lev",
+      "cap-margin-lev",
+      "cap-reserve-pct",
+      "cap-spot-disc",
+      "cap-perp-mmr",
+      "cap-margin-mmr",
+      "cap-stress-pump",
+      "cap-stress-basis",
+      "cap-max-lev",
+    ].forEach((id) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      const onChange = () => {
+        if (state.capital.debounceTimer) clearTimeout(state.capital.debounceTimer);
+        state.capital.debounceTimer = setTimeout(() => {
+          loadAccountCapital(false);
+        }, 250);
+      };
+      el.addEventListener("input", onChange);
+      el.addEventListener("change", onChange);
+    });
+    document.getElementById("btn-fill-neg-100").addEventListener("click", () => {
+      fillCapacityIntoForm("negative", 1.0);
+    });
+    document.getElementById("btn-fill-neg-80").addEventListener("click", () => {
+      fillCapacityIntoForm("negative", 0.8);
+    });
+    document.getElementById("btn-fill-pos-100").addEventListener("click", () => {
+      fillCapacityIntoForm("positive", 1.0);
+    });
+    document.getElementById("btn-fill-pos-80").addEventListener("click", () => {
+      fillCapacityIntoForm("positive", 0.8);
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        loadAccountCapital(true);
+      }
     });
     document.getElementById("btn-refresh-tasks").addEventListener("click", loadTasks);
     document.getElementById("scan-form").addEventListener("submit", (e) => {
       e.preventDefault();
       runScanner();
     });
+    const borrowCheckEl = document.getElementById("scan-only-borrowable");
+    const minBorrowInputEl = document.getElementById("scan-min-borrow-usdt");
+    if (borrowCheckEl && minBorrowInputEl) {
+      const _syncBorrowInputState = () => {
+        minBorrowInputEl.disabled = !borrowCheckEl.checked;
+      };
+      borrowCheckEl.addEventListener("change", _syncBorrowInputState);
+      _syncBorrowInputState();
+    }
     document.getElementById("btn-view-form-detail").addEventListener("click", () => {
       const spotSym = document.getElementById("f-spot-symbol").value.trim().toUpperCase();
       const perpSym = document.getElementById("f-perp-symbol").value.trim().toUpperCase();
@@ -1832,9 +3144,11 @@
       e.preventDefault();
       const payload = buildTaskPayloadFromForm();
       if (!state.simulated) {
-        const ok = window.confirm(
-          `[实盘确认] 即将在 ${venueLabel()} LIVE 环境启动 ${payload.spot_symbol} / ${payload.perp_symbol} (${payload.direction} / ${payload.action}) 任务，确认执行？`
-        );
+        const borrowWarn = getFormBorrowWarningText();
+        const confirmMsg = borrowWarn
+          ? `[实盘确认] 即将在 ${venueLabel()} LIVE 环境启动 ${payload.spot_symbol} / ${payload.perp_symbol} (${payload.direction} / ${payload.action}) 任务。\n\n⚠ ${borrowWarn}\n\n确认执行？`
+          : `[实盘确认] 即将在 ${venueLabel()} LIVE 环境启动 ${payload.spot_symbol} / ${payload.perp_symbol} (${payload.direction} / ${payload.action}) 任务，确认执行？`;
+        const ok = window.confirm(confirmMsg);
         if (!ok) return;
       }
       try {
@@ -1911,12 +3225,17 @@
       applyStatusSnapshot(initial);
     }
 
-    await Promise.all([loadPortfolio(true), loadTasks()]);
+    await Promise.all([loadAccountCapital(true), loadPortfolio(true), loadTasks()]);
     connectDashboardWs();
+    scheduleCapitalPoll();
   }
 
   document.addEventListener("DOMContentLoaded", () => {
+    loadSavedCapitalParams();
+    applyCapitalParamsToDom();
     bindEvents();
+    syncSmartAdvancedDefaults({ force: true });
+    updateTaskBorrowWarning();
     bootstrap();
     setInterval(refreshCountdowns, 1000);
     setInterval(() => loadStatus(), 15000);

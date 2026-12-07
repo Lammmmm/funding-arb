@@ -387,7 +387,7 @@ class SqliteStateStore(BaseStateStore):
                 SELECT task_id, state, metadata_json, updated_ts_ms,
                        venue, spot_symbol, perp_symbol, direction, action, maker_leg,
                        baseline_spot_base, baseline_perp_base, baseline_captured_ts_ms,
-                       config_json
+                       config_json, source_open_task_id
                 FROM tasks
                 WHERE task_id = ?
                 """,
@@ -414,6 +414,7 @@ class SqliteStateStore(BaseStateStore):
             baseline_perp_base=Decimal(str(row[11])) if row[11] is not None else None,
             baseline_captured_ts_ms=int(row[12]) if row[12] is not None else None,  # type: ignore[arg-type]
             config_json=str(row[13] or ""),
+            source_open_task_id=str(row[14]) if len(row) > 14 and row[14] else None,
         )
 
     async def save_task_config(
@@ -480,7 +481,7 @@ class SqliteStateStore(BaseStateStore):
                 SELECT task_id, state, metadata_json, updated_ts_ms,
                        venue, spot_symbol, perp_symbol, direction, action, maker_leg,
                        baseline_spot_base, baseline_perp_base, baseline_captured_ts_ms,
-                       config_json
+                       config_json, source_open_task_id
                 FROM tasks
                 ORDER BY updated_ts_ms DESC, rowid DESC
                 LIMIT ?

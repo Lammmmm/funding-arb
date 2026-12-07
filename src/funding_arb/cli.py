@@ -160,6 +160,19 @@ def run_cmd(config_path: str) -> None:
     type=str,
     help="Assumed holding days for fee amortization.",
 )
+@click.option(
+    "--only-borrowable",
+    is_flag=True,
+    default=False,
+    help="Filter out negative-arb opportunities without borrowable quota.",
+)
+@click.option(
+    "--min-borrow-usdt",
+    default="0",
+    show_default=True,
+    type=str,
+    help="Minimum available borrow quota in USDT for negative-arb coins (when filtering).",
+)
 def scan_cmd(
     venue: str,
     top: int,
@@ -167,6 +180,8 @@ def scan_cmd(
     direction: str,
     fee_bps: str,
     holding_days: str,
+    only_borrowable: bool,
+    min_borrow_usdt: str,
 ) -> None:
     """Scan live public exchange funding rates without credentials."""
     venue_id = VenueId(venue.lower())
@@ -178,6 +193,7 @@ def scan_cmd(
         if venue_id == VenueId.OKX
         else create_gateway(exch_cfg, creds, bus)
     )
+    min_borrow_dec = Decimal(min_borrow_usdt)
 
     async def _scan() -> str:
         await gateway.connect()
@@ -190,6 +206,9 @@ def scan_cmd(
                 top_n=top,
                 round_trip_fee_bps=Decimal(fee_bps),
                 holding_days_assumption=Decimal(holding_days),
+                only_borrowable=only_borrowable,
+                min_borrow_usdt=min_borrow_dec if min_borrow_dec > Decimal("0") else None,
+                check_borrow_availability=only_borrowable or min_borrow_dec > Decimal("0"),
             )
             return format_opportunities_table(items)
         finally:

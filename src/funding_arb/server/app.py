@@ -39,11 +39,14 @@ from funding_arb.core.types import now_ms
 from funding_arb.execution.engine import ArbitrageExecutionEngine
 from funding_arb.gateways.base import BaseExchangeGateway
 from funding_arb.monitor.notifier import BaseNotifier, build_notifier_from_env
+from funding_arb.risk.capital import CapitalSizingParams
 from funding_arb.server.portfolio import OkxPortfolioService, VenuePortfolioService
 from funding_arb.server.schemas import (
+    AccountCapitalMonitorResponse,
     CloseDraftResponse,
     FillItemResponse,
     OpportunityDetailResponse,
+    PortfolioCloseNowRequest,
     PortfolioSummaryResponse,
     PremiumHistoryResponse,
     RiskMonitorToggleRequest,
@@ -99,6 +102,32 @@ def _parse_optional_decimal_env(name: str, default: str) -> Decimal:
     if raw is None or not raw.strip():
         return Decimal(default)
     return Decimal(raw.strip())
+
+
+def _compute_active_open_tasks_remaining_usdt(
+    tasks: Sequence[TaskSnapshotResponse],
+) -> Decimal:
+    """Sum remaining unfilled notional across active OPEN tasks in pure Decimal."""
+    total = Decimal("0")
+    for t in tasks:
+        if not t.is_active or str(t.action).lower() != "open":
+            continue
+        if t.target_notional_usdt is not None:
+            try:
+                rem = Decimal(t.target_notional_usdt) - Decimal(t.maker_filled_notional_usdt)
+                if rem > Decimal("0"):
+                    total += rem
+            except (InvalidOperation, ValueError):
+                continue
+        elif t.target_base_qty is not None and t.ref_price is not None:
+            try:
+                rem_base = Decimal(t.target_base_qty) - Decimal(t.gross_maker_filled_base)
+                ref_px = Decimal(t.ref_price)
+                if rem_base > Decimal("0") and ref_px > Decimal("0"):
+                    total += rem_base * ref_px
+            except (InvalidOperation, ValueError):
+                continue
+    return total
 
 
 class _DashboardWsHub:
@@ -163,8 +192,13 @@ class _DashboardWsHub:
     async def _broadcast_loop(self) -> None:
         while True:
             try:
+                interval = (
+                    min(self._push_interval_sec, 0.5)
+                    if self._supervisor.active_task_count() > 0
+                    else self._push_interval_sec
+                )
                 with suppress(TimeoutError):
-                    async with asyncio.timeout(self._push_interval_sec):
+                    async with asyncio.timeout(interval):
                         await self._wake_event.wait()
                 self._wake_event.clear()
                 if not self._clients:
@@ -490,7 +524,64 @@ def create_app(
     ) -> PortfolioSummaryResponse:
         rt = _resolve_runtime(venue)
         try:
-            return await rt.portfolio.get_portfolio_snapshot(force_refresh=refresh)
+            tasks = await rt.supervisor.list_tasks()
+            active_rem = _compute_active_open_tasks_remaining_usdt(tasks)
+            return await rt.portfolio.get_portfolio_snapshot(
+                force_refresh=refresh,
+                active_open_tasks_remaining_usdt=active_rem,
+            )
+        except GatewayError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get(
+        "/api/account/capital",
+        response_model=AccountCapitalMonitorResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def get_account_capital(
+        venue: str | None = Query(default=None),
+        refresh: bool = Query(default=True),
+        target_margin_ratio: str = Query(default="2.00"),
+        planned_perp_leverage: str = Query(default="3"),
+        planned_margin_leverage: str = Query(default="3"),
+        reserve_margin_pct: str = Query(default="10"),
+        spot_collateral_discount: str = Query(default="0.85"),
+        assumed_perp_mmr_pct: str | None = Query(default=None),
+        assumed_margin_mmr_pct: str | None = Query(default=None),
+        stress_price_move_pct: str = Query(default="30"),
+        stress_basis_shock_pct: str = Query(default="2"),
+        max_arb_leverage_cap: str | None = Query(default=None),
+    ) -> AccountCapitalMonitorResponse:
+        rt = _resolve_runtime(venue)
+        try:
+            def _opt_dec(val: str | None) -> Decimal | None:
+                if val is None or not val.strip():
+                    return None
+                return Decimal(val.strip())
+
+            params = CapitalSizingParams(
+                target_margin_ratio=Decimal(target_margin_ratio.strip()),
+                planned_perp_leverage=Decimal(planned_perp_leverage.strip()),
+                planned_margin_leverage=Decimal(planned_margin_leverage.strip()),
+                reserve_margin_pct=Decimal(reserve_margin_pct.strip()),
+                spot_collateral_discount=Decimal(spot_collateral_discount.strip()),
+                assumed_perp_mmr_pct=_opt_dec(assumed_perp_mmr_pct),
+                assumed_margin_mmr_pct=_opt_dec(assumed_margin_mmr_pct),
+                stress_price_move_pct=Decimal(stress_price_move_pct.strip()),
+                stress_basis_shock_pct=Decimal(stress_basis_shock_pct.strip()),
+                max_arb_leverage_cap=_opt_dec(max_arb_leverage_cap),
+            )
+            tasks = await rt.supervisor.list_tasks()
+            active_rem = _compute_active_open_tasks_remaining_usdt(tasks)
+            return await rt.portfolio.get_account_capital_snapshot(
+                params=params,
+                active_open_tasks_remaining_usdt=active_rem,
+                force_refresh=refresh,
+            )
+        except (InvalidOperation, ValueError) as exc:
+            raise HTTPException(
+                status_code=400, detail=f"Invalid capital monitor parameter: {exc}"
+            ) from exc
         except GatewayError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -515,6 +606,9 @@ def create_app(
         direction: str = Query(default="all"),
         fee_bps: str = Query(default="12"),
         holding_days: str = Query(default="7"),
+        only_borrowable: bool = Query(default=False),
+        min_borrow_usdt: str | None = Query(default=None),
+        check_borrow: bool = Query(default=False),
     ) -> list[ScanOpportunityResponse]:
         rt = _resolve_runtime(venue)
         dir_norm = direction.strip().lower()
@@ -526,18 +620,33 @@ def create_app(
             min_vol_dec = Decimal(min_volume.strip())
             fee_bps_dec = Decimal(fee_bps.strip())
             hold_days_dec = Decimal(holding_days.strip())
+            min_borrow_dec = (
+                Decimal(min_borrow_usdt.strip())
+                if min_borrow_usdt is not None and min_borrow_usdt.strip()
+                else None
+            )
         except (InvalidOperation, ValueError) as exc:
             raise HTTPException(
                 status_code=400, detail=f"Invalid numeric scan parameter: {exc}"
             ) from exc
         if (
-            min_vol_dec < Decimal("0")
+            not min_vol_dec.is_finite()
+            or not fee_bps_dec.is_finite()
+            or not hold_days_dec.is_finite()
+            or min_vol_dec < Decimal("0")
             or fee_bps_dec < Decimal("0")
             or hold_days_dec <= Decimal("0")
         ):
             raise HTTPException(
                 status_code=400,
                 detail="min_volume and fee_bps must be >= 0, holding_days must be > 0",
+            )
+        if min_borrow_dec is not None and (
+            not min_borrow_dec.is_finite() or min_borrow_dec < Decimal("0")
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="min_borrow_usdt must be a finite number >= 0",
             )
         try:
             return await rt.portfolio.scan_opportunities(
@@ -546,6 +655,9 @@ def create_app(
                 direction=dir_norm,
                 fee_bps=fee_bps_dec,
                 holding_days=hold_days_dec,
+                only_borrowable=only_borrowable,
+                min_borrow_usdt=min_borrow_dec,
+                check_borrow_availability=check_borrow,
             )
         except GatewayError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
@@ -765,6 +877,46 @@ def create_app(
         except (ConfigValidationError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post(
+        "/api/tasks/{task_id}/close-now",
+        response_model=TaskSnapshotResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def close_task_now(
+        task_id: str,
+        venue: str | None = Query(default=None),
+    ) -> TaskSnapshotResponse:
+        rt = _resolve_runtime(venue)
+        try:
+            snap = await rt.supervisor.close_task_now(task_id)
+            rt.ws_hub.notify_change()
+            return snap
+        except TaskNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (TaskConflictError, SymbolConflictError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ConfigValidationError, PreTradeCheckError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/portfolio/close-now",
+        response_model=TaskSnapshotResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def close_portfolio_position_now(
+        payload: PortfolioCloseNowRequest,
+        venue: str | None = Query(default=None),
+    ) -> TaskSnapshotResponse:
+        rt = _resolve_runtime(venue)
+        try:
+            snap = await rt.supervisor.close_portfolio_position_now(payload)
+            rt.ws_hub.notify_change()
+            return snap
+        except (TaskConflictError, SymbolConflictError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ConfigValidationError, PreTradeCheckError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get(
         "/api/tasks",
         response_model=list[TaskSnapshotResponse],
@@ -781,11 +933,14 @@ def create_app(
     )
     async def list_task_fills(
         task_id: str,
+        include_linked: bool = Query(default=False),
         venue: str | None = Query(default=None),
     ) -> list[FillItemResponse]:
         rt = _resolve_runtime(venue)
         try:
-            return await rt.supervisor.get_task_fills(task_id)
+            return await rt.supervisor.get_task_fills(
+                task_id, include_linked=include_linked
+            )
         except TaskNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

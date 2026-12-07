@@ -24,6 +24,7 @@ BINANCE_ERR_POST_ONLY_CODES = frozenset({-5022})
 BINANCE_ERR_INSUFFICIENT_MARGIN_CODES = frozenset({-2010, -2019, -3006, -3020, -3027})
 BINANCE_ERR_ORDER_NOT_FOUND_CODES = frozenset({-2011, -2013})
 BINANCE_ERR_TRANSIENT_CODES = frozenset({-1001, -1007})
+BINANCE_ERR_PERMISSION_DENIED_CODES = frozenset({-1022, -2014, -2015})
 
 # Binance Kline interval mapping (normalizing OKX-style uppercase bars as well)
 BINANCE_BAR_MAP: dict[str, str] = {

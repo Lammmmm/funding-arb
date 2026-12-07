@@ -422,6 +422,12 @@ class AccountHealth:
     maintenance_margin_usd: Decimal
     margin_ratio: Decimal | None     # e.g., Decimal("3.50") = 350%; None if zero debt/position
     ts_ms: int = field(default_factory=now_ms)
+    adjusted_equity_usd: Decimal | None = None
+    initial_margin_usd: Decimal | None = None
+    order_frozen_margin_usd: Decimal | None = None
+    position_notional_usd: Decimal | None = None
+    unrealized_pnl_usd: Decimal | None = None
+    isolated_equity_usd: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -453,6 +459,7 @@ class TaskRecord:
     baseline_perp_base: Decimal | None = None
     baseline_captured_ts_ms: int | None = None
     config_json: str = ""
+    source_open_task_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -466,6 +473,9 @@ class SpotBalanceSnapshot:
     liability_base: Decimal
     interest_base: Decimal = Decimal("0")
     equity_usd: Decimal = Decimal("0")
+    discount_equity_usd: Decimal | None = None
+    available_balance_base: Decimal | None = None
+    frozen_balance_base: Decimal = Decimal("0")
 
 
 @dataclass(frozen=True, slots=True)
@@ -483,6 +493,10 @@ class PerpPositionSnapshot:
     leverage: Decimal | None = None
     margin_mode: str = "cross"
     ts_ms: int = field(default_factory=now_ms)
+    notional_usd: Decimal | None = None
+    initial_margin_usd: Decimal | None = None
+    maintenance_margin_usd: Decimal | None = None
+    liquidation_price: Decimal | None = None
 
 
 @dataclass(slots=True)

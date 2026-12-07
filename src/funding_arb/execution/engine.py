@@ -13,6 +13,7 @@ Orchestrates the closed-loop workflow:
 """
 
 import asyncio
+from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
 from decimal import Decimal
@@ -41,6 +42,7 @@ from funding_arb.core.exceptions import (
     LeggingEmergencyError,
     OrderNotFoundError,
     OrderOutcomeUnknownError,
+    PermissionDeniedError,
     PostOnlyRejectedError,
     PreTradeCheckError,
 )
@@ -87,6 +89,7 @@ class ArbitrageExecutionEngine:
         clock_ms: Callable[[], int] | None = None,
         risk_recovery_backoff_sec: float = 2.0,
         max_risk_recovery_attempts: int = 3,
+        max_consecutive_api_pause_cycles: int = 3,
         max_unknown_order_verify_attempts: int = 5,
         tail_sweep_wait_timeout_sec: float = 5.0,
         in_flight_stale_sec: float | None = None,
@@ -101,6 +104,7 @@ class ArbitrageExecutionEngine:
         self._clock_ms = clock_ms or now_ms
         self.risk_recovery_backoff_sec = risk_recovery_backoff_sec
         self.max_risk_recovery_attempts = max_risk_recovery_attempts
+        self.max_consecutive_api_pause_cycles = max(1, max_consecutive_api_pause_cycles)
         self.max_unknown_order_verify_attempts = max(
             max_risk_recovery_attempts, max_unknown_order_verify_attempts
         )
@@ -170,11 +174,20 @@ class ArbitrageExecutionEngine:
         self._graceful_shutdown_done = False
 
         self._risk_recovery_attempts = 0
+        self._consecutive_api_pause_cycles = 0
         self._unknown_verify_attempts = 0
         self._next_risk_recovery_ts_ms = 0
         self._last_periodic_check_ts_ms = 0
         self._last_stale_check_ts_ms = 0
         self._paused_for_unknown_orders = False
+
+        # Runtime observability for dashboard / diagnostics
+        self._last_error: str | None = None
+        self._last_state_reason: str = ""
+        self._last_quote_target_price: Decimal | None = None
+        self._last_quote_allowed: bool | None = None
+        self._last_quote_reason: str = ""
+        self._recent_events: deque[dict[str, Any]] = deque(maxlen=30)
 
         # Subscribe internal event handlers (non-blocking for private WS streams)
         self.event_bus.subscribe(OrderBookSnapshot, self._on_orderbook)
@@ -185,6 +198,52 @@ class ArbitrageExecutionEngine:
     def _maker_filled_notional_usdt(self) -> Decimal:
         """Single source of truth from `ExposureAccumulator`."""
         return self.accumulator.maker_filled_notional_usdt
+
+    @property
+    def last_error(self) -> str | None:
+        return self._last_error
+
+    @property
+    def last_state_reason(self) -> str:
+        return self._last_state_reason
+
+    @property
+    def last_quote_target_price(self) -> Decimal | None:
+        return self._last_quote_target_price
+
+    @property
+    def last_quote_allowed(self) -> bool | None:
+        return self._last_quote_allowed
+
+    @property
+    def last_quote_reason(self) -> str:
+        return self._last_quote_reason
+
+    @property
+    def recent_events(self) -> list[dict[str, Any]]:
+        return list(self._recent_events)
+
+    def _record_event(self, level: str, event_type: str, message: str) -> None:
+        ts = self._clock_ms()
+        if self._recent_events:
+            last = self._recent_events[-1]
+            if (
+                last["event_type"] == event_type
+                and last["message"] == message
+                and ts - int(last["ts_ms"]) <= 5000
+            ):
+                last["ts_ms"] = ts
+                last["count"] = int(last["count"]) + 1
+                return
+        self._recent_events.append(
+            {
+                "ts_ms": ts,
+                "level": level,
+                "event_type": event_type,
+                "message": message,
+                "count": 1,
+            }
+        )
 
     async def start(self) -> None:
         """
@@ -376,8 +435,18 @@ class ArbitrageExecutionEngine:
             raise
         except Exception as exc:
             logger.exception(f"Pre-trade check failed for task {self.config.task.task_id}: {exc}")
+            self._last_error = str(exc)
+            self._record_event("error", "pre_trade_failed", str(exc))
             if not self.fsm.is_terminal:
-                await self._transition_to(TaskState.HALTED, f"pre_trade_failed: {exc}")
+                await self._transition_to(
+                    TaskState.HALTED,
+                    f"pre_trade_failed: {exc}",
+                    metadata={
+                        "halt_reason": f"pre_trade_failed: {exc}",
+                        "last_error": str(exc),
+                        "state_reason": "pre_trade_failed",
+                    },
+                )
             await self._notify(
                 "Pre-Trade Check Failed",
                 f"Task {self.config.task.task_id} halted during pre-check: {exc}",
@@ -1024,7 +1093,10 @@ class ArbitrageExecutionEngine:
                     await self._await_in_flight_hedges(timeout_sec=2.0)
 
         if not self.fsm.is_terminal:
-            await self._transition_to(TaskState.HALTED, reason=reason)
+            halt_meta: dict[str, Any] = {"state_reason": reason}
+            if self._last_error:
+                halt_meta["last_error"] = self._last_error
+            await self._transition_to(TaskState.HALTED, reason=reason, metadata=halt_meta)
         self._done_event.set()
         self._wake_event.set()
 
@@ -1304,6 +1376,9 @@ class ArbitrageExecutionEngine:
                 maker_side=maker_leg.side,
                 maker_meta=self._maker_meta,
             )
+            self._last_quote_target_price = proposal.target_price
+            self._last_quote_allowed = proposal.allowed_by_basis
+            self._last_quote_reason = proposal.reason
 
             if not proposal.allowed_by_basis or proposal.target_price is None:
                 await self._cancel_active_maker_order()
@@ -1369,6 +1444,8 @@ class ArbitrageExecutionEngine:
         try:
             order_state = await self.gateway.place_order(req)
             self.risk_guard.record_api_success()
+            self._consecutive_api_pause_cycles = 0
+            self._last_error = None
             self._last_requote_ts_ms = now_ts
             merged = self._merge_order_state_into_owned(
                 rec, order_state, submission_unknown=False
@@ -1389,10 +1466,20 @@ class ArbitrageExecutionEngine:
                 self._active_maker_order = None
             elif req.client_order_id not in self._terminal_order_ids:
                 self._active_maker_order = merged
+            self._record_event(
+                "info",
+                "maker_place",
+                f"挂 Maker {maker_leg.side.value.upper()} {maker_leg.symbol} @ {merged.price} x {merged.qty_base}",
+            )
             await self._persist_order_record(rec)
         except PostOnlyRejectedError as exc:
             logger.debug(f"Maker Post-Only rejected at {price}: {exc}")
             self._last_requote_ts_ms = now_ts
+            self._record_event(
+                "warning",
+                "post_only_reject",
+                f"Post-Only 拒单 @ {price} (冷却等待重报)",
+            )
             rec.submission_unknown = False
             rec.order.status = OrderStatus.REJECTED
             rec.order.updated_ts_ms = self._clock_ms()
@@ -1403,13 +1490,14 @@ class ArbitrageExecutionEngine:
             if exc.outcome_unknown:
                 await self._handle_maker_unknown_submission(rec, now_ts, exc)
                 return
+            self._last_error = str(exc)
             rec.submission_unknown = False
             rec.order.status = OrderStatus.FAILED
             rec.order.updated_ts_ms = self._clock_ms()
             self._terminal_order_ids.add(req.client_order_id)
             self.reconciler.mark_order_settled(req.client_order_id)
             await self._persist_order_record(rec)
-            await self._handle_api_error(exc)
+            await self._handle_api_error(exc, holds_quote_lock=True)
 
     async def _handle_maker_unknown_submission(
         self, rec: PersistedOrderRecord, now_ts: int, exc: GatewayError
@@ -1444,6 +1532,7 @@ class ArbitrageExecutionEngine:
         await self._enter_paused_risk(
             "maker_submission_outcome_unknown",
             notify_title="Arbitrage Paused (Maker Outcome Unknown)",
+            detail=str(exc),
         )
 
     async def _amend_or_replace_maker_order(
@@ -1465,9 +1554,12 @@ class ArbitrageExecutionEngine:
                 new_price=desired_price,
                 side=active.side,
             )
+            prev_price = active.price
             try:
                 amended = await self.gateway.amend_order(amend_req)
                 self.risk_guard.record_api_success()
+                self._consecutive_api_pause_cycles = 0
+                self._last_error = None
                 self._last_requote_ts_ms = now_ts
                 current = self._active_maker_order
                 if (
@@ -1491,10 +1583,20 @@ class ArbitrageExecutionEngine:
                             amended.status = current.status
                         amended.created_ts_ms = min(active.created_ts_ms, current.created_ts_ms)
                     self._active_maker_order = amended
+                self._record_event(
+                    "info",
+                    "maker_amend",
+                    f"改单追盘口 {prev_price} -> {desired_price}",
+                )
                 return
             except PostOnlyRejectedError as exc:
                 logger.debug(f"Amend Post-Only rejected at {desired_price}: {exc}")
                 self._last_requote_ts_ms = now_ts
+                self._record_event(
+                    "warning",
+                    "post_only_reject",
+                    f"改单 Post-Only 拒单 @ {desired_price}",
+                )
                 return
             except OrderNotFoundError:
                 if rec is None:
@@ -1514,7 +1616,8 @@ class ArbitrageExecutionEngine:
                     )
                 return
             except GatewayError as exc:
-                await self._handle_api_error(exc)
+                self._last_error = str(exc)
+                await self._handle_api_error(exc, holds_quote_lock=True)
                 return
 
         # Non-native amend fallback: cancel and re-place on next cycle
@@ -1547,7 +1650,13 @@ class ArbitrageExecutionEngine:
                 exchange_order_id=active.exchange_order_id or None,
             )
             self.risk_guard.record_api_success()
+            self._consecutive_api_pause_cycles = 0
             if ok:
+                self._record_event(
+                    "info",
+                    "maker_cancel",
+                    f"撤销 Maker 单 @ {active.price}",
+                )
                 if rec is not None:
                     await self._mark_order_canceling(rec)
             elif rec is not None:
@@ -1572,7 +1681,7 @@ class ArbitrageExecutionEngine:
                     notify_title="Arbitrage Paused (Maker Cancel Unconfirmed)",
                 )
         except GatewayError as exc:
-            await self._handle_api_error(exc)
+            await self._handle_api_error(exc, holds_quote_lock=True)
 
     async def _cancel_owned_orders(
         self,
@@ -1674,11 +1783,18 @@ class ArbitrageExecutionEngine:
                 entered_hedging = True
 
             try:
+                self._record_event(
+                    "info",
+                    "taker_hedge",
+                    f"触发 Taker 对冲 ({decision.reason.value}): {self.leg_plan.taker_leg.side.value.upper()} {decision.hedge_qty_base}",
+                )
                 await self.hedger.execute_hedge(
                     qty_base=decision.hedge_qty_base,
                     taker_book=taker_book,
                 )
                 self.risk_guard.record_api_success()
+                self._consecutive_api_pause_cycles = 0
+                self._last_error = None
             except OrderOutcomeUnknownError as exc:
                 logger.warning(f"Taker hedge outcome unknown: {exc}")
                 async with self._quote_lock:
@@ -1686,6 +1802,7 @@ class ArbitrageExecutionEngine:
                 await self._enter_paused_risk(
                     "taker_submission_outcome_unknown",
                     notify_title="Arbitrage Paused (Taker Outcome Unknown)",
+                    detail=str(exc),
                 )
                 return False
             except LeggingEmergencyError as exc:
@@ -1862,7 +1979,13 @@ class ArbitrageExecutionEngine:
         if not verdict.passed and verdict.should_halt:
             await self._handle_emergency(verdict.reason)
 
-    async def _enter_paused_risk(self, reason: str, *, notify_title: str) -> None:
+    async def _enter_paused_risk(
+        self,
+        reason: str,
+        *,
+        notify_title: str,
+        detail: str | None = None,
+    ) -> None:
         if self.fsm.is_terminal or self.fsm.state == TaskState.PAUSED_RISK:
             return
         if self.fsm.state in {
@@ -1872,7 +1995,13 @@ class ArbitrageExecutionEngine:
             TaskState.PAUSED_BASIS,
             TaskState.TAIL_SWEEPING,
         }:
-            await self._transition_to(TaskState.PAUSED_RISK, reason)
+            effective_error = detail or self._last_error
+            if effective_error:
+                self._last_error = effective_error
+            paused_meta: dict[str, Any] = {"state_reason": reason}
+            if effective_error:
+                paused_meta["last_error"] = effective_error
+            await self._transition_to(TaskState.PAUSED_RISK, reason, metadata=paused_meta)
             self._risk_recovery_attempts = 0
             self._unknown_verify_attempts = 0
             self._paused_for_unknown_orders = self._has_unknown_orders() or bool(
@@ -1882,19 +2011,46 @@ class ArbitrageExecutionEngine:
                 self.risk_recovery_backoff_sec * 1000
             )
             await self._best_effort_cancel_active_maker_unlocked()
+            notify_msg = f"Task {self.config.task.task_id} paused: {reason}"
+            if effective_error:
+                notify_msg = f"{notify_msg} ({effective_error})"
             await self._notify(
                 notify_title,
-                f"Task {self.config.task.task_id} paused: {reason}",
+                notify_msg,
                 AlertSeverity.WARNING,
             )
 
-    async def _handle_api_error(self, exc: GatewayError) -> None:
+    async def _handle_api_error(
+        self, exc: GatewayError, *, holds_quote_lock: bool = False
+    ) -> None:
         logger.warning(f"Gateway API error in task {self.config.task.task_id}: {exc}")
+        self._last_error = str(exc)
+        self._record_event("error", "api_error", str(exc))
+        if isinstance(exc, PermissionDeniedError):
+            logger.error(
+                f"Non-recoverable permission/auth error in task {self.config.task.task_id}: "
+                f"{exc}; halting immediately."
+            )
+            await self._handle_emergency(
+                f"permission_denied: {exc}",
+                holds_quote_lock=holds_quote_lock,
+            )
+            return
+
         verdict = self.risk_guard.record_api_error()
         if not verdict.passed and verdict.should_pause and not self.fsm.is_terminal:
             if self.fsm.state in {TaskState.RUNNING, TaskState.HEDGING, TaskState.PAUSED_BASIS}:
+                self._consecutive_api_pause_cycles += 1
+                if self._consecutive_api_pause_cycles >= self.max_consecutive_api_pause_cycles:
+                    await self._handle_emergency(
+                        f"repeated_api_errors_exhausted ({self._consecutive_api_pause_cycles} cycles): {exc}",
+                        holds_quote_lock=holds_quote_lock,
+                    )
+                    return
                 await self._enter_paused_risk(
-                    verdict.reason, notify_title="Arbitrage Paused (API Errors)"
+                    verdict.reason,
+                    notify_title="Arbitrage Paused (API Errors)",
+                    detail=str(exc),
                 )
 
     async def _best_effort_cancel_active_maker_unlocked(self) -> None:
@@ -1924,6 +2080,11 @@ class ArbitrageExecutionEngine:
         try:
             health = await self.gateway.get_account_health()
         except Exception as exc:
+            self._last_error = str(exc)
+            self._record_event("error", "risk_recovery", str(exc))
+            if isinstance(exc, PermissionDeniedError):
+                await self._handle_emergency(f"permission_denied: {exc}")
+                return
             logger.warning(
                 f"Risk recovery probe {self._risk_recovery_attempts}/"
                 f"{self.max_risk_recovery_attempts} failed for {self.config.task.task_id}: {exc}"
@@ -2014,16 +2175,21 @@ class ArbitrageExecutionEngine:
         if not verdict.passed and verdict.should_halt:
             await self._handle_emergency(verdict.reason)
 
-    async def _handle_emergency(self, reason: str) -> None:
+    async def _handle_emergency(self, reason: str, *, holds_quote_lock: bool = False) -> None:
         if self._emergency_triggered or self.fsm.is_terminal:
             return
         self._emergency_triggered = True
         self._emergency_reason = reason
+        if self._last_error is None:
+            self._last_error = reason
+        elif reason not in self._last_error and self._last_error not in reason:
+            self._last_error = reason
+        self._record_event("error", "emergency", f"触发紧急平仓: {reason}")
         self._emergency_wait_start_ts_ms = self._clock_ms()
         self._emergency_wait_start_mono = asyncio.get_running_loop().time()
         logger.error(f"EMERGENCY UNWIND triggered for {self.config.task.task_id}: {reason}")
 
-        async with self._quote_lock:
+        async def _cancel_makers_before_unwind() -> None:
             with suppress(Exception):
                 await self._cancel_active_maker_order()
             with suppress(Exception):
@@ -2032,6 +2198,12 @@ class ArbitrageExecutionEngine:
             if canceling_cids:
                 with suppress(Exception):
                     await self.reconciler.reconcile_tracked_orders(only_cids=canceling_cids)
+
+        if holds_quote_lock:
+            await _cancel_makers_before_unwind()
+        else:
+            async with self._quote_lock:
+                await _cancel_makers_before_unwind()
 
         if self.fsm.state == TaskState.PAUSED_BASIS:
             await self._transition_to(TaskState.RUNNING, "prepare_emergency_unwind")
@@ -2153,6 +2325,8 @@ class ArbitrageExecutionEngine:
 
         halt_metadata: dict[str, Any] = {
             "halt_reason": effective_reason,
+            "last_error": self._last_error or effective_reason,
+            "state_reason": effective_reason,
             "task_id": self.config.task.task_id,
             "state_db_path": self.config.system.state_db_path,
             "confirmed_net_exposure_base": str(self.accumulator.confirmed_net_exposure_base),
@@ -2309,7 +2483,20 @@ class ArbitrageExecutionEngine:
         *,
         metadata: dict[str, Any] | None = None,
     ) -> None:
+        prev = self.fsm.state
         self.fsm.transition_to(target, reason=reason)
+        self._last_state_reason = reason
+        if prev != target:
+            level = (
+                "warning"
+                if target in {TaskState.PAUSED_BASIS, TaskState.PAUSED_RISK}
+                else ("error" if target in {TaskState.EMERGENCY_UNWIND, TaskState.HALTED} else "info")
+            )
+            self._record_event(
+                level,
+                "state",
+                f"{prev.value.upper()} -> {target.value.upper()} ({reason})",
+            )
         if self.state_store is not None:
             meta_json = (
                 json.dumps(metadata, ensure_ascii=False, sort_keys=True)

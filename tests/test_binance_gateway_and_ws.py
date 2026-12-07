@@ -44,6 +44,7 @@ from funding_arb.core.exceptions import (
     InsufficientMarginError,
     NetworkTransientError,
     OrderNotFoundError,
+    PermissionDeniedError,
     PostOnlyRejectedError,
     RateLimitError,
 )
@@ -150,8 +151,27 @@ def test_binance_signing_routing_and_error_mapping() -> None:
         raise_for_binance_error(-2010, "Order would immediately match and take")
     with pytest.raises(NetworkTransientError):
         raise_for_binance_error(-1007, "Timeout waiting for response", outcome_unknown=True)
+    with pytest.raises(PermissionDeniedError):
+        raise_for_binance_error(-2015, "Invalid API-key, IP, or permissions for action.")
+    with pytest.raises(PermissionDeniedError):
+        raise_for_binance_error(-2014, "API-key format invalid.")
+    with pytest.raises(PermissionDeniedError):
+        raise_for_binance_error(-1022, "Signature for this request is not valid.")
     with pytest.raises(GatewayError):
         raise_for_binance_error(-1121, "Invalid symbol")
+
+    async def _test_http_403() -> None:
+        client = BinanceHttpClient(
+            ExchangeCredentials("k", "s", simulated=False),
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(403, json={"msg": "Forbidden"})
+            ),
+        )
+        with pytest.raises(PermissionDeniedError):
+            await client.get("spot", "/api/v3/account", auth=True)
+        await client.close()
+
+    asyncio.run(_test_http_403())
 
 
 def test_build_binance_order_payload_rules() -> None:

@@ -278,3 +278,165 @@ def test_cli_scan_command_renders_table(monkeypatch: Any) -> None:
     assert "BTC-USDT-SWAP" in result.output
     assert "Prem%" in result.output
     assert "NetAPR%" in result.output
+
+
+def test_okx_scan_borrow_quota_filtering_with_max_loan() -> None:
+    from funding_arb.core.enums import VenueId as _VenueId
+    from funding_arb.strategy.scanner import scan_funding_opportunities
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        q = request.url.params
+
+        if path == "/api/v5/public/instruments" and q.get("instType") == "SWAP":
+            return httpx.Response(
+                200,
+                json={
+                    "code": "0",
+                    "data": [
+                        {"instId": "BTC-USDT-SWAP", "ctValCcy": "BTC", "settleCcy": "USDT", "state": "live"},
+                        {"instId": "MEME-USDT-SWAP", "ctValCcy": "MEME", "settleCcy": "USDT", "state": "live"},
+                        {"instId": "WLFI-USDT-SWAP", "ctValCcy": "WLFI", "settleCcy": "USDT", "state": "live"},
+                        {"instId": "ALGO-USDT-SWAP", "ctValCcy": "ALGO", "settleCcy": "USDT", "state": "live"},
+                    ],
+                },
+            )
+        if path == "/api/v5/public/instruments" and q.get("instType") == "MARGIN":
+            return httpx.Response(
+                200,
+                json={
+                    "code": "0",
+                    "data": [
+                        {"instId": "BTC-USDT", "baseCcy": "BTC", "quoteCcy": "USDT", "state": "live"},
+                        {"instId": "WLFI-USDT", "baseCcy": "WLFI", "quoteCcy": "USDT", "state": "live"},
+                        {"instId": "ALGO-USDT", "baseCcy": "ALGO", "quoteCcy": "USDT", "state": "live"},
+                    ],
+                },
+            )
+        if path == "/api/v5/market/tickers" and q.get("instType") == "SWAP":
+            return httpx.Response(
+                200,
+                json={
+                    "code": "0",
+                    "data": [
+                        {"instType": "SWAP", "instId": "BTC-USDT-SWAP", "last": "60000", "volCcy24h": "2000"},
+                        {"instType": "SWAP", "instId": "MEME-USDT-SWAP", "last": "0.01", "volCcy24h": "2000000000"},
+                        {"instType": "SWAP", "instId": "WLFI-USDT-SWAP", "last": "0.185", "volCcy24h": "100000000"},
+                        {"instType": "SWAP", "instId": "ALGO-USDT-SWAP", "last": "0.13", "volCcy24h": "80000000"},
+                    ],
+                },
+            )
+        if path == "/api/v5/market/tickers" and q.get("instType") == "SPOT":
+            return httpx.Response(
+                200,
+                json={
+                    "code": "0",
+                    "data": [
+                        {"instType": "SPOT", "instId": "BTC-USDT", "last": "60000", "volCcy24h": "100000000"},
+                        {"instType": "SPOT", "instId": "WLFI-USDT", "last": "0.185", "volCcy24h": "20000000"},
+                        {"instType": "SPOT", "instId": "ALGO-USDT", "last": "0.13", "volCcy24h": "10000000"},
+                    ],
+                },
+            )
+        if path == "/api/v5/public/funding-rate":
+            return httpx.Response(
+                200,
+                json={
+                    "code": "0",
+                    "data": [
+                        {"instId": "BTC-USDT-SWAP", "fundingRate": "0.0002", "nextFundingTime": "1700057600000", "fundingTime": "1700028800000"},
+                        {"instId": "MEME-USDT-SWAP", "fundingRate": "-0.0010", "nextFundingTime": "1700057600000", "fundingTime": "1700028800000"},
+                        {"instId": "WLFI-USDT-SWAP", "fundingRate": "-0.0008", "nextFundingTime": "1700057600000", "fundingTime": "1700028800000"},
+                        {"instId": "ALGO-USDT-SWAP", "fundingRate": "-0.0005", "nextFundingTime": "1700057600000", "fundingTime": "1700028800000"},
+                    ],
+                },
+            )
+        if path == "/api/v5/account/interest-limits":
+            return httpx.Response(
+                200,
+                json={
+                    "code": "0",
+                    "data": [
+                        {
+                            "records": [
+                                {"ccy": "WLFI", "rate": "0.00024", "surplusLmt": "3600000"},
+                                {"ccy": "ALGO", "rate": "0.00024", "surplusLmt": "4000000"},
+                            ]
+                        }
+                    ],
+                },
+            )
+        if path == "/api/v5/account/max-loan":
+            requested = [s.strip().upper() for s in str(q.get("instId", "")).split(",") if s.strip()]
+            loan_map = {"WLFI-USDT": "10", "ALGO-USDT": "4000", "BTC-USDT": "1"}
+            rows = []
+            for sym in requested:
+                ccy = sym.split("-")[0]
+                rows.append({"instId": sym, "ccy": ccy, "side": "buy", "maxLoan": "1000"})
+                rows.append({"instId": sym, "ccy": ccy, "side": "sell", "maxLoan": loan_map.get(sym, "0")})
+            return httpx.Response(200, json={"code": "0", "data": rows})
+        return httpx.Response(200, json={"code": "0", "data": []})
+
+    async def _run() -> None:
+        transport = httpx.MockTransport(_handler)
+        pub_gw = OkxExchangeGateway(
+            ExchangeConfig(venue=_VenueId.OKX),
+            ExchangeCredentials("", "", "", simulated=False),
+            AsyncEventBus(),
+            http_transport=transport,
+        )
+        auth_gw = OkxExchangeGateway(
+            ExchangeConfig(venue=_VenueId.OKX),
+            ExchangeCredentials("k", "s", "p", simulated=False),
+            AsyncEventBus(),
+            http_transport=transport,
+        )
+        await pub_gw.connect()
+        await auth_gw.connect()
+        try:
+            filtered = await scan_funding_opportunities(
+                pub_gw,
+                venue=_VenueId.OKX,
+                min_volume_24h_usdt=Decimal("5000000"),
+                direction_filter="all",
+                top_n=10,
+                include_premium_history=False,
+                only_borrowable=True,
+                min_borrow_usdt=Decimal("100"),
+                check_borrow_availability=True,
+                auth_gateway=auth_gw,
+            )
+            assert [i.symbol for i in filtered] == ["ALGO-USDT-SWAP", "BTC-USDT-SWAP"]
+            assert filtered[0].borrow_quota_source == "account_max_loan"
+            assert filtered[0].borrow_available_base == Decimal("4000")
+            assert filtered[0].borrow_available_usdt == Decimal("520.00")
+            assert filtered[1].borrow_quota_source == "not_needed"
+            assert filtered[1].borrow_available_usdt is None
+
+            unfiltered = await scan_funding_opportunities(
+                pub_gw,
+                venue=_VenueId.OKX,
+                min_volume_24h_usdt=Decimal("5000000"),
+                direction_filter="all",
+                top_n=10,
+                include_premium_history=False,
+                only_borrowable=False,
+                check_borrow_availability=True,
+                auth_gateway=auth_gw,
+            )
+            by_sym = {i.symbol: i for i in unfiltered}
+            assert set(by_sym.keys()) == {
+                "MEME-USDT-SWAP",
+                "WLFI-USDT-SWAP",
+                "ALGO-USDT-SWAP",
+                "BTC-USDT-SWAP",
+            }
+            assert by_sym["MEME-USDT-SWAP"].borrow_quota_source == "unsupported"
+            assert by_sym["MEME-USDT-SWAP"].borrow_available_usdt == Decimal("0")
+            assert by_sym["WLFI-USDT-SWAP"].borrow_quota_source == "account_max_loan"
+            assert by_sym["WLFI-USDT-SWAP"].borrow_available_usdt == Decimal("1.850")
+        finally:
+            await auth_gw.close()
+            await pub_gw.close()
+
+    asyncio.run(_run())

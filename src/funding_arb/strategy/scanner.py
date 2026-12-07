@@ -49,6 +49,9 @@ class MarketOpportunity:
     volume_24h_usdt: Decimal
     score: OpportunityScore
     premium: PremiumStats | None = None
+    borrow_available_base: Decimal | None = None
+    borrow_available_usdt: Decimal | None = None
+    borrow_quota_source: str = "none"
 
 
 def evaluate_funding_opportunity(
@@ -110,8 +113,20 @@ async def scan_funding_opportunities(
         [str, str, Decimal | None, Decimal | None], Awaitable[PremiumStats | None]
     ]
     | None = None,
+    only_borrowable: bool = False,
+    min_borrow_usdt: Decimal | None = None,
+    check_borrow_availability: bool = False,
+    auth_gateway: "OkxExchangeGateway | BinanceExchangeGateway | None" = None,
 ) -> list[MarketOpportunity]:
     """Scan a single venue's USDT perpetual markets and rank opportunities by net APR."""
+
+    eff_min_borrow = (
+        min_borrow_usdt
+        if (min_borrow_usdt is not None and min_borrow_usdt > Decimal("0"))
+        else None
+    )
+    filter_borrow = bool(only_borrowable or eff_min_borrow is not None)
+    need_borrow_check = bool(filter_borrow or check_borrow_availability)
 
     async def _safe_spot_tickers() -> dict[str, TickerPriceSnapshot]:
         try:
@@ -119,11 +134,38 @@ async def scan_funding_opportunities(
         except GatewayError:
             return {}
 
-    markets, swap_tickers, spot_tickers, borrow_rates = await asyncio.gather(
+    async def _safe_margin_markets() -> set[str]:
+        if not need_borrow_check:
+            return set()
+        list_fn = getattr(gateway, "list_usdt_margin_markets", None)
+        if not callable(list_fn):
+            return set()
+        try:
+            return await list_fn()
+        except GatewayError:
+            return set()
+
+    async def _safe_borrow_rates() -> dict[str, BorrowRateSnapshot]:
+        rate_gw = (
+            auth_gateway
+            if (need_borrow_check and auth_gateway is not None and venue == VenueId.OKX)
+            else gateway
+        )
+        try:
+            rates = await rate_gw.get_all_borrow_rates()
+        except Exception:
+            rates = {}
+        if not rates and rate_gw is not gateway:
+            with suppress(Exception):
+                rates = await gateway.get_all_borrow_rates()
+        return rates
+
+    markets, swap_tickers, spot_tickers, borrow_rates, margin_pairs = await asyncio.gather(
         gateway.list_usdt_swap_markets(),
         gateway.get_tickers(InstrumentType.PERP),
         _safe_spot_tickers(),
-        gateway.get_all_borrow_rates(),
+        _safe_borrow_rates(),
+        _safe_margin_markets(),
     )
 
     filtered_markets: list[tuple[str, str, Decimal]] = []
@@ -146,7 +188,9 @@ async def scan_funding_opportunities(
     )
 
     dir_norm = direction_filter.lower().strip()
-    opportunities: list[MarketOpportunity] = []
+    pos_candidates: list[MarketOpportunity] = []
+    neg_candidates: list[tuple[FundingSnapshot, str, Decimal, OpportunityScore]] = []
+
     for symbol, base_ccy, vol in filtered_markets:
         funding = funding_map.get(symbol)
         if funding is None:
@@ -163,17 +207,239 @@ async def scan_funding_opportunities(
         if dir_norm == "negative" and score.recommended_direction != ArbDirection.NEGATIVE:
             continue
 
-        opportunities.append(
-            MarketOpportunity(
-                symbol=symbol,
-                base_ccy=base_ccy,
-                funding_rate=funding.funding_rate,
-                predicted_rate=funding.predicted_rate,
-                interval_hours=funding.interval_hours,
-                volume_24h_usdt=vol,
-                score=score,
+        if score.recommended_direction == ArbDirection.POSITIVE:
+            pos_candidates.append(
+                MarketOpportunity(
+                    symbol=symbol,
+                    base_ccy=base_ccy,
+                    funding_rate=funding.funding_rate,
+                    predicted_rate=funding.predicted_rate,
+                    interval_hours=funding.interval_hours,
+                    volume_24h_usdt=vol,
+                    score=score,
+                    borrow_quota_source="not_needed" if need_borrow_check else "none",
+                )
             )
-        )
+        else:
+            neg_candidates.append((funding, base_ccy, vol, score))
+
+    opportunities: list[MarketOpportunity] = list(pos_candidates)
+
+    def _ref_price_for(base_ccy: str, perp_sym: str) -> Decimal:
+        spot_sym = format_spot_symbol(venue, base_ccy)
+        st = spot_tickers.get(spot_sym)
+        if st is not None and st.ref_price is not None:
+            return st.ref_price
+        pt = swap_tickers.get(perp_sym)
+        if pt is not None and pt.ref_price is not None:
+            return pt.ref_price
+        return Decimal("0")
+
+    def _passes_borrow(avail_base: Decimal, avail_usdt: Decimal) -> bool:
+        if not filter_borrow:
+            return True
+        if avail_base <= Decimal("0"):
+            return False
+        if eff_min_borrow is not None and avail_usdt < eff_min_borrow:
+            return False
+        return True
+
+    if not need_borrow_check:
+        for funding, base_ccy, vol, score in neg_candidates:
+            opportunities.append(
+                MarketOpportunity(
+                    symbol=funding.symbol,
+                    base_ccy=base_ccy,
+                    funding_rate=funding.funding_rate,
+                    predicted_rate=funding.predicted_rate,
+                    interval_hours=funding.interval_hours,
+                    volume_24h_usdt=vol,
+                    score=score,
+                )
+            )
+    elif neg_candidates:
+        if venue == VenueId.BINANCE and auth_gateway is not None:
+            with suppress(Exception):
+                auth_rates = await auth_gateway.get_all_borrow_rates(
+                    assets=[c[1] for c in neg_candidates]
+                )
+                if auth_rates:
+                    borrow_rates.update(auth_rates)
+                    neg_candidates = [
+                        (
+                            f,
+                            bc,
+                            v,
+                            evaluate_funding_opportunity(
+                                f,
+                                borrow_rates.get(bc),
+                                round_trip_fee_bps=round_trip_fee_bps,
+                                holding_days_assumption=holding_days_assumption,
+                            ),
+                        )
+                        for f, bc, v, _ in neg_candidates
+                    ]
+
+        neg_candidates.sort(key=lambda c: c[3].net_apr_pct, reverse=True)
+        margin_neg: list[tuple[FundingSnapshot, str, Decimal, OpportunityScore, str]] = []
+
+        for funding, base_ccy, vol, score in neg_candidates:
+            spot_sym = format_spot_symbol(venue, base_ccy)
+            if spot_sym not in margin_pairs:
+                if not filter_borrow:
+                    opportunities.append(
+                        MarketOpportunity(
+                            symbol=funding.symbol,
+                            base_ccy=base_ccy,
+                            funding_rate=funding.funding_rate,
+                            predicted_rate=funding.predicted_rate,
+                            interval_hours=funding.interval_hours,
+                            volume_24h_usdt=vol,
+                            score=score,
+                            borrow_available_base=Decimal("0"),
+                            borrow_available_usdt=Decimal("0"),
+                            borrow_quota_source="unsupported",
+                        )
+                    )
+                continue
+            margin_neg.append((funding, base_ccy, vol, score, spot_sym))
+
+        if venue == VenueId.OKX and auth_gateway is not None and margin_neg:
+            max_check = max(top_n * 6, 80) if filter_borrow else max(top_n * 2, 30)
+            candidates_to_check = margin_neg[:max_check]
+            passed_neg: list[MarketOpportunity] = []
+            max_loans: dict[str, Decimal] = {}
+            get_batch_fn = getattr(auth_gateway, "get_max_borrowable_batch", None)
+
+            if callable(get_batch_fn):
+                for wave_start in range(0, len(candidates_to_check), 15):
+                    wave = candidates_to_check[wave_start : wave_start + 15]
+                    with suppress(Exception):
+                        wave_loans = await get_batch_fn([row[4] for row in wave])
+                        max_loans.update(wave_loans)
+                    for funding, base_ccy, vol, score, spot_sym in wave:
+                        avail_base = max_loans.get(spot_sym, Decimal("0"))
+                        avail_usdt = avail_base * _ref_price_for(base_ccy, funding.symbol)
+                        if _passes_borrow(avail_base, avail_usdt):
+                            passed_neg.append(
+                                MarketOpportunity(
+                                    symbol=funding.symbol,
+                                    base_ccy=base_ccy,
+                                    funding_rate=funding.funding_rate,
+                                    predicted_rate=funding.predicted_rate,
+                                    interval_hours=funding.interval_hours,
+                                    volume_24h_usdt=vol,
+                                    score=score,
+                                    borrow_available_base=avail_base,
+                                    borrow_available_usdt=avail_usdt,
+                                    borrow_quota_source="account_max_loan",
+                                )
+                            )
+                    if filter_borrow and len(passed_neg) >= top_n:
+                        break
+                opportunities.extend(passed_neg)
+            if not filter_borrow and len(margin_neg) > max_check:
+                for funding, base_ccy, vol, score, _ in margin_neg[max_check:]:
+                    opportunities.append(
+                        MarketOpportunity(
+                            symbol=funding.symbol,
+                            base_ccy=base_ccy,
+                            funding_rate=funding.funding_rate,
+                            predicted_rate=funding.predicted_rate,
+                            interval_hours=funding.interval_hours,
+                            volume_24h_usdt=vol,
+                            score=score,
+                            borrow_quota_source="margin_supported",
+                        )
+                    )
+        elif venue == VenueId.OKX:
+            for funding, base_ccy, vol, score, _ in margin_neg:
+                br = borrow_rates.get(base_ccy)
+                if br is None or br.max_borrowable <= Decimal("0"):
+                    avail_base = Decimal("0")
+                    avail_usdt = Decimal("0")
+                    src = "unsupported"
+                else:
+                    avail_base = br.max_borrowable
+                    avail_usdt = avail_base * _ref_price_for(base_ccy, funding.symbol)
+                    src = "public_quota"
+                if _passes_borrow(avail_base, avail_usdt):
+                    opportunities.append(
+                        MarketOpportunity(
+                            symbol=funding.symbol,
+                            base_ccy=base_ccy,
+                            funding_rate=funding.funding_rate,
+                            predicted_rate=funding.predicted_rate,
+                            interval_hours=funding.interval_hours,
+                            volume_24h_usdt=vol,
+                            score=score,
+                            borrow_available_base=avail_base,
+                            borrow_available_usdt=avail_usdt,
+                            borrow_quota_source=src,
+                        )
+                    )
+        elif venue == VenueId.BINANCE and auth_gateway is not None:
+            inv_map: dict[str, Decimal] = {}
+            borrowable_set: set[str] | None = None
+            get_inv_fn = getattr(auth_gateway, "get_margin_borrow_inventory", None)
+            if callable(get_inv_fn):
+                with suppress(Exception):
+                    inv_map, borrowable_set = await get_inv_fn()
+            for funding, base_ccy, vol, score, _ in margin_neg:
+                if not inv_map and borrowable_set is None:
+                    # Testnet / fallback without SAPI inventory: keep margin-eligible symbols clearly labeled
+                    opportunities.append(
+                        MarketOpportunity(
+                            symbol=funding.symbol,
+                            base_ccy=base_ccy,
+                            funding_rate=funding.funding_rate,
+                            predicted_rate=funding.predicted_rate,
+                            interval_hours=funding.interval_hours,
+                            volume_24h_usdt=vol,
+                            score=score,
+                            borrow_quota_source="margin_supported_no_key",
+                        )
+                    )
+                    continue
+                if borrowable_set is not None and base_ccy not in borrowable_set:
+                    avail_base = Decimal("0")
+                    avail_usdt = Decimal("0")
+                    src = "unsupported"
+                else:
+                    avail_base = inv_map.get(base_ccy, Decimal("0"))
+                    avail_usdt = avail_base * _ref_price_for(base_ccy, funding.symbol)
+                    src = "platform_inventory"
+                if _passes_borrow(avail_base, avail_usdt):
+                    opportunities.append(
+                        MarketOpportunity(
+                            symbol=funding.symbol,
+                            base_ccy=base_ccy,
+                            funding_rate=funding.funding_rate,
+                            predicted_rate=funding.predicted_rate,
+                            interval_hours=funding.interval_hours,
+                            volume_24h_usdt=vol,
+                            score=score,
+                            borrow_available_base=avail_base,
+                            borrow_available_usdt=avail_usdt,
+                            borrow_quota_source=src,
+                        )
+                    )
+        else:
+            # Binance without live SAPI credentials: futures-only/non-margin coins excluded above;
+            # keep margin-allowed pairs and mark pool check as requiring live key.
+            for funding, base_ccy, vol, score, _ in margin_neg:
+                opportunities.append(
+                    MarketOpportunity(
+                        symbol=funding.symbol,
+                        base_ccy=base_ccy,
+                        funding_rate=funding.funding_rate,
+                        predicted_rate=funding.predicted_rate,
+                        interval_hours=funding.interval_hours,
+                        volume_24h_usdt=vol,
+                        score=score,
+                        borrow_quota_source="margin_supported_no_key",
+                    )
+                )
 
     opportunities.sort(key=lambda item: item.score.net_apr_pct, reverse=True)
     top_items = opportunities[:top_n]
@@ -232,6 +498,9 @@ async def scan_funding_opportunities(
             volume_24h_usdt=item.volume_24h_usdt,
             score=item.score,
             premium=stats,
+            borrow_available_base=item.borrow_available_base,
+            borrow_available_usdt=item.borrow_available_usdt,
+            borrow_quota_source=item.borrow_quota_source,
         )
 
     return list(
@@ -252,6 +521,10 @@ async def scan_okx_funding_opportunities(
         [str, str, Decimal | None, Decimal | None], Awaitable[PremiumStats | None]
     ]
     | None = None,
+    only_borrowable: bool = False,
+    min_borrow_usdt: Decimal | None = None,
+    check_borrow_availability: bool = False,
+    auth_gateway: "OkxExchangeGateway | None" = None,
 ) -> list[MarketOpportunity]:
     """Backwards-compatible OKX wrapper around `scan_funding_opportunities`."""
     return await scan_funding_opportunities(
@@ -264,6 +537,10 @@ async def scan_okx_funding_opportunities(
         holding_days_assumption=holding_days_assumption,
         include_premium_history=include_premium_history,
         history_fetcher=history_fetcher,
+        only_borrowable=only_borrowable,
+        min_borrow_usdt=min_borrow_usdt,
+        check_borrow_availability=check_borrow_availability,
+        auth_gateway=auth_gateway,
     )
 
 
@@ -273,15 +550,30 @@ def _fmt_signed_pct(val: Decimal | None) -> str:
     return f"{val:+.2f}%"
 
 
+def _fmt_borrow_avail(item: MarketOpportunity) -> str:
+    src = item.borrow_quota_source
+    if src == "not_needed" or item.score.recommended_direction == ArbDirection.POSITIVE:
+        return "--"
+    if src == "unsupported":
+        return "NO_MGN"
+    if src == "margin_supported_no_key":
+        return "MARGIN"
+    if item.borrow_available_usdt is not None:
+        return f"{item.borrow_available_usdt:.0f}"
+    return "N/A"
+
+
 def format_opportunities_table(items: list[MarketOpportunity]) -> str:
     """Format ranked `MarketOpportunity` entries into a readable fixed-width CLI table."""
     if not items:
         return "No matching funding rate arbitrage opportunities found."
 
+    show_borrow = any(item.borrow_quota_source != "none" for item in items)
+    borrow_hdr = f" | {'Borrow(U)':>9}" if show_borrow else ""
     header = (
         f"{'Rank':<4} | {'Symbol':<18} | {'Dir':<8} | {'Rate(%)':>9} | {'Int':>4} | "
         f"{'Prem%':>8} | {'24hAvg%':>8} | {'7dAvg%':>8} | "
-        f"{'GrossAPR%':>9} | {'BorrowAPR%':>10} | {'NetAPR%':>9} | {'BE(d)':>6} | {'24hVol(M)':>10}"
+        f"{'GrossAPR%':>9} | {'BorrowAPR%':>10}{borrow_hdr} | {'NetAPR%':>9} | {'BE(d)':>6} | {'24hVol(M)':>10}"
     )
     sep = "-" * len(header)
     lines = [sep, header, sep]
@@ -298,11 +590,12 @@ def format_opportunities_table(items: list[MarketOpportunity]) -> str:
         prem_str = _fmt_signed_pct(prem.current_premium_pct if prem is not None else None)
         avg24_str = _fmt_signed_pct(prem.avg_24h_pct if prem is not None else None)
         avg7d_str = _fmt_signed_pct(prem.avg_7d_pct if prem is not None else None)
+        borrow_col = f" | {_fmt_borrow_avail(item):>9}" if show_borrow else ""
         lines.append(
             f"{idx:<4} | {item.symbol:<18} | {item.score.recommended_direction.value:<8} | "
             f"{rate_pct:>9.4f} | {item.interval_hours:>3.0f}h | "
             f"{prem_str:>8} | {avg24_str:>8} | {avg7d_str:>8} | "
-            f"{item.score.gross_funding_apr_pct:>9.2f} | {item.score.borrow_cost_apr_pct:>10.2f} | "
+            f"{item.score.gross_funding_apr_pct:>9.2f} | {item.score.borrow_cost_apr_pct:>10.2f}{borrow_col} | "
             f"{item.score.net_apr_pct:>9.2f} | {be_str:>6} | {vol_m:>10.2f}"
         )
     lines.append(sep)

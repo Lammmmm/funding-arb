@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import suppress
 from decimal import Decimal
+import time
 from typing import Any
 
 import httpx
@@ -105,6 +106,7 @@ class OkxExchangeGateway(BaseExchangeGateway):
         self.ws = OkxWsManager(credentials=credentials, event_bus=event_bus)
         self._order_cache: dict[str, OrderState] = {}
         self._auto_loan_enabled: bool = False
+        self._margin_markets_cache: tuple[float, set[str]] | None = None
         self.event_bus.subscribe(OrderState, self._on_ws_order_state)
 
     @property
@@ -211,6 +213,10 @@ class OkxExchangeGateway(BaseExchangeGateway):
             )
             total_upl = sum((r.unrealized_pnl_usd for r in parsed_rows), Decimal("0"))
             latest_ts = max(r.ts_ms for r in parsed_rows)
+            notional_vals = [r.notional_usd for r in parsed_rows if r.notional_usd is not None]
+            imr_vals = [r.initial_margin_usd for r in parsed_rows if r.initial_margin_usd is not None]
+            mmr_vals = [r.maintenance_margin_usd for r in parsed_rows if r.maintenance_margin_usd is not None]
+            liq_px = next((r.liquidation_price for r in parsed_rows if r.liquidation_price is not None), None)
             positions.append(
                 PerpPositionSnapshot(
                     venue=VenueId.OKX,
@@ -224,6 +230,10 @@ class OkxExchangeGateway(BaseExchangeGateway):
                     leverage=parsed_rows[0].leverage,
                     margin_mode=parsed_rows[0].margin_mode,
                     ts_ms=latest_ts,
+                    notional_usd=sum(notional_vals, Decimal("0")) if notional_vals else None,
+                    initial_margin_usd=sum(imr_vals, Decimal("0")) if imr_vals else None,
+                    maintenance_margin_usd=sum(mmr_vals, Decimal("0")) if mmr_vals else None,
+                    liquidation_price=liq_px,
                 )
             )
         return positions
@@ -425,6 +435,84 @@ class OkxExchangeGateway(BaseExchangeGateway):
             if str(item.get("settleCcy", "")).upper() == "USDT"
             and str(item.get("state", "live")).lower() == "live"
         ]
+
+    async def list_usdt_margin_markets(self) -> set[str]:
+        """Fetch all live USDT-quoted margin-borrowable spot pairs (e.g. `BTC-USDT`)."""
+        now_mono = time.monotonic()
+        if (
+            self._margin_markets_cache is not None
+            and (now_mono - self._margin_markets_cache[0]) < 300.0
+        ):
+            return set(self._margin_markets_cache[1])
+
+        data = await self.http.get(
+            "/api/v5/public/instruments",
+            params={"instType": "MARGIN"},
+            auth=False,
+        )
+        pairs = {
+            str(item.get("instId") or "").upper()
+            for item in (data or [])
+            if str(item.get("quoteCcy") or "").upper() == "USDT"
+            and str(item.get("state", "live")).lower() == "live"
+            and item.get("instId")
+        }
+        self._margin_markets_cache = (now_mono, pairs)
+        return set(pairs)
+
+    async def get_max_borrowable_batch(
+        self,
+        spot_symbols: list[str],
+        *,
+        mgn_mode: str = "cross",
+    ) -> dict[str, Decimal]:
+        """
+        Query OKX `/api/v5/account/max-loan` (`side == "sell"`) in chunks of 5 instruments
+        to get real-time sell/borrowable base-coin capacity per USDT margin pair.
+        """
+        if not (
+            self.credentials.api_key
+            and self.credentials.api_secret
+            and self.credentials.passphrase
+        ):
+            return {}
+
+        cleaned = list(dict.fromkeys(s.strip().upper() for s in spot_symbols if s.strip()))
+        if not cleaned:
+            return {}
+
+        out: dict[str, Decimal] = {}
+        sem = asyncio.Semaphore(4)
+
+        async def _fetch_chunk(chunk: list[str]) -> None:
+            async with sem:
+                try:
+                    rows = await self.http.get(
+                        "/api/v5/account/max-loan",
+                        params={"instId": ",".join(chunk), "mgnMode": mgn_mode},
+                        auth=True,
+                    )
+                except GatewayError:
+                    rows = []
+                    for sym in chunk:
+                        with suppress(GatewayError):
+                            single = await self.http.get(
+                                "/api/v5/account/max-loan",
+                                params={"instId": sym, "mgnMode": mgn_mode},
+                                auth=True,
+                            )
+                            if single:
+                                rows.extend(single)
+                for row in rows or []:
+                    if str(row.get("side") or "").lower() != "sell":
+                        continue
+                    inst_id = str(row.get("instId") or "").upper()
+                    if inst_id:
+                        out[inst_id] = Decimal(str(row.get("maxLoan") or "0"))
+
+        chunks = [cleaned[i : i + 5] for i in range(0, len(cleaned), 5)]
+        await asyncio.gather(*(_fetch_chunk(chunk) for chunk in chunks))
+        return out
 
     async def get_tickers(
         self, inst_type: InstrumentType

@@ -18,12 +18,14 @@ from funding_arb.core.exceptions import (
     InsufficientMarginError,
     NetworkTransientError,
     OrderNotFoundError,
+    PermissionDeniedError,
     PostOnlyRejectedError,
     RateLimitError,
 )
 from funding_arb.gateways.okx.constants import (
     OKX_ERR_INSUFFICIENT_MARGIN_CODES,
     OKX_ERR_ORDER_NOT_FOUND_CODES,
+    OKX_ERR_PERMISSION_DENIED_CODES,
     OKX_ERR_POST_ONLY_REJECTED,
     OKX_ERR_RATE_LIMIT,
     OKX_ERR_TRANSIENT_CODES,
@@ -64,6 +66,8 @@ def raise_for_okx_error(code: str, msg: str) -> None:
         raise InsufficientMarginError(text, code=code)
     if code in OKX_ERR_ORDER_NOT_FOUND_CODES:
         raise OrderNotFoundError(text, code=code)
+    if code in OKX_ERR_PERMISSION_DENIED_CODES:
+        raise PermissionDeniedError(text, code=code)
     if code in OKX_ERR_TRANSIENT_CODES:
         raise NetworkTransientError(text, code=code, outcome_unknown=True)
     raise GatewayError(text, code=code, retryable=False, outcome_unknown=False)
@@ -205,6 +209,8 @@ class OkxHttpClient:
             msg = str(payload.get("msg") or response.text)
             if code and code != "0":
                 raise_for_okx_error(code, msg)
+            if response.status_code in {401, 403}:
+                raise PermissionDeniedError(msg, code=str(response.status_code))
             raise GatewayError(msg, code=str(response.status_code))
 
         if not isinstance(payload, dict):

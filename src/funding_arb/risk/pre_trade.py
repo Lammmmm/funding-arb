@@ -2,6 +2,8 @@
 
 from decimal import Decimal
 
+from loguru import logger
+
 from funding_arb.config.schema import AppConfig
 from funding_arb.core.enums import ArbAction, ArbDirection
 from funding_arb.core.exceptions import PreTradeCheckError
@@ -28,10 +30,18 @@ class PreTradeChecker:
             health.margin_ratio is not None
             and health.margin_ratio < self.config.risk.min_margin_ratio
         ):
-            raise PreTradeCheckError(
-                f"Account margin ratio {health.margin_ratio} is below minimum "
-                f"{self.config.risk.min_margin_ratio}"
-            )
+            if self.config.task.action == ArbAction.CLOSE:
+                logger.warning(
+                    "Proceeding with CLOSE/deleverage task {} despite margin_ratio={} < min_margin_ratio={}",
+                    self.config.task.task_id,
+                    health.margin_ratio,
+                    self.config.risk.min_margin_ratio,
+                )
+            else:
+                raise PreTradeCheckError(
+                    f"Account margin ratio {health.margin_ratio} is below minimum "
+                    f"{self.config.risk.min_margin_ratio}"
+                )
 
         if (
             self.config.task.direction == ArbDirection.NEGATIVE
@@ -42,10 +52,17 @@ class PreTradeChecker:
                 await ensure_auto_loan()
 
             borrow = await self.gateway.get_borrow_rate(self.config.task.symbol_base)
-            if borrow.annualized_apr_pct > self.config.risk.max_borrow_apr_pct:
+            max_borrow_apr = self.config.risk.max_borrow_apr_pct
+            if max_borrow_apr is not None and borrow.annualized_apr_pct > max_borrow_apr:
                 raise PreTradeCheckError(
                     f"{self.config.task.symbol_base} borrow APR {borrow.annualized_apr_pct:.2f}% "
-                    f"exceeds max_borrow_apr_pct {self.config.risk.max_borrow_apr_pct:.2f}%"
+                    f"exceeds max_borrow_apr_pct {max_borrow_apr:.2f}%"
+                )
+            if max_borrow_apr is None and borrow.annualized_apr_pct >= Decimal("15.0"):
+                logger.warning(
+                    "High borrow APR warning for {} negative open: {:.2f}%/yr (limit removed; proceed with caution)",
+                    self.config.task.symbol_base,
+                    borrow.annualized_apr_pct,
                 )
             required_base = self.config.task.compute_required_base_qty(ref_price)
             if borrow.max_borrowable < required_base:

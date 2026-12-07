@@ -30,6 +30,7 @@ from funding_arb.core.enums import (
     VenueId,
 )
 from funding_arb.core.events import AsyncEventBus
+from funding_arb.core.exceptions import GatewayError, PermissionDeniedError
 from funding_arb.core.types import (
     AccountHealth,
     AmendOrderRequest,
@@ -1366,3 +1367,184 @@ def test_cli_serve_help() -> None:
     assert res.exit_code == 0, res.output
     assert "127.0.0.1" in res.output
     assert "8787" in res.output
+
+
+def test_active_task_snapshot_includes_live_orderbooks_and_events(tmp_path: Path) -> None:
+    creds = ExchangeCredentials("ak", "sec", "pass", simulated=True)
+    app = create_app(
+        db_path=tmp_path / "books.sqlite3",
+        dashboard_token="",
+        server_env=Environment.DEMO,
+        credentials_provider=lambda: creds,
+        gateway_factory=lambda cfg, c, bus: _FakeExecutionGateway(cfg, c, bus),
+    )
+
+    with TestClient(app) as client:
+        r_create = client.post(
+            "/api/tasks",
+            json=_sample_task_payload(task_id="task-books-1"),
+        )
+        assert r_create.status_code == 201, r_create.text
+
+        deadline = time.time() + 3.0
+        snap: dict[str, Any] = {}
+        while time.time() < deadline:
+            rows = client.get("/api/tasks").json()
+            snap = next(t for t in rows if t["task_id"] == "task-books-1")
+            if (
+                snap.get("spot_orderbook") is not None
+                and snap.get("perp_orderbook") is not None
+                and snap.get("active_maker_order_price") is not None
+                and snap.get("recent_events")
+            ):
+                break
+            time.sleep(0.02)
+
+        assert snap["spot_orderbook"] is not None
+        assert snap["perp_orderbook"] is not None
+        spot_ob = snap["spot_orderbook"]
+        perp_ob = snap["perp_orderbook"]
+        assert spot_ob["symbol"] == "BTC-USDT"
+        assert spot_ob["leg_role"] == "maker"
+        assert spot_ob["side"] == "buy"
+        assert spot_ob["best_bid"] == "60000"
+        assert spot_ob["best_ask"] == "60002"
+        assert spot_ob["spread_bps"] is not None
+        assert len(spot_ob["bids"]) == 1
+        assert len(spot_ob["asks"]) == 1
+        assert spot_ob["bids"][0]["price"] == "60000"
+        assert spot_ob["bids"][0]["qty_base"] == "5"
+        assert spot_ob["bids"][0]["notional_usdt"] == "300000.00"
+
+        assert perp_ob["symbol"] == "BTC-USDT-SWAP"
+        assert perp_ob["leg_role"] == "taker"
+        assert perp_ob["side"] == "sell"
+        assert perp_ob["best_bid"] == "60015"
+        assert perp_ob["best_ask"] == "60017"
+
+        assert snap["target_quote_price"] == "60000.1"
+        assert snap["quote_basis_allowed"] is True
+        assert snap["active_maker_order_price"] == "60000.1"
+        assert snap["active_maker_order_side"] == "buy"
+        assert snap["active_maker_order_status"] == "open"
+        assert any(ev["event_type"] == "maker_place" for ev in snap["recent_events"])
+
+        with client.websocket_connect("/ws/dashboard") as ws:
+            msg = ws.receive_json()
+            assert msg["type"] == "dashboard_snapshot"
+            ws_task = next(t for t in msg["tasks"] if t["task_id"] == "task-books-1")
+            assert ws_task["spot_orderbook"]["symbol"] == "BTC-USDT"
+            assert ws_task["perp_orderbook"]["symbol"] == "BTC-USDT-SWAP"
+
+        r_stop = client.post("/api/tasks/task-books-1/stop")
+        assert r_stop.status_code == 200
+
+
+def test_active_task_exposes_api_error_in_paused_risk(tmp_path: Path) -> None:
+    class _PermissionDeniedGateway(_FakeExecutionGateway):
+        async def place_order(self, req: OrderRequest) -> OrderState:
+            raise GatewayError(
+                "OKX API error [50124]: This API Key does not have trading permission for the market",
+                code="50124",
+                retryable=False,
+            )
+
+    creds = ExchangeCredentials("ak", "sec", "pass", simulated=True)
+    app = create_app(
+        db_path=tmp_path / "err_diag.sqlite3",
+        dashboard_token="",
+        server_env=Environment.DEMO,
+        credentials_provider=lambda: creds,
+        gateway_factory=lambda cfg, c, bus: _PermissionDeniedGateway(cfg, c, bus),
+    )
+
+    payload = _sample_task_payload(task_id="task-perm-err-1")
+    payload["risk"] = {
+        "hard_max_unhedged_usdt": "2500",
+        "max_consecutive_api_errors": 2,
+    }
+
+    with TestClient(app) as client:
+        r_create = client.post("/api/tasks", json=payload)
+        assert r_create.status_code == 201, r_create.text
+
+        deadline = time.time() + 4.0
+        snap: dict[str, Any] = {}
+        while time.time() < deadline:
+            rows = client.get("/api/tasks").json()
+            snap = next(t for t in rows if t["task_id"] == "task-perm-err-1")
+            if snap["state"] == "PAUSED_RISK" and snap.get("last_error"):
+                break
+            time.sleep(0.02)
+
+        assert snap["state"] == "PAUSED_RISK"
+        assert snap["state_reason"] is not None
+        assert "50124" in snap["last_error"]
+        assert snap["spot_orderbook"] is not None
+        assert snap["perp_orderbook"] is not None
+        assert any(ev["event_type"] == "api_error" and "50124" in ev["message"] for ev in snap["recent_events"])
+
+        r_stop = client.post("/api/tasks/task-perm-err-1/stop")
+        assert r_stop.status_code == 200
+
+
+def test_permission_denied_task_halts_and_persists_last_error_across_reload(tmp_path: Path) -> None:
+    db_file = tmp_path / "perm_persist.sqlite3"
+    place_calls = 0
+
+    class _FatalPermissionGateway(_FakeExecutionGateway):
+        async def place_order(self, req: OrderRequest) -> OrderState:
+            nonlocal place_calls
+            place_calls += 1
+            raise PermissionDeniedError(
+                "OKX API error [50124]: This API Key does not have trading permission for the market",
+                code="50124",
+            )
+
+    creds = ExchangeCredentials("ak", "sec", "pass", simulated=True)
+    app1 = create_app(
+        db_path=db_file,
+        dashboard_token="",
+        server_env=Environment.DEMO,
+        credentials_provider=lambda: creds,
+        gateway_factory=lambda cfg, c, bus: _FatalPermissionGateway(cfg, c, bus),
+    )
+
+    payload = _sample_task_payload(task_id="task-perm-halt-1")
+    payload["risk"] = {
+        "hard_max_unhedged_usdt": "2500",
+        "max_consecutive_api_errors": 5,
+    }
+
+    with TestClient(app1) as client1:
+        r_create = client1.post("/api/tasks", json=payload)
+        assert r_create.status_code == 201, r_create.text
+
+        deadline = time.time() + 4.0
+        snap: dict[str, Any] = {}
+        while time.time() < deadline:
+            rows = client1.get("/api/tasks").json()
+            snap = next(t for t in rows if t["task_id"] == "task-perm-halt-1")
+            if snap["state"] == "HALTED":
+                break
+            time.sleep(0.02)
+
+        assert snap["state"] == "HALTED"
+        assert place_calls == 1
+        assert snap["last_error"] is not None and "50124" in snap["last_error"]
+        assert snap["state_reason"] is not None and "50124" in snap["state_reason"]
+
+    # Reload a fresh app / TaskSupervisor against the same SQLite DB
+    app2 = create_app(
+        db_path=db_file,
+        dashboard_token="",
+        server_env=Environment.DEMO,
+        credentials_provider=lambda: creds,
+        gateway_factory=lambda cfg, c, bus: _FatalPermissionGateway(cfg, c, bus),
+    )
+    with TestClient(app2) as client2:
+        rows2 = client2.get("/api/tasks").json()
+        snap2 = next(t for t in rows2 if t["task_id"] == "task-perm-halt-1")
+        assert snap2["state"] == "HALTED"
+        assert snap2["last_error"] is not None and "50124" in snap2["last_error"]
+        assert snap2["state_reason"] is not None and "50124" in snap2["state_reason"]

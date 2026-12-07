@@ -41,9 +41,20 @@ from funding_arb.gateways.binance.gateway import BinanceExchangeGateway
 from funding_arb.gateways.okx.gateway import OkxExchangeGateway
 from funding_arb.gateways.registry import create_gateway
 from funding_arb.monitor.notifier import AlertSeverity, BaseNotifier, NoopNotifier
+from funding_arb.risk.capital import (
+    AccountCapitalSnapshot,
+    CapitalSizingParams,
+    DirectionCapacityEstimate,
+    analyze_account_capital,
+    validate_capital_sizing_params,
+)
 from funding_arb.server.schemas import (
+    AccountCapitalMonitorResponse,
     AccountHealthResponse,
     BreakevenScenarioResponse,
+    CapacityConstraintResponse,
+    CapitalSizingParamsResponse,
+    DirectionCapacityResponse,
     ExecutionCostResponse,
     FundingHistoryItemResponse,
     FundingWindowStatsResponse,
@@ -53,6 +64,7 @@ from funding_arb.server.schemas import (
     PremiumHistoryPointResponse,
     PremiumHistoryResponse,
     ScanOpportunityResponse,
+    StressScenarioResponse,
     dec_to_str,
     quantize_str,
 )
@@ -103,6 +115,207 @@ def _serialize_premium_fields(stats: PremiumStats | None) -> dict[str, str | Non
     }
 
 
+def _serialize_account_health(
+    venue: VenueId,
+    health: AccountHealth | None,
+    *,
+    credentials_configured: bool,
+    error: str | None = None,
+) -> AccountHealthResponse:
+    if health is None:
+        return AccountHealthResponse(
+            venue=venue.value,
+            credentials_configured=credentials_configured,
+            error=error,
+        )
+    return AccountHealthResponse(
+        venue=venue.value,
+        total_equity_usd=quantize_str(health.total_equity_usd, 2),
+        available_margin_usd=quantize_str(health.available_margin_usd, 2),
+        maintenance_margin_usd=quantize_str(health.maintenance_margin_usd, 2),
+        margin_ratio=(
+            quantize_str(health.margin_ratio, 4)
+            if health.margin_ratio is not None
+            else None
+        ),
+        adjusted_equity_usd=quantize_str(health.adjusted_equity_usd, 2),
+        initial_margin_usd=quantize_str(health.initial_margin_usd, 2),
+        order_frozen_margin_usd=quantize_str(health.order_frozen_margin_usd, 2),
+        position_notional_usd=quantize_str(health.position_notional_usd, 2),
+        unrealized_pnl_usd=quantize_str(health.unrealized_pnl_usd, 2),
+        isolated_equity_usd=quantize_str(health.isolated_equity_usd, 2),
+        credentials_configured=credentials_configured,
+        ts_ms=health.ts_ms,
+    )
+
+
+def _serialize_direction_capacity(cap: DirectionCapacityEstimate) -> DirectionCapacityResponse:
+    return DirectionCapacityResponse(
+        direction=cap.direction,
+        gross_max_new_usdt=quantize_str(cap.gross_max_new_usdt, 2) or "0.00",
+        net_max_new_usdt=quantize_str(cap.net_max_new_usdt, 2) or "0.00",
+        bottleneck_key=cap.bottleneck_key,
+        bottleneck_label=cap.bottleneck_label,
+        per_usdt_margin_cost=quantize_str(cap.per_usdt_margin_cost, 4) or "0.0000",
+        per_usdt_mmr_add=quantize_str(cap.per_usdt_mmr_add, 4) or "0.0000",
+        projected_total_arb_usdt=quantize_str(cap.projected_total_arb_usdt, 2) or "0.00",
+        projected_margin_ratio=quantize_str(cap.projected_margin_ratio, 2),
+        projected_imr_utilization_pct=quantize_str(cap.projected_imr_utilization_pct, 1)
+        or "0.0",
+        projected_arb_leverage=quantize_str(cap.projected_arb_leverage, 2) or "0.00",
+        constraints=[
+            CapacityConstraintResponse(
+                key=c.key,
+                label=c.label,
+                max_new_notional_usdt=quantize_str(c.max_new_notional_usdt, 2) or "0.00",
+                is_bottleneck=c.is_bottleneck,
+                detail=c.detail,
+            )
+            for c in cap.constraints
+        ],
+    )
+
+
+def _serialize_capital_params(params: CapitalSizingParams) -> CapitalSizingParamsResponse:
+    return CapitalSizingParamsResponse(
+        target_margin_ratio=quantize_str(params.target_margin_ratio, 2) or "2.00",
+        planned_perp_leverage=dec_to_str(params.planned_perp_leverage) or "3",
+        planned_margin_leverage=dec_to_str(params.planned_margin_leverage) or "3",
+        reserve_margin_pct=dec_to_str(params.reserve_margin_pct) or "10",
+        spot_collateral_discount=dec_to_str(params.spot_collateral_discount) or "0.85",
+        assumed_perp_mmr_pct=dec_to_str(params.assumed_perp_mmr_pct),
+        assumed_margin_mmr_pct=dec_to_str(params.assumed_margin_mmr_pct),
+        stress_price_move_pct=dec_to_str(params.stress_price_move_pct) or "30",
+        stress_basis_shock_pct=dec_to_str(params.stress_basis_shock_pct) or "2",
+        max_arb_leverage_cap=dec_to_str(params.max_arb_leverage_cap),
+    )
+
+
+def serialize_account_capital_monitor(
+    snapshot: AccountCapitalSnapshot,
+    *,
+    env: Environment,
+    simulated: bool,
+    warning: str | None = None,
+) -> AccountCapitalMonitorResponse:
+    """Serialize pure-Decimal `AccountCapitalSnapshot` into JSON-safe string response."""
+    return AccountCapitalMonitorResponse(
+        venue=snapshot.venue.value,
+        env=env.value,
+        simulated=simulated,
+        credentials_configured=True,
+        account_mode=snapshot.account_mode.value,
+        account_mode_label=snapshot.account_mode_label,
+        liquidation_margin_ratio=quantize_str(snapshot.liquidation_margin_ratio, 2) or "1.00",
+        safety_level=snapshot.safety_level,
+        safety_label=snapshot.safety_label,
+        safety_reasons=list(snapshot.safety_reasons),
+        total_equity_usd=quantize_str(snapshot.total_equity_usd, 2),
+        adjusted_equity_usd=quantize_str(snapshot.adjusted_equity_usd, 2),
+        collateral_haircut_usd=quantize_str(snapshot.collateral_haircut_usd, 2),
+        collateral_ratio_pct=quantize_str(snapshot.collateral_ratio_pct, 1),
+        available_margin_usd=quantize_str(snapshot.available_margin_usd, 2),
+        initial_margin_usd=quantize_str(snapshot.initial_margin_usd, 2),
+        maintenance_margin_usd=quantize_str(snapshot.maintenance_margin_usd, 2),
+        order_frozen_margin_usd=quantize_str(snapshot.order_frozen_margin_usd, 2),
+        margin_ratio=quantize_str(snapshot.margin_ratio, 2),
+        imr_utilization_pct=quantize_str(snapshot.imr_utilization_pct, 1),
+        mmr_utilization_pct=quantize_str(snapshot.mmr_utilization_pct, 1),
+        liquidation_buffer_usd=quantize_str(snapshot.liquidation_buffer_usd, 2),
+        liquidation_drawdown_pct=quantize_str(snapshot.liquidation_drawdown_pct, 1),
+        reserve_margin_usd=quantize_str(snapshot.reserve_margin_usd, 2),
+        deployable_margin_usd=quantize_str(snapshot.deployable_margin_usd, 2),
+        free_usdt_usd=quantize_str(snapshot.free_usdt_usd, 2),
+        total_spot_long_usd=quantize_str(snapshot.total_spot_long_usd, 2),
+        total_spot_liability_usd=quantize_str(snapshot.total_spot_liability_usd, 2),
+        total_perp_notional_usd=quantize_str(snapshot.total_perp_notional_usd, 2),
+        total_arb_notional_usd=quantize_str(snapshot.total_arb_notional_usd, 2),
+        gross_exposure_usd=quantize_str(snapshot.gross_exposure_usd, 2),
+        net_delta_usd=quantize_str(snapshot.net_delta_usd, 2),
+        abs_net_delta_usd=quantize_str(snapshot.abs_net_delta_usd, 2),
+        arb_leverage=quantize_str(snapshot.arb_leverage, 2),
+        gross_leverage=quantize_str(snapshot.gross_leverage, 2),
+        net_delta_leverage=quantize_str(snapshot.net_delta_leverage, 2),
+        liability_leverage=quantize_str(snapshot.liability_leverage, 2),
+        empirical_portfolio_mmr_pct=quantize_str(snapshot.empirical_portfolio_mmr_pct, 2),
+        empirical_portfolio_imr_pct=quantize_str(snapshot.empirical_portfolio_imr_pct, 2),
+        effective_perp_mmr_pct=quantize_str(snapshot.effective_perp_mmr_pct, 2),
+        effective_margin_mmr_pct=quantize_str(snapshot.effective_margin_mmr_pct, 2),
+        mmr_rate_source=snapshot.mmr_rate_source,
+        active_open_tasks_remaining_usdt=quantize_str(
+            snapshot.active_open_tasks_remaining_usdt, 2
+        )
+        or "0.00",
+        max_survivable_pump_pct=quantize_str(snapshot.max_survivable_pump_pct, 1),
+        suggested_deleverage_usdt=quantize_str(snapshot.suggested_deleverage_usdt, 2) or "0.00",
+        negative_capacity=_serialize_direction_capacity(snapshot.negative_capacity),
+        positive_capacity=_serialize_direction_capacity(snapshot.positive_capacity),
+        stress_scenarios=[
+            StressScenarioResponse(
+                label=s.label,
+                price_move_pct=dec_to_str(s.price_move_pct) or "0",
+                basis_shock_pct=dec_to_str(s.basis_shock_pct) or "0",
+                projected_adjusted_equity_usd=quantize_str(
+                    s.projected_adjusted_equity_usd, 2
+                )
+                or "0.00",
+                projected_mmr_usd=quantize_str(s.projected_mmr_usd, 2) or "0.00",
+                projected_margin_ratio=quantize_str(s.projected_margin_ratio, 2),
+                survives=s.survives,
+                status=s.status,
+            )
+            for s in snapshot.stress_scenarios
+        ],
+        params=_serialize_capital_params(snapshot.params),
+        ts_ms=snapshot.ts_ms,
+        warning=warning,
+    )
+
+
+def unconfigured_account_capital_monitor(
+    *,
+    venue: VenueId,
+    account_mode: AccountMode,
+    env: Environment,
+    simulated: bool,
+    params: CapitalSizingParams | None = None,
+    error: str | None = None,
+    credentials_configured: bool = False,
+) -> AccountCapitalMonitorResponse:
+    """Return an empty/error capital monitor response when credentials or health are unavailable."""
+    mode_label = (
+        "统一账户 PAPI"
+        if venue == VenueId.BINANCE and account_mode == AccountMode.PORTFOLIO_MARGIN
+        else "经典分仓 Classic"
+        if venue == VenueId.BINANCE
+        else "组合保证金"
+        if account_mode == AccountMode.PORTFOLIO_MARGIN
+        else "单币种全仓"
+        if account_mode == AccountMode.UNIFIED_SINGLE_CCY
+        else "跨币种全仓"
+    )
+    eff_params = params or CapitalSizingParams()
+    return AccountCapitalMonitorResponse(
+        venue=venue.value,
+        env=env.value,
+        simulated=simulated,
+        credentials_configured=credentials_configured,
+        account_mode=account_mode.value,
+        account_mode_label=mode_label,
+        liquidation_margin_ratio=(
+            "1.05"
+            if venue == VenueId.BINANCE and account_mode == AccountMode.PORTFOLIO_MARGIN
+            else "1.00"
+        ),
+        safety_level="unknown",
+        safety_label="未连接" if not credentials_configured else "读取失败",
+        safety_reasons=[error] if error else [],
+        params=_serialize_capital_params(eff_params),
+        ts_ms=now_ms(),
+        error=error,
+    )
+
+
 def aggregate_arb_portfolio(
     *,
     venue: VenueId = VenueId.OKX,
@@ -120,6 +333,8 @@ def aggregate_arb_portfolio(
     risk_monitor_enabled: bool = False,
     warning: str | None = None,
     ts_ms: int | None = None,
+    account_mode: AccountMode | None = None,
+    active_open_tasks_remaining_usdt: Decimal = Decimal("0"),
 ) -> PortfolioSummaryResponse:
     """Pair single-venue Spot/Margin balances with USDT perp positions and evaluate delta & APR."""
     pos_by_base: dict[str, PerpPositionSnapshot] = {}
@@ -274,31 +489,42 @@ def aggregate_arb_portfolio(
         weighted_apr_numer / weighted_apr_denom if weighted_apr_denom > Decimal("0") else None
     )
 
-    health_resp = (
-        AccountHealthResponse(
-            venue=venue.value,
-            total_equity_usd=quantize_str(health.total_equity_usd, 2),
-            available_margin_usd=quantize_str(health.available_margin_usd, 2),
-            maintenance_margin_usd=quantize_str(health.maintenance_margin_usd, 2),
-            margin_ratio=quantize_str(health.margin_ratio, 4)
-            if health.margin_ratio is not None
-            else None,
-            credentials_configured=credentials_configured,
-            ts_ms=health.ts_ms,
-        )
-        if health is not None
-        else AccountHealthResponse(
-            venue=venue.value,
-            credentials_configured=credentials_configured,
-            error=warning,
-        )
+    health_resp = _serialize_account_health(
+        venue,
+        health,
+        credentials_configured=credentials_configured,
+        error=warning,
     )
+    eff_mode = account_mode or (
+        AccountMode.PORTFOLIO_MARGIN
+        if venue == VenueId.BINANCE
+        else AccountMode.UNIFIED_MULTI_CCY
+    )
+    capital_resp: AccountCapitalMonitorResponse | None = None
+    if health is not None:
+        cap_snap = analyze_account_capital(
+            venue=venue,
+            account_mode=eff_mode,
+            health=health,
+            balances=balances,
+            swap_positions=swap_positions,
+            params=CapitalSizingParams(),
+            active_open_tasks_remaining_usdt=active_open_tasks_remaining_usdt,
+            fallback_prices=fallback_prices,
+        )
+        capital_resp = serialize_account_capital_monitor(
+            cap_snap,
+            env=env,
+            simulated=simulated,
+            warning=warning,
+        )
 
     return PortfolioSummaryResponse(
         venue=venue.value,
         env=env.value,
         simulated=simulated,
         account_health=health_resp,
+        capital_monitor=capital_resp,
         pairs=pairs,
         total_arb_notional_usdt=quantize_str(total_arb_notional, 2) or "0.00",
         total_net_delta_usdt=quantize_str(total_net_delta_usdt, 2) or "0.00",
@@ -367,6 +593,16 @@ class VenuePortfolioService:
         self._cached_portfolio_mono: float = 0.0
         self._cached_health: AccountHealthResponse | None = None
         self._cached_health_mono: float = 0.0
+        self._cached_raw_account: (
+            tuple[
+                float,
+                AccountHealth,
+                dict[str, SpotBalanceSnapshot],
+                list[PerpPositionSnapshot],
+            ]
+            | None
+        ) = None
+        self.capital_cache_ttl_sec: float = 3.0
         self._premium_history_cache: dict[
             tuple[str, str, str], tuple[float, PremiumHistorySeries]
         ] = {}
@@ -492,18 +728,10 @@ class VenuePortfolioService:
             gw = await self._get_gateway()
             try:
                 health = await gw.get_account_health()
-                resp = AccountHealthResponse(
-                    venue=self.venue.value,
-                    total_equity_usd=quantize_str(health.total_equity_usd, 2),
-                    available_margin_usd=quantize_str(health.available_margin_usd, 2),
-                    maintenance_margin_usd=quantize_str(health.maintenance_margin_usd, 2),
-                    margin_ratio=(
-                        quantize_str(health.margin_ratio, 4)
-                        if health.margin_ratio is not None
-                        else None
-                    ),
+                resp = _serialize_account_health(
+                    self.venue,
+                    health,
                     credentials_configured=True,
-                    ts_ms=health.ts_ms,
                 )
             except Exception as exc:
                 logger.warning(f"Failed fetching {venue_label} account health: {exc}")
@@ -516,8 +744,77 @@ class VenuePortfolioService:
             self._cached_health_mono = time.monotonic()
             return resp
 
+    async def get_account_capital_snapshot(
+        self,
+        *,
+        params: CapitalSizingParams | None = None,
+        active_open_tasks_remaining_usdt: Decimal = Decimal("0"),
+        force_refresh: bool = True,
+    ) -> AccountCapitalMonitorResponse:
+        eff_params = validate_capital_sizing_params(params or CapitalSizingParams())
+        venue_label = self.venue.value.upper()
+        if not self._has_credentials():
+            return unconfigured_account_capital_monitor(
+                venue=self.venue,
+                account_mode=self.account_mode,
+                env=self.env,
+                simulated=self.simulated,
+                params=eff_params,
+                credentials_configured=False,
+                error=f"{venue_label} API credentials are not configured in .env",
+            )
+
+        now_mono = time.monotonic()
+        if (
+            not force_refresh
+            and self._cached_raw_account is not None
+            and (now_mono - self._cached_raw_account[0])
+            < max(self.cache_ttl_sec, self.capital_cache_ttl_sec)
+        ):
+            _, health, balances, swap_positions = self._cached_raw_account
+        else:
+            async with self._gateway_lock:
+                gw = await self._get_gateway()
+                get_hb = getattr(gw, "get_account_health_and_balances", None)
+                get_pos = getattr(gw, "get_all_swap_positions", None)
+                if callable(get_hb) and callable(get_pos):
+                    (health, balances), swap_positions = await asyncio.gather(
+                        get_hb(),
+                        get_pos(),
+                    )
+                else:
+                    health = await gw.get_account_health()
+                    balances = {}
+                    swap_positions = []
+                fetched_mono = time.monotonic()
+                self._cached_raw_account = (fetched_mono, health, balances, swap_positions)
+                self._cached_health = _serialize_account_health(
+                    self.venue,
+                    health,
+                    credentials_configured=True,
+                )
+                self._cached_health_mono = fetched_mono
+
+        cap_snap = analyze_account_capital(
+            venue=self.venue,
+            account_mode=self.account_mode,
+            health=health,
+            balances=balances,
+            swap_positions=swap_positions,
+            params=eff_params,
+            active_open_tasks_remaining_usdt=active_open_tasks_remaining_usdt,
+        )
+        return serialize_account_capital_monitor(
+            cap_snap,
+            env=self.env,
+            simulated=self.simulated,
+        )
+
     async def get_portfolio_snapshot(
-        self, *, force_refresh: bool = True
+        self,
+        *,
+        force_refresh: bool = True,
+        active_open_tasks_remaining_usdt: Decimal = Decimal("0"),
     ) -> PortfolioSummaryResponse:
         venue_label = self.venue.value.upper()
         if not self._has_credentials():
@@ -548,6 +845,12 @@ class VenuePortfolioService:
             (health, balances), swap_positions = await asyncio.gather(
                 gw.get_account_health_and_balances(),
                 gw.get_all_swap_positions(),
+            )
+            self._cached_raw_account = (
+                time.monotonic(),
+                health,
+                balances,
+                swap_positions,
             )
 
             target_bases: set[str] = {p.base_ccy.upper() for p in swap_positions}
@@ -639,6 +942,8 @@ class VenuePortfolioService:
                 premium_map=premium_map,
                 credentials_configured=True,
                 risk_monitor_enabled=self.risk_alert_enabled,
+                account_mode=self.account_mode,
+                active_open_tasks_remaining_usdt=active_open_tasks_remaining_usdt,
             )
             self._cached_portfolio = summary
             self._cached_portfolio_mono = time.monotonic()
@@ -654,8 +959,21 @@ class VenuePortfolioService:
         direction: str = "all",
         fee_bps: Decimal = Decimal("12"),
         holding_days: Decimal = Decimal("7"),
+        only_borrowable: bool = False,
+        min_borrow_usdt: Decimal | None = None,
+        check_borrow_availability: bool = False,
     ) -> list[ScanOpportunityResponse]:
         gw = await self._get_market_gateway()
+        want_borrow_check = bool(
+            only_borrowable
+            or check_borrow_availability
+            or (min_borrow_usdt is not None and min_borrow_usdt > Decimal("0"))
+        )
+        auth_gw: VenueGateway | None = None
+        if want_borrow_check and self._has_credentials() and not self.simulated:
+            with suppress(Exception):
+                auth_gw = await self._get_gateway()
+
         items = await scan_funding_opportunities(
             gw,
             venue=self.venue,
@@ -668,6 +986,10 @@ class VenuePortfolioService:
             history_fetcher=lambda spot_sym, perp_sym, spot_px, perp_px: (
                 self._get_7d_stats_cached(gw, spot_sym, perp_sym, spot_px, perp_px)
             ),
+            only_borrowable=only_borrowable,
+            min_borrow_usdt=min_borrow_usdt,
+            check_borrow_availability=check_borrow_availability,
+            auth_gateway=auth_gw,
         )
 
         results: list[ScanOpportunityResponse] = []
@@ -692,6 +1014,13 @@ class VenuePortfolioService:
                     gross_funding_apr_pct=quantize_str(item.score.gross_funding_apr_pct, 2)
                     or "0.00",
                     borrow_cost_apr_pct=quantize_str(item.score.borrow_cost_apr_pct, 2) or "0.00",
+                    borrow_available_base=dec_to_str(item.borrow_available_base),
+                    borrow_available_usdt=(
+                        quantize_str(item.borrow_available_usdt, 2)
+                        if item.borrow_available_usdt is not None
+                        else None
+                    ),
+                    borrow_quota_source=item.borrow_quota_source,
                     net_apr_pct=quantize_str(item.score.net_apr_pct, 2) or "0.00",
                     breakeven_days=(
                         quantize_str(item.score.breakeven_days, 1)
@@ -1151,6 +1480,20 @@ class VenuePortfolioService:
                         ),
                         severity=AlertSeverity.CRITICAL,
                     )
+
+        cap_mon = summary.capital_monitor
+        if cap_mon is not None and cap_mon.imr_utilization_pct is not None:
+            imr_pct = Decimal(cap_mon.imr_utilization_pct)
+            if imr_pct >= Decimal("90") and self._can_alert("imr_utilization", now_mono):
+                sev = AlertSeverity.CRITICAL if imr_pct >= Decimal("95") else AlertSeverity.WARNING
+                await self.notifier.send_alert(
+                    title=f"{venue_label} IMR Utilization Alert",
+                    message=(
+                        f"Account IMR utilization={imr_pct}% (available_margin={cap_mon.available_margin_usd} USD, "
+                        f"env={self.env.value}); Taker hedge orders risk InsufficientMarginError."
+                    ),
+                    severity=sev,
+                )
 
         active_symbols: set[str] = set()
         for pair in summary.pairs:

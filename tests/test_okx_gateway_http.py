@@ -29,6 +29,7 @@ from funding_arb.core.exceptions import (
     InsufficientMarginError,
     NetworkTransientError,
     OrderNotFoundError,
+    PermissionDeniedError,
     PostOnlyRejectedError,
     PreTradeCheckError,
     RateLimitError,
@@ -1232,6 +1233,42 @@ def test_okx_auto_loan_enable_and_failure_blocking() -> None:
             },
             OrderNotFoundError,
         ),
+        (
+            200,
+            {
+                "code": "1",
+                "msg": "Order amendment failed",
+                "data": [{"sCode": "51503", "sMsg": "Your order has already been filled or canceled."}],
+            },
+            OrderNotFoundError,
+        ),
+        (
+            200,
+            {
+                "code": "1",
+                "msg": "All operations failed",
+                "data": [
+                    {
+                        "sCode": "50124",
+                        "sMsg": "This API Key does not have trading permission for the market",
+                    }
+                ],
+            },
+            PermissionDeniedError,
+        ),
+        (200, {"code": "50110", "msg": "IP not allowed", "data": []}, PermissionDeniedError),
+        (200, {"code": "50120", "msg": "Permission denied", "data": []}, PermissionDeniedError),
+        (
+            200,
+            {
+                "code": "1",
+                "msg": "Order failed",
+                "data": [{"sCode": "51010", "sMsg": "Request unsupported under current account mode"}],
+            },
+            PermissionDeniedError,
+        ),
+        (401, {"code": "0", "msg": "Unauthorized"}, PermissionDeniedError),
+        (403, {"code": "0", "msg": "Forbidden"}, PermissionDeniedError),
         (429, {"code": "50011", "msg": "Rate limit"}, RateLimitError),
         (502, {"message": "Bad Gateway"}, NetworkTransientError),
     ],

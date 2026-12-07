@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import suppress
 from decimal import Decimal
+import time
 from typing import Any
 
 import httpx
@@ -98,6 +99,7 @@ class BinanceExchangeGateway(BaseExchangeGateway):
             account_mode=config.account_mode,
         )
         self._funding_interval_cache: dict[str, Decimal] = {}
+        self._margin_markets_cache: tuple[float, set[str]] | None = None
         self._order_cache: dict[str, OrderState] = {}
 
     @property
@@ -401,6 +403,75 @@ class BinanceExchangeGateway(BaseExchangeGateway):
                 base_ccy = str(item.get("baseAsset") or extract_base_ccy(sym)).upper()
                 out.append({"instId": sym, "ctValCcy": base_ccy, **item})
         return out
+
+    async def list_usdt_margin_markets(self) -> set[str]:
+        """Fetch all live USDT spot pairs where Binance allows margin trading (`isMarginTradingAllowed`)."""
+        now_mono = time.monotonic()
+        if (
+            self._margin_markets_cache is not None
+            and (now_mono - self._margin_markets_cache[0]) < 300.0
+        ):
+            return set(self._margin_markets_cache[1])
+
+        data = await self.http.get("spot", "/api/v3/exchangeInfo", auth=False)
+        symbols = data.get("symbols", []) if isinstance(data, dict) else []
+        pairs = {
+            str(item.get("symbol") or "").upper()
+            for item in symbols
+            if str(item.get("quoteAsset") or "").upper() == "USDT"
+            and str(item.get("status") or "").upper() == "TRADING"
+            and item.get("isMarginTradingAllowed") is True
+            and item.get("symbol")
+        }
+        self._margin_markets_cache = (now_mono, pairs)
+        return set(pairs)
+
+    async def get_margin_borrow_inventory(self) -> tuple[dict[str, Decimal], set[str] | None]:
+        """
+        Query Binance live platform cross-margin available borrow inventory (`/sapi/v1/margin/available-inventory`)
+        and asset borrowability flags (`/sapi/v1/margin/allAssets`).
+        """
+        if (
+            not (self.credentials.api_key and self.credentials.api_secret)
+            or self.credentials.simulated
+        ):
+            return {}, None
+
+        inv_coro = self.http.get(
+            "sapi",
+            "/sapi/v1/margin/available-inventory",
+            params={"type": "MARGIN"},
+            auth=True,
+        )
+        assets_coro = self.http.get(
+            "sapi",
+            "/sapi/v1/margin/allAssets",
+            auth=True,
+        )
+        inv_res, assets_res = await asyncio.gather(
+            inv_coro, assets_coro, return_exceptions=True
+        )
+
+        inventory: dict[str, Decimal] = {}
+        if isinstance(inv_res, dict):
+            raw_assets = inv_res.get("assets")
+            if isinstance(raw_assets, dict):
+                for asset_k, raw_amt in raw_assets.items():
+                    ccy = str(asset_k or "").strip().upper()
+                    if ccy:
+                        inventory[ccy] = Decimal(str(raw_amt or "0"))
+
+        borrowable_set: set[str] | None = None
+        if isinstance(assets_res, list):
+            borrowable_set = {
+                str(row.get("assetName") or row.get("asset") or "").strip().upper()
+                for row in assets_res
+                if isinstance(row, dict)
+                and row.get("isBorrowable") is True
+                and (row.get("assetName") or row.get("asset"))
+            }
+
+        return inventory, borrowable_set
 
     async def get_tickers(
         self, inst_type: InstrumentType

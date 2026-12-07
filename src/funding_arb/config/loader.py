@@ -132,13 +132,34 @@ def load_app_config(yaml_path: str | Path) -> AppConfig:
         raise ConfigValidationError(f"Invalid configuration in {path}:\n{exc}") from exc
 
 
+def _read_secret_value(env_var: str, cred_names: tuple[str, ...]) -> str:
+    """Resolve credential value from env var/`.env`, falling back to systemd `CREDENTIALS_DIRECTORY`."""
+    env_val = os.getenv(env_var, "").strip()
+    if env_val:
+        return env_val
+
+    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY", "").strip()
+    if cred_dir:
+        base = Path(cred_dir)
+        for name in cred_names:
+            candidate = base / name
+            try:
+                if candidate.is_file():
+                    text = candidate.read_text(encoding="utf-8").strip()
+                    if text:
+                        return text
+            except OSError:
+                continue
+    return ""
+
+
 def load_credentials(
     venue: VenueId,
     env_file: str | Path | None = None,
     *,
     expected_env: Environment | None = None,
 ) -> ExchangeCredentials:
-    """Load API credentials for the target venue from environment variables / `.env`."""
+    """Load API credentials for the target venue from `.env`/env vars or systemd `CREDENTIALS_DIRECTORY`."""
     if env_file is not None:
         load_dotenv(dotenv_path=env_file, override=False)
     else:
@@ -163,15 +184,19 @@ def load_credentials(
 
     if venue == VenueId.OKX:
         return ExchangeCredentials(
-            api_key=os.getenv("OKX_API_KEY", ""),
-            api_secret=os.getenv("OKX_API_SECRET", ""),
-            passphrase=os.getenv("OKX_PASSPHRASE", ""),
+            api_key=_read_secret_value("OKX_API_KEY", ("okx-api-key", "okx_api_key")),
+            api_secret=_read_secret_value("OKX_API_SECRET", ("okx-api-secret", "okx_api_secret")),
+            passphrase=_read_secret_value(
+                "OKX_PASSPHRASE", ("okx-api-passphrase", "okx-passphrase", "okx_passphrase")
+            ),
             simulated=simulated,
         )
     if venue == VenueId.BINANCE:
         return ExchangeCredentials(
-            api_key=os.getenv("BINANCE_API_KEY", ""),
-            api_secret=os.getenv("BINANCE_API_SECRET", ""),
+            api_key=_read_secret_value("BINANCE_API_KEY", ("binance-api-key", "binance_api_key")),
+            api_secret=_read_secret_value(
+                "BINANCE_API_SECRET", ("binance-api-secret", "binance_api_secret")
+            ),
             simulated=simulated,
         )
     return ExchangeCredentials(api_key="mock", api_secret="mock", simulated=True)
