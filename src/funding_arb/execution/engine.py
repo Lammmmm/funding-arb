@@ -66,6 +66,8 @@ from funding_arb.execution.reconciler import PositionReconciler, TrackedOrderRef
 from funding_arb.execution.state_machine import TaskStateMachine
 from funding_arb.gateways.base import BaseExchangeGateway
 from funding_arb.monitor.notifier import AlertSeverity, BaseNotifier, NoopNotifier
+from funding_arb.risk.admission import Simulation, assess
+from funding_arb.risk.ledger import AdmissionDenied, RiskLedger
 from funding_arb.risk.guards import RuntimeRiskGuard
 from funding_arb.risk.pre_trade import PreTradeChecker
 from funding_arb.risk.unwind import EmergencyUnwinder, compute_safe_unwind_delta
@@ -124,6 +126,13 @@ class ArbitrageExecutionEngine:
             taker_side=self.leg_plan.taker_leg.side,
             hedging_config=config.hedging,
         )
+        self._v2_live = (gateway.capabilities.venue == VenueId.OKX and
+                         config.system.env == Environment.LIVE and config.task.action.value == "open")
+        self._risk_ledger = None
+        self._admission_job = None
+        self._admission_next = 0
+        self._admitted_until = 0
+        self._admission_revision = -1
         self.pre_trade_checker = PreTradeChecker(config, gateway)
         self.risk_guard = RuntimeRiskGuard(config.risk)
         self.unwinder = EmergencyUnwinder(gateway)
@@ -250,6 +259,10 @@ class ArbitrageExecutionEngine:
         Run the complete arbitrage execution loop until target notional/base is filled & hedged.
         """
         self._validate_gateway_environment()
+        if self._v2_live:
+            if self.state_store is None:
+                raise PreTradeCheckError("Live OKX admission requires a durable task state store")
+            self._risk_ledger = RiskLedger()
 
         task_record: TaskRecord | None = None
         historical_fills: list[FillEvent] = []
@@ -385,7 +398,7 @@ class ArbitrageExecutionEngine:
                 await self._reconcile_on_resume()
 
                 try:
-                    await self.pre_trade_checker.verify_all(ref_price=ref_price)
+                    await self.pre_trade_checker.verify_all(ref_price=ref_price, queue_quota=self._v2_live)
                     await self.gateway.configure_account_for_arb(
                         perp_symbol=perp_leg.symbol,
                         leverage=self.config.exchange.leverage,
@@ -403,7 +416,7 @@ class ArbitrageExecutionEngine:
                     leverage=self.config.exchange.leverage,
                     margin_mode=self.config.exchange.margin_mode,
                 )
-                await self.pre_trade_checker.verify_all(ref_price=ref_price)
+                await self.pre_trade_checker.verify_all(ref_price=ref_price, queue_quota=self._v2_live)
 
                 b_spot, b_perp = await self.reconciler.capture_baseline()
                 if self.state_store is not None:
@@ -493,7 +506,13 @@ class ArbitrageExecutionEngine:
             await self._run_shielded(self._shutdown_gracefully_core(reason="cancelled"))
             raise
         finally:
-            await self._run_shielded(self.gateway.close())
+            try:
+                if self._risk_ledger:
+                    await self._run_shielded(self._settle_admission())
+            finally:
+                if self._risk_ledger:
+                    self._risk_ledger.unlock_executor()
+                await self._run_shielded(self.gateway.close())
 
     def _validate_gateway_environment(self) -> None:
         if self.gateway.capabilities.venue == VenueId.MOCK:
@@ -1338,6 +1357,97 @@ class ArbitrageExecutionEngine:
                 notify_title="Arbitrage Paused (Canceling Order Unconfirmed)",
             )
 
+    async def _settle_admission(self):
+        ledger = self._risk_ledger
+        owner = self.config.task.task_id
+        if self._admission_job:
+            self._admission_job.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await self._admission_job
+        if ledger.snapshot()["owner"] != owner:
+            ledger.clear_wait(owner)
+            return
+        try:
+            ledger.lock_executor(owner)
+        except AdmissionDenied:
+            return
+        unresolved = self._unresolved_maker_cids() | self._unresolved_taker_cids() | self._unresolved_unwind_cids()
+        if unresolved or self.accumulator.in_flight_hedge_qty_base:
+            return
+        try:
+            report = await self.reconciler.reconcile_once(verify_in_flight=True)
+            for leg in (self.leg_plan.spot_leg, self.leg_plan.perp_leg):
+                if await self.gateway.get_open_orders(leg.symbol, leg.inst_type):
+                    return
+            if not self._taker_meta:
+                return
+            _, tradeable = base_qty_to_exchange_size(abs(report.exchange_net_delta_base),
+                                                      self._taker_meta, strict_min_check=False)
+            if not tradeable and not report.discrepancy_base:
+                ledger.release(owner, self._clock_ms())
+                ledger.clear_wait(owner)
+        except Exception as exc:
+            self._record_event("error", "risk_reservation", f"对账未完成，保留预占：{type(exc).__name__}")
+
+    async def _v2_maker_allowed(self, price, now):
+        ledger = self._risk_ledger
+        cfg = self.config
+        owner = cfg.task.task_id
+        if not self.gateway.ws.trading_streams_ready or any(
+                not 0 <= now-book.ts_ms <= 10000 for book in self._books_by_leg.values()):
+            self._last_quote_reason = "公共行情或私有订单流未同步"
+            return False
+        if self._active_maker_order is not None:
+            state = ledger.snapshot()
+            return (now < self._admitted_until and not state["reducing"] and
+                    self._admission_revision == state["revision"] and state["owner"] == owner)
+        if self._unresolved_taker_cids() or self._unresolved_unwind_cids():
+            return False
+        if now < self._admission_next:
+            return False
+        if self._admission_job is None:
+            wait = ledger.waiting(owner)
+            if wait and now >= wait["deadline"]:
+                self._last_quote_reason = "借币或风控等待超时，结束新增委托"
+                await self._transition_to(TaskState.TAIL_SWEEPING, self._last_quote_reason)
+                return False
+            if wait and now < wait["next_check"]:
+                self._admission_next = wait["next_check"]
+                return False
+            request = Simulation(symbol=cfg.task.symbol_base, direction=cfg.task.direction,
+                                 amount_usdt=self._remaining_maker_base_qty(price)*price)
+            self._admission_job = asyncio.create_task(assess(
+                self.gateway, ledger, request, cfg.hedging.max_slippage_bps, owner=owner,
+                min_apr=cfg.risk.min_net_funding_apr_pct, max_borrow_apr=cfg.risk.max_borrow_apr_pct,
+                remaining_base=self._remaining_maker_base_qty(price), slice_base=self._compute_next_slice_qty_base(price)))
+            return False
+        if not self._admission_job.done():
+            return False
+        job, self._admission_job = self._admission_job, None
+        try:
+            r = job.result()
+            state = ledger.snapshot()
+            self._admitted_until = r["ts_ms"] + 20000
+            self._admission_revision = r["revision"]
+            remaining = self._remaining_maker_base_qty(price)*price
+            if (self._admitted_until <= now or state["reducing"] or state["revision"] != r["revision"]
+                    or remaining > r["reserved_usdt"] or state["owner"] != owner):
+                return False
+            ledger.clear_wait(owner)
+            return True
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, (ValueError, AdmissionDenied)) else type(exc).__name__
+            self._last_quote_reason = reason
+            self._last_quote_allowed = False
+            self._record_event("warning", "risk_admission", reason)
+            if ledger.event("admission-"+cfg.task.symbol_base, reason, now):
+                await self._notify("V2 暂停新增 Maker", cfg.task.symbol_base+" "+reason, AlertSeverity.WARNING)
+            if "收益不足" in reason or "不支持借币" in reason:
+                await self._transition_to(TaskState.TAIL_SWEEPING, reason)
+            else:
+                self._admission_next = ledger.retry(owner, cfg.task.spot_symbol, reason, now)
+            return False
+
     async def _manage_maker_quote(self) -> None:
         async with self._quote_lock:
             if self.fsm.is_terminal or self._done_event.is_set():
@@ -1348,6 +1458,16 @@ class ArbitrageExecutionEngine:
                 return
 
             now_ts = self._clock_ms()
+            if self._risk_ledger and self._active_maker_order is None and self._admission_next:
+                wait = self._risk_ledger.waiting(self.config.task.task_id)
+                if wait and now_ts >= wait["deadline"]:
+                    await self._transition_to(TaskState.TAIL_SWEEPING, "开仓等待超时，核对剩余敞口")
+                    return
+            if self._risk_ledger and self._active_maker_order and (
+                    not self.gateway.ws.trading_streams_ready or now_ts >= self._admitted_until or
+                    self._risk_ledger.snapshot()["reducing"]):
+                await self._cancel_owned_orders(purpose=OrderPurpose.MAKER)
+                return
             if self._has_unknown_orders() or self._has_stale_in_flight_orders(now_ts):
                 await self._cancel_owned_orders(purpose=OrderPurpose.MAKER)
                 return
@@ -1391,6 +1511,9 @@ class ArbitrageExecutionEngine:
 
             desired_price = proposal.target_price
 
+            if self._risk_ledger and not await self._v2_maker_allowed(desired_price, now_ts):
+                await self._cancel_active_maker_order()
+                return
             if self._active_maker_order is None:
                 # Extra guard: never place a second Maker order while another owned Maker is open/canceling/unknown
                 if self._unresolved_maker_cids():
@@ -1413,7 +1536,10 @@ class ArbitrageExecutionEngine:
                 now_ts_ms=now_ts,
                 last_requote_ts_ms=self._last_requote_ts_ms,
             ):
-                await self._amend_or_replace_maker_order(desired_price, now_ts)
+                if self._risk_ledger:
+                    await self._cancel_active_maker_order()
+                else:
+                    await self._amend_or_replace_maker_order(desired_price, now_ts)
 
     async def _place_maker_order(
         self, price: Decimal, qty_base: Decimal, now_ts: int
@@ -2471,6 +2597,10 @@ class ArbitrageExecutionEngine:
             return Decimal("0")
         max_slice_base = self.config.quoting.single_slice_usdt / desired_price
         raw_slice = min(rem_base, max_slice_base)
+        if self._risk_ledger:
+            used = abs(self.accumulator.confirmed_net_exposure_base) + self.accumulator.in_flight_hedge_qty_base
+            room = max(Decimal("0"), self.config.risk.hard_max_unhedged_usdt/desired_price-used)
+            raw_slice = min(raw_slice, room)
         _, actual_base = base_qty_to_exchange_size(
             raw_slice, self._maker_meta, strict_min_check=False, ref_price=desired_price
         )

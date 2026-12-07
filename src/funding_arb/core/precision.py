@@ -4,6 +4,7 @@ contract multiplier (`ctVal`) conversion, and base-currency fee compensation.
 """
 
 from decimal import Decimal, ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR
+from math import lcm
 
 from funding_arb.core.enums import OrderSide
 from funding_arb.core.exceptions import PrecisionConstraintError
@@ -91,6 +92,14 @@ def base_qty_to_exchange_size(
 def exchange_size_to_base_qty(exchange_size: Decimal, meta: InstrumentMeta) -> Decimal:
     """Convert exchange-native size (contracts or coins) back into normalized `qty_base`."""
     return exchange_size * meta.contract_val if meta.is_contract else exchange_size
+
+
+def paired_order_increment(spot: InstrumentMeta, perp: InstrumentMeta) -> Decimal:
+    steps = [exchange_size_to_base_qty(m.lot_size, m) for m in (spot, perp)]
+    if min(steps) <= 0:
+        raise ValueError("Invalid instrument order increment")
+    scale = Decimal(10) ** max(0, *(-s.as_tuple().exponent for s in steps))
+    return Decimal(lcm(*(int(s*scale) for s in steps))) / scale
 
 
 def compute_net_fill_delta(

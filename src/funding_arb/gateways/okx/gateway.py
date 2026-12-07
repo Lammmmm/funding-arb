@@ -279,6 +279,14 @@ class OkxExchangeGateway(BaseExchangeGateway):
 
         desired_pos_mode = OKX_POS_MODE_MAP[self.config.pos_mode]
         current_pos_mode = str(acct.get("posMode", ""))
+        if not self.credentials.simulated:
+            if current_pos_mode != desired_pos_mode:
+                raise PreTradeCheckError("Live OKX position mode does not match the configured mode")
+            self._auto_loan_enabled = acct.get("autoLoan") is True
+            if require_auto_loan and not self._auto_loan_enabled:
+                raise PreTradeCheckError("Live OKX automatic borrowing is disabled")
+            # The live projection reads each instrument's actual leverage.
+            return
         if current_pos_mode != desired_pos_mode:
             try:
                 await self.http.post(
@@ -326,6 +334,8 @@ class OkxExchangeGateway(BaseExchangeGateway):
         await self._enable_auto_loan()
 
     async def _enable_auto_loan(self) -> None:
+        if not self.credentials.simulated:
+            raise PreTradeCheckError("Live OKX automatic borrowing is disabled")
         try:
             resp = await self.http.post(
                 "/api/v5/account/set-auto-loan",

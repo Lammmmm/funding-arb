@@ -108,6 +108,13 @@ class OkxWsManager:
         self._instrument_roles: dict[tuple[str, InstrumentType], LegRole] = {}
 
     @property
+    def trading_streams_ready(self) -> bool:
+        events = (*self._private_ack_events.values(), *self._public_ack_events.values())
+        return bool(self._public_ws is not None and self._private_authed and events
+                    and not self._private_sub_errors and not self._public_sub_errors
+                    and all(event.is_set() for event in events))
+
+    @property
     def public_url(self) -> str:
         return OKX_DEMO_WS_PUBLIC_URL if self.credentials.simulated else OKX_WS_PUBLIC_URL
 

@@ -1,0 +1,334 @@
+"""Read-only OKX acctLv=3 adapter. All endpoints used here are GET requests."""
+
+import asyncio
+from decimal import Decimal
+
+from funding_arb.core.enums import ArbDirection, InstrumentType
+from funding_arb.core.exceptions import RateLimitError
+from funding_arb.core.precision import exchange_size_to_base_qty, paired_order_increment
+from funding_arb.core.types import now_ms
+from funding_arb.gateways.okx.mapper import parse_okx_funding_snapshot
+from funding_arb.risk.v2 import ONE, ZERO, Coin, Frame, Tier
+
+D = Decimal
+
+
+def number(row, key, *, signed=False):
+    v = row.get(key)
+    if v is None or v == "":
+        raise ValueError(f"缺少 OKX 字段 {key}")
+    n = D(str(v))
+    if not n.is_finite() or (not signed and n < 0):
+        raise ValueError(f"OKX 字段 {key} 无效")
+    return n
+
+
+def debt(row):
+    return abs(number(row, "liab", signed=True))
+
+
+def ladder(rows, meta=None):
+    result = []
+    ceiling = ZERO
+    for r in sorted(rows, key=lambda v: int(v["tier"])):
+        end = exchange_size_to_base_qty(number(r, "maxSz"), meta) if meta else number(r, "maxSz")
+        lower = number(r, "minSz")
+        lower = exchange_size_to_base_qty(lower, meta) if meta else lower
+        # OKX may publish inclusive whole-contract intervals, e.g. 12000 then 12001.
+        gap = exchange_size_to_base_qty(ONE, meta) if meta and result else ZERO
+        if end <= ceiling or not ceiling <= lower <= ceiling + gap:
+            raise ValueError("保证金阶梯不连续")
+        tier = Tier(end, number(r, "mmr"), number(r, "imr"), number(r, "maxLever"))
+        if not ZERO < tier.mm <= tier.im <= ONE or tier.max_leverage < ONE:
+            raise ValueError("保证金阶梯比率无效")
+        ceiling = end
+        result.append(tier)
+    if not result:
+        raise ValueError("缺少该币种官方保证金阶梯")
+    return tuple(result)
+
+
+async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False):
+    """Read the account and target limits in USD using the USDT/USD index."""
+
+    async def get(path, **params):
+        for delay in (2, 4, None):
+            try:
+                return await gw.http.get(
+                    "/api/v5/" + path, params=params, auth=path.startswith(("account/", "trade/"))
+                )
+            except RateLimitError:
+                if delay is None:
+                    raise
+                await asyncio.sleep(delay)
+
+    async def one(path, **params):
+        rows = await get(path, **params)
+        if len(rows) != 1:
+            raise ValueError(f"{path}: 预期一条明确记录，实际 {len(rows)} 条")
+        return rows[0]
+
+    config = await one("account/config")
+    if config.get("acctLv") != "3" or config.get("posMode") != "net_mode":
+        raise ValueError("V2 OKX 模型仅适用 acctLv=3、net_mode 全仓账户")
+    balance, positions, pending, fx = await asyncio.gather(
+        one("account/balance"),
+        get("account/positions"),
+        get("trade/orders-pending"),
+        one("market/index-tickers", instId="USDT-USD"),
+    )
+    margin_catalog = await get("public/instruments", instType="MARGIN")
+    markets = {
+        r["baseCcy"]: r
+        for r in margin_catalog
+        if r.get("state") == "live" and r.get("quoteCcy") == "USDT"
+    }
+    market_max_lever = max((number(r, "lever") for r in markets.values()), default=ZERO)
+    if direction == ArbDirection.NEGATIVE and not closing and symbol not in markets:
+        raise ValueError(f"{symbol} 不支持借币")
+    usd = number(fx, "idxPx")
+    stamp = int(number(balance, "uTime"))
+    if any(number(balance, k) for k in ("isoEq",) if balance.get(k) not in (None, "")):
+        raise ValueError("账户含逐仓资产，无法验证全仓投影")
+    # Trigger orders can become liabilities before a normal open-order query sees them.
+    for order_type in ("conditional", "oco", "trigger", "move_order_stop", "iceberg", "twap"):
+        if await get("trade/orders-algo-pending", ordType=order_type):
+            raise ValueError("存在未触发的算法委托，无法确认新增风险")
+    if usd <= 0 or not 0 <= now_ms() - int(number(fx, "ts")) <= 20000:
+        raise ValueError("USDT/USD 价格无效或过期")
+    details = {r["ccy"]: r for r in balance["details"]}
+    usdt = details.get("USDT")
+    if usdt is None or debt(usdt) != 0:
+        raise ValueError("缺少 USDT 账户明细或存在尚未建模的 USDT 债务")
+    active = {}
+    for row in positions:
+        qty = number(row, "pos", signed=True)
+        if qty == 0:
+            continue
+        inst = row["instId"]
+        if (
+            not inst.endswith("-USDT-SWAP")
+            or row["mgnMode"] != "cross"
+            or row.get("posSide") != "net"
+        ):
+            raise ValueError(f"{inst}: 账户存在模型范围外的持仓")
+        base = inst.removesuffix("-USDT-SWAP")
+        if base in active:
+            raise ValueError(f"{inst}: 持仓不能唯一归集")
+        active[base] = row
+    symbols = sorted(
+        {
+            symbol,
+            *active,
+            *(
+                k
+                for k, r in details.items()
+                if k != "USDT" and (number(r, "eq", signed=True) or debt(r))
+            ),
+        }
+    )
+    # Sequence currencies to respect per-endpoint exchange rate limits.
+    coins = []
+    cap = borrow = depth = ZERO
+    for base in symbols:
+        pair = f"{base}-USDT"
+        swap = pair + "-SWAP"
+        pos = active.get(base)
+        wallet = details.get(base)
+        meta = await gw.get_instrument_meta(swap, InstrumentType.PERP)
+        if meta.base_ccy != base or meta.quote_ccy != "USDT" or meta.contract_val <= 0:
+            raise ValueError(f"{swap}: 合约面值或币种冲突")
+        index, mark, mt, pt, discount, lever, loan_lever = await asyncio.gather(
+            one("market/index-tickers", instId=pair),
+            one("public/mark-price", instType="SWAP", instId=swap),
+            get("public/position-tiers", instType="MARGIN", tdMode="cross", ccy=base),
+            get("public/position-tiers", instType="SWAP", tdMode="cross", instFamily=pair),
+            one("public/discount-rate-interest-free-quota", ccy=base),
+            one("account/leverage-info", instId=swap, mgnMode="cross"),
+            one("account/leverage-info", ccy=base, mgnMode="cross"),
+        )
+        stamp = min(stamp, int(number(index, "ts")), int(number(mark, "ts")))
+        px, mark_px = number(index, "idxPx") * usd, number(mark, "markPx") * usd
+        if base in markets and number(loan_lever, "lever") > number(markets[base], "lever"):
+            raise ValueError(f"{base}: 账户借币杠杆超过交易对公开上限")
+        if not px or not mark_px or not number(lever, "lever") or not number(loan_lever, "lever"):
+            raise ValueError(f"{base}: 价格或杠杆无效")
+        discounts = []
+        edge = ZERO
+        for r in sorted(discount["details"], key=lambda v: int(v["tier"])):
+            if number(r, "minAmt") != edge:
+                raise ValueError(f"{base}: 抵押折扣阶梯不连续")
+            edge = D("Infinity") if r.get("maxAmt") == "" else number(r, "maxAmt")
+            rate = number(r, "discountRate")
+            if edge <= number(r, "minAmt") or rate > 1:
+                raise ValueError(f"{base}: 折扣数据无效")
+            discounts.append((edge, rate))
+        if wallet and wallet.get("collateralEnabled") is False:
+            discounts = [(D("Infinity"), ZERO)]
+        if not discounts or discount["ccy"] != base:
+            raise ValueError(f"{base}: 缺少抵押折扣")
+        sf, pf = await asyncio.gather(
+            one("account/trade-fee", instType="SPOT", instId=pair),
+            one("account/trade-fee", instType="SWAP", instFamily=pair),
+        )
+
+        def taker_fee(row):
+            groups = row.get("feeGroup") or []
+            if groups:
+                return max(max(ZERO, -number(g, "taker", signed=True)) for g in groups)
+            return max(ZERO, -number(row, "takerU" if row.get("takerU") else "taker", signed=True))
+
+        fee = max(taker_fee(sf), taker_fee(pf))
+        raw_funding = await one("public/funding-rate", instId=swap)
+        if (
+            not raw_funding.get("ts")
+            or not raw_funding.get("fundingTime")
+            or not (raw_funding.get("prevFundingTime") or raw_funding.get("nextFundingTime"))
+        ):
+            raise ValueError(f"{base}: 缺少资金费率时间或结算周期")
+        funding = parse_okx_funding_snapshot(raw_funding)
+        if not 0 <= now_ms() - funding.ts_ms <= 180000 or funding.next_funding_ts_ms <= now_ms():
+            raise ValueError(f"{base}: 资金费率记录过期")
+        need_borrow = (
+            base == symbol and direction == ArbDirection.NEGATIVE or wallet and debt(wallet) > 0
+        )
+        apr = ZERO
+        if need_borrow:
+            rates = await one("account/interest-limits", ccy=base)
+            rate = next((r for r in rates.get("records", []) if r.get("ccy") == base), {})
+            apr = number(rate, "rate") * 365 * 100
+        coin = Coin(
+            base,
+            number(wallet, "eq", signed=True) if wallet else ZERO,
+            debt(wallet) if wallet else ZERO,
+            exchange_size_to_base_qty(number(pos, "pos", signed=True), meta) if pos else ZERO,
+            px,
+            mark_px,
+            tuple(discounts),
+            ladder(mt),
+            ladder(pt, meta),
+            number(lever, "lever"),
+            number(loan_lever, "lever"),
+            fee,
+            abs(number(wallet, "interest", signed=True)) if need_borrow and wallet else ZERO,
+            apr,
+            funding.annualized_apr_pct,
+        )
+        coins.append(coin)
+        if base != symbol:
+            continue
+        spot_meta = await gw.get_instrument_meta(pair, InstrumentType.SPOT)
+        step_usd = paired_order_increment(spot_meta, meta) * px
+        minimum_usd = max(
+            exchange_size_to_base_qty(meta.min_size, meta) * px,
+            spot_meta.min_size * px,
+            meta.min_notional * usd,
+            spot_meta.min_notional * usd,
+        )
+        neg = (direction == ArbDirection.NEGATIVE) != closing
+        spot_book, perp_book, swap_size, spot_size, raw_inst, raw_spot = await asyncio.gather(
+            gw.get_orderbook(pair, InstrumentType.SPOT, depth=20),
+            gw.get_orderbook(swap, InstrumentType.PERP, depth=20),
+            one("account/max-size", instId=swap, tdMode="cross"),
+            one(
+                "account/max-size",
+                instId=pair,
+                tdMode="cross" if direction == ArbDirection.NEGATIVE else "cash",
+            ),
+            one("public/instruments", instId=swap, instType="SWAP"),
+            one("public/instruments", instId=pair, instType="SPOT"),
+        )
+        if raw_inst.get("ctType") != "linear" or raw_inst.get("ctValCcy") != base:
+            raise ValueError("合约面值币种或类型不支持")
+        if any(inst.get("state") != "live" for inst in (raw_inst, raw_spot)):
+            raise ValueError("交易对暂停交易")
+        stamp = min(stamp, spot_book.ts_ms, perp_book.ts_ms)
+
+        def depth_usd(levels, buying, price):
+            if not levels:
+                return ZERO
+            margin = slippage_bps / D(10000)
+            limit = levels[0].price * (ONE + margin if buying else ONE - margin)
+            return sum(
+                (
+                    lv.qty_base * price
+                    for lv in levels
+                    if (lv.price <= limit if buying else lv.price >= limit)
+                ),
+                ZERO,
+            )
+
+        depth = min(
+            depth_usd(spot_book.bids if neg else spot_book.asks, not neg, px),
+            depth_usd(perp_book.asks if neg else perp_book.bids, neg, px),
+        )
+        # SPOT maxBuy is base, maxSell is quote for this account mode. Market-order SPOT
+        # maxMktSz is quote currency, limit-order maxLmtSz is base.
+        cap = min(
+            number(spot_size, "maxSell") * usd if neg else number(spot_size, "maxBuy") * px,
+            exchange_size_to_base_qty(number(swap_size, "maxBuy" if neg else "maxSell"), meta) * px,
+            exchange_size_to_base_qty(number(raw_inst, "maxMktSz"), meta) * px,
+            exchange_size_to_base_qty(number(raw_inst, "maxLmtSz"), meta) * px,
+            number(raw_spot, "maxLmtSz") * px,
+            number(raw_spot, "maxMktSz") * usd,
+        )
+        for inst in (raw_inst, raw_spot):
+            for key in ("maxLmtAmt", "maxMktAmt"):
+                if inst.get(key) not in (None, "", "0"):
+                    cap = min(cap, number(inst, key))
+        if neg and not closing:
+            loans = await gw.get_max_borrowable_batch([pair])
+            if pair not in loans:
+                raise ValueError(f"{base}: 未取得账户实际可借额度")
+            borrow = loans[pair] * px
+    # Holdings must have remained stable across the tier/book collection window.
+    end_balance, end_positions, end_orders = await asyncio.gather(
+        one("account/balance"), get("account/positions"), get("trade/orders-pending")
+    )
+
+    def cash_signature(row):
+        return {
+            r["ccy"]: (r.get("cashBal"), r.get("liab"), r.get("interest"), r.get("ordFrozen"))
+            for r in row["details"]
+        }
+
+    def position_signature(rows):
+        return sorted((r["instId"], r.get("posSide"), r.get("pos"), r.get("mgnMode")) for r in rows)
+
+    if cash_signature(balance) != cash_signature(end_balance) or position_signature(
+        positions
+    ) != position_signature(end_positions):
+        raise ValueError("采样期间现货余额、负债或持仓已变化")
+    pending = pending or end_orders
+    balance = end_balance
+    e, im, mm = number(balance, "adjEq"), number(balance, "imr"), number(balance, "mmr")
+    ratio = number(balance, "mgnRatio") if balance.get("mgnRatio") else None
+    if (
+        e <= 0
+        or (not ratio and (im or mm or active or any(c.debt for c in coins)))
+        or (mm and (not ratio or e / ratio < mm * D(".999")))
+    ):
+        raise ValueError("账户有效保证金、官方 MM 与维持保证金字段冲突")
+    issues = []
+    if pending or number(balance, "ordFroz"):
+        issues.append("账户存在未终结委托或冻结保证金，等待对账后放行")
+    if neg and not closing and config.get("autoLoan") is not True:
+        issues.append("账户未启用自动借币")
+    return Frame(
+        e,
+        number(balance, "availEq"),
+        im,
+        mm,
+        ratio,
+        stamp,
+        tuple(coins),
+        borrow,
+        depth,
+        cap,
+        number(usdt, "availBal") * usd,
+        tuple(issues),
+        int(number(balance, "uTime")),
+        step_usd,
+        minimum_usd,
+        market_max_lever,
+    ), usd
