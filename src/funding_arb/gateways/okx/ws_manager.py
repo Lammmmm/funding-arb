@@ -110,6 +110,17 @@ class OkxWsManager:
         self._order_roles: dict[str, LegRole] = {}
         self._exchange_order_roles: dict[str, LegRole] = {}
         self._instrument_roles: dict[tuple[str, InstrumentType], LegRole] = {}
+        self._on_account_push: Callable[[dict[str, Any]], Any] | None = None
+        self._on_positions_push: Callable[[list[dict[str, Any]]], Any] | None = None
+
+    def set_account_callbacks(
+        self,
+        *,
+        on_account: Callable[[dict[str, Any]], Any] | None = None,
+        on_positions: Callable[[list[dict[str, Any]]], Any] | None = None,
+    ) -> None:
+        self._on_account_push = on_account
+        self._on_positions_push = on_positions
 
     @property
     def public_url(self) -> str:
@@ -284,6 +295,35 @@ class OkxWsManager:
             ack_events=self._private_ack_events,
             sub_errors=self._private_sub_errors,
             channel_label="private orders",
+            timeout_sec=timeout_sec,
+        )
+
+    async def subscribe_account_and_positions(self, *, timeout_sec: float | None = None) -> None:
+        """Subscribe to private `account` and `positions` (SWAP) channels."""
+        args = [{"channel": "account"}, {"channel": "positions", "instType": "SWAP"}]
+        new_args: list[dict[str, str]] = []
+        target_keys: list[SubKey] = []
+        for arg in args:
+            key = _sub_key(arg)
+            target_keys.append(key)
+            self._private_sub_errors.pop(key, None)
+            if key not in self._private_ack_events:
+                self._private_ack_events[key] = asyncio.Event()
+            if arg not in self._private_subs:
+                self._private_subs.append(arg)
+                new_args.append(arg)
+
+        self._running = True
+        self._ensure_private_task()
+        if new_args and self._private_ws is not None and self._private_authed:
+            with suppress(Exception):
+                await self._private_ws.send(json.dumps({"op": "subscribe", "args": new_args}))
+
+        await self._await_subscriptions(
+            target_keys=target_keys,
+            ack_events=self._private_ack_events,
+            sub_errors=self._private_sub_errors,
+            channel_label="private account/positions",
             timeout_sec=timeout_sec,
         )
 
@@ -534,7 +574,22 @@ class OkxWsManager:
             return
 
         arg = payload.get("arg") or {}
-        if arg.get("channel") != "orders":
+        channel = str(arg.get("channel") or "")
+        if channel == "account":
+            rows = payload.get("data") or []
+            if rows and self._on_account_push is not None:
+                res = self._on_account_push(rows[0])
+                if asyncio.iscoroutine(res):
+                    await res
+            return
+        if channel == "positions":
+            rows = payload.get("data") or []
+            if self._on_positions_push is not None:
+                res = self._on_positions_push(rows)
+                if asyncio.iscoroutine(res):
+                    await res
+            return
+        if channel != "orders":
             return
 
         for item in payload.get("data", []):

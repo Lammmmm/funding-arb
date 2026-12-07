@@ -185,6 +185,45 @@ def compute_basis_pnl_usdt(
     return neg_pnl if direction == ArbDirection.NEGATIVE else -neg_pnl
 
 
+def compute_basis_change_metrics(
+    *,
+    direction: ArbDirection,
+    current_spot_price: Decimal | None,
+    current_perp_price: Decimal | None,
+    entry_spot_price: Decimal | None = None,
+    entry_perp_price: Decimal | None = None,
+) -> dict[str, Decimal | None]:
+    """
+    Explicitly separate:
+    - `absolute_basis_pct`: `(current_perp - current_spot) / current_spot * 100`
+    - `entry_basis_pct`: `(entry_perp - entry_spot) / entry_spot * 100`
+    - `current_basis_pct`: same signed market basis in %
+    - `basis_change_since_entry_pct`: `current_basis_pct - entry_basis_pct`
+    - `adverse_basis_change_since_entry_pct`: positive value representing unfavorable move since entry:
+        - Negative Arb (short spot + long perp): entry_basis - current_basis (perp falling vs spot)
+        - Positive Arb (long spot + short perp): current_basis - entry_basis (perp rising vs spot)
+    """
+    cur_rate = compute_premium_rate(current_spot_price, current_perp_price)
+    cur_pct = cur_rate * _PCT_MULTIPLIER if cur_rate is not None else None
+    entry_rate = compute_premium_rate(entry_spot_price, entry_perp_price)
+    entry_pct = entry_rate * _PCT_MULTIPLIER if entry_rate is not None else None
+
+    change_pct: Decimal | None = None
+    adverse_pct: Decimal | None = None
+    if cur_pct is not None and entry_pct is not None:
+        change_pct = cur_pct - entry_pct
+        raw_adv = -change_pct if direction == ArbDirection.NEGATIVE else change_pct
+        adverse_pct = max(Decimal("0"), raw_adv)
+
+    return {
+        "absolute_basis_pct": abs(cur_pct) if cur_pct is not None else None,
+        "entry_basis_pct": entry_pct,
+        "current_basis_pct": cur_pct,
+        "basis_change_since_entry_pct": change_pct,
+        "adverse_basis_change_since_entry_pct": adverse_pct,
+    }
+
+
 def _max_adverse_move_over_horizon(
     points: tuple[PremiumPoint, ...],
     horizon_ms: int,

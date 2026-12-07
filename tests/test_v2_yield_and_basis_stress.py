@@ -247,14 +247,19 @@ async def test_v2_scanner_ranks_by_executable_daily_profit_over_raw_apr() -> Non
             ]})
         if path == "/api/v5/public/funding-rate":
             # 1000% APR ~ -0.009132/8h; 300% ~ -0.002740/8h; 100% ~ -0.0009132/8h
-            ts = "1700000000000"
+            import time as _t
+            cur_ms = int(_t.time() * 1000)
+            ts = str(cur_ms)
+            nxt = str(cur_ms + 28800000)
             return httpx.Response(200, json={"code": "0", "data": [
-                {"instId": "AAA-USDT-SWAP", "fundingRate": "-0.009132", "fundingTime": ts, "nextFundingTime": "1700028800000"},
-                {"instId": "BBB-USDT-SWAP", "fundingRate": "-0.002740", "fundingTime": ts, "nextFundingTime": "1700028800000"},
-                {"instId": "CCC-USDT-SWAP", "fundingRate": "-0.0009132", "fundingTime": ts, "nextFundingTime": "1700028800000"},
-                {"instId": "NOS-USDT-SWAP", "fundingRate": "-0.005000", "fundingTime": ts, "nextFundingTime": "1700028800000"},
+                {"instId": "AAA-USDT-SWAP", "fundingRate": "-0.009132", "fundingTime": ts, "nextFundingTime": nxt},
+                {"instId": "BBB-USDT-SWAP", "fundingRate": "-0.002740", "fundingTime": ts, "nextFundingTime": nxt},
+                {"instId": "CCC-USDT-SWAP", "fundingRate": "-0.0009132", "fundingTime": ts, "nextFundingTime": nxt},
+                {"instId": "NOS-USDT-SWAP", "fundingRate": "-0.005000", "fundingTime": ts, "nextFundingTime": nxt},
             ]})
         if path == "/api/v5/public/funding-rate-history":
+            import time as _t
+            cur_ms = int(_t.time() * 1000)
             inst = q.get("instId")
             rate_map = {
                 "AAA-USDT-SWAP": "-0.009132",
@@ -264,7 +269,7 @@ async def test_v2_scanner_ranks_by_executable_daily_profit_over_raw_apr() -> Non
             }
             r = rate_map.get(inst, "-0.001")
             return httpx.Response(200, json={"code": "0", "data": [
-                {"instId": inst, "fundingRate": r, "realizedRate": r, "fundingTime": str(1700000000000 - i * 28800000)}
+                {"instId": inst, "fundingRate": r, "realizedRate": r, "fundingTime": str(cur_ms - i * 28800000)}
                 for i in range(10)
             ]})
         if path == "/api/v5/public/interest-rate-loan-quota":

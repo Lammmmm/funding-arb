@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+import json
 import os
 from pathlib import Path
 import secrets
@@ -36,6 +37,7 @@ from funding_arb.core.enums import (
     AccountMode,
     ArbAction,
     ArbDirection,
+    BorrowStatus,
     Environment,
     LegType,
     SnipeTaskState,
@@ -45,14 +47,19 @@ from funding_arb.core.events import AsyncEventBus
 from funding_arb.core.exceptions import ConfigValidationError, GatewayError, PreTradeCheckError
 from funding_arb.core.types import SnipeTaskRecord, now_ms
 from funding_arb.execution.engine import ArbitrageExecutionEngine
-from funding_arb.execution.hedge_metrics import HedgeLatencyTracker
+from funding_arb.execution.hedge_metrics import HedgeLatencyTracker, SnipeLatencyTracker
 from funding_arb.execution.snipe_engine import BorrowSnipeEngine
 from funding_arb.gateways.base import BaseExchangeGateway
 from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
 from funding_arb.monitor.alerts_v2 import ArbitrageAlertDispatcher, build_daily_arbitrage_report
 from funding_arb.monitor.notifier import BaseNotifier, build_notifier_from_env
 from funding_arb.risk.capital import CapitalSizingParams
-from funding_arb.risk.global_risk import CapitalReservationManager, GlobalRiskConfig
+from funding_arb.risk.global_risk import (
+    CapitalReservationManager,
+    GlobalCapitalRiskGate,
+    GlobalRiskConfig,
+    normalize_margin_ratio_payload,
+)
 from funding_arb.risk.position_manager import PositionRiskManager
 from funding_arb.server.portfolio import OkxPortfolioService, VenuePortfolioService
 from funding_arb.server.schemas import (
@@ -257,7 +264,10 @@ class _VenueRuntime:
     position_manager: PositionRiskManager
     alert_dispatcher: ArbitrageAlertDispatcher
     hedge_tracker: HedgeLatencyTracker
+    snipe_tracker: SnipeLatencyTracker
+    risk_gate: GlobalCapitalRiskGate
     snipe_engine: BorrowSnipeEngine
+    emergency_closing: bool = False
 
 
 def create_app(
@@ -354,20 +364,42 @@ def create_app(
             v_creds_fn = lambda _v=v, _env=v_env: load_credentials(_v, expected_env=_env)
 
         v_store = SqliteStateStore(v_db_path)
-        v_supervisor = TaskSupervisor(
-            state_store=v_store,
-            venue=v,
-            default_account_mode=v_account_mode,
-            server_env=v_env,
-            simulated=v_simulated,
-            state_db_path=v_db_path,
-            credentials_provider=v_creds_fn,
-            notifier=effective_notifier,
-            gateway_factory=gateway_factory,
-            engine_factory=engine_factory,
+        v_rate_limiter = OkxRateLimiter()
+        v_risk_config = GlobalRiskConfig()
+        v_res_mgr = CapitalReservationManager()
+        v_pos_mgr = PositionRiskManager(risk_config=v_risk_config)
+        v_alerts = ArbitrageAlertDispatcher(effective_notifier)
+        v_hedge_tracker = HedgeLatencyTracker()
+        v_snipe_tracker = SnipeLatencyTracker()
+        rt_holder: list[_VenueRuntime] = []
+
+        def _live_risk_cfg(
+            _holder: list[_VenueRuntime] = rt_holder,
+            _default: GlobalRiskConfig = v_risk_config,
+        ) -> GlobalRiskConfig:
+            return _holder[0].snipe_engine.risk_config if _holder else _default
+
+        def _is_reconcile_blocked(_holder: list[_VenueRuntime] = rt_holder) -> bool:
+            if not _holder:
+                return False
+            rt_i = _holder[0]
+            return rt_i.snipe_engine.reconcile_blocked or rt_i.position_manager.has_unresolved_exposures()
+
+        def _is_emergency_closing(_holder: list[_VenueRuntime] = rt_holder) -> bool:
+            return bool(_holder and _holder[0].emergency_closing)
+
+        v_risk_gate = GlobalCapitalRiskGate(
+            reservations=v_res_mgr,
+            risk_config_provider=_live_risk_cfg,
+            reconcile_blocked_provider=_is_reconcile_blocked,
+            emergency_closing_provider=_is_emergency_closing,
+            venue=v.value,
+            account_mode=v_account_mode,
         )
+
+        v_portfolio: VenuePortfolioService
         if v == VenueId.OKX:
-            v_portfolio: VenuePortfolioService = OkxPortfolioService(
+            v_portfolio = OkxPortfolioService(
                 env=v_env,
                 simulated=v_simulated,
                 credentials_provider=v_creds_fn,
@@ -377,6 +409,8 @@ def create_app(
                 risk_check_interval_sec=risk_interval_sec,
                 min_margin_ratio_alert=min_margin_alert,
                 inverted_rate_checks_threshold=inverted_checks,
+                rate_limiter=v_rate_limiter,
+                state_store=v_store,
             )
         else:
             v_portfolio = VenuePortfolioService(
@@ -391,7 +425,31 @@ def create_app(
                 risk_check_interval_sec=risk_interval_sec,
                 min_margin_ratio_alert=min_margin_alert,
                 inverted_rate_checks_threshold=inverted_checks,
+                rate_limiter=v_rate_limiter,
+                state_store=v_store,
             )
+
+        v_supervisor = TaskSupervisor(
+            state_store=v_store,
+            venue=v,
+            default_account_mode=v_account_mode,
+            server_env=v_env,
+            simulated=v_simulated,
+            state_db_path=v_db_path,
+            credentials_provider=v_creds_fn,
+            notifier=effective_notifier,
+            gateway_factory=gateway_factory,
+            engine_factory=engine_factory,
+            rate_limiter=v_rate_limiter,
+            hedge_tracker=v_hedge_tracker,
+            risk_config_provider=_live_risk_cfg,
+            reservation_manager=v_res_mgr,
+            capital_risk_gate=v_risk_gate,
+            account_gateway_provider=lambda _pf=v_portfolio: _pf._gateway,
+            reconcile_blocked_provider=_is_reconcile_blocked,
+            emergency_closing_provider=_is_emergency_closing,
+        )
+
         v_ws_hub = _DashboardWsHub(
             v_supervisor,
             venue=v,
@@ -401,19 +459,14 @@ def create_app(
         )
         v_supervisor.set_on_event(v_ws_hub.notify_change)
 
-        v_rate_limiter = OkxRateLimiter()
-        v_risk_config = GlobalRiskConfig()
-        v_res_mgr = CapitalReservationManager()
-        v_pos_mgr = PositionRiskManager(risk_config=v_risk_config)
-        v_alerts = ArbitrageAlertDispatcher(effective_notifier)
-        v_hedge_tracker = HedgeLatencyTracker()
-
         async def _launch_snipe_batch(
             snipe_rec: SnipeTaskRecord,
             batch_usdt: Decimal,
             _sup: TaskSupervisor = v_supervisor,
+            _pm: PositionRiskManager = v_pos_mgr,
         ) -> dict[str, Any]:
             req = TaskCreateRequest(
+                parent_snipe_task_id=snipe_rec.task_id,
                 spot_symbol=snipe_rec.spot_symbol,
                 perp_symbol=snipe_rec.perp_symbol,
                 direction=snipe_rec.direction,
@@ -423,13 +476,20 @@ def create_app(
             )
             try:
                 snap = await _sup.start_task(req)
+                if snap.spot_orderbook and snap.perp_orderbook:
+                    sp_mid = snap.spot_orderbook.best_bid_price or snap.spot_orderbook.best_ask_price
+                    pp_mid = snap.perp_orderbook.best_ask_price or snap.perp_orderbook.best_bid_price
+                    if sp_mid and pp_mid:
+                        _pm.record_entry_basis(
+                            snipe_rec.ccy, Decimal(sp_mid), Decimal(pp_mid)
+                        )
                 return {
                     "execution_task_id": snap.task_id,
-                    "filled_usdt": snap.maker_filled_notional_usdt or str(batch_usdt),
+                    "planned_notional_usdt": str(batch_usdt),
                     "error": "",
                 }
             except Exception as exc:
-                return {"execution_task_id": None, "filled_usdt": "0", "error": str(exc)}
+                return {"execution_task_id": None, "error": str(exc)}
 
         async def _snipe_alert_cb(
             ev_type: str,
@@ -447,12 +507,37 @@ def create_app(
             rate_limiter=v_rate_limiter,
             reservation_manager=v_res_mgr,
             execution_launcher=_launch_snipe_batch,
+            execution_inspector=v_supervisor.get_execution_settlement_status,
+            execution_stopper=lambda tid, r, _sup=v_supervisor: _sup.stop_task(tid, reason=r),
+            capital_risk_gate=v_risk_gate,
+            snipe_latency_tracker=v_snipe_tracker,
+            emergency_closing_provider=_is_emergency_closing,
             alert_callback=_snipe_alert_cb,
             has_credentials=v_portfolio._has_credentials,
             on_change=v_ws_hub.notify_change,
         )
 
-        runtimes[v] = _VenueRuntime(
+        async def _patrol_gateway_provider(_pf: VenuePortfolioService = v_portfolio) -> Any:
+            if not _pf._has_credentials():
+                return None
+            return await _pf._get_gateway()
+
+        v_pos_mgr.configure_runtime(
+            gateway_provider=_patrol_gateway_provider,
+            managed_ccys_provider=v_supervisor.list_managed_ccys,
+            managed_cap_provider=v_supervisor.compute_managed_position_cap,
+            stop_open_tasks_fn=lambda ccy, reason, _sup=v_supervisor: _sup.stop_open_tasks_for_ccy(
+                ccy, reason=reason
+            ),
+            realized_pnl_provider=lambda ccys, _pf=v_portfolio, _st=v_store: _pf.fetch_realized_pnl_data(
+                state_store=_st, managed_ccys=ccys
+            ),
+            alert_callback=_snipe_alert_cb,
+            emergency_closing_checker=_is_emergency_closing,
+            on_patrol_change=v_ws_hub.notify_change,
+        )
+
+        rt_obj = _VenueRuntime(
             venue=v,
             env=v_env,
             simulated=v_simulated,
@@ -468,8 +553,12 @@ def create_app(
             position_manager=v_pos_mgr,
             alert_dispatcher=v_alerts,
             hedge_tracker=v_hedge_tracker,
+            snipe_tracker=v_snipe_tracker,
+            risk_gate=v_risk_gate,
             snipe_engine=v_snipe_engine,
         )
+        rt_holder.append(rt_obj)
+        runtimes[v] = rt_obj
 
     default_rt = runtimes[default_venue]
     available_venue_values = [v.value for v in runtimes.keys()]
@@ -482,7 +571,7 @@ def create_app(
             with suppress(Exception):
                 rec_res = await rt.snipe_engine.recover_on_startup()
                 rt.risk_config = rt.snipe_engine.risk_config
-                rt.position_manager.risk_config = rt.risk_config
+                rt.position_manager.update_risk_config(rt.risk_config)
                 if not rec_res.get("reconciled", True):
                     await rt.alert_dispatcher.notify_restart_recovery(
                         f"[{rt.venue.value.upper()}] 重启对账受阻: {rec_res.get('reason')}"
@@ -492,6 +581,7 @@ def create_app(
                 if samples:
                     rt.hedge_tracker.load_samples(samples)
             rt.snipe_engine.start()
+            rt.position_manager.start()
             rt.ws_hub.start()
         app_instance.state.runtimes = runtimes
         app_instance.state.default_venue = default_venue
@@ -501,6 +591,8 @@ def create_app(
             yield
         finally:
             for rt in reversed(list(runtimes.values())):
+                with suppress(Exception):
+                    await rt.position_manager.stop()
                 with suppress(Exception):
                     await rt.snipe_engine.stop()
                 with suppress(Exception):
@@ -1052,9 +1144,31 @@ def create_app(
     # Delta Neutral Research, Managed Position Risk & Emergency Controls
     # =========================================================================
 
-    def _serialize_snipe_task(rec: SnipeTaskRecord) -> SnipeTaskResponse:
+    def _serialize_snipe_task(
+        rec: SnipeTaskRecord, rt: _VenueRuntime | None = None
+    ) -> SnipeTaskResponse:
         now = now_ms()
         waited = max(0.0, (now - rec.created_ts_ms) / 1000.0)
+        active_exec_state: str | None = None
+        if rt is not None and rec.active_execution_task_id:
+            managed = rt.supervisor._active_tasks.get(rec.active_execution_task_id)
+            if managed is not None:
+                active_exec_state = managed.engine.fsm.state.value
+
+        reconciled_liab: str | None = None
+        reconciled_spot: str | None = None
+        reconciled_perp: str | None = None
+        reconciled_delta: str | None = None
+        if rec.metadata_json:
+            with suppress(Exception):
+                meta = json.loads(rec.metadata_json)
+                rb = meta.get("reconciled_breakdown") if isinstance(meta, dict) else None
+                if isinstance(rb, dict):
+                    reconciled_liab = rb.get("liability_base")
+                    reconciled_spot = rb.get("spot_net_base")
+                    reconciled_perp = rb.get("perp_base")
+                    reconciled_delta = rb.get("net_delta_base")
+
         return SnipeTaskResponse(
             task_id=rec.task_id,
             ccy=rec.ccy,
@@ -1082,6 +1196,16 @@ def create_app(
             is_high_priority=rec.is_high_priority,
             auto_execute_authorized=rec.auto_execute_authorized,
             reserved_margin_usdt=quantize_str(rec.reserved_margin_usdt, 2) or "0.00",
+            active_execution_task_id=rec.active_execution_task_id,
+            last_execution_task_id=rec.last_execution_task_id,
+            active_execution_state=active_exec_state,
+            completed_base_qty=dec_to_str(rec.completed_base_qty) or "0",
+            unhedged_exposure_base=dec_to_str(rec.unhedged_exposure_base) or "0",
+            state_version=rec.state_version,
+            reconciled_liability_base=reconciled_liab,
+            reconciled_spot_net_base=reconciled_spot,
+            reconciled_perp_base=reconciled_perp,
+            reconciled_net_delta_base=reconciled_delta,
         )
 
     @app.get(
@@ -1108,7 +1232,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=f"Invalid numeric parameter: {exc}") from exc
         active_ccys = await rt.snipe_engine.active_snipe_ccys()
         try:
-            return await rt.portfolio.scan_v2_opportunities(
+            scan_res = await rt.portfolio.scan_v2_opportunities(
                 top=top,
                 min_volume=min_vol_d,
                 direction=direction,
@@ -1118,6 +1242,23 @@ def create_app(
                 target_notional_usdt=target_d,
                 snipe_active_ccys=active_ccys,
             )
+            if rt.snipe_engine.risk_config.auto_enqueue_candidates and scan_res.waiting_borrow:
+                class _ScanProxy:
+                    def __init__(self, row: Any) -> None:
+                        self.base_ccy = row.base_ccy
+                        self.symbol = row.perp_symbol
+                        self.direction = ArbDirection(row.direction)
+                        self.borrow_status = BorrowStatus(row.borrow_status)
+                        self.conservative_net_apr_pct = (
+                            Decimal(row.conservative_net_apr_pct)
+                            if row.conservative_net_apr_pct is not None
+                            else None
+                        )
+
+                await rt.snipe_engine.auto_enqueue_from_scan(
+                    [_ScanProxy(r) for r in scan_res.waiting_borrow]
+                )
+            return scan_res
         except GatewayError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -1129,7 +1270,7 @@ def create_app(
     async def v2_list_snipe_tasks(venue: str | None = Query(default=None)) -> list[SnipeTaskResponse]:
         rt = _resolve_runtime(venue)
         tasks = await rt.snipe_engine.list_tasks()
-        return [_serialize_snipe_task(t) for t in tasks]
+        return [_serialize_snipe_task(t, rt) for t in tasks]
 
     @app.post(
         "/api/v2/snipe/tasks",
@@ -1153,7 +1294,7 @@ def create_app(
                 is_high_priority=payload.is_high_priority,
                 auto_execute_authorized=payload.auto_execute_authorized,
             )
-            return _serialize_snipe_task(rec)
+            return _serialize_snipe_task(rec, rt)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1168,7 +1309,7 @@ def create_app(
         rt = _resolve_runtime(venue)
         try:
             rec = await rt.snipe_engine.pause_task(task_id)
-            return _serialize_snipe_task(rec)
+            return _serialize_snipe_task(rec, rt)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -1183,7 +1324,7 @@ def create_app(
         rt = _resolve_runtime(venue)
         try:
             rec = await rt.snipe_engine.resume_task(task_id)
-            return _serialize_snipe_task(rec)
+            return _serialize_snipe_task(rec, rt)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -1200,7 +1341,7 @@ def create_app(
         rt = _resolve_runtime(venue)
         try:
             rec = await rt.snipe_engine.cancel_task(task_id)
-            return _serialize_snipe_task(rec)
+            return _serialize_snipe_task(rec, rt)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -1215,7 +1356,7 @@ def create_app(
         rt = _resolve_runtime(venue)
         try:
             rec = await rt.snipe_engine.step_task(task_id)
-            return _serialize_snipe_task(rec)
+            return _serialize_snipe_task(rec, rt)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -1242,9 +1383,13 @@ def create_app(
         rt = _resolve_runtime(venue)
         cfg = rt.snipe_engine.risk_config
         out = cfg.to_json_dict()
-        out["reconcile_blocked"] = rt.snipe_engine.reconcile_blocked
+        out["min_margin_ratio_pct"] = str((cfg.min_margin_ratio * Decimal("100")).quantize(Decimal("0.01")))
+        out["reconcile_blocked"] = (
+            rt.snipe_engine.reconcile_blocked or rt.position_manager.has_unresolved_exposures()
+        )
         out["reconcile_reason"] = rt.snipe_engine.reconcile_reason
         out["reservations"] = await rt.reservation_manager.snapshot()
+        out["patrol_status"] = rt.position_manager.status_snapshot()
         return out
 
     @app.put("/api/v2/risk/config", dependencies=[Depends(require_auth)])
@@ -1254,17 +1399,22 @@ def create_app(
     ) -> dict[str, Any]:
         rt = _resolve_runtime(venue)
         merged = rt.snipe_engine.risk_config.to_json_dict()
-        merged.update(payload)
+        merged.update(normalize_margin_ratio_payload(payload))
+        merged.pop("min_margin_ratio_pct", None)
         try:
             new_cfg = GlobalRiskConfig.model_validate(merged)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid GlobalRiskConfig: {exc}") from exc
         rt.risk_config = new_cfg
         rt.snipe_engine.update_risk_config(new_cfg)
-        rt.position_manager.risk_config = new_cfg
+        rt.position_manager.update_risk_config(new_cfg)
         await rt.store.save_global_risk_config(new_cfg.to_json_dict())
         out = new_cfg.to_json_dict()
-        out["reconcile_blocked"] = rt.snipe_engine.reconcile_blocked
+        out["min_margin_ratio_pct"] = str((new_cfg.min_margin_ratio * Decimal("100")).quantize(Decimal("0.01")))
+        out["reconcile_blocked"] = (
+            rt.snipe_engine.reconcile_blocked or rt.position_manager.has_unresolved_exposures()
+        )
+        out["patrol_status"] = rt.position_manager.status_snapshot()
         return out
 
     @app.get("/api/v2/risk/extreme-stress", dependencies=[Depends(require_auth)])
@@ -1279,9 +1429,23 @@ def create_app(
     async def v2_managed_positions(venue: str | None = Query(default=None)) -> list[dict[str, Any]]:
         rt = _resolve_runtime(venue)
         try:
-            return await rt.portfolio.get_managed_positions(position_manager=rt.position_manager)
+            rows = await rt.portfolio.get_managed_positions(
+                position_manager=rt.position_manager,
+                state_store=rt.store,
+            )
+            patrol_st = rt.position_manager.status_snapshot()
+            for r in rows:
+                r["patrol_running"] = patrol_st["running"]
+            return rows
         except GatewayError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/api/v2/positions/patrol", dependencies=[Depends(require_auth)])
+    async def v2_positions_patrol_status(
+        venue: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        rt = _resolve_runtime(venue)
+        return rt.position_manager.status_snapshot()
 
     @app.post("/api/v2/positions/{base_ccy}/verify-close", dependencies=[Depends(require_auth)])
     async def v2_verify_position_close(
@@ -1328,6 +1492,7 @@ def create_app(
                 "single_leg_failure_count": summary.single_leg_failure_count,
                 "timeout_breach_count": summary.timeout_breach_count,
             },
+            "snipe_latency": rt.snipe_tracker.summary(),
             "recent": [
                 {
                     "task_id": s.task_id,
@@ -1352,12 +1517,41 @@ def create_app(
         eq = Decimal(pf.account_health.total_equity_usd or "0")
         mr = Decimal(pf.account_health.margin_ratio) if pf.account_health.margin_ratio else None
         safety = pf.capital_monitor.safety_level if pf.capital_monitor else "unknown"
-        positions = await rt.portfolio.get_managed_positions(position_manager=rt.position_manager)
+        positions = await rt.portfolio.get_managed_positions(
+            position_manager=rt.position_manager, state_store=rt.store
+        )
+        spot_prices = {
+            p.base_ccy.upper(): Decimal(p.spot_price)
+            for p in pf.pairs
+            if p.spot_price and Decimal(p.spot_price) > Decimal("0")
+        }
+        managed_ccys = set(await rt.supervisor.list_managed_ccys()) or {
+            str(pos.get("base_ccy") or "").upper() for pos in positions if pos.get("base_ccy")
+        }
+        pnl_data = await rt.portfolio.fetch_realized_pnl_data(
+            state_store=rt.store,
+            managed_ccys=managed_ccys or None,
+            spot_prices=spot_prices,
+        )
+        if not positions:
+            basis_total: Decimal | None = Decimal("0")
+        elif all(pos.get("basis_floating_pnl_usd") is not None for pos in positions):
+            basis_total = sum(
+                (Decimal(str(pos["basis_floating_pnl_usd"])) for pos in positions),
+                Decimal("0"),
+            )
+        else:
+            basis_total = None
         return build_daily_arbitrage_report(
             account_equity_usd=eq,
             margin_ratio=mr,
             safety_level=safety,
             positions=positions,
+            realized_funding_usd=pnl_data.get("total_realized_funding_usd"),
+            realized_interest_usd=pnl_data.get("total_realized_interest_usd"),
+            trading_cost_usd=pnl_data.get("total_trading_cost_usd"),
+            basis_pnl_usd=basis_total,
+            data_note=str(pnl_data.get("note") or ""),
         )
 
     @app.post("/api/v2/reports/daily/send", dependencies=[Depends(require_auth)])
@@ -1381,6 +1575,7 @@ def create_app(
         rt = _resolve_runtime(venue)
         rt.risk_config = rt.risk_config.model_copy(update={"pause_new_tasks": payload.enabled})
         rt.snipe_engine.update_risk_config(rt.risk_config)
+        rt.position_manager.update_risk_config(rt.risk_config)
         await rt.store.save_global_risk_config(rt.risk_config.to_json_dict())
         return {"pause_new_tasks": rt.risk_config.pause_new_tasks}
 
@@ -1414,6 +1609,7 @@ def create_app(
         rt = _resolve_runtime(venue)
         rt.risk_config = rt.risk_config.model_copy(update={"reduce_only_mode": payload.enabled})
         rt.snipe_engine.update_risk_config(rt.risk_config)
+        rt.position_manager.update_risk_config(rt.risk_config)
         await rt.store.save_global_risk_config(rt.risk_config.to_json_dict())
         return {"reduce_only_mode": rt.risk_config.reduce_only_mode}
 
@@ -1432,54 +1628,63 @@ def create_app(
                 detail="Confirmation phrase mismatch: must pass confirm_phrase='CLOSE_ALL_MANAGED'.",
             )
         rt = _resolve_runtime(venue)
-        rt.risk_config = rt.risk_config.model_copy(
-            update={"pause_new_tasks": True, "reduce_only_mode": True}
-        )
-        rt.snipe_engine.update_risk_config(rt.risk_config)
-        await rt.store.save_global_risk_config(rt.risk_config.to_json_dict())
-        stopped_snipers = await rt.snipe_engine.stop_all_snipers(reason="emergency_close_all")
+        rt.emergency_closing = True
+        try:
+            rt.risk_config = rt.risk_config.model_copy(
+                update={"pause_new_tasks": True, "reduce_only_mode": True}
+            )
+            rt.snipe_engine.update_risk_config(rt.risk_config)
+            rt.position_manager.update_risk_config(rt.risk_config)
+            await rt.store.save_global_risk_config(rt.risk_config.to_json_dict())
+            stopped_snipers = await rt.snipe_engine.stop_all_snipers(reason="emergency_close_all")
 
-        # Identify strategy-managed symbols from task history / snipe tasks
-        managed_tasks = await rt.supervisor.list_tasks()
-        snipe_tasks = await rt.snipe_engine.list_tasks()
-        managed_ccys = {t.symbol_base.upper() for t in managed_tasks} | {
-            s.ccy.upper() for s in snipe_tasks if s.completed_notional_usdt > Decimal("0")
-        }
+            # Identify strategy-managed symbols strictly from supervisor / snipe records
+            managed_tasks = await rt.supervisor.list_tasks()
+            snipe_tasks = await rt.snipe_engine.list_tasks()
+            managed_ccys = {t.symbol_base.upper() for t in managed_tasks} | {
+                s.ccy.upper() for s in snipe_tasks if s.completed_notional_usdt > Decimal("0")
+            }
 
-        closed_tasks: list[str] = []
-        for t in managed_tasks:
-            if t.is_active and str(t.action).lower() == "open":
-                with suppress(Exception):
-                    await rt.supervisor.stop_task(t.task_id, reason="emergency_close_all")
+            closed_tasks: list[str] = []
+            for t in managed_tasks:
+                if t.is_active and str(t.action).lower() == "open":
+                    with suppress(Exception):
+                        await rt.supervisor.stop_task(t.task_id, reason="emergency_close_all")
 
-        pf = await rt.portfolio.get_portfolio_snapshot(force_refresh=True)
-        for pair in pf.pairs:
-            if pair.base_ccy.upper() not in managed_ccys:
-                continue
-            qty = Decimal(pair.recommended_close_qty_base or "0")
-            if qty <= Decimal("0"):
-                continue
-            try:
-                snap = await rt.supervisor.close_portfolio_position_now(
-                    PortfolioCloseNowRequest(
-                        spot_symbol=pair.spot_symbol,
-                        perp_symbol=pair.perp_symbol,
-                        direction=ArbDirection(pair.direction),
-                        target_base_qty=qty,
-                        notional_usdt=Decimal(pair.arb_notional_usdt) if Decimal(pair.arb_notional_usdt) > Decimal("0") else None,
+            pf = await rt.portfolio.get_portfolio_snapshot(force_refresh=True)
+            for pair in pf.pairs:
+                ccy_u = pair.base_ccy.upper()
+                if ccy_u not in managed_ccys:
+                    continue
+                qty = Decimal(pair.recommended_close_qty_base or "0")
+                managed_cap = await rt.supervisor.compute_managed_position_cap(ccy_u)
+                if managed_cap > Decimal("0"):
+                    qty = min(qty, managed_cap)
+                if qty <= Decimal("0"):
+                    continue
+                try:
+                    snap = await rt.supervisor.close_portfolio_position_now(
+                        PortfolioCloseNowRequest(
+                            spot_symbol=pair.spot_symbol,
+                            perp_symbol=pair.perp_symbol,
+                            direction=ArbDirection(pair.direction),
+                            target_base_qty=qty,
+                            notional_usdt=Decimal(pair.arb_notional_usdt) if Decimal(pair.arb_notional_usdt) > Decimal("0") else None,
+                        )
                     )
-                )
-                closed_tasks.append(snap.task_id)
-            except Exception as exc:
-                logger.warning(f"Emergency close skipped/failed for {pair.perp_symbol}: {exc}")
+                    closed_tasks.append(snap.task_id)
+                except Exception as exc:
+                    logger.warning(f"Emergency close skipped/failed for {pair.perp_symbol}: {exc}")
 
-        rt.ws_hub.notify_change()
-        return {
-            "stopped_snipe_tasks": stopped_snipers,
-            "launched_close_tasks": closed_tasks,
-            "managed_ccys": sorted(managed_ccys),
-            "reduce_only_mode": True,
-        }
+            rt.ws_hub.notify_change()
+            return {
+                "stopped_snipe_tasks": stopped_snipers,
+                "launched_close_tasks": closed_tasks,
+                "managed_ccys": sorted(managed_ccys),
+                "reduce_only_mode": True,
+            }
+        finally:
+            rt.emergency_closing = False
 
     @app.websocket("/ws/dashboard")
     async def dashboard_ws(websocket: WebSocket) -> None:

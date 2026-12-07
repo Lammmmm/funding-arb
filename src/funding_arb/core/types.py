@@ -470,6 +470,7 @@ class TaskRecord:
     baseline_captured_ts_ms: int | None = None
     config_json: str = ""
     source_open_task_id: str | None = None
+    parent_snipe_task_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -720,6 +721,8 @@ class ConservativeYieldBreakdown:
     borrow_rate_confirmed: bool
     notional_denominator_label: str = "single_leg_notional"
     equity_denominator_leverage: Decimal = Decimal("1")
+    incremental_margin_ratio: Decimal | None = None
+    roe_basis_note: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -845,3 +848,31 @@ class SnipeTaskRecord:
     reserved_margin_usdt: Decimal = Decimal("0")
     last_execution_task_id: str | None = None
     metadata_json: str = "{}"
+    active_execution_task_id: str | None = None
+    completed_base_qty: Decimal = Decimal("0")
+    unhedged_exposure_base: Decimal = Decimal("0")
+    state_version: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class SnipeChildBatchRecord:
+    """Persistent parent-child link and settlement ledger for a single snipe execution batch."""
+
+    exec_task_id: str
+    snipe_task_id: str
+    ccy: str
+    spot_symbol: str
+    perp_symbol: str
+    planned_notional_usdt: Decimal
+    reserved_usdt: Decimal
+    status: str  # launched|executing|hedging|reconciled_filled|reconciled_partial|reconciled_zero|failed|unknown_reconciling
+    baseline_spot_base: Decimal | None = None
+    baseline_perp_base: Decimal | None = None
+    baseline_liab_base: Decimal | None = None
+    hedged_base_qty: Decimal = Decimal("0")
+    hedged_notional_usdt: Decimal = Decimal("0")
+    unhedged_base_qty: Decimal = Decimal("0")
+    error_reason: str = ""
+    created_ts_ms: int = field(default_factory=now_ms)
+    updated_ts_ms: int = field(default_factory=now_ms)
+    settled_ts_ms: int | None = None

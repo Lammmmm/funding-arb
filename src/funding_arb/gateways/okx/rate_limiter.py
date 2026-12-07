@@ -38,6 +38,8 @@ def classify_okx_endpoint_bucket(method: str, path: str) -> str:
     clean_path = path.split("?", 1)[0].strip().lower()
     m = method.strip().upper()
     if m == "POST":
+        if clean_path == "/api/v5/account/position-builder":
+            return "account_read"
         if clean_path.startswith("/api/v5/trade/"):
             return "trade_write"
         return "account_write"

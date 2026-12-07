@@ -27,6 +27,7 @@ from funding_arb.core.types import (
     HedgeLatencySample,
     OrderState,
     PersistedOrderRecord,
+    SnipeChildBatchRecord,
     SnipeTaskRecord,
     TaskRecord,
     now_ms,
@@ -102,6 +103,7 @@ class BaseStateStore(ABC):
         action: ArbAction | None = None,
         maker_leg: LegType | None = None,
         source_open_task_id: str | None = None,
+        parent_snipe_task_id: str | None = None,
     ) -> None:
         return None
 
@@ -142,7 +144,9 @@ class SqliteStateStore(BaseStateStore):
                     baseline_spot_base TEXT,
                     baseline_perp_base TEXT,
                     baseline_captured_ts_ms INTEGER,
-                    config_json TEXT NOT NULL DEFAULT ''
+                    config_json TEXT NOT NULL DEFAULT '',
+                    source_open_task_id TEXT,
+                    parent_snipe_task_id TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS orders (
@@ -224,11 +228,39 @@ class SqliteStateStore(BaseStateStore):
                     auto_execute_authorized INTEGER NOT NULL DEFAULT 0,
                     reserved_margin_usdt TEXT NOT NULL DEFAULT '0',
                     last_execution_task_id TEXT,
-                    metadata_json TEXT NOT NULL DEFAULT '{}'
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    active_execution_task_id TEXT,
+                    completed_base_qty TEXT NOT NULL DEFAULT '0',
+                    unhedged_exposure_base TEXT NOT NULL DEFAULT '0',
+                    state_version INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_snipe_tasks_ccy_state
                     ON snipe_tasks (ccy, state);
+
+                CREATE TABLE IF NOT EXISTS snipe_child_batches (
+                    exec_task_id TEXT PRIMARY KEY,
+                    snipe_task_id TEXT NOT NULL,
+                    ccy TEXT NOT NULL,
+                    spot_symbol TEXT NOT NULL,
+                    perp_symbol TEXT NOT NULL,
+                    planned_notional_usdt TEXT NOT NULL,
+                    reserved_usdt TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    baseline_spot_base TEXT,
+                    baseline_perp_base TEXT,
+                    baseline_liab_base TEXT,
+                    hedged_base_qty TEXT NOT NULL DEFAULT '0',
+                    hedged_notional_usdt TEXT NOT NULL DEFAULT '0',
+                    unhedged_base_qty TEXT NOT NULL DEFAULT '0',
+                    error_reason TEXT NOT NULL DEFAULT '',
+                    created_ts_ms INTEGER NOT NULL,
+                    updated_ts_ms INTEGER NOT NULL,
+                    settled_ts_ms INTEGER
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_snipe_child_parent
+                    ON snipe_child_batches (snipe_task_id, created_ts_ms DESC);
 
                 CREATE TABLE IF NOT EXISTS borrow_observations (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -304,12 +336,27 @@ class SqliteStateStore(BaseStateStore):
             ("baseline_captured_ts_ms", "INTEGER"),
             ("config_json", "TEXT NOT NULL DEFAULT ''"),
             ("source_open_task_id", "TEXT"),
+            ("parent_snipe_task_id", "TEXT"),
         ]
         for col_name, col_def in task_additions:
             if col_name not in task_cols:
                 conn.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_def}")
 
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_source ON tasks (source_open_task_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_parent_snipe ON tasks (parent_snipe_task_id)")
+
+        snipe_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(snipe_tasks)").fetchall()
+        }
+        snipe_additions = [
+            ("active_execution_task_id", "TEXT"),
+            ("completed_base_qty", "TEXT NOT NULL DEFAULT '0'"),
+            ("unhedged_exposure_base", "TEXT NOT NULL DEFAULT '0'"),
+            ("state_version", "INTEGER NOT NULL DEFAULT 0"),
+        ]
+        for col_name, col_def in snipe_additions:
+            if col_name not in snipe_cols:
+                conn.execute(f"ALTER TABLE snipe_tasks ADD COLUMN {col_name} {col_def}")
         order_cols = {
             row[1] for row in conn.execute("PRAGMA table_info(orders)").fetchall()
         }
@@ -482,7 +529,7 @@ class SqliteStateStore(BaseStateStore):
                 SELECT task_id, state, metadata_json, updated_ts_ms,
                        venue, spot_symbol, perp_symbol, direction, action, maker_leg,
                        baseline_spot_base, baseline_perp_base, baseline_captured_ts_ms,
-                       config_json, source_open_task_id
+                       config_json, source_open_task_id, parent_snipe_task_id
                 FROM tasks
                 WHERE task_id = ?
                 """,
@@ -510,6 +557,7 @@ class SqliteStateStore(BaseStateStore):
             baseline_captured_ts_ms=int(row[12]) if row[12] is not None else None,  # type: ignore[arg-type]
             config_json=str(row[13] or ""),
             source_open_task_id=str(row[14]) if len(row) > 14 and row[14] else None,
+            parent_snipe_task_id=str(row[15]) if len(row) > 15 and row[15] else None,
         )
 
     async def save_task_config(
@@ -525,6 +573,7 @@ class SqliteStateStore(BaseStateStore):
         action: ArbAction | None = None,
         maker_leg: LegType | None = None,
         source_open_task_id: str | None = None,
+        parent_snipe_task_id: str | None = None,
     ) -> None:
         """Persist serialized task configuration & identity without overwriting baselines or active state."""
         ts = now_ms()
@@ -535,9 +584,9 @@ class SqliteStateStore(BaseStateStore):
                 INSERT INTO tasks (
                     task_id, state, metadata_json, updated_ts_ms,
                     venue, spot_symbol, perp_symbol, direction, action, maker_leg,
-                    config_json, source_open_task_id
+                    config_json, source_open_task_id, parent_snipe_task_id
                 )
-                VALUES (?, ?, '{}', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, '{}', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     venue = COALESCE(tasks.venue, excluded.venue),
                     spot_symbol = COALESCE(NULLIF(tasks.spot_symbol, ''), excluded.spot_symbol),
@@ -545,6 +594,7 @@ class SqliteStateStore(BaseStateStore):
                     direction = COALESCE(tasks.direction, excluded.direction),
                     action = COALESCE(tasks.action, excluded.action),
                     maker_leg = COALESCE(tasks.maker_leg, excluded.maker_leg),
+                    parent_snipe_task_id = COALESCE(tasks.parent_snipe_task_id, excluded.parent_snipe_task_id),
                     config_json = CASE
                         WHEN excluded.config_json != '' THEN excluded.config_json
                         ELSE tasks.config_json
@@ -563,6 +613,7 @@ class SqliteStateStore(BaseStateStore):
                     maker_leg.value if maker_leg is not None else None,
                     config_json,
                     source_open_task_id,
+                    parent_snipe_task_id,
                 ),
             )
             conn.commit()
@@ -576,7 +627,7 @@ class SqliteStateStore(BaseStateStore):
                 SELECT task_id, state, metadata_json, updated_ts_ms,
                        venue, spot_symbol, perp_symbol, direction, action, maker_leg,
                        baseline_spot_base, baseline_perp_base, baseline_captured_ts_ms,
-                       config_json, source_open_task_id
+                       config_json, source_open_task_id, parent_snipe_task_id
                 FROM tasks
                 ORDER BY updated_ts_ms DESC, rowid DESC
                 LIMIT ?
@@ -976,9 +1027,10 @@ class SqliteStateStore(BaseStateStore):
                     last_success_ts_ms, last_failure_reason,
                     created_ts_ms, updated_ts_ms, next_poll_ts_ms,
                     poll_interval_sec, is_high_priority, auto_execute_authorized,
-                    reserved_margin_usdt, last_execution_task_id, metadata_json
+                    reserved_margin_usdt, last_execution_task_id, metadata_json,
+                    active_execution_task_id, completed_base_qty, unhedged_exposure_base, state_version
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     state = excluded.state,
                     target_notional_usdt = excluded.target_notional_usdt,
@@ -1002,7 +1054,11 @@ class SqliteStateStore(BaseStateStore):
                     auto_execute_authorized = excluded.auto_execute_authorized,
                     reserved_margin_usdt = excluded.reserved_margin_usdt,
                     last_execution_task_id = excluded.last_execution_task_id,
-                    metadata_json = excluded.metadata_json
+                    metadata_json = excluded.metadata_json,
+                    active_execution_task_id = excluded.active_execution_task_id,
+                    completed_base_qty = excluded.completed_base_qty,
+                    unhedged_exposure_base = excluded.unhedged_exposure_base,
+                    state_version = excluded.state_version
                 """,
                 (
                     rec.task_id,
@@ -1034,6 +1090,10 @@ class SqliteStateStore(BaseStateStore):
                     str(rec.reserved_margin_usdt),
                     rec.last_execution_task_id,
                     rec.metadata_json,
+                    rec.active_execution_task_id,
+                    str(rec.completed_base_qty),
+                    str(rec.unhedged_exposure_base),
+                    int(rec.state_version),
                 ),
             )
             conn.commit()
@@ -1070,6 +1130,10 @@ class SqliteStateStore(BaseStateStore):
             reserved_margin_usdt=Decimal(str(r[26] or "0")),
             last_execution_task_id=str(r[27]) if r[27] is not None else None,
             metadata_json=str(r[28] or "{}"),
+            active_execution_task_id=str(r[29]) if len(r) > 29 and r[29] is not None else None,
+            completed_base_qty=Decimal(str(r[30] or "0")) if len(r) > 30 else Decimal("0"),
+            unhedged_exposure_base=Decimal(str(r[31] or "0")) if len(r) > 31 else Decimal("0"),
+            state_version=int(r[32] or 0) if len(r) > 32 else 0,
         )
 
     async def load_snipe_task(self, task_id: str) -> SnipeTaskRecord | None:
@@ -1085,7 +1149,8 @@ class SqliteStateStore(BaseStateStore):
                        last_success_ts_ms, last_failure_reason,
                        created_ts_ms, updated_ts_ms, next_poll_ts_ms,
                        poll_interval_sec, is_high_priority, auto_execute_authorized,
-                       reserved_margin_usdt, last_execution_task_id, metadata_json
+                       reserved_margin_usdt, last_execution_task_id, metadata_json,
+                       active_execution_task_id, completed_base_qty, unhedged_exposure_base, state_version
                 FROM snipe_tasks
                 WHERE task_id = ?
                 """,
@@ -1106,7 +1171,8 @@ class SqliteStateStore(BaseStateStore):
                        last_success_ts_ms, last_failure_reason,
                        created_ts_ms, updated_ts_ms, next_poll_ts_ms,
                        poll_interval_sec, is_high_priority, auto_execute_authorized,
-                       reserved_margin_usdt, last_execution_task_id, metadata_json
+                       reserved_margin_usdt, last_execution_task_id, metadata_json,
+                       active_execution_task_id, completed_base_qty, unhedged_exposure_base, state_version
                 FROM snipe_tasks
                 ORDER BY updated_ts_ms DESC
                 LIMIT ?
@@ -1114,6 +1180,259 @@ class SqliteStateStore(BaseStateStore):
                 (limit,),
             ).fetchall()
             return [self._row_to_snipe_task(r) for r in rows]
+
+    async def upsert_snipe_child_batch(self, batch: SnipeChildBatchRecord) -> None:
+        async with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                """
+                INSERT INTO snipe_child_batches (
+                    exec_task_id, snipe_task_id, ccy, spot_symbol, perp_symbol,
+                    planned_notional_usdt, reserved_usdt, status,
+                    baseline_spot_base, baseline_perp_base, baseline_liab_base,
+                    hedged_base_qty, hedged_notional_usdt, unhedged_base_qty,
+                    error_reason, created_ts_ms, updated_ts_ms, settled_ts_ms
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(exec_task_id) DO UPDATE SET
+                    reserved_usdt = excluded.reserved_usdt,
+                    status = excluded.status,
+                    baseline_spot_base = COALESCE(snipe_child_batches.baseline_spot_base, excluded.baseline_spot_base),
+                    baseline_perp_base = COALESCE(snipe_child_batches.baseline_perp_base, excluded.baseline_perp_base),
+                    baseline_liab_base = COALESCE(snipe_child_batches.baseline_liab_base, excluded.baseline_liab_base),
+                    hedged_base_qty = excluded.hedged_base_qty,
+                    hedged_notional_usdt = excluded.hedged_notional_usdt,
+                    unhedged_base_qty = excluded.unhedged_base_qty,
+                    error_reason = excluded.error_reason,
+                    updated_ts_ms = excluded.updated_ts_ms,
+                    settled_ts_ms = excluded.settled_ts_ms
+                """,
+                (
+                    batch.exec_task_id,
+                    batch.snipe_task_id,
+                    batch.ccy.upper(),
+                    batch.spot_symbol.upper(),
+                    batch.perp_symbol.upper(),
+                    str(batch.planned_notional_usdt),
+                    str(batch.reserved_usdt),
+                    batch.status,
+                    str(batch.baseline_spot_base) if batch.baseline_spot_base is not None else None,
+                    str(batch.baseline_perp_base) if batch.baseline_perp_base is not None else None,
+                    str(batch.baseline_liab_base) if batch.baseline_liab_base is not None else None,
+                    str(batch.hedged_base_qty),
+                    str(batch.hedged_notional_usdt),
+                    str(batch.unhedged_base_qty),
+                    batch.error_reason,
+                    batch.created_ts_ms,
+                    batch.updated_ts_ms,
+                    batch.settled_ts_ms,
+                ),
+            )
+            conn.commit()
+
+    @staticmethod
+    def _row_to_snipe_child_batch(r: tuple) -> SnipeChildBatchRecord:
+        return SnipeChildBatchRecord(
+            exec_task_id=str(r[0]),
+            snipe_task_id=str(r[1]),
+            ccy=str(r[2]),
+            spot_symbol=str(r[3]),
+            perp_symbol=str(r[4]),
+            planned_notional_usdt=Decimal(str(r[5])),
+            reserved_usdt=Decimal(str(r[6])),
+            status=str(r[7]),
+            baseline_spot_base=Decimal(str(r[8])) if r[8] not in (None, "") else None,
+            baseline_perp_base=Decimal(str(r[9])) if r[9] not in (None, "") else None,
+            baseline_liab_base=Decimal(str(r[10])) if r[10] not in (None, "") else None,
+            hedged_base_qty=Decimal(str(r[11] or "0")),
+            hedged_notional_usdt=Decimal(str(r[12] or "0")),
+            unhedged_base_qty=Decimal(str(r[13] or "0")),
+            error_reason=str(r[14] or ""),
+            created_ts_ms=int(r[15]),
+            updated_ts_ms=int(r[16]),
+            settled_ts_ms=int(r[17]) if r[17] is not None else None,
+        )
+
+    async def load_snipe_child_batch(self, exec_task_id: str) -> SnipeChildBatchRecord | None:
+        async with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(
+                """
+                SELECT exec_task_id, snipe_task_id, ccy, spot_symbol, perp_symbol,
+                       planned_notional_usdt, reserved_usdt, status,
+                       baseline_spot_base, baseline_perp_base, baseline_liab_base,
+                       hedged_base_qty, hedged_notional_usdt, unhedged_base_qty,
+                       error_reason, created_ts_ms, updated_ts_ms, settled_ts_ms
+                FROM snipe_child_batches
+                WHERE exec_task_id = ?
+                """,
+                (exec_task_id,),
+            ).fetchone()
+            return self._row_to_snipe_child_batch(row) if row is not None else None
+
+    async def list_snipe_child_batches(
+        self,
+        snipe_task_id: str | None = None,
+        *,
+        only_unsettled: bool = False,
+        limit: int = 500,
+    ) -> list[SnipeChildBatchRecord]:
+        async with self._lock:
+            conn = self._require_conn()
+            clauses: list[str] = []
+            params: list[object] = []
+            if snipe_task_id:
+                clauses.append("snipe_task_id = ?")
+                params.append(snipe_task_id)
+            if only_unsettled:
+                clauses.append("settled_ts_ms IS NULL")
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(limit)
+            rows = conn.execute(
+                f"""
+                SELECT exec_task_id, snipe_task_id, ccy, spot_symbol, perp_symbol,
+                       planned_notional_usdt, reserved_usdt, status,
+                       baseline_spot_base, baseline_perp_base, baseline_liab_base,
+                       hedged_base_qty, hedged_notional_usdt, unhedged_base_qty,
+                       error_reason, created_ts_ms, updated_ts_ms, settled_ts_ms
+                FROM snipe_child_batches
+                {where_sql}
+                ORDER BY created_ts_ms DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+            return [self._row_to_snipe_child_batch(r) for r in rows]
+
+    async def load_all_managed_orders(
+        self, *, symbols: set[str] | None = None, limit: int = 2000
+    ) -> list[PersistedOrderRecord]:
+        """Load persisted order ownership rows across all strategy tasks (optionally filtered by symbol)."""
+        async with self._lock:
+            conn = self._require_conn()
+            params: list[object] = []
+            where_sql = ""
+            if symbols:
+                clean_syms = sorted({s.strip().upper() for s in symbols if s.strip()})
+                if not clean_syms:
+                    return []
+                placeholders = ", ".join("?" for _ in clean_syms)
+                where_sql = f"WHERE UPPER(symbol) IN ({placeholders})"
+                params.extend(clean_syms)
+            params.append(limit)
+            rows = conn.execute(
+                f"""
+                SELECT task_id, client_order_id, exchange_order_id, venue, symbol, inst_type,
+                       side, order_type, price, qty_base, filled_qty_base,
+                       avg_fill_price, fee_paid, fee_ccy, status,
+                       created_ts_ms, updated_ts_ms,
+                       leg_type, leg_role, purpose,
+                       submission_unknown, not_found_count, last_query_ts_ms
+                FROM orders
+                {where_sql}
+                ORDER BY updated_ts_ms DESC, rowid DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+            records: list[PersistedOrderRecord] = []
+            for r in rows:
+                inst_type = InstrumentType(str(r[5]))
+                ord_type = OrderType(str(r[7]))
+                leg_type = (
+                    LegType(str(r[17]))
+                    if r[17]
+                    else (LegType.PERP if inst_type == InstrumentType.PERP else LegType.SPOT)
+                )
+                leg_role = (
+                    LegRole(str(r[18]))
+                    if r[18]
+                    else (
+                        LegRole.MAKER
+                        if ord_type in {OrderType.POST_ONLY, OrderType.LIMIT}
+                        else LegRole.TAKER
+                    )
+                )
+                purpose = (
+                    OrderPurpose(str(r[19]))
+                    if r[19]
+                    else (
+                        OrderPurpose.MAKER if leg_role == LegRole.MAKER else OrderPurpose.TAKER
+                    )
+                )
+                order = OrderState(
+                    client_order_id=str(r[1]),
+                    exchange_order_id=str(r[2]),
+                    venue=VenueId(str(r[3])),
+                    symbol=str(r[4]),
+                    inst_type=inst_type,
+                    side=OrderSide(str(r[6])),
+                    order_type=ord_type,
+                    price=Decimal(str(r[8])) if r[8] is not None else None,
+                    qty_base=Decimal(str(r[9])),
+                    filled_qty_base=Decimal(str(r[10])),
+                    avg_fill_price=Decimal(str(r[11])),
+                    fee_paid=Decimal(str(r[12])),
+                    fee_ccy=str(r[13]),
+                    status=OrderStatus(str(r[14])),
+                    created_ts_ms=int(r[15]),
+                    updated_ts_ms=int(r[16]),
+                )
+                records.append(
+                    PersistedOrderRecord(
+                        task_id=str(r[0]),
+                        order=order,
+                        leg_type=leg_type,
+                        leg_role=leg_role,
+                        purpose=purpose,
+                        submission_unknown=bool(r[20]),
+                        not_found_count=int(r[21] or 0),
+                        last_query_ts_ms=int(r[22] or 0),
+                    )
+                )
+            return records
+
+    async def load_fills_since(
+        self, since_ts_ms: int = 0, *, limit: int = 5000
+    ) -> list[tuple[str, FillEvent]]:
+        """Load persisted `(task_id, FillEvent)` rows at or after `since_ts_ms`."""
+        async with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(
+                """
+                SELECT task_id, venue, fill_id, client_order_id, exchange_order_id, symbol,
+                       inst_type, leg_type, leg_role, side, fill_price, fill_qty_base,
+                       fee, fee_ccy, is_maker, ts_ms
+                FROM fills
+                WHERE ts_ms >= ?
+                ORDER BY ts_ms ASC, rowid ASC
+                LIMIT ?
+                """,
+                (since_ts_ms, limit),
+            ).fetchall()
+            return [
+                (
+                    str(r[0]),
+                    FillEvent(
+                        fill_id=str(r[2]),
+                        client_order_id=str(r[3]),
+                        exchange_order_id=str(r[4]),
+                        venue=VenueId(r[1]),
+                        symbol=str(r[5]),
+                        inst_type=InstrumentType(r[6]),
+                        leg_type=LegType(r[7]),
+                        leg_role=LegRole(r[8]),
+                        side=OrderSide(r[9]),
+                        fill_price=Decimal(str(r[10])),
+                        fill_qty_base=Decimal(str(r[11])),
+                        fee=Decimal(str(r[12])),
+                        fee_ccy=str(r[13]),
+                        is_maker=bool(r[14]),
+                        ts_ms=int(r[15]),
+                    ),
+                )
+                for r in rows
+            ]
 
     async def record_borrow_observation(
         self,

@@ -1,11 +1,13 @@
 """Persistent background ArbitrageExecutionEngine supervisor with same-symbol mutex & recovery."""
 
 import asyncio
+import inspect
 import json
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from decimal import Decimal
+from typing import Any
 
 from loguru import logger
 
@@ -24,6 +26,7 @@ from funding_arb.core.enums import (
     ArbAction,
     ArbDirection,
     Environment,
+    InstrumentType,
     LegType,
     OrderType,
     TaskState,
@@ -35,6 +38,7 @@ from funding_arb.core.types import (
     FillEvent,
     LegSpec,
     OrderBookSnapshot,
+    OrderRequest,
     OrderState,
     TaskRecord,
     extract_base_ccy,
@@ -44,9 +48,16 @@ from funding_arb.core.types import (
 )
 from funding_arb.execution.accumulator import ExposureAccumulator
 from funding_arb.execution.engine import ArbitrageExecutionEngine
+from funding_arb.execution.hedge_metrics import HedgeLatencyTracker
 from funding_arb.gateways.base import BaseExchangeGateway
+from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
 from funding_arb.gateways.registry import create_gateway
 from funding_arb.monitor.notifier import BaseNotifier, NoopNotifier
+from funding_arb.risk.global_risk import (
+    CapitalReservationManager,
+    GlobalCapitalRiskGate,
+    GlobalRiskConfig,
+)
 from funding_arb.server.schemas import (
     CloseDraftResponse,
     FillItemResponse,
@@ -265,6 +276,7 @@ class _ManagedTask:
         engine: ArbitrageExecutionEngine,
         symbol_key: tuple[str, str],
         source_open_task_id: str | None = None,
+        parent_snipe_task_id: str | None = None,
         on_event: Callable[[], Awaitable[None] | None] | None = None,
     ) -> None:
         self.task_id = task_id
@@ -272,6 +284,7 @@ class _ManagedTask:
         self.engine = engine
         self.symbol_key = symbol_key
         self.source_open_task_id = source_open_task_id
+        self.parent_snipe_task_id = parent_snipe_task_id
         self._on_event = on_event
         self.recent_fills: list[FillEvent] = []
         self.updated_ts_ms: int = now_ms()
@@ -321,12 +334,17 @@ class TaskSupervisor:
         venue: VenueId = VenueId.OKX,
         default_account_mode: AccountMode | None = None,
         notifier: BaseNotifier | None = None,
-        gateway_factory: Callable[
-            [ExchangeConfig, ExchangeCredentials, AsyncEventBus], BaseExchangeGateway
-        ]
-        | None = None,
+        gateway_factory: Callable[..., BaseExchangeGateway] | None = None,
         engine_factory: Callable[..., ArbitrageExecutionEngine] | None = None,
         on_event: Callable[[], Awaitable[None] | None] | None = None,
+        rate_limiter: OkxRateLimiter | None = None,
+        hedge_tracker: HedgeLatencyTracker | None = None,
+        risk_config_provider: Callable[[], GlobalRiskConfig] | None = None,
+        reservation_manager: CapitalReservationManager | None = None,
+        capital_risk_gate: GlobalCapitalRiskGate | None = None,
+        account_gateway_provider: Callable[[], BaseExchangeGateway | None] | None = None,
+        reconcile_blocked_provider: Callable[[], bool] | None = None,
+        emergency_closing_provider: Callable[[], bool] | None = None,
     ) -> None:
         self.venue = venue
         self.default_account_mode = default_account_mode
@@ -339,12 +357,29 @@ class TaskSupervisor:
         self._gateway_factory = gateway_factory or create_gateway
         self._engine_factory = engine_factory or ArbitrageExecutionEngine
         self._on_event = on_event
+        self.rate_limiter = rate_limiter
+        self.hedge_tracker = hedge_tracker
+        self._risk_config_provider = risk_config_provider or GlobalRiskConfig
+        self.reservations = reservation_manager or CapitalReservationManager()
+        self._account_gateway_provider = account_gateway_provider
+        self._reconcile_blocked_provider = reconcile_blocked_provider
+        self._emergency_closing_provider = emergency_closing_provider
+        self.capital_risk_gate = capital_risk_gate or GlobalCapitalRiskGate(
+            reservations=self.reservations,
+            risk_config_provider=self._risk_config_provider,
+            reconcile_blocked_provider=reconcile_blocked_provider,
+            emergency_closing_provider=emergency_closing_provider,
+            venue=venue.value,
+            account_mode=default_account_mode or AccountMode.UNIFIED_MULTI_CCY,
+        )
 
         self._lock = asyncio.Lock()
         self._active_tasks: dict[str, _ManagedTask] = {}
         self._symbol_locks: dict[tuple[str, str], str] = {}
         self._history_configs: dict[str, AppConfig] = {}
         self._source_open_task_ids: dict[str, str] = {}
+        self._parent_snipe_task_ids: dict[str, str] = {}
+        self._self_reserved_open_tasks: set[str] = set()
         self._last_errors: dict[str, str] = {}
 
     async def startup(self) -> None:
@@ -359,6 +394,8 @@ class TaskSupervisor:
                     )
             if rec.source_open_task_id:
                 self._source_open_task_ids[rec.task_id] = rec.source_open_task_id
+            if rec.parent_snipe_task_id:
+                self._parent_snipe_task_ids[rec.task_id] = rec.parent_snipe_task_id
             persisted_err, _ = _extract_persisted_error_and_reason(rec)
             if persisted_err:
                 self._last_errors[rec.task_id] = persisted_err
@@ -488,29 +525,68 @@ class TaskSupervisor:
                     f"server_env={self.server_env.value!r}."
                 )
 
-            await self.state_store.save_task_config(
-                task_id,
-                cfg.model_dump_json(),
-                state=TaskState.IDLE,
-                venue=self.venue,
-                spot_symbol=cfg.task.spot_symbol,
-                perp_symbol=cfg.task.perp_symbol,
-                direction=cfg.task.direction,
-                action=cfg.task.action,
-                maker_leg=cfg.task.maker_leg,
-                source_open_task_id=req.source_open_task_id,
-            )
-            self._history_configs[task_id] = cfg
-            if req.source_open_task_id:
-                self._source_open_task_ids[task_id] = req.source_open_task_id
-            self._last_errors.pop(task_id, None)
+            created_bus: AsyncEventBus | None = None
+            created_gw: BaseExchangeGateway | None = None
+            if cfg.task.action == ArbAction.OPEN:
+                created_bus = AsyncEventBus()
+                created_gw = self._create_gateway(cfg.exchange, creds, created_bus)
+                try:
+                    await created_gw.connect()
+                    cfg, planned_notional = await self._enforce_open_risk_gate_locked(
+                        cfg,
+                        creds,
+                        task_id=task_id,
+                        parent_snipe_task_id=req.parent_snipe_task_id,
+                        gateway=created_gw,
+                    )
+                except Exception:
+                    with suppress(Exception):
+                        await created_gw.close()
+                    raise
+                if not req.parent_snipe_task_id:
+                    await self.reservations.restore_reservation(
+                        task_id, cfg.task.symbol_base, planned_notional
+                    )
+                    self._self_reserved_open_tasks.add(task_id)
 
-            managed = self._launch_engine_locked(
-                cfg,
-                creds,
-                sym_key,
-                source_open_task_id=req.source_open_task_id,
-            )
+            try:
+                await self.state_store.save_task_config(
+                    task_id,
+                    cfg.model_dump_json(),
+                    state=TaskState.IDLE,
+                    venue=self.venue,
+                    spot_symbol=cfg.task.spot_symbol,
+                    perp_symbol=cfg.task.perp_symbol,
+                    direction=cfg.task.direction,
+                    action=cfg.task.action,
+                    maker_leg=cfg.task.maker_leg,
+                    source_open_task_id=req.source_open_task_id,
+                    parent_snipe_task_id=req.parent_snipe_task_id,
+                )
+                self._history_configs[task_id] = cfg
+                if req.source_open_task_id:
+                    self._source_open_task_ids[task_id] = req.source_open_task_id
+                if req.parent_snipe_task_id:
+                    self._parent_snipe_task_ids[task_id] = req.parent_snipe_task_id
+                self._last_errors.pop(task_id, None)
+
+                managed = self._launch_engine_locked(
+                    cfg,
+                    creds,
+                    sym_key,
+                    source_open_task_id=req.source_open_task_id,
+                    parent_snipe_task_id=req.parent_snipe_task_id,
+                    bus=created_bus,
+                    gateway=created_gw,
+                )
+            except Exception:
+                if created_gw is not None:
+                    with suppress(Exception):
+                        await created_gw.close()
+                if task_id in self._self_reserved_open_tasks:
+                    self._self_reserved_open_tasks.discard(task_id)
+                    await self.reservations.release(task_id, cfg.task.symbol_base)
+                raise
 
         return await self._snapshot_from_managed(managed)
 
@@ -577,15 +653,228 @@ class TaskSupervisor:
             src_open = rec.source_open_task_id or self._source_open_task_ids.get(task_id)
             if src_open:
                 self._source_open_task_ids[task_id] = src_open
-            managed = self._launch_engine_locked(
-                cfg,
-                creds,
-                sym_key,
-                preloaded_fills=fills,
-                source_open_task_id=src_open,
-            )
+            parent_snipe = rec.parent_snipe_task_id or self._parent_snipe_task_ids.get(task_id)
+            if parent_snipe:
+                self._parent_snipe_task_ids[task_id] = parent_snipe
+
+            created_bus: AsyncEventBus | None = None
+            created_gw: BaseExchangeGateway | None = None
+            if cfg.task.action == ArbAction.OPEN:
+                acc_hist = await self._replay_accumulator(task_id, cfg, rec)
+                rem_notional: Decimal | None = None
+                if cfg.task.target_notional_usdt is not None:
+                    rem_notional = max(
+                        Decimal("0"),
+                        cfg.task.target_notional_usdt - acc_hist.maker_filled_notional_usdt,
+                    )
+                elif cfg.task.target_base_qty is not None:
+                    rem_base = max(
+                        Decimal("0"),
+                        cfg.task.target_base_qty - acc_hist.gross_maker_filled_base,
+                    )
+                    if rem_base <= Decimal("0"):
+                        rem_notional = Decimal("0")
+                if rem_notional is None or rem_notional > Decimal("0"):
+                    created_bus = AsyncEventBus()
+                    created_gw = self._create_gateway(cfg.exchange, creds, created_bus)
+                    try:
+                        await created_gw.connect()
+                        cfg, planned_notional = await self._enforce_open_risk_gate_locked(
+                            cfg,
+                            creds,
+                            task_id=task_id,
+                            parent_snipe_task_id=parent_snipe,
+                            planned_notional_override=rem_notional,
+                            gateway=created_gw,
+                        )
+                    except Exception:
+                        with suppress(Exception):
+                            await created_gw.close()
+                        raise
+                    if not parent_snipe:
+                        await self.reservations.restore_reservation(
+                            task_id, cfg.task.symbol_base, planned_notional
+                        )
+                        self._self_reserved_open_tasks.add(task_id)
+
+            try:
+                managed = self._launch_engine_locked(
+                    cfg,
+                    creds,
+                    sym_key,
+                    preloaded_fills=fills,
+                    source_open_task_id=src_open,
+                    parent_snipe_task_id=parent_snipe,
+                    bus=created_bus,
+                    gateway=created_gw,
+                )
+            except Exception:
+                if created_gw is not None:
+                    with suppress(Exception):
+                        await created_gw.close()
+                if task_id in self._self_reserved_open_tasks:
+                    self._self_reserved_open_tasks.discard(task_id)
+                    await self.reservations.release(task_id, cfg.task.symbol_base)
+                raise
 
         return await self._snapshot_from_managed(managed)
+
+    def _create_gateway(
+        self, ex_cfg: ExchangeConfig, creds: ExchangeCredentials, bus: AsyncEventBus
+    ) -> BaseExchangeGateway:
+        if self.rate_limiter is not None:
+            try:
+                sig = inspect.signature(self._gateway_factory)
+                if "rate_limiter" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    return self._gateway_factory(ex_cfg, creds, bus, rate_limiter=self.rate_limiter)
+            except (TypeError, ValueError):
+                pass
+        return self._gateway_factory(ex_cfg, creds, bus)
+
+    def _build_pre_order_risk_gate(
+        self,
+        cfg: AppConfig,
+        parent_snipe_task_id: str | None,
+        gateway: BaseExchangeGateway,
+    ) -> Callable[[OrderRequest], Awaitable[tuple[bool, str]]]:
+        async def _gate(req: OrderRequest) -> tuple[bool, str]:
+            ref_price = req.price if req.price is not None and req.price > Decimal("0") else None
+            planned_slice = (
+                (req.qty_base * ref_price)
+                if ref_price is not None and req.qty_base > Decimal("0")
+                else cfg.quoting.single_slice_usdt
+            )
+            also_exclude = {parent_snipe_task_id} if parent_snipe_task_id else None
+            ext_open = await self._compute_external_active_open_usdt(
+                excluding_task_id=cfg.task.task_id,
+                also_exclude_task_ids=also_exclude,
+            )
+            res = await self.capital_risk_gate.evaluate_open_risk(
+                ccy=cfg.task.symbol_base,
+                spot_symbol=cfg.task.spot_symbol,
+                perp_symbol=cfg.task.perp_symbol,
+                direction=cfg.task.direction,
+                planned_notional_usdt=planned_slice,
+                single_slice_usdt=cfg.quoting.single_slice_usdt,
+                ref_price=ref_price,
+                gateway=gateway,
+                excluding_task_id=cfg.task.task_id,
+                also_exclude_task_ids=also_exclude,
+                external_active_open_usdt=ext_open,
+                task_min_margin_ratio=cfg.risk.min_margin_ratio,
+                perp_leverage=Decimal(str(cfg.exchange.leverage)),
+                margin_leverage=Decimal(str(cfg.exchange.leverage)),
+                prefer_official_simulation=False,
+            )
+            return res.allowed, res.reason
+
+        return _gate
+
+    async def _compute_external_active_open_usdt(
+        self,
+        *,
+        excluding_task_id: str | None = None,
+        also_exclude_task_ids: set[str] | None = None,
+    ) -> Decimal:
+        total = Decimal("0")
+        excluded = set(also_exclude_task_ids or set())
+        if excluding_task_id:
+            excluded.add(excluding_task_id)
+        for m in list(self._active_tasks.values()):
+            if m.task_id in excluded or (m.parent_snipe_task_id and m.parent_snipe_task_id in excluded):
+                continue
+            if m.config.task.action != ArbAction.OPEN:
+                continue
+            held = await self.reservations.reserved_for_task(m.task_id)
+            parent_held = (
+                await self.reservations.reserved_for_task(m.parent_snipe_task_id)
+                if m.parent_snipe_task_id
+                else Decimal("0")
+            )
+            if held <= Decimal("0") and parent_held <= Decimal("0"):
+                rem = m.config.task.target_notional_usdt or Decimal("0")
+                filled = m.engine.accumulator.maker_filled_notional_usdt
+                if rem > filled:
+                    total += rem - filled
+        return total
+
+    async def _enforce_open_risk_gate_locked(
+        self,
+        cfg: AppConfig,
+        creds: ExchangeCredentials,
+        *,
+        task_id: str,
+        parent_snipe_task_id: str | None = None,
+        planned_notional_override: Decimal | None = None,
+        gateway: BaseExchangeGateway | None = None,
+    ) -> tuple[AppConfig, Decimal]:
+        global_cfg = self._risk_config_provider()
+        eff_min_mr = max(cfg.risk.min_margin_ratio, global_cfg.min_margin_ratio)
+        if eff_min_mr != cfg.risk.min_margin_ratio:
+            cfg = cfg.model_copy(
+                update={"risk": cfg.risk.model_copy(update={"min_margin_ratio": eff_min_mr})}
+            )
+
+        gw = gateway or (
+            self._account_gateway_provider() if self._account_gateway_provider is not None else None
+        )
+        ephemeral_gw: BaseExchangeGateway | None = None
+        if gw is None:
+            ephemeral_gw = self._create_gateway(cfg.exchange, creds, AsyncEventBus())
+            await ephemeral_gw.connect()
+            gw = ephemeral_gw
+
+        try:
+            ref_price: Decimal | None = None
+            with suppress(Exception):
+                ob = await gw.get_orderbook(cfg.task.spot_symbol, InstrumentType.SPOT, depth=5)
+                if ob is not None:
+                    ref_price = ob.mid_price
+
+            planned_notional = planned_notional_override or cfg.task.target_notional_usdt
+            if planned_notional is None or planned_notional <= Decimal("0"):
+                if (
+                    cfg.task.target_base_qty is not None
+                    and ref_price is not None
+                    and ref_price > Decimal("0")
+                ):
+                    planned_notional = cfg.task.target_base_qty * ref_price
+                else:
+                    raise ConfigValidationError(
+                        f"无法确定 {cfg.task.spot_symbol} 计划开仓名义价值 (缺少参考价或 target_notional_usdt)，风控拒绝开仓"
+                    )
+
+            also_exclude = {parent_snipe_task_id} if parent_snipe_task_id else None
+            ext_open = await self._compute_external_active_open_usdt(
+                excluding_task_id=task_id,
+                also_exclude_task_ids=also_exclude,
+            )
+            res = await self.capital_risk_gate.evaluate_open_risk(
+                ccy=cfg.task.symbol_base,
+                spot_symbol=cfg.task.spot_symbol,
+                perp_symbol=cfg.task.perp_symbol,
+                direction=cfg.task.direction,
+                planned_notional_usdt=planned_notional,
+                single_slice_usdt=cfg.quoting.single_slice_usdt,
+                ref_price=ref_price,
+                gateway=gw,
+                excluding_task_id=task_id,
+                also_exclude_task_ids=also_exclude,
+                external_active_open_usdt=ext_open,
+                task_min_margin_ratio=eff_min_mr,
+                perp_leverage=Decimal(str(cfg.exchange.leverage)),
+                margin_leverage=Decimal(str(cfg.exchange.leverage)),
+                prefer_official_simulation=True,
+            )
+            if not res.allowed:
+                raise ConfigValidationError(f"全局资金与保证金风控拒绝开仓: {res.reason}")
+            return cfg, planned_notional
+        finally:
+            if ephemeral_gw is not None:
+                with suppress(Exception):
+                    await ephemeral_gw.close()
 
     def _launch_engine_locked(
         self,
@@ -595,15 +884,32 @@ class TaskSupervisor:
         *,
         preloaded_fills: list[FillEvent] | None = None,
         source_open_task_id: str | None = None,
+        parent_snipe_task_id: str | None = None,
+        bus: AsyncEventBus | None = None,
+        gateway: BaseExchangeGateway | None = None,
     ) -> _ManagedTask:
-        bus = AsyncEventBus()
-        gateway = self._gateway_factory(cfg.exchange, creds, bus)
+        bus = bus or AsyncEventBus()
+        gateway = gateway or self._create_gateway(cfg.exchange, creds, bus)
+        engine_kwargs: dict[str, Any] = {
+            "state_store": self.state_store,
+            "notifier": self.notifier,
+        }
+        try:
+            sig = inspect.signature(self._engine_factory)
+            has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            if self.hedge_tracker is not None and (has_kw or "hedge_tracker" in sig.parameters):
+                engine_kwargs["hedge_tracker"] = self.hedge_tracker
+            if has_kw or "pre_order_risk_gate" in sig.parameters:
+                engine_kwargs["pre_order_risk_gate"] = self._build_pre_order_risk_gate(
+                    cfg, parent_snipe_task_id, gateway
+                )
+        except (TypeError, ValueError):
+            pass
         engine = self._engine_factory(
             cfg,
             gateway,
             bus,
-            state_store=self.state_store,
-            notifier=self.notifier,
+            **engine_kwargs,
         )
         managed = _ManagedTask(
             task_id=cfg.task.task_id,
@@ -611,6 +917,7 @@ class TaskSupervisor:
             engine=engine,
             symbol_key=sym_key,
             source_open_task_id=source_open_task_id,
+            parent_snipe_task_id=parent_snipe_task_id,
             on_event=self._on_event,
         )
         if preloaded_fills:
@@ -645,6 +952,12 @@ class TaskSupervisor:
                     self._active_tasks.pop(task_id, None)
                 if self._symbol_locks.get(managed.symbol_key) == task_id:
                     self._symbol_locks.pop(managed.symbol_key, None)
+                self_reserved = task_id in self._self_reserved_open_tasks
+                if self_reserved:
+                    self._self_reserved_open_tasks.discard(task_id)
+            if self_reserved:
+                with suppress(Exception):
+                    await self.reservations.release(task_id, managed.config.task.symbol_base)
             await managed._emit_change()
 
     async def stop_task(self, task_id: str, *, reason: str = "manual_stop") -> TaskSnapshotResponse:
@@ -930,6 +1243,181 @@ class TaskSupervisor:
             direction, closed_spot=closed_spot, closed_perp=closed_perp
         )
 
+    async def get_execution_settlement_status(self, task_id: str) -> dict[str, Any]:
+        """Inspect real active/persisted child execution progress, double-leg hedged qty, and unknown orders."""
+        async with self._lock:
+            managed = self._active_tasks.get(task_id)
+        if managed is not None:
+            acc = managed.engine.accumulator
+            cfg = managed.config
+            state = managed.engine.fsm.state
+            is_terminal = managed.engine.fsm.is_terminal
+            is_active = not is_terminal and not managed.done
+            direction = cfg.task.direction
+            last_error = (
+                managed.engine.last_error
+                or managed.last_error
+                or self._last_errors.get(task_id)
+            )
+            orders = await self.state_store.load_task_orders(task_id)
+        else:
+            rec = await self.state_store.load_task_record(task_id)
+            if rec is None:
+                return {
+                    "exists": False,
+                    "task_id": task_id,
+                    "is_active": False,
+                    "is_terminal": True,
+                    "state": "MISSING",
+                    "hedged_base_qty": Decimal("0"),
+                    "hedged_notional_usdt": Decimal("0"),
+                    "gross_maker_filled_base": Decimal("0"),
+                    "maker_filled_notional_usdt": Decimal("0"),
+                    "gross_taker_filled_base": Decimal("0"),
+                    "taker_filled_notional_usdt": Decimal("0"),
+                    "unhedged_base_qty": Decimal("0"),
+                    "in_flight_hedge_base": Decimal("0"),
+                    "has_unknown_in_flight": False,
+                    "has_unknown_orders": False,
+                    "open_order_count": 0,
+                    "last_error": "execution task record not found",
+                }
+            cfg = self._resolve_config_for_record(rec)
+            acc = await self._replay_accumulator(task_id, cfg, rec)
+            state = rec.state
+            is_terminal = state in {TaskState.COMPLETED, TaskState.HALTED}
+            is_active = False
+            direction = (
+                (cfg.task.direction if cfg is not None else rec.direction)
+                or ArbDirection.NEGATIVE
+            )
+            persisted_err, _ = _extract_persisted_error_and_reason(rec)
+            last_error = self._last_errors.get(task_id) or persisted_err
+            orders = await self.state_store.load_task_orders(task_id)
+
+        hedged_base = acc.paired_close_qty_base(direction)
+        maker_avg = _compute_avg_price(
+            acc.maker_filled_notional_usdt, acc.gross_maker_filled_base
+        )
+        taker_avg = _compute_avg_price(
+            acc.taker_filled_notional_usdt, acc.gross_taker_filled_base
+        )
+        ref_px = taker_avg or maker_avg
+        hedged_notional = (
+            (hedged_base * ref_px).quantize(Decimal("0.0001"))
+            if hedged_base > Decimal("0") and ref_px is not None and ref_px > Decimal("0")
+            else Decimal("0")
+        )
+        open_orders = [o for o in orders if not o.order.status.is_terminal]
+        unknown_orders = [o for o in orders if o.submission_unknown]
+        return {
+            "exists": True,
+            "task_id": task_id,
+            "is_active": is_active,
+            "is_terminal": is_terminal,
+            "state": state.value,
+            "hedged_base_qty": hedged_base,
+            "hedged_notional_usdt": hedged_notional,
+            "gross_maker_filled_base": acc.gross_maker_filled_base,
+            "maker_filled_notional_usdt": acc.maker_filled_notional_usdt,
+            "gross_taker_filled_base": acc.gross_taker_filled_base,
+            "taker_filled_notional_usdt": acc.taker_filled_notional_usdt,
+            "unhedged_base_qty": acc.confirmed_net_exposure_base,
+            "in_flight_hedge_base": acc.in_flight_hedge_qty_base,
+            "has_unknown_in_flight": acc.has_unknown_in_flight(),
+            "has_unknown_orders": bool(unknown_orders) or acc.has_unknown_in_flight(),
+            "open_order_count": len(open_orders),
+            "last_error": last_error or "",
+        }
+
+    async def stop_open_tasks_for_ccy(
+        self, ccy: str, *, reason: str = "risk_halt"
+    ) -> list[str]:
+        """Immediately stop any active OPEN tasks on `ccy` (used by position risk patrol & unwind)."""
+        target = ccy.strip().upper()
+        async with self._lock:
+            to_stop = [
+                m.task_id
+                for m in self._active_tasks.values()
+                if m.config.task.action == ArbAction.OPEN
+                and m.config.task.symbol_base.upper() == target
+            ]
+        stopped: list[str] = []
+        for tid in to_stop:
+            with suppress(Exception):
+                await self.stop_task(tid, reason=reason)
+                stopped.append(tid)
+        return stopped
+
+    async def list_managed_ccys(self) -> list[str]:
+        """Return base currencies with active or remaining strategy-owned OPEN positions."""
+        ccys: set[str] = set()
+        async with self._lock:
+            for m in self._active_tasks.values():
+                if m.config.task.action == ArbAction.OPEN:
+                    ccys.add(m.config.task.symbol_base.upper())
+        records = await self.state_store.list_task_records(limit=500)
+        for rec in records:
+            if rec.venue and rec.venue != self.venue:
+                continue
+            cfg = self._resolve_config_for_record(rec)
+            action = cfg.task.action if cfg is not None else rec.action
+            direction = cfg.task.direction if cfg is not None else rec.direction
+            spot_sym = cfg.task.spot_symbol if cfg is not None else rec.spot_symbol
+            if action != ArbAction.OPEN or not spot_sym:
+                continue
+            ccy = cfg.task.symbol_base.upper() if cfg is not None else extract_base_ccy(spot_sym)
+            if ccy in ccys:
+                continue
+            acc = await self._replay_accumulator(rec.task_id, cfg, rec)
+            rem = await self._remaining_close_qty(
+                rec.task_id, acc, direction or ArbDirection.NEGATIVE
+            )
+            if rem > Decimal("0") or abs(acc.confirmed_net_exposure_base) > Decimal("0"):
+                ccys.add(ccy)
+        return sorted(ccys)
+
+    async def compute_managed_position_cap(self, ccy: str) -> Decimal:
+        """Compute total strategy-owned open base quantity for `ccy` (never includes manual positions)."""
+        target = ccy.strip().upper()
+        total = Decimal("0")
+        seen_ids: set[str] = set()
+        async with self._lock:
+            active_copy = list(self._active_tasks.values())
+        for m in active_copy:
+            if (
+                m.config.task.action == ArbAction.OPEN
+                and m.config.task.symbol_base.upper() == target
+            ):
+                seen_ids.add(m.task_id)
+                total += await self._remaining_close_qty(
+                    m.task_id, m.engine.accumulator, m.config.task.direction
+                )
+        records = await self.state_store.list_task_records(limit=500)
+        for rec in records:
+            if rec.task_id in seen_ids:
+                continue
+            if rec.venue and rec.venue != self.venue:
+                continue
+            cfg = self._resolve_config_for_record(rec)
+            action = cfg.task.action if cfg is not None else rec.action
+            direction = cfg.task.direction if cfg is not None else rec.direction
+            spot_sym = cfg.task.spot_symbol if cfg is not None else rec.spot_symbol
+            if action != ArbAction.OPEN or not spot_sym:
+                continue
+            rec_ccy = (
+                cfg.task.symbol_base.upper()
+                if cfg is not None
+                else extract_base_ccy(spot_sym)
+            )
+            if rec_ccy != target:
+                continue
+            acc = await self._replay_accumulator(rec.task_id, cfg, rec)
+            total += await self._remaining_close_qty(
+                rec.task_id, acc, direction or ArbDirection.NEGATIVE
+            )
+        return max(Decimal("0"), total)
+
     async def get_task_snapshot(self, task_id: str) -> TaskSnapshotResponse:
         async with self._lock:
             managed = self._active_tasks.get(task_id)
@@ -1131,6 +1619,9 @@ class TaskSupervisor:
         src_open_id = managed.source_open_task_id or self._source_open_task_ids.get(
             cfg.task.task_id
         )
+        parent_snipe_id = managed.parent_snipe_task_id or self._parent_snipe_task_ids.get(
+            cfg.task.task_id
+        )
         rem_close_str = (
             (dec_to_str(rem_close_qty) or "0")
             if cfg.task.action == ArbAction.OPEN
@@ -1208,6 +1699,7 @@ class TaskSupervisor:
             recent_events=[TaskEventItemResponse(**ev) for ev in events[-20:]],
             recent_fills=[_fill_to_response(cfg.task.task_id, f) for f in fills[-15:]],
             source_open_task_id=src_open_id,
+            parent_snipe_task_id=parent_snipe_id,
             remaining_close_qty_base=rem_close_str,
         )
 
@@ -1286,6 +1778,7 @@ class TaskSupervisor:
         )
         can_close = action_val == ArbAction.OPEN.value and rem_close_qty > Decimal("0")
         src_open_id = rec.source_open_task_id or self._source_open_task_ids.get(rec.task_id)
+        parent_snipe_id = rec.parent_snipe_task_id or self._parent_snipe_task_ids.get(rec.task_id)
         rem_close_str = (
             (dec_to_str(rem_close_qty) or "0")
             if action_val == ArbAction.OPEN.value
@@ -1334,5 +1827,6 @@ class TaskSupervisor:
             updated_ts_ms=rec.updated_ts_ms,
             recent_fills=[_fill_to_response(rec.task_id, f) for f in fills[-15:]],
             source_open_task_id=src_open_id,
+            parent_snipe_task_id=parent_snipe_id,
             remaining_close_qty_base=rem_close_str,
         )

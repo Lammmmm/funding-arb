@@ -2,6 +2,7 @@
 
 from decimal import Decimal
 from pathlib import Path
+import time
 
 from fastapi.testclient import TestClient
 import httpx
@@ -72,10 +73,12 @@ def _mock_v2_okx_transport() -> httpx.MockTransport:
                 return httpx.Response(200, json={"code": "0", "data": [{"instId": "SOL-USDT-SWAP", "instType": "SWAP", "last": "100", "bidPx": "99.9", "askPx": "100.1", "volCcy24h": "2000000"}]})
             return httpx.Response(200, json={"code": "0", "data": [{"instId": "SOL-USDT", "instType": "SPOT", "last": "100", "bidPx": "99.9", "askPx": "100.1", "volCcy24h": "20000000"}]})
         if path == "/api/v5/public/funding-rate":
-            return httpx.Response(200, json={"code": "0", "data": [{"instId": "SOL-USDT-SWAP", "fundingRate": "-0.0015", "fundingTime": "1700000000000", "nextFundingTime": "1700028800000"}]})
+            cur_ms = int(time.time() * 1000)
+            return httpx.Response(200, json={"code": "0", "data": [{"instId": "SOL-USDT-SWAP", "fundingRate": "-0.0015", "fundingTime": str(cur_ms), "nextFundingTime": str(cur_ms + 28800000)}]})
         if path == "/api/v5/public/funding-rate-history":
+            cur_ms = int(time.time() * 1000)
             return httpx.Response(200, json={"code": "0", "data": [
-                {"instId": "SOL-USDT-SWAP", "fundingRate": "-0.0015", "realizedRate": "-0.0015", "fundingTime": str(1700000000000 - i * 28800000)}
+                {"instId": "SOL-USDT-SWAP", "fundingRate": "-0.0015", "realizedRate": "-0.0015", "fundingTime": str(cur_ms - i * 28800000)}
                 for i in range(10)
             ]})
         if path == "/api/v5/account/interest-limits":

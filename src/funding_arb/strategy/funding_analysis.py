@@ -232,6 +232,26 @@ def analyze_funding_dynamics(
     )
 
 
+def compute_incremental_margin_ratio(
+    direction: ArbDirection,
+    *,
+    perp_leverage: Decimal = Decimal("3"),
+    margin_leverage: Decimal = Decimal("3"),
+    spot_collateral_discount: Decimal = Decimal("0.85"),
+) -> Decimal:
+    """
+    Compute actual or verified incremental margin requirement ratio per 1 USDT pair notional.
+    - Negative Arb (Borrow & Sell Spot + Long Perp): `(1 / perp_leverage) + (1 / margin_leverage)`
+    - Positive Arb (Buy Spot + Short Perp): `max(1, (1 - spot_collateral_discount) + (1 / perp_leverage))`
+    """
+    p_lev = perp_leverage if perp_leverage > Decimal("0") else Decimal("3")
+    m_lev = margin_leverage if margin_leverage > Decimal("0") else Decimal("3")
+    if direction == ArbDirection.NEGATIVE:
+        return (Decimal("1") / p_lev) + (Decimal("1") / m_lev)
+    haircut = max(Decimal("0"), Decimal("1") - spot_collateral_discount)
+    return max(Decimal("1"), haircut + (Decimal("1") / p_lev))
+
+
 def compute_conservative_yield(
     *,
     current_funding_rate: Decimal,
@@ -248,7 +268,8 @@ def compute_conservative_yield(
     risk_buffer_bps: Decimal = Decimal("0"),
     holding_days_assumption: Decimal = Decimal("7"),
     persistence_discount: Decimal = Decimal("0.7"),
-    equity_leverage: Decimal = Decimal("1.5"),
+    equity_leverage: Decimal | None = None,
+    incremental_margin_ratio: Decimal | None = None,
 ) -> ConservativeYieldBreakdown:
     """
     Compute Instant, Historical, and Conservative net APRs + Capital ROE.
@@ -257,6 +278,8 @@ def compute_conservative_yield(
       conservative_daily_funding = max(0, min(current_daily, avg_24h_daily, avg_3d_daily)) * discount
     If `direction == NEGATIVE` and `borrow_rate_confirmed` is False (or `borrow_apr_pct is None`),
     conservative & net APRs are returned as `None` (never coerced to 0% borrow cost).
+    Capital ROE uses actual `incremental_margin_ratio` when provided (`1 / incremental_margin_ratio`),
+    never fabricating a hardcoded `1.5x` default multiplier.
     """
     eff_interval = interval_hours if interval_hours > Decimal("0") else Decimal("8")
     periods_per_day = Decimal("24") / eff_interval
@@ -280,6 +303,16 @@ def compute_conservative_yield(
     eff_hold = holding_days_assumption if holding_days_assumption > Decimal("0") else Decimal("7")
     daily_friction_rate = (total_friction_bps / BPS_DIVISOR) / eff_hold
 
+    if incremental_margin_ratio is not None and incremental_margin_ratio > Decimal("0"):
+        eff_lev = Decimal("1") / incremental_margin_ratio
+        roe_note = f"按实际增量保证金占用 {(incremental_margin_ratio * _PCT_MULTIPLIER):.1f}% 计算"
+    elif equity_leverage is not None and equity_leverage > Decimal("0"):
+        eff_lev = equity_leverage
+        roe_note = f"按指定资本杠杆 {equity_leverage:.2f}x 计算"
+    else:
+        eff_lev = Decimal("1")
+        roe_note = "按1.0x名义本金口径(未传入增量保证金占用)"
+
     if direction == ArbDirection.NEGATIVE and (not borrow_rate_confirmed or borrow_apr_pct is None):
         return ConservativeYieldBreakdown(
             instant_net_apr_pct=None,
@@ -291,7 +324,9 @@ def compute_conservative_yield(
             persistence_discount=persistence_discount,
             borrow_apr_pct=None,
             borrow_rate_confirmed=False,
-            equity_denominator_leverage=equity_leverage,
+            equity_denominator_leverage=eff_lev,
+            incremental_margin_ratio=incremental_margin_ratio,
+            roe_basis_note=roe_note,
         )
 
     eff_borrow_apr = (
@@ -326,7 +361,6 @@ def compute_conservative_yield(
     conservative_daily_funding = max(Decimal("0"), min_daily_gross) * persistence_discount
     conservative_daily_net = conservative_daily_funding - daily_borrow_rate - daily_friction_rate
     conservative_net_apr = conservative_daily_net * _DAYS_PER_YEAR * _PCT_MULTIPLIER
-    eff_lev = equity_leverage if equity_leverage > Decimal("0") else Decimal("1")
     capital_roe = conservative_net_apr * eff_lev
 
     return ConservativeYieldBreakdown(
@@ -340,6 +374,8 @@ def compute_conservative_yield(
         borrow_apr_pct=eff_borrow_apr,
         borrow_rate_confirmed=True,
         equity_denominator_leverage=eff_lev,
+        incremental_margin_ratio=incremental_margin_ratio,
+        roe_basis_note=roe_note,
     )
 
 

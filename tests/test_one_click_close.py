@@ -308,8 +308,8 @@ class _FakeCloseTestGateway(BaseExchangeGateway):
     async def get_account_health(self) -> AccountHealth:
         return AccountHealth(
             venue=VenueId.OKX,
-            total_equity_usd=Decimal("10000"),
-            available_margin_usd=Decimal("8000"),
+            total_equity_usd=Decimal("50000"),
+            available_margin_usd=Decimal("40000"),
             maintenance_margin_usd=Decimal("200"),
             margin_ratio=Decimal("10.0"),
         )

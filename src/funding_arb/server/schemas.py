@@ -136,6 +136,7 @@ class TaskCreateRequest(BaseModel):
 
     task_id: str | None = Field(default=None, min_length=3, max_length=64)
     source_open_task_id: str | None = Field(default=None, min_length=3)
+    parent_snipe_task_id: str | None = Field(default=None, min_length=3)
     env: Environment | None = None
     symbol_base: str | None = None
     symbol_quote: str = Field(default="USDT", min_length=1)
@@ -428,6 +429,7 @@ class TaskSnapshotResponse(BaseModel):
     recent_events: list[TaskEventItemResponse] = Field(default_factory=list)
     recent_fills: list[FillItemResponse] = Field(default_factory=list)
     source_open_task_id: str | None = None
+    parent_snipe_task_id: str | None = None
     remaining_close_qty_base: str | None = None
 
 
@@ -902,6 +904,16 @@ class SnipeTaskResponse(BaseModel):
     is_high_priority: bool
     auto_execute_authorized: bool
     reserved_margin_usdt: str
+    active_execution_task_id: str | None = None
+    last_execution_task_id: str | None = None
+    active_execution_state: str | None = None
+    completed_base_qty: str = "0"
+    unhedged_exposure_base: str = "0"
+    state_version: int = 0
+    reconciled_liability_base: str | None = None
+    reconciled_spot_net_base: str | None = None
+    reconciled_perp_base: str | None = None
+    reconciled_net_delta_base: str | None = None
 
 
 class EmergencyCloseAllRequest(BaseModel):

@@ -3280,6 +3280,7 @@
       loadV2SnipeTasks(),
       loadV2BorrowStats(),
       loadV2RiskConfig(),
+      loadV2ManagedPositions(),
       loadV2HedgeMetrics(),
     ]);
     connectDashboardWs();
@@ -3407,12 +3408,34 @@
         tbody.innerHTML = '<tr><td colspan="9" class="empty-cell">暂无抢币队列任务</td></tr>';
         return;
       }
-      tbody.innerHTML = items.map((t) => `
+      tbody.innerHTML = items.map((t) => {
+        const childId = t.active_execution_task_id || t.last_execution_task_id || "--";
+        const childState = t.active_execution_state ? ` (${t.active_execution_state})` : "";
+        const recParts = [];
+        if (t.reconciled_liability_base != null) recParts.push(`负债:${t.reconciled_liability_base}`);
+        if (t.reconciled_spot_net_base != null) recParts.push(`现货:${t.reconciled_spot_net_base}`);
+        if (t.reconciled_perp_base != null) recParts.push(`永续:${t.reconciled_perp_base}`);
+        if (t.reconciled_net_delta_base != null) recParts.push(`Delta:${t.reconciled_net_delta_base}`);
+        if (Number(t.unhedged_exposure_base || 0) !== 0) {
+          recParts.push(`未对冲:${t.unhedged_exposure_base}`);
+        }
+        return `
         <tr>
-          <td><strong>${escapeHtml(t.ccy)}</strong><div class="kpi-label mono">${escapeHtml(t.task_id)}</div></td>
-          <td class="num mono">${escapeHtml(t.target_notional_usdt)} / ${escapeHtml(t.completed_notional_usdt)} / ${escapeHtml(t.remaining_notional_usdt)}</td>
+          <td>
+            <strong>${escapeHtml(t.ccy)}</strong>
+            <div class="kpi-label mono">${escapeHtml(t.task_id)} (v${t.state_version ?? 0})</div>
+            <div class="kpi-label mono">子执行: ${escapeHtml(childId)}${escapeHtml(childState)}</div>
+          </td>
+          <td class="num mono">
+            <div>${escapeHtml(t.target_notional_usdt)} / ${escapeHtml(t.completed_notional_usdt)} / ${escapeHtml(t.remaining_notional_usdt)}</div>
+            <div class="kpi-label">已配对: ${escapeHtml(t.completed_base_qty || "0")} ${escapeHtml(t.ccy)}</div>
+          </td>
           <td class="num mono">${escapeHtml(t.last_borrow_avail_usdt ?? "--")}</td>
-          <td><span class="tag tag-info">${escapeHtml(t.state)}</span>${t.auto_execute_authorized ? '<div class="kpi-label text-pos">已授权实盘</div>' : '<div class="kpi-label">仅观察(DryRun)</div>'}</td>
+          <td>
+            <span class="tag tag-info">${escapeHtml(t.state)}</span>
+            ${t.auto_execute_authorized ? '<div class="kpi-label text-pos">已授权实盘</div>' : '<div class="kpi-label">仅观察(DryRun)</div>'}
+            ${recParts.length ? `<div class="kpi-label mono">${escapeHtml(recParts.join(" · "))}</div>` : ""}
+          </td>
           <td class="num mono">${t.query_count} / ${t.attempt_count} / ${t.success_count}</td>
           <td><div class="kpi-label mono">${t.last_success_ts_ms ? new Date(t.last_success_ts_ms).toLocaleTimeString() : "--"}</div><div class="kpi-label">${escapeHtml(t.last_failure_reason || "--")}</div></td>
           <td class="num mono">${t.waited_sec}s / ${t.poll_interval_sec}s</td>
@@ -3425,7 +3448,8 @@
             </div>
           </td>
         </tr>
-      `).join("");
+      `;
+      }).join("");
 
       tbody.querySelectorAll(".snipe-act").forEach((btn) => {
         btn.addEventListener("click", async () => {
@@ -3481,22 +3505,83 @@
     try {
       const cfg = await apiFetch("/api/v2/risk/config");
       const setVal = (id, v) => { const el = document.getElementById(id); if (el && v != null) el.value = String(v); };
+      const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = Boolean(v); };
       setVal("gr-single-coin-pct", cfg.single_coin_max_equity_pct);
       setVal("gr-total-pct", cfg.total_strategy_max_equity_pct);
       setVal("gr-single-exec", cfg.single_exec_max_usdt);
       setVal("gr-max-active", cfg.max_active_open_tasks);
+      setVal("gr-min-margin-pct", cfg.min_margin_ratio_pct ?? (cfg.min_margin_ratio != null ? String((Number(cfg.min_margin_ratio) * 100).toFixed(0)) : "150"));
       setVal("gr-min-apr", cfg.min_conservative_net_apr_pct);
       setVal("gr-exit-apr", cfg.exit_conservative_net_apr_pct);
       setVal("gr-discount", cfg.persistence_discount);
+      setVal("gr-min-hist-hours", cfg.min_history_coverage_hours);
+      setVal("gr-min-consistency-pct", cfg.min_24h_consistency_pct);
+      setVal("gr-depth-cov", cfg.min_depth_coverage_ratio);
       setVal("gr-poll-normal", cfg.normal_candidate_poll_sec);
       setVal("gr-poll-high", cfg.high_priority_poll_sec);
       setVal("gr-poll-active", cfg.active_snipe_poll_sec);
-      const enqEl = document.getElementById("gr-auto-enqueue");
-      if (enqEl) enqEl.checked = Boolean(cfg.auto_enqueue_candidates);
-      const liveEl = document.getElementById("gr-auto-live");
-      if (liveEl) liveEl.checked = Boolean(cfg.auto_live_execution_enabled);
+      setVal("gr-max-borrow-apr", cfg.max_borrow_apr_pct);
+      setChk("gr-max-borrow-enabled", cfg.max_borrow_apr_enabled);
+      setChk("gr-auto-enqueue", cfg.auto_enqueue_candidates);
+      setChk("gr-auto-live", cfg.auto_live_execution_enabled);
+      setChk("gr-auto-emergency-reduce", cfg.auto_emergency_reduce_enabled);
+      setChk("gr-auto-exit-signal", cfg.auto_exit_on_signal_enabled);
       const liveBanner = document.getElementById("v2-live-auto-banner");
       if (liveBanner) liveBanner.classList.toggle("hidden", !cfg.auto_live_execution_enabled);
+
+      const emBar = document.getElementById("v2-emergency-status-bar");
+      if (emBar) {
+        const resSnap = cfg.reservations || {};
+        emBar.textContent =
+          `暂停全部新开仓(pause_new_tasks): ${cfg.pause_new_tasks ? "是" : "否"} | ` +
+          `仅降敞口模式(reduce_only): ${cfg.reduce_only_mode ? "是" : "否"} | ` +
+          `对账阻断: ${cfg.reconcile_blocked ? `是 (${cfg.reconcile_reason || "待核验"})` : "否"} | ` +
+          `保证金底线: ${cfg.min_margin_ratio_pct || "150"}% | ` +
+          `在途资金预留: ${resSnap.total_reserved_usdt || "0"} U`;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  async function loadV2ManagedPositions() {
+    const tbody = document.getElementById("v2-managed-positions-tbody");
+    const patrolBar = document.getElementById("v2-patrol-status-bar");
+    if (!tbody && !patrolBar) return;
+    try {
+      const [patrol, rows] = await Promise.all([
+        apiFetch("/api/v2/positions/patrol").catch(() => null),
+        apiFetch("/api/v2/positions/managed").catch(() => []),
+      ]);
+      if (patrolBar && patrol) {
+        const blocks = Object.keys(patrol.unresolved_blocks || {});
+        patrolBar.textContent =
+          `巡检守护: ${patrol.running ? "后台常驻运行中" : "未启动(无凭据/待机)"} | ` +
+          `周期: ${patrol.poll_interval_sec ?? 10}s | 累计巡检: ${patrol.patrol_count ?? 0} 次 | ` +
+          `未解决敞口阻断: ${blocks.length ? blocks.join(",") : "无"}`;
+      }
+      if (!tbody) return;
+      if (!rows || !rows.length) {
+        tbody.innerHTML = '<tr><td colspan="9" class="empty-cell">暂无托管套利持仓</td></tr>';
+        return;
+      }
+      const fmtOpt = (val) => (val == null ? '<span class="kpi-label">未获取</span>' : escapeHtml(val));
+      tbody.innerHTML = rows.map((r) => `
+        <tr>
+          <td><strong>${escapeHtml(r.base_ccy)}</strong><div class="kpi-label">${escapeHtml(r.direction)}</div></td>
+          <td class="num mono">${escapeHtml(r.spot_net_base)} <div class="kpi-label">债:${escapeHtml(r.spot_liability_base)} / 息:${escapeHtml(r.spot_accrued_interest_base)}</div></td>
+          <td class="num mono">${escapeHtml(r.perp_base)}</td>
+          <td class="num mono">${escapeHtml(r.net_delta_base)} <div class="kpi-label">${escapeHtml(r.net_delta_usdt)} U</div></td>
+          <td class="num mono">${fmtOpt(r.realized_funding_usd)}</td>
+          <td class="num mono">${fmtOpt(r.realized_borrow_interest_usd)}</td>
+          <td class="num mono">${fmtOpt(r.realized_trading_fee_usd)}</td>
+          <td class="num mono">${fmtOpt(r.basis_floating_pnl_usd)}</td>
+          <td>
+            <div>${r.exit_signal ? `<span class="tag tag-danger">${escapeHtml(r.exit_signal)}</span>` : '<span class="tag tag-info">正常</span>'}</div>
+            <div class="kpi-label">${escapeHtml(r.action_taken || r.exit_reason || r.data_completeness_note || "--")}</div>
+          </td>
+        </tr>
+      `).join("");
     } catch {
       // ignore
     }
@@ -3554,12 +3639,14 @@
     try {
       const data = await apiFetch("/api/v2/hedge-metrics");
       const s = data.summary || {};
+      const sn = data.snipe_latency || {};
       const rl = data.rate_limiter || {};
       bar.textContent =
-        `样本数: ${s.sample_count || 0} | 下单延迟 P50/P95/P99: ${s.p50_submit_ms ?? "--"}/${s.p95_submit_ms ?? "--"}/${s.p99_submit_ms ?? "--"} ms | ` +
-        `完成延迟 P95: ${s.p95_total_ms ?? "--"} ms | 平均滑点: ${s.avg_slippage_bps ?? "--"} bps | ` +
-        `最大未对冲: ${s.max_unhedged_usdt || "0.00"} U | 单腿失败: ${s.single_leg_failure_count || 0} | 超时(>3s): ${s.timeout_breach_count || 0} | ` +
-        `限频器总请求: ${rl.total_requests || 0} / 退避命中: ${rl.total_rate_limit_hits || 0}`;
+        `对冲样本: ${s.sample_count || 0} | 下单延迟 P50/P95/P99: ${s.p50_submit_ms ?? "--"}/${s.p95_submit_ms ?? "--"}/${s.p99_submit_ms ?? "--"} ms | ` +
+        `完成P95: ${s.p95_total_ms ?? "--"} ms | 滑点: ${s.avg_slippage_bps ?? "--"} bps | ` +
+        `最大未对冲: ${s.max_unhedged_usdt || "0.00"} U | 单腿失败: ${s.single_leg_failure_count || 0} | 超时(>3s): ${s.timeout_breach_count || 0} || ` +
+        `抢币轮询样本: ${sn.sample_count || 0} | 借币API P50/P95/P99: ${sn.p50_api_latency_ms ?? "--"}/${sn.p95_api_latency_ms ?? "--"}/${sn.p99_api_latency_ms ?? "--"} ms | ` +
+        `发现->提交P95: ${sn.p95_discovery_to_submit_ms ?? "--"} ms | 限频请求/退避: ${rl.total_requests || 0}/${rl.total_rate_limit_hits || 0}`;
     } catch {
       // ignore
     }
@@ -3601,8 +3688,14 @@
     document.getElementById("btn-refresh-snipe")?.addEventListener("click", loadV2SnipeTasks);
     document.getElementById("btn-refresh-borrow-stats")?.addEventListener("click", loadV2BorrowStats);
     document.getElementById("btn-dn-research")?.addEventListener("click", loadV2DeltaNeutral);
+    document.getElementById("btn-refresh-managed-pos")?.addEventListener("click", loadV2ManagedPositions);
     document.getElementById("btn-refresh-v2-risk")?.addEventListener("click", async () => {
-      await Promise.all([loadV2RiskConfig(), loadV2ExtremeStress(), loadV2HedgeMetrics()]);
+      await Promise.all([
+        loadV2RiskConfig(),
+        loadV2ManagedPositions(),
+        loadV2ExtremeStress(),
+        loadV2HedgeMetrics(),
+      ]);
     });
 
     document.getElementById("btn-send-daily-report")?.addEventListener("click", async () => {
@@ -3629,18 +3722,26 @@
             total_strategy_max_equity_pct: document.getElementById("gr-total-pct").value.trim(),
             single_exec_max_usdt: document.getElementById("gr-single-exec").value.trim(),
             max_active_open_tasks: Number(document.getElementById("gr-max-active").value),
+            min_margin_ratio_pct: document.getElementById("gr-min-margin-pct").value.trim(),
             min_conservative_net_apr_pct: document.getElementById("gr-min-apr").value.trim(),
             exit_conservative_net_apr_pct: document.getElementById("gr-exit-apr").value.trim(),
             persistence_discount: document.getElementById("gr-discount").value.trim(),
+            min_history_coverage_hours: document.getElementById("gr-min-hist-hours").value.trim(),
+            min_24h_consistency_pct: document.getElementById("gr-min-consistency-pct").value.trim(),
+            min_depth_coverage_ratio: document.getElementById("gr-depth-cov").value.trim(),
             normal_candidate_poll_sec: Number(document.getElementById("gr-poll-normal").value),
             high_priority_poll_sec: Number(document.getElementById("gr-poll-high").value),
             active_snipe_poll_sec: Number(document.getElementById("gr-poll-active").value),
+            max_borrow_apr_enabled: document.getElementById("gr-max-borrow-enabled").checked,
+            max_borrow_apr_pct: document.getElementById("gr-max-borrow-apr").value.trim(),
             auto_enqueue_candidates: document.getElementById("gr-auto-enqueue").checked,
             auto_live_execution_enabled: autoLive,
+            auto_emergency_reduce_enabled: document.getElementById("gr-auto-emergency-reduce").checked,
+            auto_exit_on_signal_enabled: document.getElementById("gr-auto-exit-signal").checked,
           }),
         });
         showToast("全局风控配置已保存");
-        await loadV2RiskConfig();
+        await Promise.all([loadV2RiskConfig(), loadV2ManagedPositions()]);
       } catch (err) {
         showToast(`保存失败: ${err.message}`, "error");
       }
@@ -3649,11 +3750,12 @@
     document.getElementById("btn-em-pause-new")?.addEventListener("click", async () => {
       const res = await apiFetch("/api/v2/emergency/pause-new", { method: "POST", body: JSON.stringify({ enabled: true }) });
       showToast(`已暂停所有新任务 (${res.pause_new_tasks})`);
+      await loadV2RiskConfig();
     });
     document.getElementById("btn-em-stop-snipers")?.addEventListener("click", async () => {
       const res = await apiFetch("/api/v2/emergency/stop-snipers", { method: "POST" });
       showToast(`已停止 ${res.stopped_snipe_tasks} 个抢币任务`);
-      await loadV2SnipeTasks();
+      await Promise.all([loadV2SnipeTasks(), loadV2RiskConfig()]);
     });
     document.getElementById("btn-em-cancel-open")?.addEventListener("click", async () => {
       const res = await apiFetch("/api/v2/emergency/cancel-open-orders", { method: "POST" });
@@ -3662,6 +3764,7 @@
     document.getElementById("btn-em-reduce-only")?.addEventListener("click", async () => {
       const res = await apiFetch("/api/v2/emergency/reduce-only", { method: "POST", body: JSON.stringify({ enabled: true }) });
       showToast(`已开启仅降敞口模式 (${res.reduce_only_mode})`);
+      await loadV2RiskConfig();
     });
     document.getElementById("btn-em-close-all")?.addEventListener("click", async () => {
       const phrase = window.prompt(

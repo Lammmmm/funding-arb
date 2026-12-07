@@ -718,10 +718,10 @@
         <table class="data-table">
           <thead>
             <tr>
-              <th>币种</th>
-              <th class="num">目标 / 已成 / 剩余(U)</th>
+              <th>币种 / 关联子批次</th>
+              <th class="num">目标 / 已配对 / 剩余(U)</th>
               <th class="num">当前可借(U)</th>
-              <th>状态</th>
+              <th>状态 / 对账明细</th>
               <th class="num">查询 / 尝试 / 成功</th>
               <th>最近成功 / 失败原因</th>
               <th class="num">已等待 / 频率 / 下次</th>
@@ -787,22 +787,63 @@
       <div id="v2-live-auto-banner" class="inline-alert hidden">
         已开启「自动实盘抢币执行」总开关！所有勾选单任务实盘授权的队列将在额度满足时自动发单。
       </div>
+      <div id="v2-emergency-status-bar" class="metric-cell mono" style="margin-bottom:8px">
+        全局安全状态加载中...
+      </div>
 
       <form id="v2-risk-form" class="inline-filter-bar">
         <label>单币种上限(%权益)<input id="gr-single-coin-pct" type="text" value="5" /></label>
         <label>总策略上限(%权益)<input id="gr-total-pct" type="text" value="50" /></label>
         <label>单次执行上限(U)<input id="gr-single-exec" type="text" value="500" /></label>
         <label>活跃建仓上限<input id="gr-max-active" type="number" min="1" max="20" value="3" /></label>
+        <label>最低维持保证金率(%)<input id="gr-min-margin-pct" type="text" value="150" /></label>
         <label>最低保守APR(%)<input id="gr-min-apr" type="text" value="30" /></label>
         <label>退出滞回APR(%)<input id="gr-exit-apr" type="text" value="10" /></label>
         <label>持久性折扣<input id="gr-discount" type="text" value="0.7" /></label>
+        <label>最短历史覆盖(h)<input id="gr-min-hist-hours" type="text" value="24" /></label>
+        <label>24h一致性(%)<input id="gr-min-consistency-pct" type="text" value="80" /></label>
+        <label>深度覆盖倍数<input id="gr-depth-cov" type="text" value="2.0" /></label>
         <label>普通轮询(s)<input id="gr-poll-normal" type="text" value="30" /></label>
         <label>高优轮询(s)<input id="gr-poll-high" type="text" value="5" /></label>
         <label>活跃轮询(s)<input id="gr-poll-active" type="text" value="2" /></label>
+        <label class="filter-check"><input id="gr-max-borrow-enabled" type="checkbox" /><span>启用借币APR上限</span></label>
+        <label>借币APR上限(%)<input id="gr-max-borrow-apr" type="text" value="80" /></label>
         <label class="filter-check"><input id="gr-auto-enqueue" type="checkbox" /><span>允许自动入队</span></label>
         <label class="filter-check"><input id="gr-auto-live" type="checkbox" /><span>开启自动实盘执行</span></label>
+        <label class="filter-check"><input id="gr-auto-emergency-reduce" type="checkbox" /><span>允许异常自动减仓</span></label>
+        <label class="filter-check"><input id="gr-auto-exit-signal" type="checkbox" /><span>允许退出信号自动平仓</span></label>
         <button class="btn btn-primary btn-sm" type="submit">保存全局风控配置</button>
       </form>
+
+      <div id="v2-positions-panel" style="margin:12px 0">
+        <div class="panel-header" style="margin-bottom:6px">
+          <div>
+            <div class="detail-section-title" style="margin:0">独立持仓风险巡检与收益审计</div>
+            <div id="v2-patrol-status-bar" class="kpi-label mono">后台巡检状态加载中...</div>
+          </div>
+          <button id="btn-refresh-managed-pos" class="btn btn-secondary btn-sm" type="button">刷新持仓巡检</button>
+        </div>
+        <div class="table-wrap table-scroll-sm">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>币种</th>
+                <th class="num">现货净持(负债 / 计息)</th>
+                <th class="num">永续仓位</th>
+                <th class="num">净 Delta (币 / U)</th>
+                <th class="num">资金费(U)</th>
+                <th class="num">借币息(U)</th>
+                <th class="num">手续费(U)</th>
+                <th class="num">基差浮盈(U)</th>
+                <th>退出信号 / 已执行动作</th>
+              </tr>
+            </thead>
+            <tbody id="v2-managed-positions-tbody">
+              <tr><td colspan="9" class="empty-cell">暂无托管套利持仓</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
 
       <div class="emergency-bar">
         <button id="btn-em-pause-new" class="btn btn-secondary btn-sm" type="button">1. 暂停所有新任务</button>

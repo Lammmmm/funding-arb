@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from funding_arb.core.enums import ArbDirection, BorrowStatus, InstrumentType, VenueId
 from funding_arb.core.exceptions import GatewayError
 from funding_arb.core.types import (
+    AccountFeeRates,
     BorrowQuotaDetail,
     BorrowRateSnapshot,
     ConservativeYieldBreakdown,
@@ -29,7 +30,9 @@ from funding_arb.strategy.borrow_classifier import (
     compute_executable_scale_usdt,
 )
 from funding_arb.strategy.funding_analysis import (
+    analyze_funding_dynamics,
     compute_conservative_yield,
+    compute_incremental_margin_ratio,
     summarize_funding_window,
 )
 from funding_arb.strategy.premium import fetch_premium_history, summarize_7d_premium
@@ -645,6 +648,13 @@ async def scan_v2_okx_opportunities(
     holding_days_assumption: Decimal = Decimal("7"),
     persistence_discount: Decimal = Decimal("0.7"),
     min_conservative_apr_pct: Decimal = Decimal("30"),
+    min_history_coverage_hours: Decimal = Decimal("24"),
+    min_24h_consistency_pct: Decimal = Decimal("80"),
+    max_borrow_apr_enabled: bool = False,
+    max_borrow_apr_pct: Decimal = Decimal("80"),
+    fee_rates: AccountFeeRates | None = None,
+    planned_perp_leverage: Decimal = Decimal("3"),
+    planned_margin_leverage: Decimal = Decimal("3"),
     target_notional_usdt: Decimal = Decimal("2000"),
     single_exec_max_usdt: Decimal = Decimal("500"),
     risk_allowed_usdt: Decimal | None = None,
@@ -709,6 +719,17 @@ async def scan_v2_okx_opportunities(
                 return await fn()
         return {}
 
+    async def _safe_fee_rates() -> AccountFeeRates | None:
+        if fee_rates is not None:
+            return fee_rates
+        if auth_gateway is None:
+            return None
+        fn = getattr(auth_gateway, "get_account_trade_fee_rates", None)
+        if callable(fn):
+            with suppress(Exception):
+                return await fn()
+        return None
+
     (
         markets,
         swap_tickers,
@@ -718,16 +739,19 @@ async def scan_v2_okx_opportunities(
         pub_rates,
         profile,
         interest_limits,
+        eff_fee_rates,
     ) = await asyncio.gather(
         market_gateway.list_usdt_swap_markets(),
-        market_gateway.get_tickers(InstrumentType.PERP),
+        gateway_tickers := market_gateway.get_tickers(InstrumentType.PERP),
         _safe_spot_tickers(),
         _safe_spot_markets(),
         _safe_margin_markets(),
         _safe_pub_rates(),
         _safe_account_profile(),
         _safe_interest_limits(),
+        _safe_fee_rates(),
     )
+    _ = gateway_tickers
 
     filtered: list[tuple[str, str, Decimal]] = []
     for market in markets:
@@ -804,8 +828,14 @@ async def scan_v2_okx_opportunities(
 
     await asyncio.gather(*(_load_hist(sym) for sym in hist_candidates))
 
-    open_fee_bps = round_trip_fee_bps / Decimal("2")
-    close_fee_bps = round_trip_fee_bps - open_fee_bps
+    if eff_fee_rates is not None:
+        open_fee_bps = eff_fee_rates.spot_maker_bps + eff_fee_rates.swap_taker_bps
+        close_fee_bps = open_fee_bps
+        eff_round_trip_fee_bps = open_fee_bps + close_fee_bps
+    else:
+        eff_round_trip_fee_bps = round_trip_fee_bps
+        open_fee_bps = round_trip_fee_bps / Decimal("2")
+        close_fee_bps = round_trip_fee_bps - open_fee_bps
 
     items: list[MarketOpportunity] = []
     for funding, base_ccy, vol in prelim:
@@ -825,6 +855,16 @@ async def scan_v2_okx_opportunities(
         )
 
         hist_pts = history_map.get(funding.symbol, [])
+        dynamics = analyze_funding_dynamics(
+            hist_pts,
+            direction=rec_dir,
+            min_coverage_hours=min_history_coverage_hours,
+        )
+        inc_mgn_ratio = compute_incremental_margin_ratio(
+            rec_dir,
+            perp_leverage=planned_perp_leverage,
+            margin_leverage=planned_margin_leverage,
+        )
         pub_br = pub_rates.get(base_ccy)
         limit_rec = interest_limits.get(base_ccy)
 
@@ -841,6 +881,7 @@ async def scan_v2_okx_opportunities(
                 )
                 for w_lbl, w_days in (("1d", 1), ("3d", 3))
             ]
+            w_1d = windows[0]
             yld = compute_conservative_yield(
                 current_funding_rate=funding.funding_rate,
                 interval_hours=funding.interval_hours,
@@ -852,11 +893,12 @@ async def scan_v2_okx_opportunities(
                 close_fee_bps=close_fee_bps,
                 holding_days_assumption=holding_days_assumption,
                 persistence_discount=persistence_discount,
+                incremental_margin_ratio=inc_mgn_ratio,
             )
             score = evaluate_funding_opportunity(
                 funding,
                 None,
-                round_trip_fee_bps=round_trip_fee_bps,
+                round_trip_fee_bps=eff_round_trip_fee_bps,
                 holding_days_assumption=holding_days_assumption,
             )
             exec_scale = compute_executable_scale_usdt(
@@ -868,6 +910,18 @@ async def scan_v2_okx_opportunities(
                 zone = "non_executable"
                 b_status = BorrowStatus.UNSUPPORTED if not has_spot else BorrowStatus.RESTRICTED
                 b_reason = "无有效现货交易对" if not has_spot else f"现货交易对状态 {spot_state}"
+            elif min_history_coverage_hours > Decimal("0") and not dynamics.meets_min_coverage:
+                zone = "non_executable"
+                b_status = BorrowStatus.UNKNOWN
+                b_reason = f"历史资金费覆盖 {dynamics.history_coverage_hours:.1f}h < {min_history_coverage_hours}h"
+            elif (
+                min_24h_consistency_pct > Decimal("0")
+                and w_1d.settlement_count > 0
+                and w_1d.consistency_pct < min_24h_consistency_pct
+            ):
+                zone = "non_executable"
+                b_status = BorrowStatus.UNPROFITABLE
+                b_reason = f"24h费率同向占比 {w_1d.consistency_pct:.1f}% < {min_24h_consistency_pct:.1f}%"
             elif (
                 yld.conservative_net_apr_pct is not None
                 and yld.conservative_net_apr_pct < min_conservative_apr_pct
@@ -952,6 +1006,7 @@ async def scan_v2_okx_opportunities(
             )
             for w_lbl, w_days in (("1d", 1), ("3d", 3))
         ]
+        w_1d = windows[0]
         yld = compute_conservative_yield(
             current_funding_rate=funding.funding_rate,
             interval_hours=funding.interval_hours,
@@ -963,6 +1018,7 @@ async def scan_v2_okx_opportunities(
             close_fee_bps=close_fee_bps,
             holding_days_assumption=holding_days_assumption,
             persistence_discount=persistence_discount,
+            incremental_margin_ratio=inc_mgn_ratio,
         )
         final_detail: BorrowQuotaDetail = classify_borrow_eligibility(
             ccy=base_ccy,
@@ -1001,11 +1057,37 @@ async def scan_v2_okx_opportunities(
         score = evaluate_funding_opportunity(
             funding,
             borrow_snap_for_score,
-            round_trip_fee_bps=round_trip_fee_bps,
+            round_trip_fee_bps=eff_round_trip_fee_bps,
             holding_days_assumption=holding_days_assumption,
         )
 
-        if final_detail.status in {BorrowStatus.AVAILABLE, BorrowStatus.PARTIAL}:
+        # Enforce optional borrow APR cap, history coverage, and 24h consistency gates
+        eff_status = final_detail.status
+        eff_reason = final_detail.reason
+        if (
+            max_borrow_apr_enabled
+            and final_detail.borrow_apr_pct is not None
+            and final_detail.borrow_apr_pct > max_borrow_apr_pct
+        ):
+            eff_status = BorrowStatus.UNPROFITABLE
+            eff_reason = f"借币年化 {final_detail.borrow_apr_pct:.2f}% > 启用上限 {max_borrow_apr_pct:.2f}%"
+        elif (
+            eff_status in {BorrowStatus.AVAILABLE, BorrowStatus.PARTIAL, BorrowStatus.WAITING}
+            and min_history_coverage_hours > Decimal("0")
+            and not dynamics.meets_min_coverage
+        ):
+            eff_status = BorrowStatus.UNKNOWN
+            eff_reason = f"历史资金费覆盖 {dynamics.history_coverage_hours:.1f}h < {min_history_coverage_hours}h"
+        elif (
+            eff_status in {BorrowStatus.AVAILABLE, BorrowStatus.PARTIAL, BorrowStatus.WAITING}
+            and min_24h_consistency_pct > Decimal("0")
+            and w_1d.settlement_count > 0
+            and w_1d.consistency_pct < min_24h_consistency_pct
+        ):
+            eff_status = BorrowStatus.UNPROFITABLE
+            eff_reason = f"24h费率同向占比 {w_1d.consistency_pct:.1f}% < {min_24h_consistency_pct:.1f}%"
+
+        if eff_status in {BorrowStatus.AVAILABLE, BorrowStatus.PARTIAL}:
             zone = "executable"
             exec_scale = compute_executable_scale_usdt(
                 remaining_target_usdt=target_notional_usdt,
@@ -1018,8 +1100,8 @@ async def scan_v2_okx_opportunities(
                 if yld.conservative_daily_net_rate is not None
                 else Decimal("0")
             )
-            risk_level = "normal" if final_detail.status == BorrowStatus.AVAILABLE else "medium"
-        elif final_detail.status in {BorrowStatus.WAITING, BorrowStatus.ACCOUNT_LIMIT, BorrowStatus.MARGIN_LIMIT}:
+            risk_level = "normal" if eff_status == BorrowStatus.AVAILABLE else "medium"
+        elif eff_status in {BorrowStatus.WAITING, BorrowStatus.ACCOUNT_LIMIT, BorrowStatus.MARGIN_LIMIT}:
             zone = "waiting_borrow"
             exec_scale = Decimal("0")
             daily_net = Decimal("0")
@@ -1044,8 +1126,8 @@ async def scan_v2_okx_opportunities(
                 borrow_quota_source=final_detail.quota_source,
                 spot_symbol=spot_sym,
                 supports_borrow=final_detail.supports_borrow,
-                borrow_status=final_detail.status,
-                borrow_status_reason=final_detail.reason,
+                borrow_status=eff_status,
+                borrow_status_reason=eff_reason,
                 account_loan_quota=final_detail.account_loan_quota,
                 account_surplus_limit=final_detail.account_surplus_limit,
                 account_used_limit=final_detail.account_used_limit,

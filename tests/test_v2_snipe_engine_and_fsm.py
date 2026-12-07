@@ -144,20 +144,41 @@ async def test_snipe_engine_wait_recover_partial_deplete_and_stop_conditions(tmp
     gw = _FakeSnipeGateway()
     alerts: list[tuple[str, str]] = []
 
+    child_status: dict[str, dict] = {}
+
     async def _launcher(rec, batch_usdt):
         gw.orders_opened.append(batch_usdt)
-        return {"execution_task_id": f"exec-{len(gw.orders_opened)}", "filled_usdt": str(batch_usdt)}
+        cid = f"exec-{len(gw.orders_opened)}"
+        child_status[cid] = {
+            "exists": True,
+            "task_id": cid,
+            "is_active": False,
+            "is_terminal": True,
+            "state": "completed",
+            "hedged_base_qty": (batch_usdt / Decimal("100.05")).quantize(Decimal("0.0001")),
+            "hedged_notional_usdt": batch_usdt,
+            "unhedged_base_qty": Decimal("0"),
+            "in_flight_hedge_base": Decimal("0"),
+            "has_unknown_orders": False,
+            "open_order_count": 0,
+            "last_error": "",
+        }
+        return {"execution_task_id": cid, "planned_notional_usdt": str(batch_usdt)}
+
+    async def _inspector(cid: str):
+        return child_status[cid]
 
     async def _alert(ev, title, msg):
         alerts.append((ev, title))
 
     # Default safe mode: auto_live_execution_enabled=False
-    cfg_safe = GlobalRiskConfig(auto_live_execution_enabled=False)
+    cfg_safe = GlobalRiskConfig(auto_live_execution_enabled=False, min_depth_coverage_ratio=Decimal("1"))
     engine = BorrowSnipeEngine(
         store=store,
         gateway_provider=lambda_gw(gw),
         risk_config=cfg_safe,
         execution_launcher=_launcher,
+        execution_inspector=_inspector,
         alert_callback=_alert,
     )
     await engine.initialize()
@@ -179,13 +200,27 @@ async def test_snipe_engine_wait_recover_partial_deplete_and_stop_conditions(tmp
     assert gw.orders_opened == []
     assert "DryRun" in s2.last_failure_reason
 
-    # 3. Enable auto_live_execution_enabled=True -> executes bounded batch (3 * 100.05 = 300.15 < 400U single_max)
-    engine.update_risk_config(GlobalRiskConfig(auto_live_execution_enabled=True))
+    # 3. Enable auto_live_execution_enabled=True -> launches async child, MUST NOT credit before settlement!
+    engine.update_risk_config(
+        GlobalRiskConfig(
+            auto_live_execution_enabled=True,
+            max_borrow_apr_enabled=True,
+            max_borrow_apr_pct=Decimal("80"),
+            min_depth_coverage_ratio=Decimal("1"),
+        )
+    )
     gw.max_loan = Decimal("3")  # 300.15U partial < 400U single_max
-    s3 = await engine.step_task(t.task_id)
+    s3_launch = await engine.step_task(t.task_id)
     assert gw.orders_opened == [Decimal("300.15")]
+    assert s3_launch.state == SnipeTaskState.EXECUTING
+    assert s3_launch.completed_notional_usdt == Decimal("0")
+    assert s3_launch.active_execution_task_id == "exec-1"
+
+    # Second step settles the terminated child after verifying 0 open orders & 0 unhedged exposure
+    s3 = await engine.step_task(t.task_id)
     assert s3.completed_notional_usdt == Decimal("300.15")
     assert s3.remaining_notional_usdt == Decimal("699.85")
+    assert s3.active_execution_task_id is None
     assert s3.state == SnipeTaskState.WAITING_BORROW  # returns to queue for remaining 699.85U
 
     # 4. Quota exhausted again -> returns cleanly to waiting without error
@@ -254,7 +289,7 @@ async def test_coin_contention_mutex_and_startup_reconcile_block(tmp_path: Path)
     assert rec_res["reconciled"] is False
     assert eng2.reconcile_blocked is True
     stepped = await eng2.step_task(t.task_id)
-    assert stepped.state == SnipeTaskState.PAUSED
+    assert stepped.state == SnipeTaskState.RECONCILING
     await store.close()
 
 

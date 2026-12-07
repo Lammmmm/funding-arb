@@ -118,7 +118,49 @@ class OkxExchangeGateway(BaseExchangeGateway):
         self._margin_markets_cache: tuple[float, set[str]] | None = None
         self._spot_markets_cache: tuple[float, dict[str, str]] | None = None
         self._account_profile_cache: tuple[float, OkxAccountProfile] | None = None
+        self._book_cache: dict[tuple[str, InstrumentType], OrderBookSnapshot] = {}
+        self._ws_health_cache: tuple[int, AccountHealth, dict[str, SpotBalanceSnapshot]] | None = None
         self.event_bus.subscribe(OrderState, self._on_ws_order_state)
+        self.event_bus.subscribe(OrderBookSnapshot, self._on_ws_orderbook)
+        self.ws.set_account_callbacks(on_account=self._on_ws_account_push)
+
+    def _on_ws_orderbook(self, snapshot: OrderBookSnapshot) -> None:
+        inst = snapshot.inst_type or (
+            InstrumentType.PERP if snapshot.symbol.endswith("-SWAP") else InstrumentType.SPOT
+        )
+        self._book_cache[(snapshot.symbol.upper(), inst)] = snapshot
+        if inst == InstrumentType.SPOT:
+            self._book_cache[(snapshot.symbol.upper(), InstrumentType.MARGIN)] = snapshot
+        elif inst == InstrumentType.MARGIN:
+            self._book_cache[(snapshot.symbol.upper(), InstrumentType.SPOT)] = snapshot
+
+    def _on_ws_account_push(self, raw_row: dict[str, Any]) -> None:
+        with suppress(Exception):
+            health = parse_okx_account_health(raw_row)
+            balances = parse_okx_balance_details(raw_row)
+            self._ws_health_cache = (now_ms(), health, balances)
+
+    def get_cached_orderbook(
+        self, symbol: str, inst_type: InstrumentType, *, max_age_ms: int = 5000
+    ) -> OrderBookSnapshot | None:
+        snap = self._book_cache.get((symbol.strip().upper(), inst_type))
+        if snap is None and inst_type == InstrumentType.MARGIN:
+            snap = self._book_cache.get((symbol.strip().upper(), InstrumentType.SPOT))
+        if snap is None:
+            return None
+        if snap.ts_ms > 0 and (now_ms() - snap.ts_ms) > max_age_ms:
+            return None
+        return snap
+
+    def get_ws_cached_account(
+        self, *, max_age_ms: int = 10000
+    ) -> tuple[AccountHealth, dict[str, SpotBalanceSnapshot]] | None:
+        if self._ws_health_cache is None:
+            return None
+        ts, h, b = self._ws_health_cache
+        if (now_ms() - ts) > max_age_ms:
+            return None
+        return h, b
 
     @property
     def capabilities(self) -> GatewayCapabilities:
@@ -138,6 +180,8 @@ class OkxExchangeGateway(BaseExchangeGateway):
         """Gracefully close WS streams and HTTP sessions."""
         with suppress(Exception):
             self.event_bus.unsubscribe(OrderState, self._on_ws_order_state)
+        with suppress(Exception):
+            self.event_bus.unsubscribe(OrderBookSnapshot, self._on_ws_orderbook)
         await self.ws.stop()
         await self.http.close()
 
@@ -409,7 +453,9 @@ class OkxExchangeGateway(BaseExchangeGateway):
         )
         if not data:
             raise GatewayError(f"OKX /api/v5/market/books returned empty data for {symbol}")
-        return parse_okx_orderbook(data[0], meta)
+        snap = parse_okx_orderbook(data[0], meta)
+        self._on_ws_orderbook(snap)
+        return snap
 
     async def get_funding_snapshot(self, perp_symbol: str) -> FundingSnapshot:
         """Fetch current & predicted funding rate and dynamic settlement interval."""
@@ -544,6 +590,79 @@ class OkxExchangeGateway(BaseExchangeGateway):
             params=params,
             auth=True,
         )
+
+    async def simulate_position_margin(
+        self,
+        *,
+        perp_symbol: str,
+        spot_base_delta: Decimal,
+        perp_base_delta: Decimal,
+        base_ccy: str,
+        quote_usdt_delta: Decimal = Decimal("0"),
+    ) -> dict[str, Any]:
+        """
+        Query OKX official `POST /api/v5/account/position-builder` (with `inclRealPosAndEq=True`)
+        to simulate post-trade equity, IMR, MMR, and margin ratio.
+        Never fabricates simulated numbers if unsupported or missing fields.
+        """
+        if not (
+            self.credentials.api_key
+            and self.credentials.api_secret
+            and self.credentials.passphrase
+        ):
+            return {"available": False, "reason": "credentials_missing"}
+        try:
+            perp_meta = await self.get_instrument_meta(perp_symbol, InstrumentType.PERP)
+            contracts = (
+                (perp_base_delta / perp_meta.contract_val).quantize(Decimal("1"))
+                if perp_meta.contract_val > Decimal("0")
+                else perp_base_delta
+            )
+            sim_pos: list[dict[str, str]] = []
+            if contracts != Decimal("0"):
+                sim_pos.append({"instId": perp_symbol, "pos": str(contracts)})
+            sim_asset: list[dict[str, str]] = []
+            if spot_base_delta != Decimal("0"):
+                sim_asset.append({"ccy": base_ccy.strip().upper(), "amt": str(spot_base_delta)})
+            if quote_usdt_delta != Decimal("0"):
+                sim_asset.append({"ccy": "USDT", "amt": str(quote_usdt_delta)})
+
+            rows = await self.http.post(
+                "/api/v5/account/position-builder",
+                body={
+                    "inclRealPosAndEq": True,
+                    "simPos": sim_pos,
+                    "simAsset": sim_asset,
+                },
+                auth=True,
+            )
+            if not rows or not isinstance(rows[0], dict):
+                return {"available": False, "reason": "empty_position_builder_response"}
+            row = rows[0]
+            eq_raw = row.get("eq") or row.get("adjEq")
+            mmr_raw = row.get("mmr")
+            imr_raw = row.get("imr")
+            mr_raw = row.get("mgnRatio")
+            proj_eq = Decimal(str(eq_raw)) if eq_raw not in (None, "") else None
+            proj_mmr = Decimal(str(mmr_raw)) if mmr_raw not in (None, "") else None
+            proj_imr = Decimal(str(imr_raw)) if imr_raw not in (None, "") else None
+            proj_mr = Decimal(str(mr_raw)) if mr_raw not in (None, "") else None
+            if proj_mr is None and proj_eq is not None and proj_mmr is not None and proj_mmr > Decimal("0"):
+                proj_mr = proj_eq / proj_mmr
+            if proj_mr is None and proj_mmr == Decimal("0"):
+                return {"available": False, "reason": "zero_mmr_in_simulation"}
+            if proj_mr is None:
+                return {"available": False, "reason": "missing_mgnRatio_in_position_builder"}
+            return {
+                "available": True,
+                "projected_equity_usd": proj_eq,
+                "projected_mmr_usd": proj_mmr,
+                "projected_imr_usd": proj_imr,
+                "projected_margin_ratio": proj_mr,
+                "raw": row,
+            }
+        except Exception as exc:
+            return {"available": False, "reason": f"position_builder_unavailable: {exc}"}
 
     async def get_account_interest_limits(
         self, ccy: str | None = None

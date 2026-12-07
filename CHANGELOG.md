@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.1] - 2026-12-07 (V2.1 实盘安全专项审查与修复)
+
+### Fixed / Security Hardening
+- **P0-1 父子批次真实对账闭环 (`snipe_engine.py`, `supervisor.py`, `app.py`, `state_store.py`)**: 废弃 `_launch_snipe_batch` 计划金额替代成交逻辑；新增 `snipe_child_batches` 表与 `SnipeChildBatchRecord`，保持父任务处于 `EXECUTING`/`HEDGING` 并持有 `CapitalReservationManager` 预留，直至子任务终态且通过交易所挂单与账户余额/持仓对账后按真实双腿配对量记账。
+- **P0-2 重启恢复订单归属校验 (`snipe_engine.py`, `state_store.py`)**: 新增 `load_all_managed_orders()` 校验 `PersistedOrderRecord.order` 归属（绝不误撤手动外部挂单），同时扫描 Spot/Margin 与 Perp 挂单并失败闭环进入 `RECONCILING`；废弃 `max()` 统计口径，单独记录 `liability_base` / `spot_net_base` / `perp_base` / `net_delta_base`。
+- **P0-3 统一保证金硬约束 (`global_risk.py`, `supervisor.py`, `engine.py`, `gateway.py`)**: 落地统一 `GlobalCapitalRiskGate`，支持前端 `min_margin_ratio_pct`（如 `300%` <-> `3.0`）与 OKX `position-builder` 模拟/保守模型，并在 V1 `/api/tasks`、V2 抢币及 `ArbitrageExecutionEngine` Maker 开仓挂单前强制门禁校验。
+- **P0-4 独立持仓后台常驻巡检 (`position_manager.py`, `app.py`)**: `PositionRiskManager` 在服务 `lifespan` 中独立后台常驻运行，识别强还/ADL/异常 Delta/保证金/基差异常后立即停开仓、复核 REST、受限于 `compute_managed_position_cap` 授权减仓并复核残余敞口；`verify_position_closed_and_repaid` 不再吞掉计息与挂单查询异常。
+- **P0-5 并发与急停竞态 (`snipe_engine.py`, `app.py`)**: 增加每任务 `asyncio.Lock` 与 `state_version` 乐观 CAS 校验及 `emergency_closing` 互锁保护。
+
+### Improved
+- **P1-1 ~ P1-3**: 解耦高频 `max-loan` 与 TTL 元数据缓存、共享单一 `OkxRateLimiter`、引入 `SnipeLatencyTracker` 与共享 `HedgeLatencyTracker`、接入历史覆盖率/24h一致性/深度覆盖/真实费率+VWAP滑点/实际增量保证金 ROE、对接 OKX 真实资金费/计息账单与 `"未获取"` 空值语义，并升级 Web 控制台风控与巡检面板。
+
 ## [0.2.0] - 2026-12-07 (OKX V2: 借币筛选、循环抢币与自动对冲)
 
 ### Added

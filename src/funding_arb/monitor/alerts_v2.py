@@ -143,43 +143,64 @@ def build_daily_arbitrage_report(
     margin_ratio: Decimal | None,
     safety_level: str,
     positions: list[Any],
-    realized_funding_usd: Decimal = _ZERO,
-    realized_interest_usd: Decimal = _ZERO,
-    trading_cost_usd: Decimal = _ZERO,
-    basis_pnl_usd: Decimal = _ZERO,
+    realized_funding_usd: Decimal | None = _ZERO,
+    realized_interest_usd: Decimal | None = _ZERO,
+    trading_cost_usd: Decimal | None = _ZERO,
+    basis_pnl_usd: Decimal | None = _ZERO,
+    data_note: str = "",
 ) -> dict[str, Any]:
     """
     Assemble the Section XI daily arbitrage PnL & risk report.
+    Explicitly distinguishes unretrieved metrics (`None` -> `"未获取"`) from `0`.
     """
-    net_profit = realized_funding_usd - realized_interest_usd - trading_cost_usd + basis_pnl_usd
+    all_known = (
+        realized_funding_usd is not None
+        and realized_interest_usd is not None
+        and trading_cost_usd is not None
+        and basis_pnl_usd is not None
+    )
+    net_profit: Decimal | None = (
+        realized_funding_usd - realized_interest_usd - trading_cost_usd + basis_pnl_usd
+        if all_known
+        else None
+    )
     roe_pct = (
         (net_profit / account_equity_usd) * Decimal("100")
-        if account_equity_usd > _ZERO
+        if net_profit is not None and account_equity_usd > _ZERO
         else None
     )
     annualized_roe_pct = roe_pct * Decimal("365") if roe_pct is not None else None
+
+    def _fmt(v: Decimal | None, prefix: str = "") -> str:
+        return "未获取" if v is None else f"{prefix}${v:.4f} USDT"
+
     lines = [
         "=== OKX 资金费率套利日报 ===",
-        f"资金费收入: ${realized_funding_usd:.4f} USDT",
-        f"借币利息成本: -${realized_interest_usd:.4f} USDT",
-        f"交易手续费与滑点: -${trading_cost_usd:.4f} USDT",
-        f"基差浮盈亏: ${basis_pnl_usd:.4f} USDT",
-        f"今日净利润: ${net_profit:.4f} USDT",
-        f"账户净权益: ${account_equity_usd:.2f} USD | 单日ROE: {f'{roe_pct:.4f}%' if roe_pct is not None else 'N/A'} (年化 {f'{annualized_roe_pct:.2f}%' if annualized_roe_pct is not None else 'N/A'})",
+        f"资金费收入: {_fmt(realized_funding_usd)}",
+        f"借币利息成本: {'未获取' if realized_interest_usd is None else f'-${realized_interest_usd:.4f} USDT'}",
+        f"交易手续费与滑点: {'未获取' if trading_cost_usd is None else f'-${trading_cost_usd:.4f} USDT'}",
+        f"基差浮盈亏: {_fmt(basis_pnl_usd)}",
+        f"今日净利润: {_fmt(net_profit)}",
+        f"账户净权益: ${account_equity_usd:.2f} USD | 单日ROE: {f'{roe_pct:.4f}%' if roe_pct is not None else '未获取'} (年化 {f'{annualized_roe_pct:.2f}%' if annualized_roe_pct is not None else '未获取'})",
         f"当前风险等级: {safety_level} | 维持保证金率: {f'{margin_ratio:.2f}x' if margin_ratio is not None else '无负债'} | 持仓币对数: {len(positions)}",
     ]
+    if data_note:
+        lines.append(f"数据完整度提示: {data_note}")
     return {
         "ts_ms": now_ms(),
-        "realized_funding_usd": f"{realized_funding_usd:.4f}",
-        "realized_borrow_interest_usd": f"{realized_interest_usd:.4f}",
-        "trading_cost_usd": f"{trading_cost_usd:.4f}",
-        "basis_pnl_usd": f"{basis_pnl_usd:.4f}",
-        "net_profit_usd": f"{net_profit:.4f}",
+        "realized_funding_usd": f"{realized_funding_usd:.4f}" if realized_funding_usd is not None else None,
+        "realized_borrow_interest_usd": (
+            f"{realized_interest_usd:.4f}" if realized_interest_usd is not None else None
+        ),
+        "trading_cost_usd": f"{trading_cost_usd:.4f}" if trading_cost_usd is not None else None,
+        "basis_pnl_usd": f"{basis_pnl_usd:.4f}" if basis_pnl_usd is not None else None,
+        "net_profit_usd": f"{net_profit:.4f}" if net_profit is not None else None,
         "account_equity_usd": f"{account_equity_usd:.2f}",
         "daily_roe_pct": f"{roe_pct:.4f}" if roe_pct is not None else None,
         "annualized_roe_pct": f"{annualized_roe_pct:.2f}" if annualized_roe_pct is not None else None,
         "safety_level": safety_level,
         "margin_ratio": f"{margin_ratio:.2f}" if margin_ratio is not None else None,
         "position_count": len(positions),
+        "data_note": data_note,
         "text": "\n".join(lines),
     }

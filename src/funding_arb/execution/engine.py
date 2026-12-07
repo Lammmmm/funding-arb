@@ -14,7 +14,7 @@ Orchestrates the closed-loop workflow:
 
 import asyncio
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from decimal import Decimal
 import json
@@ -25,6 +25,7 @@ from loguru import logger
 
 from funding_arb.config.schema import AppConfig
 from funding_arb.core.enums import (
+    ArbAction,
     Environment,
     InstrumentType,
     LegRole,
@@ -97,6 +98,7 @@ class ArbitrageExecutionEngine:
         emergency_wait_timeout_sec: float = 5.0,
         hedge_tracker: HedgeLatencyTracker | None = None,
         hedge_timeout_ms: int = DEFAULT_HEDGE_TIMEOUT_MS,
+        pre_order_risk_gate: Callable[[OrderRequest], Awaitable[tuple[bool, str]]] | None = None,
     ) -> None:
         self.config = config
         self.gateway = gateway
@@ -187,6 +189,7 @@ class ArbitrageExecutionEngine:
         self._ws_reconnected_needs_reconcile = False
         self.hedge_tracker = hedge_tracker or HedgeLatencyTracker(timeout_ms=hedge_timeout_ms)
         self.hedge_timeout_ms = hedge_timeout_ms
+        self._pre_order_risk_gate = pre_order_risk_gate
         self._last_maker_fill_ts_ms: int | None = None
         self._taker_submit_meta: dict[str, tuple[int, int, Decimal, Decimal]] = {}
 
@@ -1526,6 +1529,24 @@ class ArbitrageExecutionEngine:
             auto_borrow_repay=maker_leg.auto_borrow_repay,
             tag="arbmaker",
         )
+        if (
+            self.config.task.action == ArbAction.OPEN
+            and self._pre_order_risk_gate is not None
+        ):
+            allowed, gate_reason = await self._pre_order_risk_gate(req)
+            if not allowed:
+                self._last_error = gate_reason
+                self._record_event(
+                    "warning",
+                    "global_risk_blocked",
+                    f"全局风控拦截新增挂单: {gate_reason}",
+                )
+                await self._enter_paused_risk(
+                    f"global_risk_blocked: {gate_reason}",
+                    notify_title="Arbitrage Paused (Global Risk Gate)",
+                    detail=gate_reason,
+                )
+                return
         rec = await self._register_order_intent(
             req,
             leg_type=maker_leg.leg_type,

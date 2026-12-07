@@ -1,6 +1,7 @@
 """OKX unified account health, paired arbitrage portfolio aggregation, scanner & risk patrol."""
 
 import asyncio
+import inspect
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -13,9 +14,11 @@ from funding_arb.config.loader import ExchangeCredentials
 from funding_arb.config.schema import ExchangeConfig
 from funding_arb.core.enums import (
     AccountMode,
+    ArbAction,
     ArbDirection,
     Environment,
     InstrumentType,
+    LegRole,
     LegType,
     VenueId,
 )
@@ -39,8 +42,10 @@ from funding_arb.core.types import (
 )
 from funding_arb.gateways.binance.gateway import BinanceExchangeGateway
 from funding_arb.gateways.okx.gateway import OkxExchangeGateway
+from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
 from funding_arb.gateways.registry import create_gateway
 from funding_arb.monitor.notifier import AlertSeverity, BaseNotifier, NoopNotifier
+from funding_arb.storage.state_store import SqliteStateStore
 from funding_arb.risk.capital import (
     AccountCapitalSnapshot,
     CapitalSizingParams,
@@ -578,6 +583,8 @@ class VenuePortfolioService:
         alert_cooldown_sec: float = 900.0,
         cache_ttl_sec: float = 5.0,
         premium_history_cache_ttl_sec: float = 60.0,
+        rate_limiter: OkxRateLimiter | None = None,
+        state_store: SqliteStateStore | None = None,
     ) -> None:
         self.venue = venue
         self.account_mode = account_mode or (
@@ -590,6 +597,8 @@ class VenuePortfolioService:
         self._credentials_provider = credentials_provider
         self.notifier: BaseNotifier = notifier or NoopNotifier()
         self._gateway_factory = gateway_factory or create_gateway
+        self.rate_limiter = rate_limiter
+        self.state_store = state_store
         self.risk_alert_enabled = risk_alert_enabled
         self.risk_check_interval_sec = risk_check_interval_sec
         self.min_margin_ratio_alert = min_margin_ratio_alert
@@ -636,11 +645,25 @@ class VenuePortfolioService:
             return bool(creds.api_key and creds.api_secret)
         return bool(creds.api_key and creds.api_secret and creds.passphrase)
 
+    def _invoke_gateway_factory(
+        self, cfg: ExchangeConfig, creds: ExchangeCredentials, bus: AsyncEventBus
+    ) -> Any:
+        if self.rate_limiter is not None:
+            try:
+                sig = inspect.signature(self._gateway_factory)
+                if "rate_limiter" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    return self._gateway_factory(cfg, creds, bus, rate_limiter=self.rate_limiter)
+            except (TypeError, ValueError):
+                pass
+        return self._gateway_factory(cfg, creds, bus)
+
     async def _get_gateway(self) -> VenueGateway:
         if self._gateway is None:
             creds = self._credentials_provider()
             cfg = ExchangeConfig(venue=self.venue, account_mode=self.account_mode)
-            self._gateway = self._gateway_factory(cfg, creds, self._bus)
+            self._gateway = self._invoke_gateway_factory(cfg, creds, self._bus)
             await self._gateway.connect()
         return self._gateway
 
@@ -649,7 +672,7 @@ class VenuePortfolioService:
         if self._market_gateway is None:
             async with self._market_gateway_lock:
                 if self._market_gateway is None:
-                    gateway = self._gateway_factory(
+                    gateway = self._invoke_gateway_factory(
                         ExchangeConfig(venue=self.venue, account_mode=self.account_mode),
                         ExchangeCredentials("", "", simulated=False),
                         AsyncEventBus(),
@@ -1614,6 +1637,7 @@ class VenuePortfolioService:
                 auth_gw = await self._get_gateway()
 
         cfg = risk_config or GlobalRiskConfig()
+        fee_rates = await self._get_effective_fee_rates(use_account_fees=auth_gw is not None)
         raw = await scan_v2_okx_opportunities(
             gw,  # type: ignore[arg-type]
             auth_gateway=auth_gw,  # type: ignore[arg-type]
@@ -1624,6 +1648,13 @@ class VenuePortfolioService:
             holding_days_assumption=holding_days,
             persistence_discount=cfg.persistence_discount,
             min_conservative_apr_pct=cfg.min_conservative_net_apr_pct,
+            min_history_coverage_hours=cfg.min_history_coverage_hours,
+            min_24h_consistency_pct=cfg.min_24h_consistency_pct,
+            max_borrow_apr_enabled=cfg.max_borrow_apr_enabled,
+            max_borrow_apr_pct=cfg.max_borrow_apr_pct,
+            fee_rates=fee_rates,
+            planned_perp_leverage=Decimal(str(cfg.planned_perp_leverage)),
+            planned_margin_leverage=Decimal(str(cfg.planned_margin_leverage)),
             target_notional_usdt=target_notional_usdt,
             single_exec_max_usdt=cfg.single_exec_max_usdt,
             snipe_active_ccys=snipe_active_ccys,
@@ -1740,11 +1771,210 @@ class VenuePortfolioService:
             swap_positions=swap_positions,
         )
 
+    async def fetch_realized_pnl_data(
+        self,
+        *,
+        state_store: SqliteStateStore | None = None,
+        since_ts_ms: int | None = None,
+        managed_ccys: set[str] | None = None,
+        spot_prices: dict[str, Decimal] | None = None,
+    ) -> dict[str, Any]:
+        """
+        Fetch real realized funding bills (`type="8"`), borrow interest bills (`type="7"` + `interest-accrued`),
+        local SQLite trading fees, and OPEN fill entry basis prices.
+        Explicitly returns `None` (never `0`) when a data source is missing or API query fails.
+        """
+        eff_store = state_store or self.state_store
+        eff_since = since_ts_ms if since_ts_ms is not None else max(0, now_ms() - 24 * 3600 * 1000)
+        prices = dict(spot_prices or {})
+
+        funding_available = False
+        interest_available = False
+        fees_available = False
+        funding_by_ccy: dict[str, Decimal | None] = {}
+        interest_by_ccy: dict[str, Decimal | None] = {}
+        fees_by_ccy: dict[str, Decimal | None] = {}
+        entry_basis_by_ccy: dict[str, tuple[Decimal, Decimal]] = {}
+        notes: list[str] = []
+
+        if self._has_credentials():
+            async with self._gateway_lock:
+                gw = await self._get_gateway()
+                bills_fn = getattr(gw, "get_account_bills", None)
+                accrued_fn = getattr(gw, "get_interest_accrued", None)
+
+                if callable(bills_fn):
+                    try:
+                        f_rows = await bills_fn("8", limit=100)
+                        funding_available = True
+                        for r in f_rows or []:
+                            ts_val = int(r.get("ts") or 0)
+                            if ts_val and ts_val < eff_since:
+                                continue
+                            inst_id = str(r.get("instId") or "")
+                            ccy = (
+                                extract_base_ccy(inst_id)
+                                if inst_id
+                                else str(r.get("ccy") or "").upper()
+                            )
+                            if managed_ccys and ccy not in managed_ccys:
+                                continue
+                            raw_amt = r.get("pnl")
+                            if raw_amt in (None, ""):
+                                raw_amt = r.get("balChg")
+                            if raw_amt in (None, ""):
+                                continue
+                            amt = Decimal(str(raw_amt))
+                            bill_ccy = str(r.get("ccy") or "USDT").upper()
+                            if bill_ccy not in {"USDT", "USDC", "USD"}:
+                                px = prices.get(bill_ccy) or Decimal("0")
+                                amt = amt * px
+                            funding_by_ccy[ccy] = (funding_by_ccy.get(ccy) or Decimal("0")) + amt
+                    except Exception as exc:
+                        notes.append(f"资金费账单查询失败: {exc}")
+
+                    try:
+                        i_rows = await bills_fn("7", limit=100)
+                        interest_available = True
+                        for r in i_rows or []:
+                            ts_val = int(r.get("ts") or 0)
+                            if ts_val and ts_val < eff_since:
+                                continue
+                            ccy = str(r.get("ccy") or "").upper()
+                            if not ccy:
+                                continue
+                            if managed_ccys and ccy not in managed_ccys:
+                                continue
+                            raw_amt = r.get("balChg")
+                            if raw_amt in (None, ""):
+                                raw_amt = r.get("pnl")
+                            if raw_amt in (None, ""):
+                                continue
+                            amt_coin = abs(Decimal(str(raw_amt)))
+                            px = (
+                                Decimal("1")
+                                if ccy in {"USDT", "USDC", "USD"}
+                                else (prices.get(ccy) or Decimal("0"))
+                            )
+                            usd_cost = amt_coin * px
+                            interest_by_ccy[ccy] = (
+                                interest_by_ccy.get(ccy) or Decimal("0")
+                            ) + usd_cost
+                    except Exception as exc:
+                        notes.append(f"计息账单查询失败: {exc}")
+                else:
+                    notes.append("网关不支持账户账单接口")
+
+                if callable(accrued_fn):
+                    try:
+                        acc_rows = await accrued_fn(None, limit=50)
+                        interest_available = True
+                        for r in acc_rows or []:
+                            ccy = str(r.get("ccy") or "").upper()
+                            if not ccy or (managed_ccys and ccy not in managed_ccys):
+                                continue
+                            raw_i = r.get("interest")
+                            if raw_i in (None, ""):
+                                continue
+                            i_coin = abs(Decimal(str(raw_i)))
+                            px = (
+                                Decimal("1")
+                                if ccy in {"USDT", "USDC", "USD"}
+                                else (prices.get(ccy) or Decimal("0"))
+                            )
+                            interest_by_ccy[ccy] = max(
+                                interest_by_ccy.get(ccy) or Decimal("0"),
+                                i_coin * px,
+                            )
+                    except Exception as exc:
+                        notes.append(f"实时计息查询失败: {exc}")
+
+        if eff_store is not None:
+            try:
+                all_fills = await eff_store.load_fills_since(eff_since, limit=5000)
+                fees_available = True
+                spot_fills_acc: dict[str, list[tuple[Decimal, Decimal]]] = {}
+                perp_fills_acc: dict[str, list[tuple[Decimal, Decimal]]] = {}
+                for _, fill in all_fills:
+                    ccy = extract_base_ccy(fill.symbol)
+                    if managed_ccys and ccy not in managed_ccys:
+                        continue
+                    if fill.fill_price > Decimal("0") and ccy not in prices:
+                        prices[ccy] = fill.fill_price
+                    fee_abs = abs(fill.fee)
+                    fee_ccy = fill.fee_ccy.upper()
+                    if fee_ccy in {"USDT", "USDC", "USD"}:
+                        fee_usd = fee_abs
+                    elif fee_ccy == ccy:
+                        fee_usd = fee_abs * (fill.fill_price or prices.get(ccy) or Decimal("0"))
+                    else:
+                        fee_usd = fee_abs * (prices.get(fee_ccy) or Decimal("0"))
+                    fees_by_ccy[ccy] = (fees_by_ccy.get(ccy) or Decimal("0")) + fee_usd
+                    if fill.leg_type == LegType.SPOT and fill.fill_price > Decimal("0"):
+                        spot_fills_acc.setdefault(ccy, []).append(
+                            (fill.fill_price, fill.fill_qty_base)
+                        )
+                    elif fill.leg_type == LegType.PERP and fill.fill_price > Decimal("0"):
+                        perp_fills_acc.setdefault(ccy, []).append(
+                            (fill.fill_price, fill.fill_qty_base)
+                        )
+                for ccy, sp_list in spot_fills_acc.items():
+                    pp_list = perp_fills_acc.get(ccy)
+                    if not pp_list:
+                        continue
+                    sp_qty = sum((q for _, q in sp_list), Decimal("0"))
+                    pp_qty = sum((q for _, q in pp_list), Decimal("0"))
+                    if sp_qty > Decimal("0") and pp_qty > Decimal("0"):
+                        sp_vwap = sum((p * q for p, q in sp_list), Decimal("0")) / sp_qty
+                        pp_vwap = sum((p * q for p, q in pp_list), Decimal("0")) / pp_qty
+                        entry_basis_by_ccy[ccy] = (sp_vwap, pp_vwap)
+            except Exception as exc:
+                notes.append(f"成交手续费账本读取失败: {exc}")
+
+        if managed_ccys:
+            for ccy in managed_ccys:
+                if funding_available:
+                    funding_by_ccy.setdefault(ccy, Decimal("0"))
+                if interest_available:
+                    interest_by_ccy.setdefault(ccy, Decimal("0"))
+                if fees_available:
+                    fees_by_ccy.setdefault(ccy, Decimal("0"))
+
+        total_funding: Decimal | None = (
+            sum((v for v in funding_by_ccy.values() if v is not None), Decimal("0"))
+            if funding_available
+            else None
+        )
+        total_interest: Decimal | None = (
+            sum((v for v in interest_by_ccy.values() if v is not None), Decimal("0"))
+            if interest_available
+            else None
+        )
+        total_fees: Decimal | None = (
+            sum((v for v in fees_by_ccy.values() if v is not None), Decimal("0"))
+            if fees_available
+            else None
+        )
+        return {
+            "funding_available": funding_available,
+            "interest_available": interest_available,
+            "fees_available": fees_available,
+            "realized_funding_by_ccy": funding_by_ccy if funding_available else None,
+            "realized_interest_by_ccy": interest_by_ccy if interest_available else None,
+            "realized_fees_by_ccy": fees_by_ccy if fees_available else None,
+            "entry_basis_by_ccy": entry_basis_by_ccy,
+            "total_realized_funding_usd": total_funding,
+            "total_realized_interest_usd": total_interest,
+            "total_trading_cost_usd": total_fees,
+            "note": "；".join(notes),
+        }
+
     async def get_managed_positions(
         self,
         *,
         position_manager: PositionRiskManager,
         managed_ccys: set[str] | None = None,
+        state_store: SqliteStateStore | None = None,
     ) -> list[dict[str, Any]]:
         if not self._has_credentials():
             return []
@@ -1760,11 +1990,32 @@ class VenuePortfolioService:
                 with suppress(Exception):
                     risk_state = await risk_fn()
 
+        spot_prices = {
+            p.base_ccy.upper(): p.mark_price
+            for p in swap_positions
+            if p.mark_price > Decimal("0")
+        }
+        active_ccys = {
+            p.base_ccy.upper() for p in swap_positions if p.position_base != Decimal("0")
+        }
+        if managed_ccys is not None:
+            active_ccys &= {c.upper() for c in managed_ccys}
+        pnl_data = await self.fetch_realized_pnl_data(
+            state_store=state_store,
+            managed_ccys=active_ccys or managed_ccys,
+            spot_prices=spot_prices,
+        )
+
         reports = position_manager.evaluate_positions(
             health=health,
             balances=balances,
             swap_positions=swap_positions,
+            realized_funding_by_ccy=pnl_data.get("realized_funding_by_ccy"),
+            realized_interest_by_ccy=pnl_data.get("realized_interest_by_ccy"),
+            realized_fees_by_ccy=pnl_data.get("realized_fees_by_ccy"),
+            entry_basis_by_ccy=pnl_data.get("entry_basis_by_ccy"),
             risk_state=risk_state,
+            spot_prices=spot_prices,
             managed_ccys=managed_ccys,
         )
         return [
@@ -1782,11 +2033,13 @@ class VenuePortfolioService:
                 "net_delta_base": dec_to_str(r.net_delta_base) or "0",
                 "net_delta_usdt": quantize_str(r.net_delta_usdt, 2) or "0.00",
                 "mark_price": dec_to_str(r.mark_price) or "0",
-                "realized_funding_usd": quantize_str(r.realized_funding_usd, 4) or "0.0000",
-                "realized_borrow_interest_usd": quantize_str(r.realized_borrow_interest_usd, 4) or "0.0000",
-                "basis_floating_pnl_usd": quantize_str(r.basis_floating_pnl_usd, 4) or "0.0000",
+                "realized_funding_usd": quantize_str(r.realized_funding_usd, 4),
+                "realized_borrow_interest_usd": quantize_str(r.realized_borrow_interest_usd, 4),
+                "realized_trading_fee_usd": quantize_str(r.realized_trading_fee_usd, 4),
+                "basis_floating_pnl_usd": quantize_str(r.basis_floating_pnl_usd, 4),
                 "estimated_exit_cost_usd": quantize_str(r.estimated_exit_cost_usd, 2) or "0.00",
-                "estimated_net_exit_pnl_usd": quantize_str(r.estimated_net_exit_pnl_usd, 2) or "0.00",
+                "estimated_net_exit_pnl_usd": quantize_str(r.estimated_net_exit_pnl_usd, 2),
+                "adverse_basis_pct": quantize_str(r.adverse_basis_pct, 4),
                 "margin_ratio": quantize_str(r.margin_ratio, 2),
                 "forced_repay_risk": r.forced_repay_risk,
                 "adl_level": r.adl_level,
@@ -1794,6 +2047,8 @@ class VenuePortfolioService:
                 "passive_reduction_detail": r.passive_reduction_detail,
                 "exit_signal": r.exit_signal,
                 "exit_reason": r.exit_reason,
+                "data_completeness_note": r.data_completeness_note,
+                "action_taken": r.action_taken,
                 "ts_ms": r.ts_ms,
             }
             for r in reports

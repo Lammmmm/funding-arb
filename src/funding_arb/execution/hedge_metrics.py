@@ -4,7 +4,9 @@ from collections import deque
 from decimal import Decimal
 import math
 
-from funding_arb.core.types import HedgeLatencySample, HedgeLatencySummary
+from dataclasses import dataclass
+
+from funding_arb.core.types import HedgeLatencySample, HedgeLatencySummary, now_ms
 
 _ZERO = Decimal("0")
 DEFAULT_HEDGE_TIMEOUT_MS = 3000
@@ -112,3 +114,67 @@ class HedgeLatencyTracker:
             single_leg_failure_count=self._single_leg_failures,
             timeout_breach_count=self._timeout_breaches,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class SnipeLatencySample:
+    """Single borrow-poll/API/discovery-to-order latency observation."""
+
+    task_id: str
+    ccy: str
+    poll_interval_ms: int | None
+    api_latency_ms: int
+    discovery_to_submit_ms: int | None
+    ts_ms: int
+
+
+class SnipeLatencyTracker:
+    """Records P50/P95/P99 polling interval, borrow-API latency, and discovery-to-submit latency."""
+
+    def __init__(self, *, max_samples: int = 500) -> None:
+        self._samples: deque[SnipeLatencySample] = deque(maxlen=max_samples)
+
+    def record_poll(
+        self,
+        *,
+        task_id: str,
+        ccy: str,
+        poll_interval_ms: int | None,
+        api_latency_ms: int,
+        discovery_to_submit_ms: int | None = None,
+        ts_ms: int | None = None,
+    ) -> SnipeLatencySample:
+        sample = SnipeLatencySample(
+            task_id=task_id,
+            ccy=ccy.upper(),
+            poll_interval_ms=max(0, int(poll_interval_ms)) if poll_interval_ms is not None else None,
+            api_latency_ms=max(0, int(api_latency_ms)),
+            discovery_to_submit_ms=(
+                max(0, int(discovery_to_submit_ms))
+                if discovery_to_submit_ms is not None
+                else None
+            ),
+            ts_ms=ts_ms if ts_ms is not None else now_ms(),
+        )
+        self._samples.append(sample)
+        return sample
+
+    def summary(self) -> dict[str, int | None]:
+        samples = list(self._samples)
+        poll_vals = sorted(s.poll_interval_ms for s in samples if s.poll_interval_ms is not None)
+        api_vals = sorted(s.api_latency_ms for s in samples)
+        disc_vals = sorted(
+            s.discovery_to_submit_ms for s in samples if s.discovery_to_submit_ms is not None
+        )
+        return {
+            "sample_count": len(samples),
+            "p50_poll_interval_ms": _percentile(poll_vals, 50),
+            "p95_poll_interval_ms": _percentile(poll_vals, 95),
+            "p99_poll_interval_ms": _percentile(poll_vals, 99),
+            "p50_api_latency_ms": _percentile(api_vals, 50),
+            "p95_api_latency_ms": _percentile(api_vals, 95),
+            "p99_api_latency_ms": _percentile(api_vals, 99),
+            "p50_discovery_to_submit_ms": _percentile(disc_vals, 50),
+            "p95_discovery_to_submit_ms": _percentile(disc_vals, 95),
+            "p99_discovery_to_submit_ms": _percentile(disc_vals, 99),
+        }
