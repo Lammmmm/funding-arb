@@ -122,7 +122,7 @@ class RiskCreateParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     hard_max_unhedged_usdt: SafeDecimal = Field(default=Decimal("2500"), gt=Decimal("0"))
-    min_margin_ratio: SafeDecimal = Field(default=Decimal("1.50"), gt=Decimal("1.05"))
+    min_margin_ratio: SafeDecimal | None = Field(default=None, gt=Decimal("1.05"))
     max_borrow_apr_pct: SafeDecimal | None = Field(default=None, ge=Decimal("0"))
     min_net_funding_apr_pct: SafeDecimal = Decimal("5.0")
     max_consecutive_api_errors: int = Field(default=5, ge=1)
@@ -326,7 +326,7 @@ class TaskPreviewResponse(BaseModel):
     adverse_move_bps: str
     min_acceptable_basis_bps: str
     hard_max_unhedged_usdt: str
-    min_margin_ratio: str
+    min_margin_ratio: str | None = None
     max_borrow_apr_pct: str | None = None
     taker_order_type: str
     max_slippage_bps: str

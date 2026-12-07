@@ -14,7 +14,7 @@ import httpx
 import pytest
 
 from funding_arb.config.loader import ExchangeCredentials
-from funding_arb.config.schema import ExchangeConfig
+from funding_arb.config.schema import AppConfig, ExchangeConfig, RiskConfig, TaskTargetConfig
 from funding_arb.core.enums import (
     ArbAction,
     ArbDirection,
@@ -56,7 +56,9 @@ from funding_arb.gateways.okx.gateway import OkxExchangeGateway
 from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
 from funding_arb.monitor.alerts_v2 import build_daily_arbitrage_report
 from funding_arb.risk.global_risk import CapitalReservationManager, GlobalCapitalRiskGate, GlobalRiskConfig
+from funding_arb.risk.guards import RuntimeRiskGuard
 from funding_arb.risk.position_manager import PositionRiskManager
+from funding_arb.risk.pre_trade import PreTradeChecker
 from funding_arb.server.app import create_app
 from funding_arb.server.schemas import TaskCreateRequest
 from funding_arb.server.supervisor import TaskSupervisor
@@ -746,8 +748,16 @@ def test_p0_3_hard_300_pct_margin_gate_blocks_both_v1_and_v2(tmp_path: Path) -> 
     )
 
     with TestClient(app) as client:
-        r_cfg = client.put("/api/v2/risk/config", json={"min_margin_ratio_pct": "300"})
+        r_default = client.get("/api/v2/risk/config")
+        assert r_default.status_code == 200, r_default.text
+        assert r_default.json()["margin_ratio_gate_enabled"] is False
+
+        r_cfg = client.put(
+            "/api/v2/risk/config",
+            json={"margin_ratio_gate_enabled": True, "min_margin_ratio_pct": "300"},
+        )
         assert r_cfg.status_code == 200, r_cfg.text
+        assert r_cfg.json()["margin_ratio_gate_enabled"] is True
         assert Decimal(r_cfg.json()["min_margin_ratio"]) == Decimal("3")
         assert r_cfg.json()["min_margin_ratio_pct"] == "300.00"
 
@@ -1010,3 +1020,192 @@ def test_p1_2_p1_3_auto_enqueue_and_real_bills_daily_report(tmp_path: Path) -> N
         hm = client.get("/api/v2/hedge-metrics").json()
         assert "snipe_latency" in hm
         assert "p50_api_latency_ms" in hm["snipe_latency"]
+
+
+@pytest.mark.asyncio
+async def test_margin_ratio_gate_disabled_by_default_across_all_paths(tmp_path: Path) -> None:
+    """
+    Maintenance margin ratio order blocking is disabled by default so the user can manage
+    leverage manually, while retaining the full gating code behind `margin_ratio_gate_enabled=True`.
+    """
+    from funding_arb.core.exceptions import PreTradeCheckError
+
+    low_health = AccountHealth(
+        venue=VenueId.OKX,
+        total_equity_usd=Decimal("10000"),
+        available_margin_usd=Decimal("5000"),
+        maintenance_margin_usd=Decimal("9000"),
+        margin_ratio=Decimal("1.10"),
+        adjusted_equity_usd=Decimal("9900"),
+        initial_margin_usd=Decimal("5000"),
+        order_frozen_margin_usd=Decimal("0"),
+        position_notional_usd=Decimal("0"),
+        unrealized_pnl_usd=Decimal("0"),
+        isolated_equity_usd=Decimal("0"),
+        ts_ms=now_ms(),
+    )
+    balances = {
+        "USDT": SpotBalanceSnapshot(
+            venue=VenueId.OKX,
+            ccy="USDT",
+            equity_base=Decimal("10000"),
+            cash_balance_base=Decimal("10000"),
+            liability_base=Decimal("0"),
+            equity_usd=Decimal("10000"),
+            available_balance_base=Decimal("5000"),
+        )
+    }
+
+    # 1. GlobalCapitalRiskGate: allowed with margin_ratio_gate_enabled=False, blocked when True
+    risk_cfg_disabled = GlobalRiskConfig()
+    assert risk_cfg_disabled.margin_ratio_gate_enabled is False
+    gate_disabled = GlobalCapitalRiskGate(
+        reservations=CapitalReservationManager(),
+        risk_config_provider=lambda: risk_cfg_disabled,
+    )
+    res_allowed = await gate_disabled.evaluate_open_risk(
+        ccy="SOL",
+        spot_symbol="SOL-USDT",
+        perp_symbol="SOL-USDT-SWAP",
+        direction=ArbDirection.NEGATIVE,
+        planned_notional_usdt=Decimal("400"),
+        single_slice_usdt=Decimal("400"),
+        ref_price=Decimal("100"),
+        health=low_health,
+        balances=balances,
+        swap_positions=[],
+    )
+    assert res_allowed.allowed is True, res_allowed.reason
+    assert res_allowed.simulation_mode == "margin_ratio_gate_disabled"
+    assert res_allowed.max_allowed_notional_usdt >= Decimal("400")
+
+    risk_cfg_enabled = risk_cfg_disabled.model_copy(update={"margin_ratio_gate_enabled": True})
+    gate_enabled = GlobalCapitalRiskGate(
+        reservations=CapitalReservationManager(),
+        risk_config_provider=lambda: risk_cfg_enabled,
+    )
+    res_blocked = await gate_enabled.evaluate_open_risk(
+        ccy="SOL",
+        spot_symbol="SOL-USDT",
+        perp_symbol="SOL-USDT-SWAP",
+        direction=ArbDirection.NEGATIVE,
+        planned_notional_usdt=Decimal("400"),
+        single_slice_usdt=Decimal("400"),
+        ref_price=Decimal("100"),
+        health=low_health,
+        balances=balances,
+        swap_positions=[],
+    )
+    assert res_blocked.allowed is False
+    assert "维持保证金率" in res_blocked.reason
+
+    # 2. PreTradeChecker & RuntimeRiskGuard with default RiskConfig (min_margin_ratio=None)
+    shared = {
+        "total_equity": Decimal("10000"),
+        "avail_margin": Decimal("5000"),
+        "mmr": Decimal("9000"),
+        "margin_ratio": Decimal("1.10"),
+        "spot_equity": Decimal("-2"),
+        "spot_liab": Decimal("2"),
+        "spot_interest": Decimal("0"),
+        "perp_pos": Decimal("2"),
+        "max_loan": Decimal("10"),
+        "open_orders": [],
+        "canceled_ids": [],
+        "placed_orders": [],
+        "fill_seq": 0,
+        "api_calls": {},
+    }
+    gw = _StatefulV21Gateway(
+        ExchangeConfig(),
+        ExchangeCredentials("k", "s", "p", simulated=True),
+        AsyncEventBus(),
+        shared_state=shared,
+    )
+    default_open_cfg = AppConfig(
+        task=TaskTargetConfig(
+            task_id="default-no-margin-gate",
+            symbol_base="SOL",
+            spot_symbol="SOL-USDT",
+            perp_symbol="SOL-USDT-SWAP",
+            direction=ArbDirection.NEGATIVE,
+            action=ArbAction.OPEN,
+            target_notional_usdt=Decimal("200"),
+        ),
+    )
+    assert default_open_cfg.risk.min_margin_ratio is None
+    await PreTradeChecker(default_open_cfg, gw).verify_all(Decimal("100"))
+    assert RuntimeRiskGuard(default_open_cfg.risk).check_account_health(low_health).passed is True
+
+    strict_cfg = default_open_cfg.model_copy(
+        update={"risk": RiskConfig(min_margin_ratio=Decimal("1.50"))}
+    )
+    with pytest.raises(PreTradeCheckError, match="below minimum"):
+        await PreTradeChecker(strict_cfg, gw).verify_all(Decimal("100"))
+    assert RuntimeRiskGuard(strict_cfg.risk).check_account_health(low_health).should_halt is True
+
+    # 3. BorrowSnipeEngine: does NOT halt on low margin ratio when disabled, DOES halt when enabled
+    store = SqliteStateStore(tmp_path / "margin_disabled.sqlite3")
+    await store.initialize()
+    snipe_eng = BorrowSnipeEngine(
+        store=store,
+        gateway_provider=lambda: asyncio.sleep(0, result=gw),
+        risk_config=GlobalRiskConfig(margin_ratio_gate_enabled=False, min_depth_coverage_ratio=Decimal("1")),
+    )
+    await snipe_eng.initialize()
+    task_rec = await snipe_eng.add_task(perp_symbol="SOL-USDT-SWAP", target_notional_usdt=Decimal("400"))
+    stepped_off = await snipe_eng.step_task(task_rec.task_id)
+    assert stepped_off.state != SnipeTaskState.PAUSED
+    assert "维持保证金率" not in stepped_off.last_failure_reason
+
+    snipe_eng.update_risk_config(
+        GlobalRiskConfig(margin_ratio_gate_enabled=True, min_depth_coverage_ratio=Decimal("1"))
+    )
+    stepped_on = await snipe_eng.step_task(task_rec.task_id)
+    assert stepped_on.state == SnipeTaskState.PAUSED
+    assert "维持保证金率" in stepped_on.last_failure_reason
+    await store.close()
+
+    # 4. PositionRiskManager: does NOT emit margin_risk when disabled, DOES emit when enabled
+    pm_off = PositionRiskManager(risk_config=GlobalRiskConfig(margin_ratio_gate_enabled=False))
+    pm_balances = {
+        "SOL": SpotBalanceSnapshot(
+            venue=VenueId.OKX,
+            ccy="SOL",
+            equity_base=Decimal("-2"),
+            cash_balance_base=Decimal("-2"),
+            liability_base=Decimal("2"),
+            equity_usd=Decimal("-200"),
+        )
+    }
+    pm_positions = [
+        PerpPositionSnapshot(
+            venue=VenueId.OKX,
+            symbol="SOL-USDT-SWAP",
+            base_ccy="SOL",
+            quote_ccy="USDT",
+            position_base=Decimal("2"),
+            avg_price=Decimal("100"),
+            mark_price=Decimal("100"),
+        )
+    ]
+    rep_off = pm_off.evaluate_positions(
+        health=low_health,
+        balances=pm_balances,
+        swap_positions=pm_positions,
+        spot_prices={"SOL": Decimal("100")},
+        managed_ccys={"SOL"},
+    )
+    assert len(rep_off) == 1
+    assert rep_off[0].exit_signal is None
+
+    pm_on = PositionRiskManager(risk_config=GlobalRiskConfig(margin_ratio_gate_enabled=True))
+    rep_on = pm_on.evaluate_positions(
+        health=low_health,
+        balances=pm_balances,
+        swap_positions=pm_positions,
+        spot_prices={"SOL": Decimal("100")},
+        managed_ccys={"SOL"},
+    )
+    assert len(rep_on) == 1
+    assert rep_on[0].exit_signal == "margin_risk"

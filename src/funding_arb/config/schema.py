@@ -129,7 +129,7 @@ class RiskConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     hard_max_unhedged_usdt: Decimal = Field(default=Decimal("2500"), gt=Decimal("0"))
-    min_margin_ratio: Decimal = Field(default=Decimal("1.50"), gt=Decimal("1.05"))
+    min_margin_ratio: Decimal | None = Field(default=None, gt=Decimal("1.05"))
     max_borrow_apr_pct: Decimal | None = Field(default=None, ge=Decimal("0"))
     min_net_funding_apr_pct: Decimal = Decimal("5.0")
     max_consecutive_api_errors: int = Field(default=5, ge=1)

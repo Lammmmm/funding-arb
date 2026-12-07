@@ -26,22 +26,29 @@ class PreTradeChecker:
 
     async def verify_all(self, ref_price: Decimal) -> None:
         health = await self.gateway.get_account_health()
-        if (
-            health.margin_ratio is not None
-            and health.margin_ratio < self.config.risk.min_margin_ratio
-        ):
+        min_mr = self.config.risk.min_margin_ratio
+        if min_mr is not None and health.margin_ratio is not None and health.margin_ratio < min_mr:
             if self.config.task.action == ArbAction.CLOSE:
                 logger.warning(
                     "Proceeding with CLOSE/deleverage task {} despite margin_ratio={} < min_margin_ratio={}",
                     self.config.task.task_id,
                     health.margin_ratio,
-                    self.config.risk.min_margin_ratio,
+                    min_mr,
                 )
             else:
                 raise PreTradeCheckError(
-                    f"Account margin ratio {health.margin_ratio} is below minimum "
-                    f"{self.config.risk.min_margin_ratio}"
+                    f"Account margin ratio {health.margin_ratio} is below minimum {min_mr}"
                 )
+        elif (
+            min_mr is None
+            and health.margin_ratio is not None
+            and health.margin_ratio < Decimal("1.50")
+        ):
+            logger.warning(
+                "Proceeding with task {} despite low margin_ratio={} (min_margin_ratio limit disabled)",
+                self.config.task.task_id,
+                health.margin_ratio,
+            )
 
         if (
             self.config.task.direction == ArbDirection.NEGATIVE

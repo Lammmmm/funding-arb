@@ -258,7 +258,7 @@ def _build_preview_response(cfg: AppConfig, simulated: bool) -> TaskPreviewRespo
         adverse_move_bps=dec_to_str(cfg.hedging.adverse_move_bps) or "0",
         min_acceptable_basis_bps=dec_to_str(cfg.quoting.min_acceptable_basis_bps) or "0",
         hard_max_unhedged_usdt=dec_to_str(cfg.risk.hard_max_unhedged_usdt) or "0",
-        min_margin_ratio=dec_to_str(cfg.risk.min_margin_ratio) or "0",
+        min_margin_ratio=dec_to_str(cfg.risk.min_margin_ratio),
         max_borrow_apr_pct=dec_to_str(cfg.risk.max_borrow_apr_pct),
         taker_order_type=cfg.hedging.taker_order_type.value,
         max_slippage_bps=dec_to_str(cfg.hedging.max_slippage_bps) or "0",
@@ -751,6 +751,7 @@ class TaskSupervisor:
                 excluding_task_id=cfg.task.task_id,
                 also_exclude_task_ids=also_exclude,
             )
+            global_cfg = self._risk_config_provider()
             res = await self.capital_risk_gate.evaluate_open_risk(
                 ccy=cfg.task.symbol_base,
                 spot_symbol=cfg.task.spot_symbol,
@@ -763,7 +764,9 @@ class TaskSupervisor:
                 excluding_task_id=cfg.task.task_id,
                 also_exclude_task_ids=also_exclude,
                 external_active_open_usdt=ext_open,
-                task_min_margin_ratio=cfg.risk.min_margin_ratio,
+                task_min_margin_ratio=(
+                    cfg.risk.min_margin_ratio if global_cfg.margin_ratio_gate_enabled else None
+                ),
                 perp_leverage=Decimal(str(cfg.exchange.leverage)),
                 margin_leverage=Decimal(str(cfg.exchange.leverage)),
                 prefer_official_simulation=False,
@@ -811,11 +814,21 @@ class TaskSupervisor:
         gateway: BaseExchangeGateway | None = None,
     ) -> tuple[AppConfig, Decimal]:
         global_cfg = self._risk_config_provider()
-        eff_min_mr = max(cfg.risk.min_margin_ratio, global_cfg.min_margin_ratio)
-        if eff_min_mr != cfg.risk.min_margin_ratio:
-            cfg = cfg.model_copy(
-                update={"risk": cfg.risk.model_copy(update={"min_margin_ratio": eff_min_mr})}
+        if global_cfg.margin_ratio_gate_enabled:
+            eff_min_mr: Decimal | None = max(
+                cfg.risk.min_margin_ratio or Decimal("0"),
+                global_cfg.min_margin_ratio,
             )
+            if eff_min_mr != cfg.risk.min_margin_ratio:
+                cfg = cfg.model_copy(
+                    update={"risk": cfg.risk.model_copy(update={"min_margin_ratio": eff_min_mr})}
+                )
+        else:
+            eff_min_mr = None
+            if cfg.risk.min_margin_ratio is not None:
+                cfg = cfg.model_copy(
+                    update={"risk": cfg.risk.model_copy(update={"min_margin_ratio": None})}
+                )
 
         gw = gateway or (
             self._account_gateway_provider() if self._account_gateway_provider is not None else None
@@ -888,6 +901,13 @@ class TaskSupervisor:
         bus: AsyncEventBus | None = None,
         gateway: BaseExchangeGateway | None = None,
     ) -> _ManagedTask:
+        if (
+            not self._risk_config_provider().margin_ratio_gate_enabled
+            and cfg.risk.min_margin_ratio is not None
+        ):
+            cfg = cfg.model_copy(
+                update={"risk": cfg.risk.model_copy(update={"min_margin_ratio": None})}
+            )
         bus = bus or AsyncEventBus()
         gateway = gateway or self._create_gateway(cfg.exchange, creds, bus)
         engine_kwargs: dict[str, Any] = {

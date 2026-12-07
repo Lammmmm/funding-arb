@@ -65,13 +65,14 @@ class RuntimeRiskGuard:
         return RiskCheckVerdict(passed=True)
 
     def check_account_health(self, health: AccountHealth) -> RiskCheckVerdict:
-        if health.margin_ratio is not None and health.margin_ratio < self.config.min_margin_ratio:
+        min_mr = self.config.min_margin_ratio
+        if min_mr is not None and health.margin_ratio is not None and health.margin_ratio < min_mr:
             return RiskCheckVerdict(
                 passed=False,
                 should_halt=True,
                 reason=(
                     f"margin_ratio {health.margin_ratio:.2f} < "
-                    f"min_margin_ratio {self.config.min_margin_ratio:.2f}"
+                    f"min_margin_ratio {min_mr:.2f}"
                 ),
             )
         return RiskCheckVerdict(passed=True)

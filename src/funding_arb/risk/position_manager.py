@@ -385,7 +385,11 @@ class PositionRiskManager:
                 exit_reason = (
                     f"净敞口异常 Delta={net_delta_base} {ccy} (${net_delta_usdt:.2f} USDT)"
                 )
-            elif mgn_ratio is not None and mgn_ratio < self.risk_config.min_margin_ratio:
+            elif (
+                self.risk_config.margin_ratio_gate_enabled
+                and mgn_ratio is not None
+                and mgn_ratio < self.risk_config.min_margin_ratio
+            ):
                 exit_sig = "margin_risk"
                 exit_reason = (
                     f"维持保证金率 {mgn_ratio:.2f} < 安全线 {self.risk_config.min_margin_ratio:.2f}"

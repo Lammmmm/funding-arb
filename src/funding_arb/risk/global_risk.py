@@ -74,6 +74,7 @@ class GlobalRiskConfig(BaseModel):
     persistence_discount: Decimal = Field(default=Decimal("0.7"), gt=Decimal("0"), le=Decimal("1"))
     max_borrow_apr_enabled: bool = False
     max_borrow_apr_pct: Decimal = Field(default=Decimal("80"), gt=Decimal("0"))
+    margin_ratio_gate_enabled: bool = False
     min_margin_ratio: Decimal = Field(default=Decimal("1.50"), ge=Decimal("1.15"), le=Decimal("100"))
     min_depth_coverage_ratio: Decimal = Field(default=Decimal("1.0"), ge=Decimal("0.1"))
     planned_perp_leverage: Decimal = Field(default=Decimal("3"), ge=Decimal("1"), le=Decimal("20"))
@@ -366,6 +367,7 @@ class GlobalCapitalRiskGate:
         prefer_official_simulation: bool = True,
     ) -> MarginRiskCheckResult:
         risk_cfg = self.current_risk_config()
+        margin_gate_active = risk_cfg.margin_ratio_gate_enabled
         eff_min_mr = max(
             risk_cfg.min_margin_ratio,
             task_min_margin_ratio if task_min_margin_ratio is not None else _ZERO,
@@ -534,16 +536,23 @@ class GlobalCapitalRiskGate:
             proj_eq_analytical / proj_mmr_analytical if proj_mmr_analytical > _ZERO else None
         )
 
-        # Attempt official OKX position-builder simulation when available
-        sim_mode = "conservative_analytical_fallback"
-        model_note = (
-            "保守解析模型局限：按组合经验或默认MMR(永续>=1.5%、杠杆借币>=5.0%)、现货0.85质押折算及5%单腿插针缓冲估算，"
-            "未覆盖交易所阶梯档位突发跃迁及极端流动性枯竭，结果仅作下界安全约束。"
-        )
+        # Attempt official OKX position-builder simulation when available and margin gate is enabled
+        if margin_gate_active:
+            sim_mode = "conservative_analytical_fallback"
+            model_note = (
+                "保守解析模型局限：按组合经验或默认MMR(永续>=1.5%、杠杆借币>=5.0%)、现货0.85质押折算及5%单腿插针缓冲估算，"
+                "未覆盖交易所阶梯档位突发跃迁及极端流动性枯竭，结果仅作下界安全约束。"
+            )
+        else:
+            sim_mode = "margin_ratio_gate_disabled"
+            model_note = (
+                "账户维持保证金率下单限制已禁用（由用户手动控制），跳过维持保证金率拦截与 position-builder 模拟。"
+            )
         proj_dual_mr = proj_mr_analytical
         sim_fn = getattr(gateway, "simulate_position_margin", None) if gateway is not None else None
         if (
-            prefer_official_simulation
+            margin_gate_active
+            and prefer_official_simulation
             and callable(sim_fn)
             and ref_price is not None
             and ref_price > _ZERO
@@ -626,10 +635,14 @@ class GlobalCapitalRiskGate:
             if (eff_min_mr * per_u_mmr + per_u_haircut) > _ZERO
             else planned_notional_usdt
         )
-        max_allowed = max(_ZERO, min(coin_room, total_room, margin_room, ratio_room))
+        max_allowed = (
+            max(_ZERO, min(coin_room, total_room, margin_room, ratio_room))
+            if margin_gate_active
+            else max(_ZERO, min(coin_room, total_room, margin_room))
+        )
 
         # Check all hard rejection conditions
-        if proj_dual_mr is not None and proj_dual_mr < eff_min_mr:
+        if margin_gate_active and proj_dual_mr is not None and proj_dual_mr < eff_min_mr:
             return MarginRiskCheckResult(
                 allowed=False,
                 reason=(
@@ -647,7 +660,7 @@ class GlobalCapitalRiskGate:
                 max_allowed_notional_usdt=max_allowed,
             )
 
-        if proj_single_mr is not None and proj_single_mr < eff_min_mr:
+        if margin_gate_active and proj_single_mr is not None and proj_single_mr < eff_min_mr:
             return MarginRiskCheckResult(
                 allowed=False,
                 reason=(

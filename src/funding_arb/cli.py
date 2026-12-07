@@ -74,9 +74,12 @@ def preview_cmd(config_path: str) -> None:
         f"Timeout >= {cfg.hedging.max_unhedged_sec}s | "
         f"AdverseDrift >= {cfg.hedging.adverse_move_bps} bps"
     )
+    min_margin_disp = (
+        str(cfg.risk.min_margin_ratio) if cfg.risk.min_margin_ratio is not None else "disabled"
+    )
     click.echo(
         f"Risk Guard     : HardMaxUnhedged = {cfg.risk.hard_max_unhedged_usdt} USDT | "
-        f"MinMarginRatio = {cfg.risk.min_margin_ratio}"
+        f"MinMarginRatio = {min_margin_disp}"
     )
     click.echo("=" * 72)
 

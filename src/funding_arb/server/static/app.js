@@ -3510,6 +3510,7 @@
       setVal("gr-total-pct", cfg.total_strategy_max_equity_pct);
       setVal("gr-single-exec", cfg.single_exec_max_usdt);
       setVal("gr-max-active", cfg.max_active_open_tasks);
+      setChk("gr-margin-gate-enabled", Boolean(cfg.margin_ratio_gate_enabled));
       setVal("gr-min-margin-pct", cfg.min_margin_ratio_pct ?? (cfg.min_margin_ratio != null ? String((Number(cfg.min_margin_ratio) * 100).toFixed(0)) : "150"));
       setVal("gr-min-apr", cfg.min_conservative_net_apr_pct);
       setVal("gr-exit-apr", cfg.exit_conservative_net_apr_pct);
@@ -3532,11 +3533,14 @@
       const emBar = document.getElementById("v2-emergency-status-bar");
       if (emBar) {
         const resSnap = cfg.reservations || {};
+        const marginGateStatus = cfg.margin_ratio_gate_enabled
+          ? `已启用(底线 ${cfg.min_margin_ratio_pct || "150"}%)`
+          : `已禁用(手动控制，预设 ${cfg.min_margin_ratio_pct || "150"}%)`;
         emBar.textContent =
           `暂停全部新开仓(pause_new_tasks): ${cfg.pause_new_tasks ? "是" : "否"} | ` +
           `仅降敞口模式(reduce_only): ${cfg.reduce_only_mode ? "是" : "否"} | ` +
           `对账阻断: ${cfg.reconcile_blocked ? `是 (${cfg.reconcile_reason || "待核验"})` : "否"} | ` +
-          `保证金底线: ${cfg.min_margin_ratio_pct || "150"}% | ` +
+          `保证金率限制: ${marginGateStatus} | ` +
           `在途资金预留: ${resSnap.total_reserved_usdt || "0"} U`;
       }
     } catch {
@@ -3722,6 +3726,7 @@
             total_strategy_max_equity_pct: document.getElementById("gr-total-pct").value.trim(),
             single_exec_max_usdt: document.getElementById("gr-single-exec").value.trim(),
             max_active_open_tasks: Number(document.getElementById("gr-max-active").value),
+            margin_ratio_gate_enabled: document.getElementById("gr-margin-gate-enabled").checked,
             min_margin_ratio_pct: document.getElementById("gr-min-margin-pct").value.trim(),
             min_conservative_net_apr_pct: document.getElementById("gr-min-apr").value.trim(),
             exit_conservative_net_apr_pct: document.getElementById("gr-exit-apr").value.trim(),

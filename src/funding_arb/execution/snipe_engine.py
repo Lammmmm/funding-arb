@@ -1498,7 +1498,8 @@ class BorrowSnipeEngine:
                 health = await gw.get_account_health()
 
             if (
-                health is not None
+                risk_cfg.margin_ratio_gate_enabled
+                and health is not None
                 and health.margin_ratio is not None
                 and health.margin_ratio < risk_cfg.min_margin_ratio
             ):
