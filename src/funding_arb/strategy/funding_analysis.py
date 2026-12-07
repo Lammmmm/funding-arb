@@ -9,7 +9,9 @@ from funding_arb.core.enums import ArbAction, ArbDirection, LegType, OrderSide, 
 from funding_arb.core.types import (
     AccountFeeRates,
     BreakevenScenario,
+    ConservativeYieldBreakdown,
     ExecutionCostEstimate,
+    FundingDynamics,
     FundingHistoryPoint,
     FundingWindowStats,
     OrderBookSnapshot,
@@ -46,18 +48,19 @@ def default_fee_rates_for_venue(venue: VenueId) -> AccountFeeRates:
     return DEFAULT_OKX_FEE_RATES
 
 
-def summarize_funding_window(
+def summarize_funding_window_hours(
     points: list[FundingHistoryPoint],
     *,
     window: str,
-    window_days: int,
+    window_hours: Decimal,
     direction: ArbDirection,
     borrow_apr_pct: Decimal,
     default_interval_hours: Decimal,
     ref_ts_ms: int,
 ) -> FundingWindowStats:
-    """Summarize realized funding history over the trailing `window_days` days."""
-    cutoff_ms = ref_ts_ms - window_days * _DAY_MS
+    """Summarize realized funding history over a trailing `window_hours` horizon using actual records."""
+    cutoff_ms = ref_ts_ms - int(window_hours * Decimal("3600000"))
+    window_days = max(1, int((window_hours / Decimal("24")).to_integral_value()))
     sub = sorted(
         (p for p in points if p.funding_ts_ms >= cutoff_ms),
         key=lambda p: p.funding_ts_ms,
@@ -140,6 +143,203 @@ def summarize_funding_window(
         daily_net_rate=daily_net_rate,
         gross_apr_pct=gross_apr_pct,
         net_apr_pct=net_apr_pct,
+    )
+
+
+def summarize_funding_window(
+    points: list[FundingHistoryPoint],
+    *,
+    window: str,
+    window_days: int,
+    direction: ArbDirection,
+    borrow_apr_pct: Decimal,
+    default_interval_hours: Decimal,
+    ref_ts_ms: int,
+) -> FundingWindowStats:
+    """Summarize realized funding history over the trailing `window_days` days."""
+    return summarize_funding_window_hours(
+        points,
+        window=window,
+        window_hours=Decimal(window_days) * Decimal("24"),
+        direction=direction,
+        borrow_apr_pct=borrow_apr_pct,
+        default_interval_hours=default_interval_hours,
+        ref_ts_ms=ref_ts_ms,
+    )
+
+
+def analyze_funding_dynamics(
+    points: list[FundingHistoryPoint],
+    *,
+    direction: ArbDirection,
+    min_coverage_hours: Decimal = Decimal("24"),
+) -> FundingDynamics:
+    """Detect settlement interval shifts, funding decay speed, and historical coverage hours."""
+    ordered = sorted(points, key=lambda p: p.funding_ts_ms)
+    if len(ordered) < 2:
+        return FundingDynamics(
+            interval_changes=(),
+            decay_rate_pct_per_day=None,
+            history_coverage_hours=Decimal("0"),
+            meets_min_coverage=False,
+        )
+
+    changes: list[tuple[int, Decimal]] = []
+    prev_hours: Decimal | None = None
+    for idx in range(1, len(ordered)):
+        gap_ms = ordered[idx].funding_ts_ms - ordered[idx - 1].funding_ts_ms
+        if gap_ms <= 0:
+            continue
+        hours = (Decimal(gap_ms) / Decimal("3600000")).quantize(Decimal("0.01"))
+        if prev_hours is None or abs(hours - prev_hours) >= Decimal("0.25"):
+            changes.append((ordered[idx].funding_ts_ms, hours))
+            prev_hours = hours
+
+    first_ts = ordered[0].funding_ts_ms
+    last_ts = ordered[-1].funding_ts_ms
+    last_gap_ms = ordered[-1].funding_ts_ms - ordered[-2].funding_ts_ms
+    coverage_hours = Decimal((last_ts - first_ts) + max(0, last_gap_ms)) / Decimal("3600000")
+
+    def _dir_daily(pt_idx: int) -> Decimal:
+        pt = ordered[pt_idx]
+        gap = (
+            ordered[pt_idx].funding_ts_ms - ordered[pt_idx - 1].funding_ts_ms
+            if pt_idx > 0
+            else last_gap_ms
+        )
+        interval_h = max(Decimal("1"), Decimal(gap) / Decimal("3600000"))
+        signed_r = pt.realized_rate if direction == ArbDirection.POSITIVE else -pt.realized_rate
+        return signed_r * (Decimal("24") / interval_h)
+
+    half = max(1, len(ordered) // 2)
+    early_rates = [_dir_daily(i) for i in range(half)]
+    late_rates = [_dir_daily(i) for i in range(half, len(ordered))]
+    decay_pct_per_day: Decimal | None = None
+    if early_rates and late_rates:
+        early_avg = sum(early_rates, Decimal("0")) / Decimal(len(early_rates))
+        late_avg = sum(late_rates, Decimal("0")) / Decimal(len(late_rates))
+        mid_span_days = max(Decimal("0.25"), (coverage_hours / Decimal("2")) / Decimal("24"))
+        # Annualized APR change per day (negative = decaying favorable funding)
+        decay_pct_per_day = (
+            ((late_avg - early_avg) * _DAYS_PER_YEAR * _PCT_MULTIPLIER) / mid_span_days
+        )
+
+    return FundingDynamics(
+        interval_changes=tuple(changes),
+        decay_rate_pct_per_day=decay_pct_per_day,
+        history_coverage_hours=coverage_hours,
+        meets_min_coverage=coverage_hours >= min_coverage_hours,
+    )
+
+
+def compute_conservative_yield(
+    *,
+    current_funding_rate: Decimal,
+    interval_hours: Decimal,
+    direction: ArbDirection,
+    borrow_apr_pct: Decimal | None,
+    borrow_rate_confirmed: bool,
+    windows: list[FundingWindowStats],
+    open_fee_bps: Decimal = Decimal("10"),
+    close_fee_bps: Decimal = Decimal("10"),
+    open_slippage_bps: Decimal = Decimal("3"),
+    close_slippage_bps: Decimal = Decimal("3"),
+    basis_stress_bps: Decimal = Decimal("0"),
+    risk_buffer_bps: Decimal = Decimal("0"),
+    holding_days_assumption: Decimal = Decimal("7"),
+    persistence_discount: Decimal = Decimal("0.7"),
+    equity_leverage: Decimal = Decimal("1.5"),
+) -> ConservativeYieldBreakdown:
+    """
+    Compute Instant, Historical, and Conservative net APRs + Capital ROE.
+
+    Formula:
+      conservative_daily_funding = max(0, min(current_daily, avg_24h_daily, avg_3d_daily)) * discount
+    If `direction == NEGATIVE` and `borrow_rate_confirmed` is False (or `borrow_apr_pct is None`),
+    conservative & net APRs are returned as `None` (never coerced to 0% borrow cost).
+    """
+    eff_interval = interval_hours if interval_hours > Decimal("0") else Decimal("8")
+    periods_per_day = Decimal("24") / eff_interval
+    directional_current = (
+        current_funding_rate if direction == ArbDirection.POSITIVE else -current_funding_rate
+    )
+    current_daily_gross = directional_current * periods_per_day
+
+    win_by_name = {w.window: w for w in windows}
+    w_1d = win_by_name.get("1d")
+    w_3d = win_by_name.get("3d")
+
+    total_friction_bps = (
+        open_fee_bps
+        + close_fee_bps
+        + open_slippage_bps
+        + close_slippage_bps
+        + basis_stress_bps
+        + risk_buffer_bps
+    )
+    eff_hold = holding_days_assumption if holding_days_assumption > Decimal("0") else Decimal("7")
+    daily_friction_rate = (total_friction_bps / BPS_DIVISOR) / eff_hold
+
+    if direction == ArbDirection.NEGATIVE and (not borrow_rate_confirmed or borrow_apr_pct is None):
+        return ConservativeYieldBreakdown(
+            instant_net_apr_pct=None,
+            historical_net_apr_pct=None,
+            conservative_net_apr_pct=None,
+            conservative_daily_funding_rate=None,
+            conservative_daily_net_rate=None,
+            capital_roe_pct=None,
+            persistence_discount=persistence_discount,
+            borrow_apr_pct=None,
+            borrow_rate_confirmed=False,
+            equity_denominator_leverage=equity_leverage,
+        )
+
+    eff_borrow_apr = (
+        borrow_apr_pct
+        if (direction == ArbDirection.NEGATIVE and borrow_apr_pct is not None)
+        else Decimal("0")
+    )
+    daily_borrow_rate = (eff_borrow_apr / _PCT_MULTIPLIER) / _DAYS_PER_YEAR
+
+    instant_daily_net = current_daily_gross - daily_borrow_rate - daily_friction_rate
+    instant_net_apr = instant_daily_net * _DAYS_PER_YEAR * _PCT_MULTIPLIER
+
+    hist_daily_gross = (
+        w_3d.daily_gross_rate
+        if (w_3d is not None and w_3d.settlement_count > 0)
+        else (w_1d.daily_gross_rate if (w_1d is not None and w_1d.settlement_count > 0) else None)
+    )
+    historical_net_apr = (
+        (hist_daily_gross - daily_borrow_rate - daily_friction_rate)
+        * _DAYS_PER_YEAR
+        * _PCT_MULTIPLIER
+        if hist_daily_gross is not None
+        else None
+    )
+
+    candidates = [current_daily_gross]
+    if w_1d is not None and w_1d.settlement_count > 0:
+        candidates.append(w_1d.daily_gross_rate)
+    if w_3d is not None and w_3d.settlement_count > 0:
+        candidates.append(w_3d.daily_gross_rate)
+    min_daily_gross = min(candidates)
+    conservative_daily_funding = max(Decimal("0"), min_daily_gross) * persistence_discount
+    conservative_daily_net = conservative_daily_funding - daily_borrow_rate - daily_friction_rate
+    conservative_net_apr = conservative_daily_net * _DAYS_PER_YEAR * _PCT_MULTIPLIER
+    eff_lev = equity_leverage if equity_leverage > Decimal("0") else Decimal("1")
+    capital_roe = conservative_net_apr * eff_lev
+
+    return ConservativeYieldBreakdown(
+        instant_net_apr_pct=instant_net_apr,
+        historical_net_apr_pct=historical_net_apr,
+        conservative_net_apr_pct=conservative_net_apr,
+        conservative_daily_funding_rate=conservative_daily_funding,
+        conservative_daily_net_rate=conservative_daily_net,
+        capital_roe_pct=capital_roe,
+        persistence_discount=persistence_discount,
+        borrow_apr_pct=eff_borrow_apr,
+        borrow_rate_confirmed=True,
+        equity_denominator_leverage=eff_lev,
     )
 
 
@@ -450,8 +650,15 @@ def compute_breakeven_scenarios(
     borrow_apr_pct: Decimal,
     windows: list[FundingWindowStats],
     cost_estimate: ExecutionCostEstimate,
+    stress_basis_bps: Decimal = Decimal("300"),
 ) -> list[BreakevenScenario]:
-    """Compute breakeven timelines across `current`, `1d`, `3d`, and `7d` funding baselines."""
+    """
+    Compute 4-mode breakeven timelines across `current`, `6h`, `1d`, `3d`, and `7d` baselines:
+    1. Pure funding coverage of round-trip fees + slippage (`pure_funding_breakeven_days`).
+    2. Basis unchanged (`basis_unchanged_breakeven_days`).
+    3. Projected if basis converges to 0 (`basis_converge_projected_days`, never labeled risk-free 0).
+    4. Adverse basis stress (`basis_stress_breakeven_days`, default +3% / 300 bps).
+    """
     periods_per_day = Decimal("24") / interval_hours
     directional_current = (
         current_funding_rate if direction == ArbDirection.POSITIVE else -current_funding_rate
@@ -465,6 +672,7 @@ def compute_breakeven_scenarios(
     current_net_apr_pct = current_daily_net * _DAYS_PER_YEAR * _PCT_MULTIPLIER
 
     window_labels = {
+        "6h": "近 6 小时均值",
         "1d": "近 1 天均值",
         "3d": "近 3 天均值",
         "7d": "近 7 天均值",
@@ -496,6 +704,28 @@ def compute_breakeven_scenarios(
         rt_days, rt_hours, rt_periods = _solve_breakeven(
             cost_estimate.round_trip_friction_cost_bps, daily_net_bps, interval_hours
         )
+        pure_days, _, _ = _solve_breakeven(
+            cost_estimate.round_trip_friction_cost_bps, daily_net_bps, interval_hours
+        )
+        basis_unchanged_days = pure_days
+
+        converge_days: Decimal | None = None
+        converge_note = ""
+        if cost_estimate.round_trip_with_basis_bps is not None:
+            if cost_estimate.round_trip_with_basis_bps <= Decimal("0"):
+                converge_days = Decimal("0")
+                converge_note = "仅假设基差完全收敛时的预测值，非无风险0天回本"
+            else:
+                converge_days, _, _ = _solve_breakeven(
+                    cost_estimate.round_trip_with_basis_bps, daily_net_bps, interval_hours
+                )
+                converge_note = "假设退出时基差完全收敛至0"
+
+        stress_days, _, _ = _solve_breakeven(
+            cost_estimate.round_trip_friction_cost_bps + stress_basis_bps,
+            daily_net_bps,
+            interval_hours,
+        )
         scenarios.append(
             BreakevenScenario(
                 basis=basis_key,
@@ -510,6 +740,11 @@ def compute_breakeven_scenarios(
                 round_trip_breakeven_days=rt_days,
                 round_trip_breakeven_hours=rt_hours,
                 round_trip_breakeven_periods=rt_periods,
+                pure_funding_breakeven_days=pure_days,
+                basis_unchanged_breakeven_days=basis_unchanged_days,
+                basis_converge_projected_days=converge_days,
+                basis_stress_breakeven_days=stress_days,
+                basis_converge_note=converge_note,
             )
         )
     return scenarios

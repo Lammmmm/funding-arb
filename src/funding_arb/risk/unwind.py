@@ -10,7 +10,13 @@ from loguru import logger
 from funding_arb.core.enums import InstrumentType, OrderSide, OrderType
 from funding_arb.core.exceptions import OrderNotFoundError
 from funding_arb.core.precision import base_qty_to_exchange_size
-from funding_arb.core.types import LegSpec, OrderRequest, OrderState, OwnedOrderRef
+from funding_arb.core.types import (
+    LegSpec,
+    OrderRequest,
+    OrderState,
+    OwnedOrderRef,
+    SpotBalanceSnapshot,
+)
 from funding_arb.gateways.base import BaseExchangeGateway
 
 
@@ -124,3 +130,57 @@ class EmergencyUnwinder:
             f"{orderable_base} on {maker_leg.symbol} ({maker_leg.inst_type.value})"
         )
         return await self.gateway.place_order(req)
+
+
+async def repay_unused_borrowed_asset(
+    gateway: BaseExchangeGateway,
+    ccy: str,
+    *,
+    balance: SpotBalanceSnapshot,
+    authorized: bool = False,
+) -> dict[str, str]:
+    """
+    Detect borrowed-but-unsold base asset (`cash_balance_base > 0` and `liability_base > 0`,
+    so net equity is ~0 rather than a true short) and repay unused principal/interest cleanly.
+    """
+    ccy_u = ccy.strip().upper()
+    liab = balance.liability_base + balance.interest_base
+    if liab <= Decimal("0") or balance.cash_balance_base <= Decimal("0"):
+        return {
+            "ccy": ccy_u,
+            "action": "none",
+            "repaid_amount": "0",
+            "reason": "no_unused_borrowed_balance",
+        }
+    repayable = min(balance.cash_balance_base, liab)
+    if not authorized:
+        return {
+            "ccy": ccy_u,
+            "action": "pending_authorization",
+            "repaid_amount": str(repayable),
+            "reason": "detected_unused_borrowed_asset_awaiting_repay_authorization",
+        }
+
+    repay_fn = getattr(gateway, "spot_manual_borrow_repay", None)
+    if callable(repay_fn):
+        try:
+            await repay_fn(ccy_u, "repay", repayable, authorized=True)
+            return {
+                "ccy": ccy_u,
+                "action": "manual_repaid",
+                "repaid_amount": str(repayable),
+                "reason": "ok",
+            }
+        except Exception as exc:
+            return {
+                "ccy": ccy_u,
+                "action": "auto_settled_or_deferred",
+                "repaid_amount": "0",
+                "reason": str(exc),
+            }
+    return {
+        "ccy": ccy_u,
+        "action": "auto_settled_in_unified_margin",
+        "repaid_amount": str(repayable),
+        "reason": "unified_cross_margin_net_zero",
+    }

@@ -1,0 +1,192 @@
+"""Shared, endpoint-aware OKX V5 API rate limiter with jitter and exponential backoff."""
+
+import asyncio
+from collections import deque
+from dataclasses import dataclass
+import hashlib
+import random
+import time
+from typing import Any
+
+
+@dataclass(frozen=True, slots=True)
+class RateLimitRule:
+    """Sliding-window quota rule for an OKX endpoint bucket."""
+
+    max_requests: int
+    window_sec: float
+    is_write: bool = False
+
+
+OKX_RATE_LIMIT_RULES: dict[str, RateLimitRule] = {
+    "max_loan": RateLimitRule(max_requests=20, window_sec=2.0, is_write=False),
+    "interest_limits": RateLimitRule(max_requests=5, window_sec=2.0, is_write=False),
+    "interest_rate": RateLimitRule(max_requests=5, window_sec=2.0, is_write=False),
+    "max_avail_size": RateLimitRule(max_requests=20, window_sec=2.0, is_write=False),
+    "precheck_delta_neutral": RateLimitRule(max_requests=1, window_sec=2.0, is_write=False),
+    "account_read": RateLimitRule(max_requests=10, window_sec=2.0, is_write=False),
+    "public_market": RateLimitRule(max_requests=20, window_sec=2.0, is_write=False),
+    "trade_write": RateLimitRule(max_requests=60, window_sec=2.0, is_write=True),
+    "account_write": RateLimitRule(max_requests=5, window_sec=2.0, is_write=True),
+}
+
+DEFAULT_BACKOFF_LADDER_SEC: tuple[float, ...] = (5.0, 10.0, 30.0, 60.0)
+
+
+def classify_okx_endpoint_bucket(method: str, path: str) -> str:
+    """Map HTTP method + OKX V5 path to a dedicated read or write rate-limit bucket."""
+    clean_path = path.split("?", 1)[0].strip().lower()
+    m = method.strip().upper()
+    if m == "POST":
+        if clean_path.startswith("/api/v5/trade/"):
+            return "trade_write"
+        return "account_write"
+
+    if clean_path == "/api/v5/account/max-loan":
+        return "max_loan"
+    if clean_path == "/api/v5/account/interest-limits":
+        return "interest_limits"
+    if clean_path == "/api/v5/account/interest-rate":
+        return "interest_rate"
+    if clean_path == "/api/v5/account/max-avail-size":
+        return "max_avail_size"
+    if clean_path == "/api/v5/account/precheck-set-delta-neutral":
+        return "precheck_delta_neutral"
+    if clean_path.startswith("/api/v5/account/") or clean_path.startswith("/api/v5/trade/"):
+        return "account_read"
+    return "public_market"
+
+
+def build_identity_key(*, auth: bool, api_key: str = "", uid: str = "") -> str:
+    """Scope private endpoints by UID or API-key digest and public endpoints by IP."""
+    if not auth:
+        return "ip"
+    clean_uid = uid.strip()
+    if clean_uid:
+        return f"uid:{clean_uid}"
+    clean_key = api_key.strip()
+    if clean_key:
+        digest = hashlib.sha256(clean_key.encode("utf-8")).hexdigest()[:12]
+        return f"key:{digest}"
+    return "uid:anon"
+
+
+class OkxRateLimiter:
+    """
+    Coordinates API budget across scanners, borrow pollers, and execution tasks.
+
+    Separates read/query budgets from write/trade budgets, applies jitter to prevent
+    synchronized bursts, and enforces the 5/10/30/60s backoff ladder upon 429/50011.
+    """
+
+    def __init__(
+        self,
+        *,
+        rules: dict[str, RateLimitRule] | None = None,
+        backoff_ladder_sec: tuple[float, ...] = DEFAULT_BACKOFF_LADDER_SEC,
+        jitter_ratio: float = 0.15,
+        clock: Any = None,
+    ) -> None:
+        self._rules = dict(rules or OKX_RATE_LIMIT_RULES)
+        self._backoff_ladder = tuple(float(x) for x in backoff_ladder_sec) or DEFAULT_BACKOFF_LADDER_SEC
+        self._jitter_ratio = max(0.0, float(jitter_ratio))
+        self._clock = clock or time.monotonic
+        self._lock = asyncio.Lock()
+        self._windows: dict[tuple[str, str], deque[float]] = {}
+        self._cooldown_until: dict[tuple[str, str], float] = {}
+        self._rate_limit_strikes: dict[tuple[str, str], int] = {}
+        self._total_requests: int = 0
+        self._total_throttled: int = 0
+        self._total_rate_limit_hits: int = 0
+
+    def update_backoff_ladder(self, ladder_sec: tuple[float, ...]) -> None:
+        cleaned = tuple(max(0.5, float(x)) for x in ladder_sec)
+        if cleaned:
+            self._backoff_ladder = cleaned
+
+    def _rule_for(self, bucket: str) -> RateLimitRule:
+        return self._rules.get(bucket, self._rules["public_market"])
+
+    async def acquire(
+        self,
+        bucket: str,
+        identity_key: str = "ip",
+        *,
+        apply_jitter: bool = True,
+    ) -> float:
+        """
+        Wait until a slot in `(bucket, identity_key)` is available and return total waited seconds.
+        """
+        key = (bucket, identity_key)
+        rule = self._rule_for(bucket)
+        waited = 0.0
+
+        while True:
+            sleep_for = 0.0
+            async with self._lock:
+                now = float(self._clock())
+                cooldown = self._cooldown_until.get(key, 0.0)
+                if cooldown > now:
+                    sleep_for = cooldown - now
+                else:
+                    q = self._windows.setdefault(key, deque())
+                    cutoff = now - rule.window_sec
+                    while q and q[0] <= cutoff:
+                        q.popleft()
+                    if len(q) < rule.max_requests:
+                        q.append(now)
+                        self._total_requests += 1
+                        return waited
+                    oldest = q[0]
+                    sleep_for = max(0.01, (oldest + rule.window_sec) - now)
+                self._total_throttled += 1
+
+            if apply_jitter and self._jitter_ratio > 0.0:
+                sleep_for += random.uniform(0.0, max(0.02, sleep_for * self._jitter_ratio))
+            await asyncio.sleep(sleep_for)
+            waited += sleep_for
+
+    async def record_rate_limit(self, bucket: str, identity_key: str = "ip") -> float:
+        """Apply escalating backoff (5s -> 10s -> 30s -> 60s) on OKX 429 / 50011."""
+        key = (bucket, identity_key)
+        async with self._lock:
+            now = float(self._clock())
+            strikes = self._rate_limit_strikes.get(key, 0) + 1
+            self._rate_limit_strikes[key] = strikes
+            self._total_rate_limit_hits += 1
+            idx = min(strikes - 1, len(self._backoff_ladder) - 1)
+            base_delay = self._backoff_ladder[idx]
+            jitter = random.uniform(0.0, base_delay * self._jitter_ratio) if self._jitter_ratio > 0 else 0.0
+            delay = base_delay + jitter
+            self._cooldown_until[key] = max(self._cooldown_until.get(key, 0.0), now + delay)
+            return delay
+
+    async def record_success(self, bucket: str, identity_key: str = "ip") -> None:
+        """Reset consecutive rate-limit strike counter after a clean response."""
+        key = (bucket, identity_key)
+        async with self._lock:
+            self._rate_limit_strikes.pop(key, None)
+            now = float(self._clock())
+            if self._cooldown_until.get(key, 0.0) <= now:
+                self._cooldown_until.pop(key, None)
+
+    def current_cooldown_sec(self, bucket: str, identity_key: str = "ip") -> float:
+        now = float(self._clock())
+        rem = self._cooldown_until.get((bucket, identity_key), 0.0) - now
+        return rem if rem > 0.0 else 0.0
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return diagnostic rate-limiter metrics for UI and monitoring."""
+        now = float(self._clock())
+        active_cooldowns = {
+            f"{bucket}:{ident}": round(until - now, 2)
+            for (bucket, ident), until in self._cooldown_until.items()
+            if until > now
+        }
+        return {
+            "total_requests": self._total_requests,
+            "total_throttled": self._total_throttled,
+            "total_rate_limit_hits": self._total_rate_limit_hits,
+            "active_cooldowns_sec": active_cooldowns,
+            "backoff_ladder_sec": list(self._backoff_ladder),
+        }

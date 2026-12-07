@@ -32,18 +32,34 @@ from funding_arb.config.loader import (
     load_credentials,
 )
 from funding_arb.config.schema import ExchangeConfig
-from funding_arb.core.enums import AccountMode, ArbDirection, Environment, LegType, VenueId
+from funding_arb.core.enums import (
+    AccountMode,
+    ArbAction,
+    ArbDirection,
+    Environment,
+    LegType,
+    SnipeTaskState,
+    VenueId,
+)
 from funding_arb.core.events import AsyncEventBus
 from funding_arb.core.exceptions import ConfigValidationError, GatewayError, PreTradeCheckError
-from funding_arb.core.types import now_ms
+from funding_arb.core.types import SnipeTaskRecord, now_ms
 from funding_arb.execution.engine import ArbitrageExecutionEngine
+from funding_arb.execution.hedge_metrics import HedgeLatencyTracker
+from funding_arb.execution.snipe_engine import BorrowSnipeEngine
 from funding_arb.gateways.base import BaseExchangeGateway
+from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
+from funding_arb.monitor.alerts_v2 import ArbitrageAlertDispatcher, build_daily_arbitrage_report
 from funding_arb.monitor.notifier import BaseNotifier, build_notifier_from_env
 from funding_arb.risk.capital import CapitalSizingParams
+from funding_arb.risk.global_risk import CapitalReservationManager, GlobalRiskConfig
+from funding_arb.risk.position_manager import PositionRiskManager
 from funding_arb.server.portfolio import OkxPortfolioService, VenuePortfolioService
 from funding_arb.server.schemas import (
     AccountCapitalMonitorResponse,
     CloseDraftResponse,
+    EmergencyCloseAllRequest,
+    EmergencyToggleRequest,
     FillItemResponse,
     OpportunityDetailResponse,
     PortfolioCloseNowRequest,
@@ -52,10 +68,15 @@ from funding_arb.server.schemas import (
     RiskMonitorToggleRequest,
     ScanOpportunityResponse,
     ServiceStatusResponse,
+    SnipeTaskCreateRequest,
+    SnipeTaskResponse,
     TaskCreateRequest,
     TaskPreviewResponse,
     TaskSnapshotResponse,
     TaskStopRequest,
+    V2ScanResponse,
+    dec_to_str,
+    quantize_str,
 )
 from funding_arb.server.supervisor import (
     SymbolConflictError,
@@ -64,6 +85,7 @@ from funding_arb.server.supervisor import (
     TaskSupervisor,
 )
 from funding_arb.storage.state_store import SqliteStateStore
+from funding_arb.strategy.borrow_stats import compute_borrow_stats
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -229,6 +251,13 @@ class _VenueRuntime:
     supervisor: TaskSupervisor
     portfolio: VenuePortfolioService
     ws_hub: _DashboardWsHub
+    rate_limiter: OkxRateLimiter
+    risk_config: GlobalRiskConfig
+    reservation_manager: CapitalReservationManager
+    position_manager: PositionRiskManager
+    alert_dispatcher: ArbitrageAlertDispatcher
+    hedge_tracker: HedgeLatencyTracker
+    snipe_engine: BorrowSnipeEngine
 
 
 def create_app(
@@ -371,6 +400,58 @@ def create_app(
             push_interval_sec=ws_push_interval_sec,
         )
         v_supervisor.set_on_event(v_ws_hub.notify_change)
+
+        v_rate_limiter = OkxRateLimiter()
+        v_risk_config = GlobalRiskConfig()
+        v_res_mgr = CapitalReservationManager()
+        v_pos_mgr = PositionRiskManager(risk_config=v_risk_config)
+        v_alerts = ArbitrageAlertDispatcher(effective_notifier)
+        v_hedge_tracker = HedgeLatencyTracker()
+
+        async def _launch_snipe_batch(
+            snipe_rec: SnipeTaskRecord,
+            batch_usdt: Decimal,
+            _sup: TaskSupervisor = v_supervisor,
+        ) -> dict[str, Any]:
+            req = TaskCreateRequest(
+                spot_symbol=snipe_rec.spot_symbol,
+                perp_symbol=snipe_rec.perp_symbol,
+                direction=snipe_rec.direction,
+                action=ArbAction.OPEN,
+                maker_leg=LegType.SPOT,
+                target_notional_usdt=batch_usdt,
+            )
+            try:
+                snap = await _sup.start_task(req)
+                return {
+                    "execution_task_id": snap.task_id,
+                    "filled_usdt": snap.maker_filled_notional_usdt or str(batch_usdt),
+                    "error": "",
+                }
+            except Exception as exc:
+                return {"execution_task_id": None, "filled_usdt": "0", "error": str(exc)}
+
+        async def _snipe_alert_cb(
+            ev_type: str,
+            title: str,
+            msg: str,
+            _disp: ArbitrageAlertDispatcher = v_alerts,
+        ) -> None:
+            await _disp.notify_event(ev_type, title, msg)
+
+        v_snipe_engine = BorrowSnipeEngine(
+            store=v_store,
+            gateway_provider=v_portfolio._get_gateway,
+            market_gateway_provider=v_portfolio._get_market_gateway,
+            risk_config=v_risk_config,
+            rate_limiter=v_rate_limiter,
+            reservation_manager=v_res_mgr,
+            execution_launcher=_launch_snipe_batch,
+            alert_callback=_snipe_alert_cb,
+            has_credentials=v_portfolio._has_credentials,
+            on_change=v_ws_hub.notify_change,
+        )
+
         runtimes[v] = _VenueRuntime(
             venue=v,
             env=v_env,
@@ -381,6 +462,13 @@ def create_app(
             supervisor=v_supervisor,
             portfolio=v_portfolio,
             ws_hub=v_ws_hub,
+            rate_limiter=v_rate_limiter,
+            risk_config=v_risk_config,
+            reservation_manager=v_res_mgr,
+            position_manager=v_pos_mgr,
+            alert_dispatcher=v_alerts,
+            hedge_tracker=v_hedge_tracker,
+            snipe_engine=v_snipe_engine,
         )
 
     default_rt = runtimes[default_venue]
@@ -391,6 +479,19 @@ def create_app(
         for rt in runtimes.values():
             await rt.supervisor.startup()
             await rt.portfolio.start()
+            with suppress(Exception):
+                rec_res = await rt.snipe_engine.recover_on_startup()
+                rt.risk_config = rt.snipe_engine.risk_config
+                rt.position_manager.risk_config = rt.risk_config
+                if not rec_res.get("reconciled", True):
+                    await rt.alert_dispatcher.notify_restart_recovery(
+                        f"[{rt.venue.value.upper()}] 重启对账受阻: {rec_res.get('reason')}"
+                    )
+            with suppress(Exception):
+                samples = await rt.store.query_hedge_metrics(limit=200)
+                if samples:
+                    rt.hedge_tracker.load_samples(samples)
+            rt.snipe_engine.start()
             rt.ws_hub.start()
         app_instance.state.runtimes = runtimes
         app_instance.state.default_venue = default_venue
@@ -400,6 +501,8 @@ def create_app(
             yield
         finally:
             for rt in reversed(list(runtimes.values())):
+                with suppress(Exception):
+                    await rt.snipe_engine.stop()
                 with suppress(Exception):
                     await rt.ws_hub.stop()
                 with suppress(Exception):
@@ -943,6 +1046,440 @@ def create_app(
             )
         except TaskNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    # =========================================================================
+    # V2 Routes: Borrow Feasibility, Snipe Queue, Borrow Stats, Global Risk,
+    # Delta Neutral Research, Managed Position Risk & Emergency Controls
+    # =========================================================================
+
+    def _serialize_snipe_task(rec: SnipeTaskRecord) -> SnipeTaskResponse:
+        now = now_ms()
+        waited = max(0.0, (now - rec.created_ts_ms) / 1000.0)
+        return SnipeTaskResponse(
+            task_id=rec.task_id,
+            ccy=rec.ccy,
+            spot_symbol=rec.spot_symbol,
+            perp_symbol=rec.perp_symbol,
+            direction=rec.direction.value,
+            state=rec.state.value,
+            target_notional_usdt=quantize_str(rec.target_notional_usdt, 2) or "0.00",
+            completed_notional_usdt=quantize_str(rec.completed_notional_usdt, 2) or "0.00",
+            remaining_notional_usdt=quantize_str(rec.remaining_notional_usdt, 2) or "0.00",
+            single_exec_max_usdt=quantize_str(rec.single_exec_max_usdt, 2) or "0.00",
+            min_conservative_apr_pct=quantize_str(rec.min_conservative_apr_pct, 2) or "0.00",
+            priority_score=quantize_str(rec.priority_score, 2) or "0.00",
+            query_count=rec.query_count,
+            attempt_count=rec.attempt_count,
+            success_count=rec.success_count,
+            last_borrow_avail_base=dec_to_str(rec.last_borrow_avail_base),
+            last_borrow_avail_usdt=quantize_str(rec.last_borrow_avail_usdt, 2),
+            last_conservative_apr_pct=quantize_str(rec.last_conservative_apr_pct, 2),
+            last_success_ts_ms=rec.last_success_ts_ms,
+            last_failure_reason=rec.last_failure_reason,
+            waited_sec=round(waited, 1),
+            poll_interval_sec=round(rec.poll_interval_sec, 1),
+            next_poll_ts_ms=rec.next_poll_ts_ms,
+            is_high_priority=rec.is_high_priority,
+            auto_execute_authorized=rec.auto_execute_authorized,
+            reserved_margin_usdt=quantize_str(rec.reserved_margin_usdt, 2) or "0.00",
+        )
+
+    @app.get(
+        "/api/v2/scan",
+        response_model=V2ScanResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def v2_scan_opportunities(
+        venue: str | None = Query(default=None),
+        top: int = Query(default=30, ge=1, le=100),
+        min_volume: str = Query(default="5000000"),
+        direction: str = Query(default="all"),
+        fee_bps: str = Query(default="12"),
+        holding_days: str = Query(default="7"),
+        target_notional_usdt: str = Query(default="2000"),
+    ) -> V2ScanResponse:
+        rt = _resolve_runtime(venue)
+        try:
+            min_vol_d = Decimal(min_volume.strip())
+            fee_d = Decimal(fee_bps.strip())
+            hold_d = Decimal(holding_days.strip())
+            target_d = Decimal(target_notional_usdt.strip())
+        except (InvalidOperation, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid numeric parameter: {exc}") from exc
+        active_ccys = await rt.snipe_engine.active_snipe_ccys()
+        try:
+            return await rt.portfolio.scan_v2_opportunities(
+                top=top,
+                min_volume=min_vol_d,
+                direction=direction,
+                fee_bps=fee_d,
+                holding_days=hold_d,
+                risk_config=rt.snipe_engine.risk_config,
+                target_notional_usdt=target_d,
+                snipe_active_ccys=active_ccys,
+            )
+        except GatewayError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get(
+        "/api/v2/snipe/tasks",
+        response_model=list[SnipeTaskResponse],
+        dependencies=[Depends(require_auth)],
+    )
+    async def v2_list_snipe_tasks(venue: str | None = Query(default=None)) -> list[SnipeTaskResponse]:
+        rt = _resolve_runtime(venue)
+        tasks = await rt.snipe_engine.list_tasks()
+        return [_serialize_snipe_task(t) for t in tasks]
+
+    @app.post(
+        "/api/v2/snipe/tasks",
+        response_model=SnipeTaskResponse,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_auth)],
+    )
+    async def v2_create_snipe_task(
+        payload: SnipeTaskCreateRequest,
+        venue: str | None = Query(default=None),
+    ) -> SnipeTaskResponse:
+        rt = _resolve_runtime(venue)
+        try:
+            rec = await rt.snipe_engine.add_task(
+                perp_symbol=payload.perp_symbol,
+                spot_symbol=payload.spot_symbol,
+                direction=payload.direction,
+                target_notional_usdt=payload.target_notional_usdt,
+                single_exec_max_usdt=payload.single_exec_max_usdt,
+                min_conservative_apr_pct=payload.min_conservative_apr_pct,
+                is_high_priority=payload.is_high_priority,
+                auto_execute_authorized=payload.auto_execute_authorized,
+            )
+            return _serialize_snipe_task(rec)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/v2/snipe/tasks/{task_id}/pause",
+        response_model=SnipeTaskResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def v2_pause_snipe_task(
+        task_id: str, venue: str | None = Query(default=None)
+    ) -> SnipeTaskResponse:
+        rt = _resolve_runtime(venue)
+        try:
+            rec = await rt.snipe_engine.pause_task(task_id)
+            return _serialize_snipe_task(rec)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/v2/snipe/tasks/{task_id}/resume",
+        response_model=SnipeTaskResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def v2_resume_snipe_task(
+        task_id: str, venue: str | None = Query(default=None)
+    ) -> SnipeTaskResponse:
+        rt = _resolve_runtime(venue)
+        try:
+            rec = await rt.snipe_engine.resume_task(task_id)
+            return _serialize_snipe_task(rec)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/v2/snipe/tasks/{task_id}/cancel",
+        response_model=SnipeTaskResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def v2_cancel_snipe_task(
+        task_id: str, venue: str | None = Query(default=None)
+    ) -> SnipeTaskResponse:
+        rt = _resolve_runtime(venue)
+        try:
+            rec = await rt.snipe_engine.cancel_task(task_id)
+            return _serialize_snipe_task(rec)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/v2/snipe/tasks/{task_id}/step",
+        response_model=SnipeTaskResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def v2_step_snipe_task(
+        task_id: str, venue: str | None = Query(default=None)
+    ) -> SnipeTaskResponse:
+        rt = _resolve_runtime(venue)
+        try:
+            rec = await rt.snipe_engine.step_task(task_id)
+            return _serialize_snipe_task(rec)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/v2/borrow-stats", dependencies=[Depends(require_auth)])
+    async def v2_borrow_stats(
+        ccy: str | None = Query(default=None),
+        venue: str | None = Query(default=None),
+    ) -> list[dict[str, Any]]:
+        rt = _resolve_runtime(venue)
+        return await compute_borrow_stats(rt.store, ccy=ccy)
+
+    @app.get("/api/v2/delta-neutral/research", dependencies=[Depends(require_auth)])
+    async def v2_delta_neutral_research(
+        venue: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        rt = _resolve_runtime(venue)
+        try:
+            return await rt.portfolio.get_delta_neutral_research()
+        except GatewayError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/api/v2/risk/config", dependencies=[Depends(require_auth)])
+    async def v2_get_risk_config(venue: str | None = Query(default=None)) -> dict[str, Any]:
+        rt = _resolve_runtime(venue)
+        cfg = rt.snipe_engine.risk_config
+        out = cfg.to_json_dict()
+        out["reconcile_blocked"] = rt.snipe_engine.reconcile_blocked
+        out["reconcile_reason"] = rt.snipe_engine.reconcile_reason
+        out["reservations"] = await rt.reservation_manager.snapshot()
+        return out
+
+    @app.put("/api/v2/risk/config", dependencies=[Depends(require_auth)])
+    async def v2_update_risk_config(
+        payload: dict[str, Any],
+        venue: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        rt = _resolve_runtime(venue)
+        merged = rt.snipe_engine.risk_config.to_json_dict()
+        merged.update(payload)
+        try:
+            new_cfg = GlobalRiskConfig.model_validate(merged)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid GlobalRiskConfig: {exc}") from exc
+        rt.risk_config = new_cfg
+        rt.snipe_engine.update_risk_config(new_cfg)
+        rt.position_manager.risk_config = new_cfg
+        await rt.store.save_global_risk_config(new_cfg.to_json_dict())
+        out = new_cfg.to_json_dict()
+        out["reconcile_blocked"] = rt.snipe_engine.reconcile_blocked
+        return out
+
+    @app.get("/api/v2/risk/extreme-stress", dependencies=[Depends(require_auth)])
+    async def v2_extreme_stress(venue: str | None = Query(default=None)) -> list[dict[str, Any]]:
+        rt = _resolve_runtime(venue)
+        try:
+            return await rt.portfolio.get_extreme_stress_report()
+        except GatewayError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/api/v2/positions/managed", dependencies=[Depends(require_auth)])
+    async def v2_managed_positions(venue: str | None = Query(default=None)) -> list[dict[str, Any]]:
+        rt = _resolve_runtime(venue)
+        try:
+            return await rt.portfolio.get_managed_positions(position_manager=rt.position_manager)
+        except GatewayError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/v2/positions/{base_ccy}/verify-close", dependencies=[Depends(require_auth)])
+    async def v2_verify_position_close(
+        base_ccy: str,
+        auto_repay_authorized: bool = Query(default=False),
+        venue: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        rt = _resolve_runtime(venue)
+        if not rt.portfolio._has_credentials():
+            raise HTTPException(status_code=400, detail="API credentials not configured")
+        ccy_u = base_ccy.strip().upper()
+        spot_sym = f"{ccy_u}-USDT"
+        perp_sym = f"{ccy_u}-USDT-SWAP"
+        gw = await rt.portfolio._get_gateway()
+        res = await rt.position_manager.verify_position_closed_and_repaid(
+            gw,
+            base_ccy=ccy_u,
+            spot_symbol=spot_sym,
+            perp_symbol=perp_sym,
+            auto_repay_authorized=auto_repay_authorized,
+        )
+        if res["can_close"]:
+            await rt.alert_dispatcher.notify_closed_and_repaid(
+                ccy_u, f"{perp_sym} 平仓与负债核验通过: {res}"
+            )
+        return res
+
+    @app.get("/api/v2/hedge-metrics", dependencies=[Depends(require_auth)])
+    async def v2_hedge_metrics(venue: str | None = Query(default=None)) -> dict[str, Any]:
+        rt = _resolve_runtime(venue)
+        summary = rt.hedge_tracker.summary()
+        recent = rt.hedge_tracker.recent_samples(limit=25)
+        return {
+            "summary": {
+                "sample_count": summary.sample_count,
+                "p50_submit_ms": summary.p50_submit_ms,
+                "p95_submit_ms": summary.p95_submit_ms,
+                "p99_submit_ms": summary.p99_submit_ms,
+                "p50_total_ms": summary.p50_total_ms,
+                "p95_total_ms": summary.p95_total_ms,
+                "p99_total_ms": summary.p99_total_ms,
+                "avg_slippage_bps": quantize_str(summary.avg_slippage_bps, 2),
+                "max_unhedged_usdt": quantize_str(summary.max_unhedged_usdt, 2) or "0.00",
+                "single_leg_failure_count": summary.single_leg_failure_count,
+                "timeout_breach_count": summary.timeout_breach_count,
+            },
+            "recent": [
+                {
+                    "task_id": s.task_id,
+                    "symbol": s.symbol,
+                    "submit_latency_ms": s.submit_latency_ms,
+                    "total_latency_ms": s.total_latency_ms,
+                    "slippage_bps": quantize_str(s.slippage_bps, 2) or "0.00",
+                    "unhedged_usdt": quantize_str(s.unhedged_usdt, 2) or "0.00",
+                    "succeeded": s.succeeded,
+                    "timed_out": s.timed_out,
+                    "taker_submit_ts_ms": s.taker_submit_ts_ms,
+                }
+                for s in recent
+            ],
+            "rate_limiter": rt.rate_limiter.snapshot(),
+        }
+
+    @app.get("/api/v2/reports/daily", dependencies=[Depends(require_auth)])
+    async def v2_daily_report(venue: str | None = Query(default=None)) -> dict[str, Any]:
+        rt = _resolve_runtime(venue)
+        pf = await rt.portfolio.get_portfolio_snapshot(force_refresh=False)
+        eq = Decimal(pf.account_health.total_equity_usd or "0")
+        mr = Decimal(pf.account_health.margin_ratio) if pf.account_health.margin_ratio else None
+        safety = pf.capital_monitor.safety_level if pf.capital_monitor else "unknown"
+        positions = await rt.portfolio.get_managed_positions(position_manager=rt.position_manager)
+        return build_daily_arbitrage_report(
+            account_equity_usd=eq,
+            margin_ratio=mr,
+            safety_level=safety,
+            positions=positions,
+        )
+
+    @app.post("/api/v2/reports/daily/send", dependencies=[Depends(require_auth)])
+    async def v2_send_daily_report(venue: str | None = Query(default=None)) -> dict[str, Any]:
+        report = await v2_daily_report(venue=venue)
+        rt = _resolve_runtime(venue)
+        sent = await rt.alert_dispatcher.notify_event(
+            "daily_report",
+            "OKX 资金费率套利每日报告",
+            report["text"],
+            cooldown_sec=0.0,
+        )
+        return {"sent": sent, "report": report}
+
+    # --- 5 Separated Scoped Global Emergency Controls ---
+    @app.post("/api/v2/emergency/pause-new", dependencies=[Depends(require_auth)])
+    async def v2_emergency_pause_new(
+        payload: EmergencyToggleRequest,
+        venue: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        rt = _resolve_runtime(venue)
+        rt.risk_config = rt.risk_config.model_copy(update={"pause_new_tasks": payload.enabled})
+        rt.snipe_engine.update_risk_config(rt.risk_config)
+        await rt.store.save_global_risk_config(rt.risk_config.to_json_dict())
+        return {"pause_new_tasks": rt.risk_config.pause_new_tasks}
+
+    @app.post("/api/v2/emergency/stop-snipers", dependencies=[Depends(require_auth)])
+    async def v2_emergency_stop_snipers(venue: str | None = Query(default=None)) -> dict[str, Any]:
+        rt = _resolve_runtime(venue)
+        stopped = await rt.snipe_engine.stop_all_snipers()
+        return {"stopped_snipe_tasks": stopped}
+
+    @app.post("/api/v2/emergency/cancel-open-orders", dependencies=[Depends(require_auth)])
+    async def v2_emergency_cancel_open_orders(
+        venue: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        """Cancel ONLY strategy-managed open opening tasks/orders (never touches external orders)."""
+        rt = _resolve_runtime(venue)
+        tasks = await rt.supervisor.list_tasks()
+        stopped_tasks: list[str] = []
+        for t in tasks:
+            if t.is_active and str(t.action).lower() == "open":
+                with suppress(Exception):
+                    await rt.supervisor.stop_task(t.task_id, reason="emergency_cancel_open_orders")
+                    stopped_tasks.append(t.task_id)
+        rt.ws_hub.notify_change()
+        return {"canceled_managed_open_tasks": stopped_tasks}
+
+    @app.post("/api/v2/emergency/reduce-only", dependencies=[Depends(require_auth)])
+    async def v2_emergency_reduce_only(
+        payload: EmergencyToggleRequest,
+        venue: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        rt = _resolve_runtime(venue)
+        rt.risk_config = rt.risk_config.model_copy(update={"reduce_only_mode": payload.enabled})
+        rt.snipe_engine.update_risk_config(rt.risk_config)
+        await rt.store.save_global_risk_config(rt.risk_config.to_json_dict())
+        return {"reduce_only_mode": rt.risk_config.reduce_only_mode}
+
+    @app.post("/api/v2/emergency/close-all-and-repay", dependencies=[Depends(require_auth)])
+    async def v2_emergency_close_all_and_repay(
+        payload: EmergencyCloseAllRequest,
+        venue: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        """
+        Independent emergency close-all & repay operation.
+        Requires exact `confirm_phrase == 'CLOSE_ALL_MANAGED'` and operates ONLY on strategy-managed positions.
+        """
+        if payload.confirm_phrase.strip() != "CLOSE_ALL_MANAGED":
+            raise HTTPException(
+                status_code=400,
+                detail="Confirmation phrase mismatch: must pass confirm_phrase='CLOSE_ALL_MANAGED'.",
+            )
+        rt = _resolve_runtime(venue)
+        rt.risk_config = rt.risk_config.model_copy(
+            update={"pause_new_tasks": True, "reduce_only_mode": True}
+        )
+        rt.snipe_engine.update_risk_config(rt.risk_config)
+        await rt.store.save_global_risk_config(rt.risk_config.to_json_dict())
+        stopped_snipers = await rt.snipe_engine.stop_all_snipers(reason="emergency_close_all")
+
+        # Identify strategy-managed symbols from task history / snipe tasks
+        managed_tasks = await rt.supervisor.list_tasks()
+        snipe_tasks = await rt.snipe_engine.list_tasks()
+        managed_ccys = {t.symbol_base.upper() for t in managed_tasks} | {
+            s.ccy.upper() for s in snipe_tasks if s.completed_notional_usdt > Decimal("0")
+        }
+
+        closed_tasks: list[str] = []
+        for t in managed_tasks:
+            if t.is_active and str(t.action).lower() == "open":
+                with suppress(Exception):
+                    await rt.supervisor.stop_task(t.task_id, reason="emergency_close_all")
+
+        pf = await rt.portfolio.get_portfolio_snapshot(force_refresh=True)
+        for pair in pf.pairs:
+            if pair.base_ccy.upper() not in managed_ccys:
+                continue
+            qty = Decimal(pair.recommended_close_qty_base or "0")
+            if qty <= Decimal("0"):
+                continue
+            try:
+                snap = await rt.supervisor.close_portfolio_position_now(
+                    PortfolioCloseNowRequest(
+                        spot_symbol=pair.spot_symbol,
+                        perp_symbol=pair.perp_symbol,
+                        direction=ArbDirection(pair.direction),
+                        target_base_qty=qty,
+                        notional_usdt=Decimal(pair.arb_notional_usdt) if Decimal(pair.arb_notional_usdt) > Decimal("0") else None,
+                    )
+                )
+                closed_tasks.append(snap.task_id)
+            except Exception as exc:
+                logger.warning(f"Emergency close skipped/failed for {pair.perp_symbol}: {exc}")
+
+        rt.ws_hub.notify_change()
+        return {
+            "stopped_snipe_tasks": stopped_snipers,
+            "launched_close_tasks": closed_tasks,
+            "managed_ccys": sorted(managed_ccys),
+            "reduce_only_mode": True,
+        }
 
     @app.websocket("/ws/dashboard")
     async def dashboard_ws(websocket: WebSocket) -> None:

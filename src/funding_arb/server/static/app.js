@@ -1354,8 +1354,14 @@
       document.getElementById("dm-kpi-fee-source").textContent =
         `${feeSourceLabel} (现 ${data.fee_rates_spot_maker_bps}/${data.fee_rates_spot_taker_bps} · 约 ${data.fee_rates_swap_maker_bps}/${data.fee_rates_swap_taker_bps} bps)`;
 
-      const winLabels = { "1d": "近 1 天 (1d)", "3d": "近 3 天 (3d)", "7d": "近 7 天 (7d)" };
-      document.getElementById("dm-windows-tbody").innerHTML = (data.windows || [])
+      const winLabels = {
+        "6h": "近 6 小时 (6h)",
+        "1d": "近 1 天 (1d)",
+        "3d": "近 3 天 (3d)",
+        "7d": "近 7 天 (7d)",
+      };
+      const allWindows = data.window_6h ? [data.window_6h, ...(data.windows || [])] : (data.windows || []);
+      document.getElementById("dm-windows-tbody").innerHTML = allWindows
         .map((w) => {
           const cumCls = Number(w.directional_cumulative_rate_pct) >= 0 ? "text-pos" : "text-neg";
           const netCls = Number(w.net_apr_pct) >= 0 ? "text-pos" : "text-neg";
@@ -1413,24 +1419,66 @@
       document.getElementById("dm-breakeven-tbody").innerHTML = (data.breakeven_scenarios || [])
         .map((s) => {
           const posCls = Number(s.daily_net_bps) > 0 ? "text-pos" : "text-neg";
-          const basisBe =
-            s.open_with_basis_breakeven_days != null
-              ? `${s.open_with_basis_breakeven_days} 天`
+          const pureDays = s.pure_funding_breakeven_days != null ? `${s.pure_funding_breakeven_days} 天` : "无法回本";
+          const unchangedDays = s.basis_unchanged_breakeven_days != null ? `${s.basis_unchanged_breakeven_days} 天` : "无法回本";
+          const convergeDays =
+            s.basis_converge_projected_days != null
+              ? `${s.basis_converge_projected_days} 天${s.basis_converge_note ? ` (${s.basis_converge_note})` : ""}`
               : ce.open_net_with_basis_bps == null
                 ? "--"
                 : "无法回本";
+          const stressDays = s.basis_stress_breakeven_days != null ? `${s.basis_stress_breakeven_days} 天` : "无法回本";
           return `
             <tr>
               <td><strong>${escapeHtml(s.label)}</strong></td>
               <td class="num ${posCls}">${escapeHtml(s.net_apr_pct)}%</td>
               <td class="num ${posCls}">${escapeHtml(formatSignedBps(s.daily_net_bps))} / ${escapeHtml(s.daily_net_profit_usdt)} U</td>
-              <td class="num">${escapeHtml(formatDurationLabel(s.open_breakeven_days, s.open_breakeven_hours, s.open_breakeven_periods))}</td>
-              <td class="num">${escapeHtml(basisBe)}</td>
-              <td class="num">${escapeHtml(formatDurationLabel(s.round_trip_breakeven_days, s.round_trip_breakeven_hours, s.round_trip_breakeven_periods))}</td>
+              <td class="num">${escapeHtml(pureDays)}</td>
+              <td class="num">${escapeHtml(unchangedDays)}</td>
+              <td class="num">${escapeHtml(convergeDays)}</td>
+              <td class="num">${escapeHtml(stressDays)}</td>
             </tr>
           `;
         })
         .join("");
+
+      const instEl = document.getElementById("dm-v2-instant-apr");
+      if (instEl) {
+        instEl.textContent = data.instant_net_apr_pct != null ? `${data.instant_net_apr_pct}%` : "未知(缺利率)";
+        document.getElementById("dm-v2-hist-apr").textContent =
+          data.historical_net_apr_pct != null ? `${data.historical_net_apr_pct}%` : "--";
+        document.getElementById("dm-v2-cons-apr").textContent =
+          data.conservative_net_apr_pct != null ? `${data.conservative_net_apr_pct}%` : "未知";
+        document.getElementById("dm-v2-roe").textContent =
+          `${data.capital_roe_pct != null ? data.capital_roe_pct + "%" : "--"} · 覆盖 ${data.history_coverage_hours || "0"}h`;
+      }
+
+      const basisSumEl = document.getElementById("dm-basis-summary");
+      const basisStressEl = document.getElementById("dm-basis-stress-tbody");
+      if (basisSumEl && basisStressEl) {
+        const ba = data.basis_analytics;
+        if (!ba) {
+          basisSumEl.textContent = "暂无现货/永续基差历史数据";
+          basisStressEl.innerHTML = '<tr><td colspan="5" class="empty-cell">无现货交易对</td></tr>';
+        } else {
+          basisSumEl.textContent =
+            `24h分位: ${ba.percentile_24h ?? "--"}% | 7d分位: ${ba.percentile_7d ?? "--"}% | ` +
+            `历史最大折价: ${ba.max_discount_pct ?? "--"}% | 标准差: ${ba.std_dev_pct ?? "--"}% | ` +
+            `变化速度: ${ba.velocity_bps_per_hour ?? "--"} bps/h | ` +
+            `1m/5m/1h最大不利波动: ${ba.max_adverse_1m_pct ?? "--"}/${ba.max_adverse_5m_pct ?? "--"}/${ba.max_adverse_1h_pct ?? "--"}%`;
+          basisStressEl.innerHTML = (ba.stress_scenarios || [])
+            .map((sc) => `
+              <tr>
+                <td class="num">-${escapeHtml(sc.shock_pct)}%</td>
+                <td class="num text-neg">-$${escapeHtml(sc.estimated_loss_usdt)}</td>
+                <td class="num">${escapeHtml(sc.projected_margin_ratio ?? "--")}</td>
+                <td class="num">${escapeHtml(sc.recovery_days != null ? sc.recovery_days + " 天" : "无法覆盖")}</td>
+                <td>${escapeHtml(sc.status)}</td>
+              </tr>
+            `)
+            .join("");
+        }
+      }
 
       const recentHist = [...(data.history_points || [])].reverse().slice(0, 30);
       const histTbody = document.getElementById("dm-history-tbody");
@@ -3225,15 +3273,421 @@
       applyStatusSnapshot(initial);
     }
 
-    await Promise.all([loadAccountCapital(true), loadPortfolio(true), loadTasks()]);
+    await Promise.all([
+      loadAccountCapital(true),
+      loadPortfolio(true),
+      loadTasks(),
+      loadV2SnipeTasks(),
+      loadV2BorrowStats(),
+      loadV2RiskConfig(),
+      loadV2HedgeMetrics(),
+    ]);
     connectDashboardWs();
     scheduleCapitalPoll();
+  }
+
+  // =========================================================================
+  // V2 Console Modules: Three-Zone Scanner, Snipe Center, Borrow Stats,
+  // Global Risk & Emergency Controls, Delta Neutral Read-Only Research
+  // =========================================================================
+
+  let v2ScanData = { executable: [], waiting_borrow: [], non_executable: [] };
+  let v2CurrentZone = "executable";
+
+  function borrowStatusBadge(status) {
+    const s = String(status || "").toLowerCase();
+    if (s === "available") return '<span class="borrow-badge bs-available">AVAILABLE 可借</span>';
+    if (s === "partial") return '<span class="borrow-badge bs-partial">PARTIAL 部分可借</span>';
+    if (s === "waiting") return '<span class="borrow-badge bs-waiting">WAITING 等待额度</span>';
+    if (s === "account_limit" || s === "margin_limit") return `<span class="borrow-badge bs-waiting">${escapeHtml(s.toUpperCase())}</span>`;
+    return `<span class="borrow-badge bs-blocked">${escapeHtml(s.toUpperCase())}</span>`;
+  }
+
+  function renderV2ScanZone() {
+    const tbody = document.getElementById("v2-scan-tbody");
+    if (!tbody) return;
+    const rows = v2ScanData[v2CurrentZone] || [];
+    if (rows.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="13" class="empty-cell">当前分区暂无记录</td></tr>';
+      return;
+    }
+    tbody.innerHTML = rows.map((r) => {
+      const aprText = r.conservative_net_apr_pct != null ? `${r.conservative_net_apr_pct}%` : "未知";
+      const roeText = r.capital_roe_pct != null ? `${r.capital_roe_pct}%` : "--";
+      const bApr = r.borrow_rate_confirmed && r.actual_borrow_apr_pct != null ? `${r.actual_borrow_apr_pct}%` : "未知";
+      const availText = r.borrow_available_usdt != null
+        ? `${r.borrow_available_base || "--"} / ${r.borrow_available_usdt} U`
+        : "--";
+      const quotaText = `${r.account_loan_quota || "--"} / ${r.account_surplus_limit || "--"} / ${r.account_used_limit || "--"}`;
+      return `
+        <tr>
+          <td class="mono">${r.rank}</td>
+          <td><strong>${escapeHtml(r.base_ccy)}</strong><div class="kpi-label mono">${escapeHtml(r.perp_symbol)} (${escapeHtml(r.direction)})</div></td>
+          <td title="${escapeHtml(r.borrow_status_reason)}">${borrowStatusBadge(r.borrow_status)}<div class="kpi-label">${escapeHtml(r.borrow_status_reason)}</div></td>
+          <td class="num mono">${escapeHtml(r.funding_rate_pct)}% (${escapeHtml(r.interval_hours)}h)</td>
+          <td class="num mono">${escapeHtml(bApr)}</td>
+          <td class="num mono">${escapeHtml(availText)}</td>
+          <td class="num mono">${escapeHtml(quotaText)}</td>
+          <td class="num mono"><strong>${escapeHtml(aprText)}</strong> / ${escapeHtml(roeText)}</td>
+          <td class="num mono">${escapeHtml(r.executable_scale_usdt)}</td>
+          <td class="num mono text-pos">${escapeHtml(r.expected_daily_net_profit_usdt)}</td>
+          <td class="num mono">${escapeHtml(r.premium_bps != null ? r.premium_bps + " bps" : "--")}</td>
+          <td>${r.in_snipe_queue ? '<span class="tag tag-info">队列中</span>' : '--'}</td>
+          <td>
+            <div style="display:flex;gap:4px;flex-wrap:wrap">
+              <button type="button" class="btn btn-primary btn-xs v2-btn-create" data-perp="${escapeHtml(r.perp_symbol)}" data-spot="${escapeHtml(r.spot_symbol)}" data-dir="${escapeHtml(r.direction)}">创建任务</button>
+              <button type="button" class="btn btn-secondary btn-xs v2-btn-snipe" data-perp="${escapeHtml(r.perp_symbol)}" data-spot="${escapeHtml(r.spot_symbol)}" data-dir="${escapeHtml(r.direction)}">加入抢币</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    }).join("");
+
+    tbody.querySelectorAll(".v2-btn-create").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.getElementById("f-perp-symbol").value = btn.dataset.perp;
+        document.getElementById("f-spot-symbol").value = btn.dataset.spot;
+        document.getElementById("f-direction").value = btn.dataset.dir;
+        document.getElementById("f-action").value = "open";
+        document.getElementById("task-form").scrollIntoView({ behavior: "smooth" });
+        showToast(`已填入 ${btn.dataset.perp}`);
+      });
+    });
+    tbody.querySelectorAll(".v2-btn-snipe").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          await apiFetch("/api/v2/snipe/tasks", {
+            method: "POST",
+            body: JSON.stringify({
+              perp_symbol: btn.dataset.perp,
+              spot_symbol: btn.dataset.spot,
+              direction: btn.dataset.dir,
+              target_notional_usdt: document.getElementById("v2-scan-target").value.trim() || "2000",
+              auto_execute_authorized: false,
+            }),
+          });
+          showToast(`已将 ${btn.dataset.perp} 加入抢币队列`);
+          await loadV2SnipeTasks();
+        } catch (err) {
+          showToast(`入队失败: ${err.message}`, "error");
+        }
+      });
+    });
+  }
+
+  async function loadV2Scan() {
+    const dir = document.getElementById("v2-scan-dir")?.value || "all";
+    const target = document.getElementById("v2-scan-target")?.value.trim() || "2000";
+    const minVol = document.getElementById("v2-scan-minvol")?.value.trim() || "5000000";
+    const top = document.getElementById("v2-scan-top")?.value || "30";
+    try {
+      const data = await apiFetch(
+        `/api/v2/scan?direction=${encodeURIComponent(dir)}&target_notional_usdt=${encodeURIComponent(target)}&min_volume=${encodeURIComponent(minVol)}&top=${encodeURIComponent(top)}`
+      );
+      v2ScanData = data;
+      document.getElementById("v2-cnt-exec").textContent = (data.executable || []).length;
+      document.getElementById("v2-cnt-wait").textContent = (data.waiting_borrow || []).length;
+      document.getElementById("v2-cnt-non").textContent = (data.non_executable || []).length;
+      const badge = document.getElementById("v2-acct-mode-badge");
+      if (badge) {
+        badge.textContent = `账户模式: ${data.account_mode_label || "未连接"} (stgyType=${data.stgy_type || "--"})`;
+      }
+      renderV2ScanZone();
+    } catch (err) {
+      showToast(`V2 扫描失败: ${err.message}`, "error");
+    }
+  }
+
+  async function loadV2SnipeTasks() {
+    const tbody = document.getElementById("snipe-tasks-tbody");
+    if (!tbody) return;
+    try {
+      const items = await apiFetch("/api/v2/snipe/tasks");
+      if (!items.length) {
+        tbody.innerHTML = '<tr><td colspan="9" class="empty-cell">暂无抢币队列任务</td></tr>';
+        return;
+      }
+      tbody.innerHTML = items.map((t) => `
+        <tr>
+          <td><strong>${escapeHtml(t.ccy)}</strong><div class="kpi-label mono">${escapeHtml(t.task_id)}</div></td>
+          <td class="num mono">${escapeHtml(t.target_notional_usdt)} / ${escapeHtml(t.completed_notional_usdt)} / ${escapeHtml(t.remaining_notional_usdt)}</td>
+          <td class="num mono">${escapeHtml(t.last_borrow_avail_usdt ?? "--")}</td>
+          <td><span class="tag tag-info">${escapeHtml(t.state)}</span>${t.auto_execute_authorized ? '<div class="kpi-label text-pos">已授权实盘</div>' : '<div class="kpi-label">仅观察(DryRun)</div>'}</td>
+          <td class="num mono">${t.query_count} / ${t.attempt_count} / ${t.success_count}</td>
+          <td><div class="kpi-label mono">${t.last_success_ts_ms ? new Date(t.last_success_ts_ms).toLocaleTimeString() : "--"}</div><div class="kpi-label">${escapeHtml(t.last_failure_reason || "--")}</div></td>
+          <td class="num mono">${t.waited_sec}s / ${t.poll_interval_sec}s</td>
+          <td class="num mono">${escapeHtml(t.last_conservative_apr_pct ?? "--")}%</td>
+          <td>
+            <div style="display:flex;gap:4px">
+              <button type="button" class="btn btn-secondary btn-xs snipe-act" data-act="pause" data-id="${escapeHtml(t.task_id)}">暂停</button>
+              <button type="button" class="btn btn-primary btn-xs snipe-act" data-act="resume" data-id="${escapeHtml(t.task_id)}">恢复</button>
+              <button type="button" class="btn btn-danger btn-xs snipe-act" data-act="cancel" data-id="${escapeHtml(t.task_id)}">取消</button>
+            </div>
+          </td>
+        </tr>
+      `).join("");
+
+      tbody.querySelectorAll(".snipe-act").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await apiFetch(`/api/v2/snipe/tasks/${encodeURIComponent(btn.dataset.id)}/${btn.dataset.act}`, {
+              method: "POST",
+            });
+            await loadV2SnipeTasks();
+          } catch (err) {
+            showToast(err.message, "error");
+          }
+        });
+      });
+    } catch {
+      // ignore if endpoint unavailable
+    }
+  }
+
+  async function loadV2BorrowStats() {
+    const tbody = document.getElementById("borrow-stats-tbody");
+    if (!tbody) return;
+    try {
+      const stats = await apiFetch("/api/v2/borrow-stats");
+      if (!stats.length) {
+        tbody.innerHTML = '<tr><td colspan="10" class="empty-cell">暂无借币统计采样记录</td></tr>';
+        return;
+      }
+      tbody.innerHTML = stats.map((row) => {
+        const w24 = row.windows["24h"] || {};
+        const w7d = row.windows["7d"] || {};
+        const w30 = row.windows["30d"] || {};
+        return `
+          <tr>
+            <td><strong>${escapeHtml(row.ccy)}</strong></td>
+            <td class="num mono">${escapeHtml(w24.availability_ratio_pct ?? "--")}%</td>
+            <td class="num mono">${escapeHtml(w7d.availability_ratio_pct ?? "--")}%</td>
+            <td class="num mono">${escapeHtml(w30.release_count ?? 0)}</td>
+            <td class="num mono">${escapeHtml(w24.observed_available_duration_sec ?? 0)}</td>
+            <td class="num mono">${escapeHtml(w30.avg_success_borrow_usdt ?? "--")}</td>
+            <td class="num mono">${escapeHtml(w30.snipe_success_rate_pct ?? "--")}%</td>
+            <td class="num mono">${escapeHtml(row.avg_wait_sec ?? "--")}</td>
+            <td class="num mono">${escapeHtml(w24.borrow_apr_latest_pct ?? "--")} / ${escapeHtml(w30.borrow_apr_max_pct ?? "--")}%</td>
+            <td class="num mono">${escapeHtml(w30.restriction_or_forced_repay_events ?? 0)}</td>
+          </tr>
+        `;
+      }).join("");
+    } catch {
+      // ignore
+    }
+  }
+
+  async function loadV2RiskConfig() {
+    try {
+      const cfg = await apiFetch("/api/v2/risk/config");
+      const setVal = (id, v) => { const el = document.getElementById(id); if (el && v != null) el.value = String(v); };
+      setVal("gr-single-coin-pct", cfg.single_coin_max_equity_pct);
+      setVal("gr-total-pct", cfg.total_strategy_max_equity_pct);
+      setVal("gr-single-exec", cfg.single_exec_max_usdt);
+      setVal("gr-max-active", cfg.max_active_open_tasks);
+      setVal("gr-min-apr", cfg.min_conservative_net_apr_pct);
+      setVal("gr-exit-apr", cfg.exit_conservative_net_apr_pct);
+      setVal("gr-discount", cfg.persistence_discount);
+      setVal("gr-poll-normal", cfg.normal_candidate_poll_sec);
+      setVal("gr-poll-high", cfg.high_priority_poll_sec);
+      setVal("gr-poll-active", cfg.active_snipe_poll_sec);
+      const enqEl = document.getElementById("gr-auto-enqueue");
+      if (enqEl) enqEl.checked = Boolean(cfg.auto_enqueue_candidates);
+      const liveEl = document.getElementById("gr-auto-live");
+      if (liveEl) liveEl.checked = Boolean(cfg.auto_live_execution_enabled);
+      const liveBanner = document.getElementById("v2-live-auto-banner");
+      if (liveBanner) liveBanner.classList.toggle("hidden", !cfg.auto_live_execution_enabled);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function loadV2ExtremeStress() {
+    const tbody = document.getElementById("v2-extreme-stress-tbody");
+    if (!tbody) return;
+    try {
+      const rows = await apiFetch("/api/v2/risk/extreme-stress");
+      if (!rows.length) {
+        tbody.innerHTML = '<tr><td colspan="5" class="empty-cell">未配置交易凭据，暂无持仓极端压测</td></tr>';
+        return;
+      }
+      tbody.innerHTML = rows.map((r) => `
+        <tr>
+          <td><strong>${escapeHtml(r.label)}</strong></td>
+          <td class="num mono">$${escapeHtml(r.projected_adjusted_equity_usd)}</td>
+          <td class="num mono">${escapeHtml(r.projected_margin_ratio ?? "--")}</td>
+          <td>${escapeHtml(r.status)}</td>
+          <td>${escapeHtml(r.impact_detail)}</td>
+        </tr>
+      `).join("");
+    } catch (err) {
+      showToast(`极端压测失败: ${err.message}`, "error");
+    }
+  }
+
+  async function loadV2DeltaNeutral() {
+    const sumEl = document.getElementById("v2-dn-summary");
+    const tbody = document.getElementById("v2-dn-tbody");
+    if (!sumEl || !tbody) return;
+    try {
+      const rep = await apiFetch("/api/v2/delta-neutral/research");
+      sumEl.textContent =
+        `当前 stgyType=${rep.current_stgy_type} | acctLv=${rep.current_acct_lv} | VIP=${rep.current_vip_level} | ` +
+        `Precheck=${rep.precheck_eligible} (${rep.precheck_reason}) | ${rep.pool_caveat_note}`;
+      tbody.innerHTML = (rep.comparisons || []).slice(0, 30).map((c) => `
+        <tr>
+          <td><strong>${escapeHtml(c.ccy)}</strong></td>
+          <td>${escapeHtml(c.vip_level)}</td>
+          <td class="num mono">${escapeHtml(c.general_quota ?? "--")}</td>
+          <td class="num mono">${escapeHtml(c.delta_neutral_quota ?? "--")}</td>
+          <td>${c.has_independent_quota ? '<span class="tag tag-info">独立限额</span>' : '共享'}</td>
+        </tr>
+      `).join("") || '<tr><td colspan="5" class="empty-cell">暂无差异币种记录</td></tr>';
+    } catch (err) {
+      showToast(`Delta 中性只读检测失败: ${err.message}`, "error");
+    }
+  }
+
+  async function loadV2HedgeMetrics() {
+    const bar = document.getElementById("v2-hedge-metrics-bar");
+    if (!bar) return;
+    try {
+      const data = await apiFetch("/api/v2/hedge-metrics");
+      const s = data.summary || {};
+      const rl = data.rate_limiter || {};
+      bar.textContent =
+        `样本数: ${s.sample_count || 0} | 下单延迟 P50/P95/P99: ${s.p50_submit_ms ?? "--"}/${s.p95_submit_ms ?? "--"}/${s.p99_submit_ms ?? "--"} ms | ` +
+        `完成延迟 P95: ${s.p95_total_ms ?? "--"} ms | 平均滑点: ${s.avg_slippage_bps ?? "--"} bps | ` +
+        `最大未对冲: ${s.max_unhedged_usdt || "0.00"} U | 单腿失败: ${s.single_leg_failure_count || 0} | 超时(>3s): ${s.timeout_breach_count || 0} | ` +
+        `限频器总请求: ${rl.total_requests || 0} / 退避命中: ${rl.total_rate_limit_hits || 0}`;
+    } catch {
+      // ignore
+    }
+  }
+
+  function bindV2Events() {
+    document.getElementById("btn-v2-scan")?.addEventListener("click", loadV2Scan);
+    document.querySelectorAll(".v2-zone-tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".v2-zone-tab").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        v2CurrentZone = btn.dataset.zone;
+        renderV2ScanZone();
+      });
+    });
+
+    document.getElementById("snipe-create-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await apiFetch("/api/v2/snipe/tasks", {
+          method: "POST",
+          body: JSON.stringify({
+            perp_symbol: document.getElementById("snipe-perp-symbol").value.trim().toUpperCase(),
+            direction: "negative",
+            target_notional_usdt: document.getElementById("snipe-target-usdt").value.trim() || "2000",
+            single_exec_max_usdt: document.getElementById("snipe-single-max").value.trim() || "500",
+            min_conservative_apr_pct: document.getElementById("snipe-min-apr").value.trim() || "30",
+            is_high_priority: document.getElementById("snipe-high-prio").checked,
+            auto_execute_authorized: document.getElementById("snipe-auth-exec").checked,
+          }),
+        });
+        showToast("已新增循环抢币任务");
+        await loadV2SnipeTasks();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+
+    document.getElementById("btn-refresh-snipe")?.addEventListener("click", loadV2SnipeTasks);
+    document.getElementById("btn-refresh-borrow-stats")?.addEventListener("click", loadV2BorrowStats);
+    document.getElementById("btn-dn-research")?.addEventListener("click", loadV2DeltaNeutral);
+    document.getElementById("btn-refresh-v2-risk")?.addEventListener("click", async () => {
+      await Promise.all([loadV2RiskConfig(), loadV2ExtremeStress(), loadV2HedgeMetrics()]);
+    });
+
+    document.getElementById("btn-send-daily-report")?.addEventListener("click", async () => {
+      try {
+        const res = await apiFetch("/api/v2/reports/daily/send", { method: "POST" });
+        showToast(res.sent ? "已推送每日套利报告" : "已生成每日报告 (未配置推送或冷却中)");
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+
+    document.getElementById("v2-risk-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const autoLive = document.getElementById("gr-auto-live").checked;
+      if (autoLive && !window.confirm("确认开启「自动实盘执行」？仅对已单独勾选实盘授权的任务生效。")) {
+        document.getElementById("gr-auto-live").checked = false;
+        return;
+      }
+      try {
+        await apiFetch("/api/v2/risk/config", {
+          method: "PUT",
+          body: JSON.stringify({
+            single_coin_max_equity_pct: document.getElementById("gr-single-coin-pct").value.trim(),
+            total_strategy_max_equity_pct: document.getElementById("gr-total-pct").value.trim(),
+            single_exec_max_usdt: document.getElementById("gr-single-exec").value.trim(),
+            max_active_open_tasks: Number(document.getElementById("gr-max-active").value),
+            min_conservative_net_apr_pct: document.getElementById("gr-min-apr").value.trim(),
+            exit_conservative_net_apr_pct: document.getElementById("gr-exit-apr").value.trim(),
+            persistence_discount: document.getElementById("gr-discount").value.trim(),
+            normal_candidate_poll_sec: Number(document.getElementById("gr-poll-normal").value),
+            high_priority_poll_sec: Number(document.getElementById("gr-poll-high").value),
+            active_snipe_poll_sec: Number(document.getElementById("gr-poll-active").value),
+            auto_enqueue_candidates: document.getElementById("gr-auto-enqueue").checked,
+            auto_live_execution_enabled: autoLive,
+          }),
+        });
+        showToast("全局风控配置已保存");
+        await loadV2RiskConfig();
+      } catch (err) {
+        showToast(`保存失败: ${err.message}`, "error");
+      }
+    });
+
+    document.getElementById("btn-em-pause-new")?.addEventListener("click", async () => {
+      const res = await apiFetch("/api/v2/emergency/pause-new", { method: "POST", body: JSON.stringify({ enabled: true }) });
+      showToast(`已暂停所有新任务 (${res.pause_new_tasks})`);
+    });
+    document.getElementById("btn-em-stop-snipers")?.addEventListener("click", async () => {
+      const res = await apiFetch("/api/v2/emergency/stop-snipers", { method: "POST" });
+      showToast(`已停止 ${res.stopped_snipe_tasks} 个抢币任务`);
+      await loadV2SnipeTasks();
+    });
+    document.getElementById("btn-em-cancel-open")?.addEventListener("click", async () => {
+      const res = await apiFetch("/api/v2/emergency/cancel-open-orders", { method: "POST" });
+      showToast(`已撤销 ${(res.canceled_managed_open_tasks || []).length} 个策略开仓任务`);
+    });
+    document.getElementById("btn-em-reduce-only")?.addEventListener("click", async () => {
+      const res = await apiFetch("/api/v2/emergency/reduce-only", { method: "POST", body: JSON.stringify({ enabled: true }) });
+      showToast(`已开启仅降敞口模式 (${res.reduce_only_mode})`);
+    });
+    document.getElementById("btn-em-close-all")?.addEventListener("click", async () => {
+      const phrase = window.prompt(
+        "高危紧急操作：将对策略管理的全部对冲仓位发起平仓并准备偿还负债（不会操作非本系统持仓）。\n请输入 CLOSE_ALL_MANAGED 确认："
+      );
+      if (phrase !== "CLOSE_ALL_MANAGED") {
+        showToast("已取消紧急全平操作", "warning");
+        return;
+      }
+      try {
+        const res = await apiFetch("/api/v2/emergency/close-all-and-repay", {
+          method: "POST",
+          body: JSON.stringify({ confirm_phrase: phrase, auto_repay_authorized: true }),
+        });
+        showToast(`已发起 ${(res.launched_close_tasks || []).length} 个策略紧急平仓任务`);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
   }
 
   document.addEventListener("DOMContentLoaded", () => {
     loadSavedCapitalParams();
     applyCapitalParamsToDom();
     bindEvents();
+    bindV2Events();
     syncSmartAdvancedDefaults({ force: true });
     updateTaskBorrowWarning();
     bootstrap();

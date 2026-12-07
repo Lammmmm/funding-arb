@@ -134,3 +134,50 @@ class HedgeTriggerReason(StrEnum):
     ADVERSE_PRICE_MOVE = "adverse_price_move"
     TAIL_SWEEP = "tail_sweep"
     MANUAL_FORCE = "manual_force"
+
+
+class BorrowStatus(StrEnum):
+    """Feasibility classification for negative-arb base asset borrowing."""
+
+    AVAILABLE = "available"
+    PARTIAL = "partial"
+    WAITING = "waiting"
+    UNSUPPORTED = "unsupported"
+    ACCOUNT_LIMIT = "account_limit"
+    MARGIN_LIMIT = "margin_limit"
+    UNPROFITABLE = "unprofitable"
+    UNKNOWN = "unknown"
+    RESTRICTED = "restricted"
+
+
+class SnipeTaskState(StrEnum):
+    """Persistent state machine for adaptive borrow-sniping & arbitrage lifecycle."""
+
+    DISCOVERED = "discovered"
+    VALIDATING = "validating"
+    WAITING_BORROW = "waiting_borrow"
+    EXECUTING = "executing"
+    HEDGING = "hedging"
+    PARTIALLY_FILLED = "partially_filled"
+    ACTIVE = "active"
+    PAUSED = "paused"
+    EXITING = "exiting"
+    REPAYING = "repaying"
+    RECONCILING = "reconciling"
+    CLOSED = "closed"
+    ERROR = "error"
+
+    @property
+    def is_terminal(self) -> bool:
+        return self == SnipeTaskState.CLOSED
+
+    @property
+    def is_open_phase(self) -> bool:
+        return self in {
+            SnipeTaskState.DISCOVERED,
+            SnipeTaskState.VALIDATING,
+            SnipeTaskState.WAITING_BORROW,
+            SnipeTaskState.EXECUTING,
+            SnipeTaskState.HEDGING,
+            SnipeTaskState.PARTIALLY_FILLED,
+        }

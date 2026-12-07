@@ -51,6 +51,8 @@ from funding_arb.risk.capital import (
 from funding_arb.server.schemas import (
     AccountCapitalMonitorResponse,
     AccountHealthResponse,
+    BasisAnalyticsResponse,
+    BasisStressScenarioResponse,
     BreakevenScenarioResponse,
     CapacityConstraintResponse,
     CapitalSizingParamsResponse,
@@ -65,24 +67,38 @@ from funding_arb.server.schemas import (
     PremiumHistoryResponse,
     ScanOpportunityResponse,
     StressScenarioResponse,
+    V2ScanOpportunityResponse,
+    V2ScanResponse,
     dec_to_str,
     quantize_str,
 )
 from funding_arb.core.exceptions import GatewayError
+from funding_arb.risk.capital import run_extreme_stress_suite
+from funding_arb.risk.global_risk import GlobalRiskConfig
+from funding_arb.risk.position_manager import PositionRiskManager
+from funding_arb.strategy.delta_neutral_research import analyze_delta_neutral_strategy
 from funding_arb.strategy.funding_analysis import (
+    analyze_funding_dynamics,
     compute_breakeven_scenarios,
+    compute_conservative_yield,
     default_fee_rates_for_venue,
     estimate_maker_taker_costs,
     summarize_funding_window,
+    summarize_funding_window_hours,
 )
 from funding_arb.strategy.premium import (
     PREMIUM_WINDOW_SPECS,
+    compute_basis_analytics,
     compute_premium_rate,
     compute_series_stats,
     fetch_premium_history,
     summarize_7d_premium,
 )
-from funding_arb.strategy.scanner import scan_funding_opportunities
+from funding_arb.strategy.scanner import (
+    MarketOpportunity,
+    scan_funding_opportunities,
+    scan_v2_okx_opportunities,
+)
 
 _STABLECOINS = frozenset({"USDT", "USDC", "USD", "FDUSD", "TUSD", "DAI"})
 _PCT_MULTIPLIER = Decimal("100")
@@ -1265,9 +1281,19 @@ class VenuePortfolioService:
         eff_dir = direction if direction is not None else recommended_dir
 
         borrow_snap = borrow_rates.get(base_ccy)
+        borrow_rate_confirmed = borrow_snap is not None and getattr(borrow_snap, "rate_confirmed", True)
         raw_borrow_apr = borrow_snap.annualized_apr_pct if borrow_snap is not None else Decimal("0")
         eff_borrow_apr = raw_borrow_apr if eff_dir == ArbDirection.NEGATIVE else Decimal("0")
 
+        win_6h = summarize_funding_window_hours(
+            history_pts,
+            window="6h",
+            window_hours=Decimal("6"),
+            direction=eff_dir,
+            borrow_apr_pct=raw_borrow_apr,
+            default_interval_hours=funding_snap.interval_hours,
+            ref_ts_ms=ref_now,
+        )
         windows = [
             summarize_funding_window(
                 history_pts,
@@ -1302,6 +1328,69 @@ class VenuePortfolioService:
             windows=windows,
             cost_estimate=cost_est,
         )
+
+        dynamics = analyze_funding_dynamics(history_pts, direction=eff_dir)
+        yld = compute_conservative_yield(
+            current_funding_rate=funding_snap.funding_rate,
+            interval_hours=funding_snap.interval_hours,
+            direction=eff_dir,
+            borrow_apr_pct=(
+                raw_borrow_apr
+                if (eff_dir == ArbDirection.NEGATIVE and borrow_rate_confirmed)
+                else (Decimal("0") if eff_dir == ArbDirection.POSITIVE else None)
+            ),
+            borrow_rate_confirmed=(borrow_rate_confirmed or eff_dir == ArbDirection.POSITIVE),
+            windows=windows,
+            open_fee_bps=cost_est.open_fee_bps,
+            close_fee_bps=cost_est.open_fee_bps,
+            open_slippage_bps=cost_est.open_taker_slippage_bps,
+            close_slippage_bps=cost_est.close_taker_slippage_bps,
+        )
+
+        basis_resp: BasisAnalyticsResponse | None = None
+        if cost_est.has_spot_market:
+            with suppress(Exception):
+                prem_series = await fetch_premium_history(
+                    market,
+                    spot_symbol=spot_sym,
+                    perp_symbol=perp_sym,
+                    window="7d",
+                )
+                daily_net_usd = (
+                    notional_usdt * yld.conservative_daily_net_rate
+                    if yld.conservative_daily_net_rate is not None
+                    else Decimal("0")
+                )
+                b_analytics = compute_basis_analytics(
+                    prem_series.points,
+                    current_rate=prem_series.current_premium_rate,
+                    notional_usdt=notional_usdt,
+                    direction=eff_dir,
+                    daily_net_profit_usdt=daily_net_usd,
+                    exit_cost_bps=cost_est.open_fee_bps + cost_est.close_taker_slippage_bps,
+                )
+                basis_resp = BasisAnalyticsResponse(
+                    percentile_24h=quantize_str(b_analytics.percentile_24h, 1),
+                    percentile_7d=quantize_str(b_analytics.percentile_7d, 1),
+                    max_discount_pct=quantize_str(b_analytics.max_discount_pct, 4),
+                    std_dev_pct=quantize_str(b_analytics.std_dev_pct, 4),
+                    velocity_bps_per_hour=quantize_str(b_analytics.velocity_bps_per_hour, 2),
+                    max_adverse_1m_pct=quantize_str(b_analytics.max_adverse_1m_pct, 4),
+                    max_adverse_5m_pct=quantize_str(b_analytics.max_adverse_5m_pct, 4),
+                    max_adverse_1h_pct=quantize_str(b_analytics.max_adverse_1h_pct, 4),
+                    estimated_exit_cost_bps=quantize_str(b_analytics.estimated_exit_cost_bps, 2) or "0.00",
+                    stress_scenarios=[
+                        BasisStressScenarioResponse(
+                            shock_pct=dec_to_str(s.shock_pct) or "0",
+                            estimated_loss_usdt=quantize_str(s.estimated_loss_usdt, 2) or "0.00",
+                            projected_margin_ratio=quantize_str(s.projected_margin_ratio, 2),
+                            recovery_days=quantize_str(s.recovery_days, 2),
+                            survives=s.survives,
+                            status=s.status,
+                        )
+                        for s in b_analytics.stress_scenarios
+                    ],
+                )
 
         pred_pct = (
             funding_snap.predicted_rate * _PCT_MULTIPLIER
@@ -1441,6 +1530,15 @@ class VenuePortfolioService:
                     round_trip_breakeven_periods=quantize_str(
                         s.round_trip_breakeven_periods, 1
                     ),
+                    pure_funding_breakeven_days=quantize_str(s.pure_funding_breakeven_days, 2),
+                    basis_unchanged_breakeven_days=quantize_str(
+                        s.basis_unchanged_breakeven_days, 2
+                    ),
+                    basis_converge_projected_days=quantize_str(
+                        s.basis_converge_projected_days, 2
+                    ),
+                    basis_stress_breakeven_days=quantize_str(s.basis_stress_breakeven_days, 2),
+                    basis_converge_note=s.basis_converge_note,
                 )
                 for s in scenarios
             ],
@@ -1457,7 +1555,249 @@ class VenuePortfolioService:
                 for pt in history_pts
             ],
             ts_ms=ref_now,
+            window_6h=FundingWindowStatsResponse(
+                window=win_6h.window,
+                window_days=win_6h.window_days,
+                settlement_count=win_6h.settlement_count,
+                covered_days=quantize_str(win_6h.covered_days, 2) or "0.00",
+                cumulative_rate_pct=quantize_str(win_6h.cumulative_rate * _PCT_MULTIPLIER, 4)
+                or "0.0000",
+                directional_cumulative_rate_pct=quantize_str(
+                    win_6h.directional_cumulative_rate * _PCT_MULTIPLIER, 4
+                )
+                or "0.0000",
+                avg_rate_pct=quantize_str(win_6h.avg_rate * _PCT_MULTIPLIER, 4) or "0.0000",
+                min_rate_pct=quantize_str(win_6h.min_rate * _PCT_MULTIPLIER, 4) or "0.0000",
+                max_rate_pct=quantize_str(win_6h.max_rate * _PCT_MULTIPLIER, 4) or "0.0000",
+                positive_count=win_6h.positive_count,
+                negative_count=win_6h.negative_count,
+                favorable_count=win_6h.favorable_count,
+                consistency_pct=quantize_str(win_6h.consistency_pct, 1) or "0.0",
+                daily_net_rate_pct=quantize_str(win_6h.daily_net_rate * _PCT_MULTIPLIER, 4)
+                or "0.0000",
+                daily_net_bps=quantize_str(win_6h.daily_net_rate * _BPS_MULTIPLIER, 2)
+                or "0.00",
+                daily_net_profit_usdt=quantize_str(
+                    notional_usdt * win_6h.daily_net_rate, 2
+                )
+                or "0.00",
+                gross_apr_pct=quantize_str(win_6h.gross_apr_pct, 2) or "0.00",
+                net_apr_pct=quantize_str(win_6h.net_apr_pct, 2) or "0.00",
+            ),
+            instant_net_apr_pct=quantize_str(yld.instant_net_apr_pct, 2),
+            historical_net_apr_pct=quantize_str(yld.historical_net_apr_pct, 2),
+            conservative_net_apr_pct=quantize_str(yld.conservative_net_apr_pct, 2),
+            capital_roe_pct=quantize_str(yld.capital_roe_pct, 2),
+            borrow_rate_confirmed=yld.borrow_rate_confirmed,
+            history_coverage_hours=quantize_str(dynamics.history_coverage_hours, 1),
+            meets_min_coverage=dynamics.meets_min_coverage,
+            decay_rate_pct_per_day=quantize_str(dynamics.decay_rate_pct_per_day, 2),
+            basis_analytics=basis_resp,
         )
+
+    async def scan_v2_opportunities(
+        self,
+        *,
+        top: int = 30,
+        min_volume: Decimal = Decimal("5000000"),
+        direction: str = "all",
+        fee_bps: Decimal = Decimal("12"),
+        holding_days: Decimal = Decimal("7"),
+        risk_config: GlobalRiskConfig | None = None,
+        target_notional_usdt: Decimal = Decimal("2000"),
+        snipe_active_ccys: set[str] | None = None,
+    ) -> V2ScanResponse:
+        gw = await self._get_market_gateway()
+        auth_gw: VenueGateway | None = None
+        if self._has_credentials():
+            with suppress(Exception):
+                auth_gw = await self._get_gateway()
+
+        cfg = risk_config or GlobalRiskConfig()
+        raw = await scan_v2_okx_opportunities(
+            gw,  # type: ignore[arg-type]
+            auth_gateway=auth_gw,  # type: ignore[arg-type]
+            min_volume_24h_usdt=min_volume,
+            direction_filter=direction,
+            top_n=top,
+            round_trip_fee_bps=fee_bps,
+            holding_days_assumption=holding_days,
+            persistence_discount=cfg.persistence_discount,
+            min_conservative_apr_pct=cfg.min_conservative_net_apr_pct,
+            target_notional_usdt=target_notional_usdt,
+            single_exec_max_usdt=cfg.single_exec_max_usdt,
+            snipe_active_ccys=snipe_active_ccys,
+            include_premium_history=True,
+            history_fetcher=lambda spot_sym, perp_sym, spot_px, perp_px: (
+                self._get_7d_stats_cached(gw, spot_sym, perp_sym, spot_px, perp_px)
+            ),
+        )
+
+        def _ser(items: list[MarketOpportunity]) -> list[V2ScanOpportunityResponse]:
+            out: list[V2ScanOpportunityResponse] = []
+            for idx, item in enumerate(items, start=1):
+                rate_pct = item.funding_rate * _PCT_MULTIPLIER
+                pred_pct = (
+                    item.predicted_rate * _PCT_MULTIPLIER if item.predicted_rate is not None else None
+                )
+                prem = item.premium
+                out.append(
+                    V2ScanOpportunityResponse(
+                        rank=idx,
+                        zone=item.zone,
+                        perp_symbol=item.symbol,
+                        spot_symbol=item.spot_symbol or format_spot_symbol(self.venue, item.base_ccy),
+                        base_ccy=item.base_ccy,
+                        direction=item.score.recommended_direction.value,
+                        funding_rate=dec_to_str(item.funding_rate) or "0",
+                        funding_rate_pct=quantize_str(rate_pct, 4) or "0.0000",
+                        predicted_rate_pct=quantize_str(pred_pct, 4),
+                        interval_hours=dec_to_str(item.interval_hours) or "8",
+                        supports_borrow=item.supports_borrow,
+                        borrow_status=item.borrow_status.value,
+                        borrow_status_reason=item.borrow_status_reason,
+                        borrow_available_base=dec_to_str(item.borrow_available_base),
+                        borrow_available_usdt=quantize_str(item.borrow_available_usdt, 2),
+                        account_loan_quota=dec_to_str(item.account_loan_quota),
+                        account_surplus_limit=dec_to_str(item.account_surplus_limit),
+                        account_used_limit=dec_to_str(item.account_used_limit),
+                        borrow_rate_confirmed=item.borrow_rate_confirmed,
+                        actual_borrow_apr_pct=quantize_str(item.actual_borrow_apr_pct, 2),
+                        instant_net_apr_pct=quantize_str(item.instant_net_apr_pct, 2),
+                        historical_net_apr_pct=quantize_str(item.historical_net_apr_pct, 2),
+                        conservative_net_apr_pct=quantize_str(item.conservative_net_apr_pct, 2),
+                        capital_roe_pct=quantize_str(item.capital_roe_pct, 2),
+                        executable_scale_usdt=quantize_str(item.executable_scale_usdt, 2) or "0.00",
+                        expected_daily_net_profit_usdt=quantize_str(
+                            item.expected_daily_net_profit_usdt, 2
+                        )
+                        or "0.00",
+                        premium_pct=quantize_str(prem.current_premium_pct, 4) if prem else None,
+                        premium_bps=quantize_str(prem.current_premium_bps, 2) if prem else None,
+                        last_borrow_check_ts_ms=item.last_borrow_check_ts_ms,
+                        in_snipe_queue=item.in_snipe_queue,
+                        risk_level=item.risk_level,
+                        volume_24h_usdt=quantize_str(item.volume_24h_usdt, 0) or "0",
+                    )
+                )
+            return out
+
+        prof = raw.get("account_profile")
+        return V2ScanResponse(
+            executable=_ser(raw["executable"]),  # type: ignore[arg-type]
+            waiting_borrow=_ser(raw["waiting_borrow"]),  # type: ignore[arg-type]
+            non_executable=_ser(raw["non_executable"]),  # type: ignore[arg-type]
+            checked_ts_ms=int(raw["checked_ts_ms"]),  # type: ignore[arg-type]
+            account_mode_label=getattr(prof, "account_mode_label", None),
+            acct_lv=getattr(prof, "acct_lv", None),
+            stgy_type=getattr(prof, "stgy_type", None),
+        )
+
+    async def get_delta_neutral_research(self) -> dict[str, Any]:
+        market = await self._get_market_gateway()
+        auth_gw: VenueGateway | None = None
+        if self._has_credentials():
+            with suppress(Exception):
+                auth_gw = await self._get_gateway()
+        report = await analyze_delta_neutral_strategy(market, auth_gateway=auth_gw)
+        return {
+            "current_stgy_type": report.current_stgy_type,
+            "current_acct_lv": report.current_acct_lv,
+            "current_vip_level": report.current_vip_level,
+            "precheck_eligible": report.precheck_eligible,
+            "precheck_raw": report.precheck_raw,
+            "precheck_reason": report.precheck_reason,
+            "independent_quota_ccys": list(report.independent_quota_ccys),
+            "comparisons": [
+                {
+                    "ccy": c.ccy,
+                    "general_quota": dec_to_str(c.general_quota),
+                    "delta_neutral_quota": dec_to_str(c.delta_neutral_quota),
+                    "vip_level": c.vip_level,
+                    "has_independent_quota": c.has_independent_quota,
+                    "delta_vs_general": dec_to_str(c.delta_vs_general),
+                }
+                for c in report.comparisons
+            ],
+            "pool_caveat_note": report.pool_caveat_note,
+            "checked_ts_ms": report.checked_ts_ms,
+        }
+
+    async def get_extreme_stress_report(self) -> list[dict[str, Any]]:
+        if not self._has_credentials():
+            return []
+        async with self._gateway_lock:
+            gw = await self._get_gateway()
+            (health, balances), swap_positions = await asyncio.gather(
+                gw.get_account_health_and_balances(),
+                gw.get_all_swap_positions(),
+            )
+        return run_extreme_stress_suite(
+            venue=self.venue,
+            account_mode=self.account_mode,
+            health=health,
+            balances=balances,
+            swap_positions=swap_positions,
+        )
+
+    async def get_managed_positions(
+        self,
+        *,
+        position_manager: PositionRiskManager,
+        managed_ccys: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        if not self._has_credentials():
+            return []
+        async with self._gateway_lock:
+            gw = await self._get_gateway()
+            (health, balances), swap_positions = await asyncio.gather(
+                gw.get_account_health_and_balances(),
+                gw.get_all_swap_positions(),
+            )
+            risk_state: dict[str, Any] = {}
+            risk_fn = getattr(gw, "get_account_risk_state", None)
+            if callable(risk_fn):
+                with suppress(Exception):
+                    risk_state = await risk_fn()
+
+        reports = position_manager.evaluate_positions(
+            health=health,
+            balances=balances,
+            swap_positions=swap_positions,
+            risk_state=risk_state,
+            managed_ccys=managed_ccys,
+        )
+        return [
+            {
+                "base_ccy": r.base_ccy,
+                "spot_symbol": r.spot_symbol,
+                "perp_symbol": r.perp_symbol,
+                "direction": r.direction.value,
+                "spot_net_base": dec_to_str(r.spot_net_base) or "0",
+                "spot_cash_base": dec_to_str(r.spot_cash_base) or "0",
+                "spot_liability_base": dec_to_str(r.spot_liability_base) or "0",
+                "spot_accrued_interest_base": dec_to_str(r.spot_accrued_interest_base) or "0",
+                "perp_base": dec_to_str(r.perp_base) or "0",
+                "perp_unrealized_pnl_usd": quantize_str(r.perp_unrealized_pnl_usd, 2) or "0.00",
+                "net_delta_base": dec_to_str(r.net_delta_base) or "0",
+                "net_delta_usdt": quantize_str(r.net_delta_usdt, 2) or "0.00",
+                "mark_price": dec_to_str(r.mark_price) or "0",
+                "realized_funding_usd": quantize_str(r.realized_funding_usd, 4) or "0.0000",
+                "realized_borrow_interest_usd": quantize_str(r.realized_borrow_interest_usd, 4) or "0.0000",
+                "basis_floating_pnl_usd": quantize_str(r.basis_floating_pnl_usd, 4) or "0.0000",
+                "estimated_exit_cost_usd": quantize_str(r.estimated_exit_cost_usd, 2) or "0.00",
+                "estimated_net_exit_pnl_usd": quantize_str(r.estimated_net_exit_pnl_usd, 2) or "0.00",
+                "margin_ratio": quantize_str(r.margin_ratio, 2),
+                "forced_repay_risk": r.forced_repay_risk,
+                "adl_level": r.adl_level,
+                "passive_reduction_detected": r.passive_reduction_detected,
+                "passive_reduction_detail": r.passive_reduction_detail,
+                "exit_signal": r.exit_signal,
+                "exit_reason": r.exit_reason,
+                "ts_ms": r.ts_ms,
+            }
+            for r in reports
+        ]
 
     async def check_risk_and_alert_once(self) -> None:
         """Inspect account margin ratio & funding inversion and emit alerts when needed."""

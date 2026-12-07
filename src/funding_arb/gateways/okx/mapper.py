@@ -38,6 +38,7 @@ from funding_arb.core.types import (
     FundingHistoryPoint,
     FundingSnapshot,
     InstrumentMeta,
+    OkxAccountProfile,
     OrderBookSnapshot,
     OrderRequest,
     OrderState,
@@ -222,7 +223,13 @@ def build_okx_amend_payload(
 def parse_okx_instrument_meta(raw: dict[str, Any], inst_type: InstrumentType) -> InstrumentMeta:
     """Parse an entry from OKX `GET /api/v5/public/instruments` into `InstrumentMeta`."""
     is_contract = inst_type == InstrumentType.PERP
-    ct_val = Decimal(raw["ctVal"]) if is_contract and raw.get("ctVal") else Decimal("1")
+    if is_contract and raw.get("ctVal"):
+        ct_val = Decimal(str(raw["ctVal"]))
+        ct_mult_raw = raw.get("ctMult")
+        if ct_mult_raw not in (None, ""):
+            ct_val = ct_val * Decimal(str(ct_mult_raw))
+    else:
+        ct_val = Decimal("1")
     base_ccy = raw.get("ctValCcy") or raw.get("baseCcy") or ""
     quote_ccy = raw.get("settleCcy") or raw.get("quoteCcy") or ""
 
@@ -417,6 +424,13 @@ def parse_okx_swap_position(
     )
     maintenance_margin_usd = _opt_dec(raw.get("mmr"))
     liquidation_price = _positive_decimal(raw.get("liqPx"))
+    adl_raw = raw.get("adl")
+    adl_level: int | None = None
+    if adl_raw not in (None, ""):
+        try:
+            adl_level = int(str(adl_raw))
+        except (TypeError, ValueError):
+            adl_level = None
 
     return PerpPositionSnapshot(
         venue=VenueId.OKX,
@@ -434,6 +448,7 @@ def parse_okx_swap_position(
         initial_margin_usd=initial_margin_usd,
         maintenance_margin_usd=maintenance_margin_usd,
         liquidation_price=liquidation_price,
+        adl_level=adl_level,
     )
 
 
@@ -471,10 +486,47 @@ def okx_daily_to_hourly_rate(daily_rate: Decimal) -> Decimal:
     return daily_rate / Decimal("24")
 
 
+def parse_okx_interest_limit_record(rec: dict[str, Any]) -> dict[str, Any]:
+    """
+    Parse one `records[]` entry from `GET /api/v5/account/interest-limits`.
+    NEVER fabricates `0%` borrow rate when `rate` is missing/empty!
+    """
+    ccy = str(rec.get("ccy") or "").upper()
+    daily_rate = _opt_dec(rec.get("rate"))
+    hourly_rate = okx_daily_to_hourly_rate(daily_rate) if daily_rate is not None else None
+    avail_loan = _opt_dec(rec.get("availLoan"))
+    surplus_lmt = _opt_dec(rec.get("surplusLmt"))
+    loan_quota = _opt_dec(rec.get("loanQuota"))
+    used_lmt = _opt_dec(rec.get("usedLmt"))
+    interest = _opt_dec(rec.get("interest"))
+    interest_free_liab = _opt_dec(rec.get("interestFreeLiab"))
+    if avail_loan is not None:
+        max_borrowable = avail_loan
+    elif surplus_lmt is not None:
+        max_borrowable = surplus_lmt
+    else:
+        max_borrowable = loan_quota
+
+    return {
+        "ccy": ccy,
+        "daily_rate": daily_rate,
+        "hourly_rate": hourly_rate,
+        "rate_confirmed": daily_rate is not None,
+        "max_borrowable": max_borrowable,
+        "avail_loan": avail_loan,
+        "loan_quota": loan_quota,
+        "surplus_limit": surplus_lmt,
+        "used_limit": used_lmt,
+        "interest": interest,
+        "interest_free_liab": interest_free_liab,
+    }
+
+
 def parse_okx_borrow_rate(raw: dict[str, Any], ccy: str) -> BorrowRateSnapshot:
     """Parse OKX `GET /api/v5/account/interest-limits` for a target currency.
 
     OKX returns `records[].rate` as a daily borrow interest rate; convert to hourly.
+    Raises `GatewayError` when `rate` is missing/empty rather than fabricating 0%.
     """
     target_ccy = ccy.upper()
     records = raw.get("records")
@@ -491,21 +543,34 @@ def parse_okx_borrow_rate(raw: dict[str, Any], ccy: str) -> BorrowRateSnapshot:
     if matched is None:
         raise GatewayError(f"OKX interest-limits missing record for currency {target_ccy}")
 
-    daily_rate = _dec(matched.get("rate"))
-    hourly_rate = okx_daily_to_hourly_rate(daily_rate)
-    if matched.get("availLoan") not in (None, ""):
-        max_borrowable = _dec(matched.get("availLoan"))
-    elif matched.get("surplusLmt") not in (None, ""):
-        max_borrowable = _dec(matched.get("surplusLmt"))
-    else:
-        max_borrowable = _dec(matched.get("loanQuota"))
+    parsed = parse_okx_interest_limit_record(matched)
+    if not parsed["rate_confirmed"] or parsed["hourly_rate"] is None:
+        raise GatewayError(f"OKX interest-limits missing borrow rate for currency {target_ccy}")
 
+    max_borrowable = parsed["max_borrowable"] if parsed["max_borrowable"] is not None else Decimal("0")
     return BorrowRateSnapshot(
         venue=VenueId.OKX,
         ccy=target_ccy,
-        hourly_rate=hourly_rate,
+        hourly_rate=parsed["hourly_rate"],
         max_borrowable=max_borrowable,
+        rate_confirmed=True,
+        daily_rate=parsed["daily_rate"],
+        loan_quota=parsed["loan_quota"],
+        surplus_limit=parsed["surplus_limit"],
+        used_limit=parsed["used_limit"],
+        interest=parsed["interest"],
+        interest_free_liab=parsed["interest_free_liab"],
+        source="account_interest_limits",
     )
+
+
+def parse_okx_account_interest_rate_row(raw: dict[str, Any]) -> tuple[str, Decimal] | None:
+    """Parse `GET /api/v5/account/interest-rate` row (`interestRate` is ALREADY hourly)."""
+    ccy = str(raw.get("ccy") or "").upper()
+    hourly = _opt_dec(raw.get("interestRate"))
+    if not ccy or hourly is None:
+        return None
+    return ccy, hourly
 
 
 def parse_okx_public_borrow_rates(raw: dict[str, Any]) -> dict[str, BorrowRateSnapshot]:
@@ -515,18 +580,110 @@ def parse_okx_public_borrow_rates(raw: dict[str, Any]) -> dict[str, BorrowRateSn
         if not isinstance(rec, dict):
             continue
         ccy = str(rec.get("ccy") or "").upper()
-        raw_rate = rec.get("rate")
-        if not ccy or raw_rate in (None, ""):
+        daily = _opt_dec(rec.get("rate"))
+        if not ccy or daily is None:
             continue
-        hourly = okx_daily_to_hourly_rate(_dec(raw_rate))
+        hourly = okx_daily_to_hourly_rate(daily)
         quota = _dec(rec.get("quota"))
         rates[ccy] = BorrowRateSnapshot(
             venue=VenueId.OKX,
             ccy=ccy,
             hourly_rate=hourly,
             max_borrowable=quota,
+            rate_confirmed=True,
+            daily_rate=daily,
+            loan_quota=quota,
+            source="public_loan_quota",
         )
     return rates
+
+
+def parse_okx_public_loan_quota_full(raw: dict[str, Any]) -> dict[str, Any]:
+    """Parse full `GET /api/v5/public/interest-rate-loan-quota` payload including `stgyType` config."""
+    basic: dict[str, dict[str, Any]] = {}
+    for rec in raw.get("basic", []):
+        if not isinstance(rec, dict):
+            continue
+        ccy = str(rec.get("ccy") or "").upper()
+        if not ccy:
+            continue
+        daily = _opt_dec(rec.get("rate"))
+        basic[ccy] = {
+            "ccy": ccy,
+            "daily_rate": daily,
+            "hourly_rate": okx_daily_to_hourly_rate(daily) if daily is not None else None,
+            "quota": _opt_dec(rec.get("quota")),
+        }
+
+    config_rows: list[dict[str, Any]] = []
+    for rec in raw.get("config", []):
+        if not isinstance(rec, dict):
+            continue
+        ccy = str(rec.get("ccy") or "").upper()
+        if not ccy:
+            continue
+        config_rows.append(
+            {
+                "ccy": ccy,
+                "level": str(rec.get("level") or ""),
+                "quota": _opt_dec(rec.get("quota")),
+                "stgyType": str(rec.get("stgyType") or "0"),
+            }
+        )
+
+    return {
+        "basic": basic,
+        "vip": list(raw.get("vip") or []),
+        "regular": list(raw.get("regular") or []),
+        "configCcyList": list(raw.get("configCcyList") or []),
+        "config": config_rows,
+    }
+
+
+def parse_okx_account_profile(
+    acct: dict[str, Any],
+    risk_state: dict[str, Any] | None = None,
+) -> OkxAccountProfile:
+    """Normalize `GET /api/v5/account/config` + `risk-state` into `OkxAccountProfile`."""
+    acct_lv = str(acct.get("acctLv") or "")
+    mode_labels = {
+        "1": "简单交易模式 (Spot)",
+        "2": "单币种保证金模式",
+        "3": "跨币种保证金模式",
+        "4": "组合保证金模式",
+    }
+    mode_label = mode_labels.get(acct_lv, f"未知模式 (acctLv={acct_lv or '?'})")
+    spot_role = str(acct.get("spotBorrowAutoRepay") or "").lower()
+    # OKX acctLv=1 only supports manual spot borrow when explicitly enabled (`spotBorrowAutoRepay` / `enableSpotBorrow`);
+    # acctLv=2/3/4 use unified cross-margin auto-borrow (`autoLoan`) and reject `spot-manual-borrow-repay`.
+    spot_manual_supported = acct_lv == "1" and (
+        bool(acct.get("enableSpotBorrow")) or spot_role in {"true", "1"}
+    )
+    cross_auto_supported = acct_lv in {"2", "3", "4"}
+    at_risk = False
+    is_restricted = False
+    restriction_reason = ""
+    if risk_state:
+        raw_risk = str(risk_state.get("atRisk") or "").lower()
+        at_risk = raw_risk in {"true", "1"}
+        if at_risk:
+            restriction_reason = f"OKX account risk-state atRisk=true (idx={risk_state.get('atRiskIdx') or ''})"
+
+    return OkxAccountProfile(
+        acct_lv=acct_lv,
+        account_mode_label=mode_label,
+        pos_mode=str(acct.get("posMode") or ""),
+        auto_loan=bool(acct.get("autoLoan")),
+        stgy_type=str(acct.get("stgyType") or "0"),
+        level=str(acct.get("level") or ""),
+        uid=str(acct.get("uid") or ""),
+        main_uid=str(acct.get("mainUid") or ""),
+        spot_manual_borrow_supported=spot_manual_supported,
+        cross_margin_auto_borrow_supported=cross_auto_supported,
+        risk_state_at_risk=at_risk,
+        is_restricted=is_restricted,
+        restriction_reason=restriction_reason,
+    )
 
 
 def parse_okx_order_state(raw: dict[str, Any], meta: InstrumentMeta) -> OrderState:

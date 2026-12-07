@@ -605,6 +605,262 @@
         </table>
       </div>
     </section>
+
+    <!-- 5. V2 借币可行性三区排行榜 (可执行 / 等待借币 / 不可执行) -->
+    <section class="panel panel-v2-full" id="v2-scan-panel">
+      <div class="panel-header">
+        <div>
+          <h2>V2 实时可执行机会与借币三区排行榜 (OKX)</h2>
+          <p class="panel-desc">借币可行性优先于费率排序；默认按「实际可执行规模 × 保守净日收益」降序排列（缺失利率绝不按 0% 处理）</p>
+        </div>
+        <div class="panel-actions">
+          <span id="v2-acct-mode-badge" class="tag tag-info">账户模式: --</span>
+          <button id="btn-v2-scan" class="btn btn-primary btn-sm" type="button">扫描 V2 三区机会</button>
+        </div>
+      </div>
+
+      <form id="v2-scan-form" class="inline-filter-bar">
+        <label>
+          方向
+          <select id="v2-scan-dir">
+            <option value="all">全部</option>
+            <option value="negative">仅反套 (借币)</option>
+            <option value="positive">仅正套</option>
+          </select>
+        </label>
+        <label>
+          计划规模 (U)
+          <input id="v2-scan-target" type="text" value="2000" />
+        </label>
+        <label>
+          最低成交额 (U)
+          <input id="v2-scan-minvol" type="text" value="5000000" />
+        </label>
+        <label>
+          Top N
+          <input id="v2-scan-top" type="number" min="1" max="100" value="30" />
+        </label>
+      </form>
+
+      <div class="v2-zone-tabs">
+        <button type="button" class="tab-btn active v2-zone-tab" data-zone="executable">1. 可执行套利机会 (<span id="v2-cnt-exec">0</span>)</button>
+        <button type="button" class="tab-btn v2-zone-tab" data-zone="waiting_borrow">2. 等待借币机会 (<span id="v2-cnt-wait">0</span>)</button>
+        <button type="button" class="tab-btn v2-zone-tab" data-zone="non_executable">3. 不可执行机会 (<span id="v2-cnt-non">0</span>)</button>
+      </div>
+
+      <div class="table-wrap table-scroll-md">
+        <table class="data-table" id="v2-scan-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>币种 / 合约</th>
+              <th>借币状态</th>
+              <th class="num">当期费率</th>
+              <th class="num">借币APR</th>
+              <th class="num">最大可借(币 / U)</th>
+              <th class="num">账户限额(总/余/用)</th>
+              <th class="num">保守净APR / ROE</th>
+              <th class="num">可执行规模(U)</th>
+              <th class="num">预计日净收益(U)</th>
+              <th class="num">基差</th>
+              <th>队列</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="v2-scan-tbody">
+            <tr><td colspan="13" class="empty-cell">点击「扫描 V2 三区机会」查看实时借币筛选与收益排行</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 6. V2 循环抢币中心 -->
+    <section class="panel panel-v2-full" id="snipe-center-panel">
+      <div class="panel-header">
+        <div>
+          <h2>循环抢币中心 (Adaptive Borrow Sniping)</h2>
+          <p class="panel-desc">零额度不提前开永续多单、不频繁发失败单；共享限频器与币种互斥锁；默认仅只读等待（需显式授权才自动实盘）</p>
+        </div>
+        <div class="panel-actions">
+          <button id="btn-refresh-snipe" class="btn btn-secondary btn-sm" type="button">刷新队列</button>
+        </div>
+      </div>
+
+      <form id="snipe-create-form" class="inline-filter-bar">
+        <label>
+          永续合约
+          <input id="snipe-perp-symbol" type="text" placeholder="如 SOL-USDT-SWAP" required />
+        </label>
+        <label>
+          目标规模 (U)
+          <input id="snipe-target-usdt" type="text" value="2000" />
+        </label>
+        <label>
+          单次上限 (U)
+          <input id="snipe-single-max" type="text" value="500" />
+        </label>
+        <label>
+          最低保守APR (%)
+          <input id="snipe-min-apr" type="text" value="30" />
+        </label>
+        <label class="filter-check">
+          <input id="snipe-high-prio" type="checkbox" />
+          <span>高优先级(5s)</span>
+        </label>
+        <label class="filter-check" title="即使全局开启自动实盘，也仅执行勾选了单任务实盘授权的任务">
+          <input id="snipe-auth-exec" type="checkbox" />
+          <span>授权该任务实盘分批执行</span>
+        </label>
+        <button class="btn btn-primary btn-sm" type="submit">加入抢币队列</button>
+      </form>
+
+      <div class="table-wrap table-scroll-md">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>币种</th>
+              <th class="num">目标 / 已成 / 剩余(U)</th>
+              <th class="num">当前可借(U)</th>
+              <th>状态</th>
+              <th class="num">查询 / 尝试 / 成功</th>
+              <th>最近成功 / 失败原因</th>
+              <th class="num">已等待 / 频率 / 下次</th>
+              <th class="num">保守净APR</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="snipe-tasks-tbody">
+            <tr><td colspan="9" class="empty-cell">暂无抢币队列任务</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 7. V2 借币统计中心 -->
+    <section class="panel panel-v2-full" id="borrow-stats-panel">
+      <div class="panel-header">
+        <div>
+          <h2>借币统计中心 (24h / 7d / 30d 轮询采样统计)</h2>
+          <p class="panel-desc">注：可用时间占比与释放时长基于系统轮询采样结果，不代表捕获两次轮询之间的全部瞬时额度变化</p>
+        </div>
+        <div class="panel-actions">
+          <button id="btn-refresh-borrow-stats" class="btn btn-secondary btn-sm" type="button">刷新统计</button>
+        </div>
+      </div>
+
+      <div class="table-wrap table-scroll-sm">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>币种</th>
+              <th class="num">24h 有额度占比</th>
+              <th class="num">7d 有额度占比</th>
+              <th class="num">30d 释放次数</th>
+              <th class="num">观测持续(s)</th>
+              <th class="num">平均成功规模(U)</th>
+              <th class="num">抢币成功率</th>
+              <th class="num">平均等待(s)</th>
+              <th class="num">最新/最高借币APR</th>
+              <th class="num">强还/受限事件</th>
+            </tr>
+          </thead>
+          <tbody id="borrow-stats-tbody">
+            <tr><td colspan="10" class="empty-cell">暂无借币统计采样记录</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 8. V2 全局资金安全、极端压测、紧急控制 & Delta 中性只读研究 -->
+    <section class="panel panel-v2-full" id="v2-risk-panel">
+      <div class="panel-header">
+        <div>
+          <h2>全局资金安全、极端压测、紧急控制与 Delta 中性研究</h2>
+          <p class="panel-desc">全部参数可调并持久化；严禁自动加杠杆/跨所/链上操作；Delta 中性仅作只读研究与资格预检</p>
+        </div>
+        <div class="panel-actions">
+          <button id="btn-refresh-v2-risk" class="btn btn-secondary btn-sm" type="button">刷新风控与压测</button>
+          <button id="btn-send-daily-report" class="btn btn-ghost btn-sm" type="button">发送日报通知</button>
+        </div>
+      </div>
+
+      <div id="v2-live-auto-banner" class="inline-alert hidden">
+        已开启「自动实盘抢币执行」总开关！所有勾选单任务实盘授权的队列将在额度满足时自动发单。
+      </div>
+
+      <form id="v2-risk-form" class="inline-filter-bar">
+        <label>单币种上限(%权益)<input id="gr-single-coin-pct" type="text" value="5" /></label>
+        <label>总策略上限(%权益)<input id="gr-total-pct" type="text" value="50" /></label>
+        <label>单次执行上限(U)<input id="gr-single-exec" type="text" value="500" /></label>
+        <label>活跃建仓上限<input id="gr-max-active" type="number" min="1" max="20" value="3" /></label>
+        <label>最低保守APR(%)<input id="gr-min-apr" type="text" value="30" /></label>
+        <label>退出滞回APR(%)<input id="gr-exit-apr" type="text" value="10" /></label>
+        <label>持久性折扣<input id="gr-discount" type="text" value="0.7" /></label>
+        <label>普通轮询(s)<input id="gr-poll-normal" type="text" value="30" /></label>
+        <label>高优轮询(s)<input id="gr-poll-high" type="text" value="5" /></label>
+        <label>活跃轮询(s)<input id="gr-poll-active" type="text" value="2" /></label>
+        <label class="filter-check"><input id="gr-auto-enqueue" type="checkbox" /><span>允许自动入队</span></label>
+        <label class="filter-check"><input id="gr-auto-live" type="checkbox" /><span>开启自动实盘执行</span></label>
+        <button class="btn btn-primary btn-sm" type="submit">保存全局风控配置</button>
+      </form>
+
+      <div class="emergency-bar">
+        <button id="btn-em-pause-new" class="btn btn-secondary btn-sm" type="button">1. 暂停所有新任务</button>
+        <button id="btn-em-stop-snipers" class="btn btn-secondary btn-sm" type="button">2. 停止全部抢币任务</button>
+        <button id="btn-em-cancel-open" class="btn btn-secondary btn-sm" type="button">3. 撤销策略未成交开仓单</button>
+        <button id="btn-em-reduce-only" class="btn btn-secondary btn-sm" type="button">4. 切换仅降敞口模式</button>
+        <button id="btn-em-close-all" class="btn btn-danger btn-sm" type="button">5. [紧急] 全部平仓并偿还负债</button>
+      </div>
+
+      <div class="v2-split-grid">
+        <div>
+          <div class="detail-section-title">极端行情与风险情景压力测试 (7 项必测)</div>
+          <div class="table-wrap table-scroll-sm">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>极端情景</th>
+                  <th class="num">预计有效保证金</th>
+                  <th class="num">预计维持率</th>
+                  <th>状态</th>
+                  <th>影响说明</th>
+                </tr>
+              </thead>
+              <tbody id="v2-extreme-stress-tbody">
+                <tr><td colspan="5" class="empty-cell">配置 API 凭据后点击「刷新风控与压测」查看</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div>
+          <div class="detail-section-title">Delta 中性策略 (stgyType=1) 只读研究 & 预检</div>
+          <div id="v2-dn-summary" class="metric-cell" style="margin-bottom:8px">点击「检测 Delta 中性」查看</div>
+          <button id="btn-dn-research" class="btn btn-secondary btn-sm" type="button" style="margin-bottom:8px">只读检测 Delta 中性额度与资格</button>
+          <div class="table-wrap table-scroll-sm">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>币种</th>
+                  <th>VIP档位</th>
+                  <th class="num">普通模式(stgy=0)</th>
+                  <th class="num">Delta中性(stgy=1)</th>
+                  <th>独立限额</th>
+                </tr>
+              </thead>
+              <tbody id="v2-dn-tbody">
+                <tr><td colspan="5" class="empty-cell">等待只读检测...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div style="margin-top:10px">
+        <div class="detail-section-title">对冲延迟监控 & API 限频器状态</div>
+        <div id="v2-hedge-metrics-bar" class="metric-cell mono">P50/P95/P99 延迟与限频统计加载中...</div>
+      </div>
+    </section>
   </main>
 
   <!-- 资金费率历史与开仓成本详情弹窗 -->
@@ -748,6 +1004,25 @@
           </div>
         </div>
 
+        <div class="premium-kpis" id="dm-v2-yield-kpis" style="margin-top:8px">
+          <div class="metric-cell">
+            <div class="metric-label">即时净 APR</div>
+            <div id="dm-v2-instant-apr" class="metric-val">--</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-label">历史净 APR (3d)</div>
+            <div id="dm-v2-hist-apr" class="metric-val">--</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-label">保守净 APR (0.7x)</div>
+            <div id="dm-v2-cons-apr" class="metric-val">--</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-label">实际资本 ROE / 覆盖</div>
+            <div id="dm-v2-roe" class="metric-val">--</div>
+          </div>
+        </div>
+
         <div class="table-wrap" style="margin-top:8px">
           <table class="data-table">
             <thead>
@@ -755,13 +1030,33 @@
                 <th>测算基准</th>
                 <th class="num">净年化 APR%</th>
                 <th class="num">日净收益 (bps / U)</th>
-                <th class="num">开仓摩擦回本 (天 / 期)</th>
-                <th class="num">含当前基差开仓回本</th>
-                <th class="num">一开一平往返摩擦回本 (天 / 期)</th>
+                <th class="num">纯费率回本 (天 / 期)</th>
+                <th class="num">基差不变回本</th>
+                <th class="num">假设基差收敛预测</th>
+                <th class="num">基差逆向3%压测回本</th>
               </tr>
             </thead>
             <tbody id="dm-breakeven-tbody">
-              <tr><td colspan="6" class="empty-cell">等待测算...</td></tr>
+              <tr><td colspan="7" class="empty-cell">等待测算...</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="detail-section-title" style="margin-top:10px">基差历史分位与逆向压力测试 (1% / 3% / 5% / 10% / 20%)</div>
+        <div id="dm-basis-summary" class="metric-cell mono" style="margin-bottom:6px">--</div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th class="num">逆向冲击</th>
+                <th class="num">预计组合浮亏 (U)</th>
+                <th class="num">预计维持率</th>
+                <th class="num">预计费率覆盖天数</th>
+                <th>风险判定</th>
+              </tr>
+            </thead>
+            <tbody id="dm-basis-stress-tbody">
+              <tr><td colspan="5" class="empty-cell">等待基差压测...</td></tr>
             </tbody>
           </table>
         </div>

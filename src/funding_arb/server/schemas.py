@@ -753,6 +753,33 @@ class BreakevenScenarioResponse(BaseModel):
     round_trip_breakeven_days: str | None = None
     round_trip_breakeven_hours: str | None = None
     round_trip_breakeven_periods: str | None = None
+    pure_funding_breakeven_days: str | None = None
+    basis_unchanged_breakeven_days: str | None = None
+    basis_converge_projected_days: str | None = None
+    basis_stress_breakeven_days: str | None = None
+    basis_converge_note: str = ""
+
+
+class BasisStressScenarioResponse(BaseModel):
+    shock_pct: str
+    estimated_loss_usdt: str
+    projected_margin_ratio: str | None = None
+    recovery_days: str | None = None
+    survives: bool
+    status: str
+
+
+class BasisAnalyticsResponse(BaseModel):
+    percentile_24h: str | None = None
+    percentile_7d: str | None = None
+    max_discount_pct: str | None = None
+    std_dev_pct: str | None = None
+    velocity_bps_per_hour: str | None = None
+    max_adverse_1m_pct: str | None = None
+    max_adverse_5m_pct: str | None = None
+    max_adverse_1h_pct: str | None = None
+    estimated_exit_cost_bps: str = "0.00"
+    stress_scenarios: list[BasisStressScenarioResponse] = Field(default_factory=list)
 
 
 class OpportunityDetailResponse(BaseModel):
@@ -777,3 +804,114 @@ class OpportunityDetailResponse(BaseModel):
     breakeven_scenarios: list[BreakevenScenarioResponse]
     history_points: list[FundingHistoryItemResponse]
     ts_ms: int
+    # V2 enrichments
+    window_6h: FundingWindowStatsResponse | None = None
+    instant_net_apr_pct: str | None = None
+    historical_net_apr_pct: str | None = None
+    conservative_net_apr_pct: str | None = None
+    capital_roe_pct: str | None = None
+    borrow_rate_confirmed: bool = True
+    history_coverage_hours: str | None = None
+    meets_min_coverage: bool = False
+    decay_rate_pct_per_day: str | None = None
+    basis_analytics: BasisAnalyticsResponse | None = None
+
+
+class V2ScanOpportunityResponse(BaseModel):
+    rank: int
+    zone: str
+    perp_symbol: str
+    spot_symbol: str
+    base_ccy: str
+    direction: str
+    funding_rate: str
+    funding_rate_pct: str
+    predicted_rate_pct: str | None = None
+    interval_hours: str
+    supports_borrow: bool
+    borrow_status: str
+    borrow_status_reason: str
+    borrow_available_base: str | None = None
+    borrow_available_usdt: str | None = None
+    account_loan_quota: str | None = None
+    account_surplus_limit: str | None = None
+    account_used_limit: str | None = None
+    borrow_rate_confirmed: bool
+    actual_borrow_apr_pct: str | None = None
+    instant_net_apr_pct: str | None = None
+    historical_net_apr_pct: str | None = None
+    conservative_net_apr_pct: str | None = None
+    capital_roe_pct: str | None = None
+    executable_scale_usdt: str
+    expected_daily_net_profit_usdt: str
+    premium_pct: str | None = None
+    premium_bps: str | None = None
+    last_borrow_check_ts_ms: int | None = None
+    in_snipe_queue: bool = False
+    risk_level: str = "normal"
+    volume_24h_usdt: str
+
+
+class V2ScanResponse(BaseModel):
+    executable: list[V2ScanOpportunityResponse]
+    waiting_borrow: list[V2ScanOpportunityResponse]
+    non_executable: list[V2ScanOpportunityResponse]
+    checked_ts_ms: int
+    account_mode_label: str | None = None
+    acct_lv: str | None = None
+    stgy_type: str | None = None
+
+
+class SnipeTaskCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    perp_symbol: str = Field(min_length=3)
+    spot_symbol: str | None = None
+    direction: ArbDirection = ArbDirection.NEGATIVE
+    target_notional_usdt: SafeDecimal = Field(default=Decimal("2000"), gt=Decimal("0"))
+    single_exec_max_usdt: SafeDecimal | None = Field(default=None, gt=Decimal("0"))
+    min_conservative_apr_pct: SafeDecimal | None = None
+    is_high_priority: bool = False
+    auto_execute_authorized: bool = False
+
+
+class SnipeTaskResponse(BaseModel):
+    task_id: str
+    ccy: str
+    spot_symbol: str
+    perp_symbol: str
+    direction: str
+    state: str
+    target_notional_usdt: str
+    completed_notional_usdt: str
+    remaining_notional_usdt: str
+    single_exec_max_usdt: str
+    min_conservative_apr_pct: str
+    priority_score: str
+    query_count: int
+    attempt_count: int
+    success_count: int
+    last_borrow_avail_base: str | None = None
+    last_borrow_avail_usdt: str | None = None
+    last_conservative_apr_pct: str | None = None
+    last_success_ts_ms: int | None = None
+    last_failure_reason: str = ""
+    waited_sec: float = 0.0
+    poll_interval_sec: float
+    next_poll_ts_ms: int
+    is_high_priority: bool
+    auto_execute_authorized: bool
+    reserved_margin_usdt: str
+
+
+class EmergencyCloseAllRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    confirm_phrase: str = ""
+    auto_repay_authorized: bool = False
+
+
+class EmergencyToggleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True

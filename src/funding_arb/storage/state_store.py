@@ -3,8 +3,10 @@
 from abc import ABC, abstractmethod
 import asyncio
 from decimal import Decimal
+import json
 from pathlib import Path
 import sqlite3
+from typing import TYPE_CHECKING
 
 from funding_arb.core.enums import (
     ArbAction,
@@ -16,17 +18,22 @@ from funding_arb.core.enums import (
     OrderSide,
     OrderStatus,
     OrderType,
+    SnipeTaskState,
     TaskState,
     VenueId,
 )
 from funding_arb.core.types import (
     FillEvent,
+    HedgeLatencySample,
     OrderState,
     PersistedOrderRecord,
+    SnipeTaskRecord,
     TaskRecord,
     now_ms,
 )
-from funding_arb.execution.accumulator import ExposureAccumulator
+
+if TYPE_CHECKING:
+    from funding_arb.execution.accumulator import ExposureAccumulator
 
 
 class BaseStateStore(ABC):
@@ -187,6 +194,94 @@ class SqliteStateStore(BaseStateStore):
 
                 CREATE INDEX IF NOT EXISTS idx_fills_task_ts
                     ON fills (task_id, ts_ms ASC);
+
+                CREATE TABLE IF NOT EXISTS snipe_tasks (
+                    task_id TEXT PRIMARY KEY,
+                    ccy TEXT NOT NULL,
+                    spot_symbol TEXT NOT NULL,
+                    perp_symbol TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    target_notional_usdt TEXT NOT NULL,
+                    completed_notional_usdt TEXT NOT NULL DEFAULT '0',
+                    remaining_notional_usdt TEXT NOT NULL,
+                    single_exec_max_usdt TEXT NOT NULL,
+                    min_conservative_apr_pct TEXT NOT NULL,
+                    priority_score TEXT NOT NULL DEFAULT '0',
+                    query_count INTEGER NOT NULL DEFAULT 0,
+                    attempt_count INTEGER NOT NULL DEFAULT 0,
+                    success_count INTEGER NOT NULL DEFAULT 0,
+                    last_borrow_avail_base TEXT,
+                    last_borrow_avail_usdt TEXT,
+                    last_conservative_apr_pct TEXT,
+                    last_success_ts_ms INTEGER,
+                    last_failure_reason TEXT NOT NULL DEFAULT '',
+                    created_ts_ms INTEGER NOT NULL,
+                    updated_ts_ms INTEGER NOT NULL,
+                    next_poll_ts_ms INTEGER NOT NULL,
+                    poll_interval_sec REAL NOT NULL DEFAULT 30.0,
+                    is_high_priority INTEGER NOT NULL DEFAULT 0,
+                    auto_execute_authorized INTEGER NOT NULL DEFAULT 0,
+                    reserved_margin_usdt TEXT NOT NULL DEFAULT '0',
+                    last_execution_task_id TEXT,
+                    metadata_json TEXT NOT NULL DEFAULT '{}'
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_snipe_tasks_ccy_state
+                    ON snipe_tasks (ccy, state);
+
+                CREATE TABLE IF NOT EXISTS borrow_observations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ccy TEXT NOT NULL,
+                    spot_symbol TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    avail_base TEXT,
+                    avail_usdt TEXT,
+                    borrow_apr_pct TEXT,
+                    rate_confirmed INTEGER NOT NULL DEFAULT 0,
+                    conservative_apr_pct TEXT,
+                    ts_ms INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_borrow_obs_ccy_ts
+                    ON borrow_observations (ccy, ts_ms ASC);
+
+                CREATE TABLE IF NOT EXISTS borrow_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ccy TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    amount_base TEXT,
+                    amount_usdt TEXT,
+                    detail TEXT NOT NULL DEFAULT '',
+                    ts_ms INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_borrow_events_ccy_ts
+                    ON borrow_events (ccy, ts_ms ASC);
+
+                CREATE TABLE IF NOT EXISTS global_risk_config (
+                    config_key TEXT PRIMARY KEY,
+                    config_json TEXT NOT NULL,
+                    updated_ts_ms INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS hedge_metrics (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    maker_fill_ts_ms INTEGER NOT NULL,
+                    taker_submit_ts_ms INTEGER NOT NULL,
+                    taker_done_ts_ms INTEGER,
+                    submit_latency_ms INTEGER NOT NULL,
+                    total_latency_ms INTEGER,
+                    slippage_bps TEXT NOT NULL,
+                    unhedged_usdt TEXT NOT NULL,
+                    succeeded INTEGER NOT NULL,
+                    timed_out INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_hedge_metrics_ts
+                    ON hedge_metrics (taker_submit_ts_ms DESC);
                 """
             )
             self._migrate_schema(self._conn)
@@ -835,7 +930,7 @@ class SqliteStateStore(BaseStateStore):
             ]
 
     async def replay_into_accumulator(
-        self, task_id: str, accumulator: ExposureAccumulator
+        self, task_id: str, accumulator: "ExposureAccumulator"
     ) -> int:
         """Load persisted fills and provisional order snapshots and replay into `accumulator`."""
         fills = await self.load_task_fills(task_id)
@@ -866,6 +961,404 @@ class SqliteStateStore(BaseStateStore):
                         purpose=rec.purpose,
                     )
         return replayed
+
+    async def upsert_snipe_task(self, rec: SnipeTaskRecord) -> None:
+        async with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                """
+                INSERT INTO snipe_tasks (
+                    task_id, ccy, spot_symbol, perp_symbol, direction, state,
+                    target_notional_usdt, completed_notional_usdt, remaining_notional_usdt,
+                    single_exec_max_usdt, min_conservative_apr_pct, priority_score,
+                    query_count, attempt_count, success_count,
+                    last_borrow_avail_base, last_borrow_avail_usdt, last_conservative_apr_pct,
+                    last_success_ts_ms, last_failure_reason,
+                    created_ts_ms, updated_ts_ms, next_poll_ts_ms,
+                    poll_interval_sec, is_high_priority, auto_execute_authorized,
+                    reserved_margin_usdt, last_execution_task_id, metadata_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    state = excluded.state,
+                    target_notional_usdt = excluded.target_notional_usdt,
+                    completed_notional_usdt = excluded.completed_notional_usdt,
+                    remaining_notional_usdt = excluded.remaining_notional_usdt,
+                    single_exec_max_usdt = excluded.single_exec_max_usdt,
+                    min_conservative_apr_pct = excluded.min_conservative_apr_pct,
+                    priority_score = excluded.priority_score,
+                    query_count = excluded.query_count,
+                    attempt_count = excluded.attempt_count,
+                    success_count = excluded.success_count,
+                    last_borrow_avail_base = excluded.last_borrow_avail_base,
+                    last_borrow_avail_usdt = excluded.last_borrow_avail_usdt,
+                    last_conservative_apr_pct = excluded.last_conservative_apr_pct,
+                    last_success_ts_ms = excluded.last_success_ts_ms,
+                    last_failure_reason = excluded.last_failure_reason,
+                    updated_ts_ms = excluded.updated_ts_ms,
+                    next_poll_ts_ms = excluded.next_poll_ts_ms,
+                    poll_interval_sec = excluded.poll_interval_sec,
+                    is_high_priority = excluded.is_high_priority,
+                    auto_execute_authorized = excluded.auto_execute_authorized,
+                    reserved_margin_usdt = excluded.reserved_margin_usdt,
+                    last_execution_task_id = excluded.last_execution_task_id,
+                    metadata_json = excluded.metadata_json
+                """,
+                (
+                    rec.task_id,
+                    rec.ccy.upper(),
+                    rec.spot_symbol.upper(),
+                    rec.perp_symbol.upper(),
+                    rec.direction.value,
+                    rec.state.value,
+                    str(rec.target_notional_usdt),
+                    str(rec.completed_notional_usdt),
+                    str(rec.remaining_notional_usdt),
+                    str(rec.single_exec_max_usdt),
+                    str(rec.min_conservative_apr_pct),
+                    str(rec.priority_score),
+                    rec.query_count,
+                    rec.attempt_count,
+                    rec.success_count,
+                    str(rec.last_borrow_avail_base) if rec.last_borrow_avail_base is not None else None,
+                    str(rec.last_borrow_avail_usdt) if rec.last_borrow_avail_usdt is not None else None,
+                    str(rec.last_conservative_apr_pct) if rec.last_conservative_apr_pct is not None else None,
+                    rec.last_success_ts_ms,
+                    rec.last_failure_reason,
+                    rec.created_ts_ms,
+                    rec.updated_ts_ms,
+                    rec.next_poll_ts_ms,
+                    float(rec.poll_interval_sec),
+                    1 if rec.is_high_priority else 0,
+                    1 if rec.auto_execute_authorized else 0,
+                    str(rec.reserved_margin_usdt),
+                    rec.last_execution_task_id,
+                    rec.metadata_json,
+                ),
+            )
+            conn.commit()
+
+    @staticmethod
+    def _row_to_snipe_task(r: tuple) -> SnipeTaskRecord:
+        return SnipeTaskRecord(
+            task_id=str(r[0]),
+            ccy=str(r[1]),
+            spot_symbol=str(r[2]),
+            perp_symbol=str(r[3]),
+            direction=ArbDirection(str(r[4])),
+            state=SnipeTaskState(str(r[5])),
+            target_notional_usdt=Decimal(str(r[6])),
+            completed_notional_usdt=Decimal(str(r[7])),
+            remaining_notional_usdt=Decimal(str(r[8])),
+            single_exec_max_usdt=Decimal(str(r[9])),
+            min_conservative_apr_pct=Decimal(str(r[10])),
+            priority_score=Decimal(str(r[11])),
+            query_count=int(r[12]),
+            attempt_count=int(r[13]),
+            success_count=int(r[14]),
+            last_borrow_avail_base=Decimal(str(r[15])) if r[15] not in (None, "") else None,
+            last_borrow_avail_usdt=Decimal(str(r[16])) if r[16] not in (None, "") else None,
+            last_conservative_apr_pct=Decimal(str(r[17])) if r[17] not in (None, "") else None,
+            last_success_ts_ms=int(r[18]) if r[18] is not None else None,
+            last_failure_reason=str(r[19] or ""),
+            created_ts_ms=int(r[20]),
+            updated_ts_ms=int(r[21]),
+            next_poll_ts_ms=int(r[22]),
+            poll_interval_sec=float(r[23]),
+            is_high_priority=bool(r[24]),
+            auto_execute_authorized=bool(r[25]),
+            reserved_margin_usdt=Decimal(str(r[26] or "0")),
+            last_execution_task_id=str(r[27]) if r[27] is not None else None,
+            metadata_json=str(r[28] or "{}"),
+        )
+
+    async def load_snipe_task(self, task_id: str) -> SnipeTaskRecord | None:
+        async with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(
+                """
+                SELECT task_id, ccy, spot_symbol, perp_symbol, direction, state,
+                       target_notional_usdt, completed_notional_usdt, remaining_notional_usdt,
+                       single_exec_max_usdt, min_conservative_apr_pct, priority_score,
+                       query_count, attempt_count, success_count,
+                       last_borrow_avail_base, last_borrow_avail_usdt, last_conservative_apr_pct,
+                       last_success_ts_ms, last_failure_reason,
+                       created_ts_ms, updated_ts_ms, next_poll_ts_ms,
+                       poll_interval_sec, is_high_priority, auto_execute_authorized,
+                       reserved_margin_usdt, last_execution_task_id, metadata_json
+                FROM snipe_tasks
+                WHERE task_id = ?
+                """,
+                (task_id,),
+            ).fetchone()
+            return self._row_to_snipe_task(row) if row is not None else None
+
+    async def list_snipe_tasks(self, limit: int = 200) -> list[SnipeTaskRecord]:
+        async with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(
+                """
+                SELECT task_id, ccy, spot_symbol, perp_symbol, direction, state,
+                       target_notional_usdt, completed_notional_usdt, remaining_notional_usdt,
+                       single_exec_max_usdt, min_conservative_apr_pct, priority_score,
+                       query_count, attempt_count, success_count,
+                       last_borrow_avail_base, last_borrow_avail_usdt, last_conservative_apr_pct,
+                       last_success_ts_ms, last_failure_reason,
+                       created_ts_ms, updated_ts_ms, next_poll_ts_ms,
+                       poll_interval_sec, is_high_priority, auto_execute_authorized,
+                       reserved_margin_usdt, last_execution_task_id, metadata_json
+                FROM snipe_tasks
+                ORDER BY updated_ts_ms DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [self._row_to_snipe_task(r) for r in rows]
+
+    async def record_borrow_observation(
+        self,
+        *,
+        ccy: str,
+        spot_symbol: str,
+        status: str,
+        avail_base: Decimal | None,
+        avail_usdt: Decimal | None,
+        borrow_apr_pct: Decimal | None,
+        rate_confirmed: bool,
+        conservative_apr_pct: Decimal | None = None,
+        ts_ms: int | None = None,
+    ) -> None:
+        ts = ts_ms if ts_ms is not None else now_ms()
+        async with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                """
+                INSERT INTO borrow_observations (
+                    ccy, spot_symbol, status, avail_base, avail_usdt,
+                    borrow_apr_pct, rate_confirmed, conservative_apr_pct, ts_ms
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ccy.upper(),
+                    spot_symbol.upper(),
+                    status,
+                    str(avail_base) if avail_base is not None else None,
+                    str(avail_usdt) if avail_usdt is not None else None,
+                    str(borrow_apr_pct) if borrow_apr_pct is not None else None,
+                    1 if rate_confirmed else 0,
+                    str(conservative_apr_pct) if conservative_apr_pct is not None else None,
+                    ts,
+                ),
+            )
+            conn.commit()
+
+    async def query_borrow_observations(
+        self,
+        *,
+        ccy: str | None = None,
+        since_ts_ms: int = 0,
+        limit: int = 5000,
+    ) -> list[dict]:
+        async with self._lock:
+            conn = self._require_conn()
+            if ccy:
+                rows = conn.execute(
+                    """
+                    SELECT ccy, spot_symbol, status, avail_base, avail_usdt,
+                           borrow_apr_pct, rate_confirmed, conservative_apr_pct, ts_ms
+                    FROM borrow_observations
+                    WHERE ccy = ? AND ts_ms >= ?
+                    ORDER BY ts_ms ASC
+                    LIMIT ?
+                    """,
+                    (ccy.upper(), since_ts_ms, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT ccy, spot_symbol, status, avail_base, avail_usdt,
+                           borrow_apr_pct, rate_confirmed, conservative_apr_pct, ts_ms
+                    FROM borrow_observations
+                    WHERE ts_ms >= ?
+                    ORDER BY ts_ms ASC
+                    LIMIT ?
+                    """,
+                    (since_ts_ms, limit),
+                ).fetchall()
+            return [
+                {
+                    "ccy": str(r[0]),
+                    "spot_symbol": str(r[1]),
+                    "status": str(r[2]),
+                    "avail_base": Decimal(str(r[3])) if r[3] not in (None, "") else None,
+                    "avail_usdt": Decimal(str(r[4])) if r[4] not in (None, "") else None,
+                    "borrow_apr_pct": Decimal(str(r[5])) if r[5] not in (None, "") else None,
+                    "rate_confirmed": bool(r[6]),
+                    "conservative_apr_pct": Decimal(str(r[7])) if r[7] not in (None, "") else None,
+                    "ts_ms": int(r[8]),
+                }
+                for r in rows
+            ]
+
+    async def record_borrow_event(
+        self,
+        *,
+        ccy: str,
+        event_type: str,
+        amount_base: Decimal | None = None,
+        amount_usdt: Decimal | None = None,
+        detail: str = "",
+        ts_ms: int | None = None,
+    ) -> None:
+        ts = ts_ms if ts_ms is not None else now_ms()
+        async with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                """
+                INSERT INTO borrow_events (
+                    ccy, event_type, amount_base, amount_usdt, detail, ts_ms
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ccy.upper(),
+                    event_type,
+                    str(amount_base) if amount_base is not None else None,
+                    str(amount_usdt) if amount_usdt is not None else None,
+                    detail,
+                    ts,
+                ),
+            )
+            conn.commit()
+
+    async def query_borrow_events(
+        self,
+        *,
+        ccy: str | None = None,
+        since_ts_ms: int = 0,
+        limit: int = 2000,
+    ) -> list[dict]:
+        async with self._lock:
+            conn = self._require_conn()
+            if ccy:
+                rows = conn.execute(
+                    """
+                    SELECT ccy, event_type, amount_base, amount_usdt, detail, ts_ms
+                    FROM borrow_events
+                    WHERE ccy = ? AND ts_ms >= ?
+                    ORDER BY ts_ms ASC
+                    LIMIT ?
+                    """,
+                    (ccy.upper(), since_ts_ms, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT ccy, event_type, amount_base, amount_usdt, detail, ts_ms
+                    FROM borrow_events
+                    WHERE ts_ms >= ?
+                    ORDER BY ts_ms ASC
+                    LIMIT ?
+                    """,
+                    (since_ts_ms, limit),
+                ).fetchall()
+            return [
+                {
+                    "ccy": str(r[0]),
+                    "event_type": str(r[1]),
+                    "amount_base": Decimal(str(r[2])) if r[2] not in (None, "") else None,
+                    "amount_usdt": Decimal(str(r[3])) if r[3] not in (None, "") else None,
+                    "detail": str(r[4] or ""),
+                    "ts_ms": int(r[5]),
+                }
+                for r in rows
+            ]
+
+    async def save_global_risk_config(self, config_dict: dict, *, config_key: str = "default") -> None:
+        async with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                """
+                INSERT INTO global_risk_config (config_key, config_json, updated_ts_ms)
+                VALUES (?, ?, ?)
+                ON CONFLICT(config_key) DO UPDATE SET
+                    config_json = excluded.config_json,
+                    updated_ts_ms = excluded.updated_ts_ms
+                """,
+                (config_key, json.dumps(config_dict, ensure_ascii=False), now_ms()),
+            )
+            conn.commit()
+
+    async def load_global_risk_config(self, *, config_key: str = "default") -> dict | None:
+        async with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(
+                "SELECT config_json FROM global_risk_config WHERE config_key = ?",
+                (config_key,),
+            ).fetchone()
+            if row is None or not row[0]:
+                return None
+            return json.loads(str(row[0]))
+
+    async def record_hedge_metric(self, sample: HedgeLatencySample) -> None:
+        async with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                """
+                INSERT INTO hedge_metrics (
+                    task_id, symbol, maker_fill_ts_ms, taker_submit_ts_ms, taker_done_ts_ms,
+                    submit_latency_ms, total_latency_ms, slippage_bps, unhedged_usdt,
+                    succeeded, timed_out
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sample.task_id,
+                    sample.symbol,
+                    sample.maker_fill_ts_ms,
+                    sample.taker_submit_ts_ms,
+                    sample.taker_done_ts_ms,
+                    sample.submit_latency_ms,
+                    sample.total_latency_ms,
+                    str(sample.slippage_bps),
+                    str(sample.unhedged_usdt),
+                    1 if sample.succeeded else 0,
+                    1 if sample.timed_out else 0,
+                ),
+            )
+            conn.commit()
+
+    async def query_hedge_metrics(self, *, limit: int = 500) -> list[HedgeLatencySample]:
+        async with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(
+                """
+                SELECT task_id, symbol, maker_fill_ts_ms, taker_submit_ts_ms, taker_done_ts_ms,
+                       submit_latency_ms, total_latency_ms, slippage_bps, unhedged_usdt,
+                       succeeded, timed_out
+                FROM hedge_metrics
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [
+                HedgeLatencySample(
+                    task_id=str(r[0]),
+                    symbol=str(r[1]),
+                    maker_fill_ts_ms=int(r[2]),
+                    taker_submit_ts_ms=int(r[3]),
+                    taker_done_ts_ms=int(r[4]) if r[4] is not None else None,
+                    submit_latency_ms=int(r[5]),
+                    total_latency_ms=int(r[6]) if r[6] is not None else None,
+                    slippage_bps=Decimal(str(r[7])),
+                    unhedged_usdt=Decimal(str(r[8])),
+                    succeeded=bool(r[9]),
+                    timed_out=bool(r[10]),
+                )
+                for r in rows
+            ]
 
     def _ensure_open(self) -> None:
         if self._conn is None:

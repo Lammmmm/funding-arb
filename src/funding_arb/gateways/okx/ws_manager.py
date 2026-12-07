@@ -69,6 +69,8 @@ class OkxWsManager:
         reconnect_base_delay_sec: float = 1.0,
         reconnect_max_delay_sec: float = 30.0,
         meta_registry: dict[tuple[str, InstrumentType], InstrumentMeta] | None = None,
+        on_disconnect: Callable[[bool], Any] | None = None,
+        on_reconnect: Callable[[bool], Any] | None = None,
     ) -> None:
         if not isinstance(credentials.simulated, bool):
             raise ConfigValidationError(
@@ -82,6 +84,8 @@ class OkxWsManager:
         self.subscribe_timeout_sec = subscribe_timeout_sec
         self.reconnect_base_delay_sec = reconnect_base_delay_sec
         self.reconnect_max_delay_sec = reconnect_max_delay_sec
+        self._on_disconnect = on_disconnect
+        self._on_reconnect = on_reconnect
 
         self._running = False
         self._public_task: asyncio.Task[None] | None = None
@@ -114,6 +118,23 @@ class OkxWsManager:
     @property
     def private_url(self) -> str:
         return OKX_DEMO_WS_PRIVATE_URL if self.credentials.simulated else OKX_WS_PRIVATE_URL
+
+    @property
+    def is_public_connected(self) -> bool:
+        return self._public_ws is not None
+
+    @property
+    def is_private_connected(self) -> bool:
+        return self._private_ws is not None and self._private_authed
+
+    def set_connection_callbacks(
+        self,
+        *,
+        on_disconnect: Callable[[bool], Any] | None = None,
+        on_reconnect: Callable[[bool], Any] | None = None,
+    ) -> None:
+        self._on_disconnect = on_disconnect
+        self._on_reconnect = on_reconnect
 
     def register_instrument_meta(self, meta: InstrumentMeta) -> None:
         """Register normalized instrument metadata for WS message decoding."""
@@ -341,13 +362,24 @@ class OkxWsManager:
                                 json.dumps({"op": "subscribe", "args": list(self._public_subs)})
                             )
 
+                    was_reconnect = attempt > 0
                     attempt = 0
+                    if was_reconnect and self._on_reconnect is not None:
+                        with suppress(Exception):
+                            res = self._on_reconnect(is_private)
+                            if asyncio.iscoroutine(res):
+                                await res
                     await self._recv_loop(ws, is_private=is_private)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 if not self._running:
                     break
+                if self._on_disconnect is not None:
+                    with suppress(Exception):
+                        res = self._on_disconnect(is_private)
+                        if asyncio.iscoroutine(res):
+                            await res
                 delay = min(
                     self.reconnect_base_delay_sec * (2**attempt),
                     self.reconnect_max_delay_sec,

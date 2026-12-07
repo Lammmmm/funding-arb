@@ -39,6 +39,7 @@ from funding_arb.core.types import (
     FundingHistoryPoint,
     FundingSnapshot,
     InstrumentMeta,
+    OkxAccountProfile,
     OrderBookSnapshot,
     OrderRequest,
     OrderState,
@@ -61,6 +62,8 @@ from funding_arb.gateways.okx.mapper import (
     build_okx_amend_payload,
     build_okx_order_payload,
     parse_okx_account_health,
+    parse_okx_account_interest_rate_row,
+    parse_okx_account_profile,
     parse_okx_balance_details,
     parse_okx_borrow_rate,
     parse_okx_candles,
@@ -68,13 +71,16 @@ from funding_arb.gateways.okx.mapper import (
     parse_okx_funding_history_point,
     parse_okx_funding_snapshot,
     parse_okx_instrument_meta,
+    parse_okx_interest_limit_record,
     parse_okx_order_state,
     parse_okx_orderbook,
     parse_okx_public_borrow_rates,
+    parse_okx_public_loan_quota_full,
     parse_okx_swap_position,
     parse_okx_ticker,
     parse_okx_trade_fee_rates,
 )
+from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
 from funding_arb.gateways.okx.ws_manager import OkxWsManager
 
 
@@ -96,17 +102,22 @@ class OkxExchangeGateway(BaseExchangeGateway):
         *,
         http_transport: httpx.AsyncBaseTransport | None = None,
         base_url: str = OKX_REST_URL,
+        rate_limiter: OkxRateLimiter | None = None,
     ) -> None:
         super().__init__(config, credentials, event_bus)
+        self.rate_limiter = rate_limiter
         self.http = OkxHttpClient(
             credentials=credentials,
             base_url=base_url,
             transport=http_transport,
+            rate_limiter=rate_limiter,
         )
         self.ws = OkxWsManager(credentials=credentials, event_bus=event_bus)
         self._order_cache: dict[str, OrderState] = {}
         self._auto_loan_enabled: bool = False
         self._margin_markets_cache: tuple[float, set[str]] | None = None
+        self._spot_markets_cache: tuple[float, dict[str, str]] | None = None
+        self._account_profile_cache: tuple[float, OkxAccountProfile] | None = None
         self.event_bus.subscribe(OrderState, self._on_ws_order_state)
 
     @property
@@ -460,28 +471,174 @@ class OkxExchangeGateway(BaseExchangeGateway):
         self._margin_markets_cache = (now_mono, pairs)
         return set(pairs)
 
-    async def get_max_borrowable_batch(
+    async def list_usdt_spot_markets(self) -> dict[str, str]:
+        """Fetch all USDT-quoted spot instruments mapped to their state (e.g. `live`, `suspend`)."""
+        now_mono = time.monotonic()
+        if (
+            self._spot_markets_cache is not None
+            and (now_mono - self._spot_markets_cache[0]) < 300.0
+        ):
+            return dict(self._spot_markets_cache[1])
+
+        data = await self.http.get(
+            "/api/v5/public/instruments",
+            params={"instType": "SPOT"},
+            auth=False,
+        )
+        states: dict[str, str] = {}
+        for item in data or []:
+            inst_id = str(item.get("instId") or "").upper()
+            if not inst_id or str(item.get("quoteCcy") or "").upper() != "USDT":
+                continue
+            states[inst_id] = str(item.get("state") or "live").lower()
+        self._spot_markets_cache = (now_mono, states)
+        return dict(states)
+
+    async def get_account_config(self, *, force_refresh: bool = False) -> OkxAccountProfile:
+        """Read-only fetch of `/api/v5/account/config` combined with `/api/v5/account/risk-state`."""
+        now_mono = time.monotonic()
+        if (
+            not force_refresh
+            and self._account_profile_cache is not None
+            and (now_mono - self._account_profile_cache[0]) < 30.0
+        ):
+            return self._account_profile_cache[1]
+
+        cfg_data = await self.http.get("/api/v5/account/config", auth=True)
+        if not cfg_data:
+            raise GatewayError("OKX /api/v5/account/config returned empty data")
+        acct = cfg_data[0]
+        uid = str(acct.get("uid") or "")
+        if uid:
+            self.http.set_uid(uid)
+
+        risk_state: dict[str, Any] | None = None
+        with suppress(GatewayError):
+            risk_rows = await self.http.get("/api/v5/account/risk-state", auth=True)
+            if risk_rows:
+                risk_state = risk_rows[0]
+
+        profile = parse_okx_account_profile(acct, risk_state=risk_state)
+        self._account_profile_cache = (now_mono, profile)
+        return profile
+
+    async def get_account_instruments(self, inst_type: InstrumentType) -> list[dict[str, Any]]:
+        """Query account-available instruments via `GET /api/v5/account/instruments`."""
+        okx_inst_type = OKX_INST_TYPE_MAP[inst_type]
+        return await self.http.get(
+            "/api/v5/account/instruments",
+            params={"instType": okx_inst_type},
+            auth=True,
+        )
+
+    async def get_account_risk_state(self) -> dict[str, Any]:
+        """Query `GET /api/v5/account/risk-state` (forced repayment / at-risk alert)."""
+        rows = await self.http.get("/api/v5/account/risk-state", auth=True)
+        return rows[0] if rows else {}
+
+    async def get_account_position_risk(self, inst_type: str | None = None) -> list[dict[str, Any]]:
+        """Query `GET /api/v5/account/account-position-risk`."""
+        params = {"instType": inst_type} if inst_type else None
+        return await self.http.get(
+            "/api/v5/account/account-position-risk",
+            params=params,
+            auth=True,
+        )
+
+    async def get_account_interest_limits(
+        self, ccy: str | None = None
+    ) -> dict[str, dict[str, Any]]:
+        """
+        Query `GET /api/v5/account/interest-limits` without fabricating `0%` on missing rates.
+        Returns normalized dict keyed by uppercase currency code.
+        """
+        params = {"ccy": ccy.strip().upper()} if ccy and ccy.strip() else None
+        data = await self.http.get("/api/v5/account/interest-limits", params=params, auth=True)
+        out: dict[str, dict[str, Any]] = {}
+        if not data:
+            return out
+        records = data[0].get("records") if isinstance(data[0], dict) and "records" in data[0] else data
+        if isinstance(records, list):
+            for rec in records:
+                if not isinstance(rec, dict):
+                    continue
+                parsed = parse_okx_interest_limit_record(rec)
+                if parsed["ccy"]:
+                    out[parsed["ccy"]] = parsed
+        return out
+
+    async def get_account_interest_rates(self, ccy: str | None = None) -> dict[str, Decimal]:
+        """Query `GET /api/v5/account/interest-rate` returning hourly borrow rates by currency."""
+        params = {"ccy": ccy.strip().upper()} if ccy and ccy.strip() else None
+        data = await self.http.get("/api/v5/account/interest-rate", params=params, auth=True)
+        out: dict[str, Decimal] = {}
+        for row in data or []:
+            if not isinstance(row, dict):
+                continue
+            parsed = parse_okx_account_interest_rate_row(row)
+            if parsed is not None:
+                out[parsed[0]] = parsed[1]
+        return out
+
+    async def get_public_interest_rate_loan_quota(
+        self, *, stgy_type: str | None = None
+    ) -> dict[str, Any]:
+        """Query `GET /api/v5/public/interest-rate-loan-quota` including `stgyType` config."""
+        params = {"stgyType": stgy_type} if stgy_type is not None else None
+        data = await self.http.get(
+            "/api/v5/public/interest-rate-loan-quota",
+            params=params,
+            auth=False,
+        )
+        if not data:
+            return {"basic": {}, "vip": [], "regular": [], "configCcyList": [], "config": []}
+        return parse_okx_public_loan_quota_full(data[0])
+
+    async def get_max_avail_size(
+        self,
+        symbol: str,
+        *,
+        td_mode: str = "cross",
+        ccy: str | None = None,
+    ) -> dict[str, Decimal]:
+        """Query `GET /api/v5/account/max-avail-size` (`availBuy` and `availSell`)."""
+        params: dict[str, Any] = {"instId": symbol, "tdMode": td_mode}
+        if ccy:
+            params["ccy"] = ccy
+        rows = await self.http.get("/api/v5/account/max-avail-size", params=params, auth=True)
+        if not rows:
+            return {}
+        row = rows[0]
+        out: dict[str, Decimal] = {}
+        for key in ("availBuy", "availSell"):
+            val = row.get(key)
+            if val not in (None, ""):
+                out[key] = Decimal(str(val))
+        return out
+
+    async def get_max_loan_detailed(
         self,
         spot_symbols: list[str],
         *,
         mgn_mode: str = "cross",
-    ) -> dict[str, Decimal]:
+    ) -> tuple[dict[str, Decimal], dict[str, str]]:
         """
-        Query OKX `/api/v5/account/max-loan` (`side == "sell"`) in chunks of 5 instruments
-        to get real-time sell/borrowable base-coin capacity per USDT margin pair.
+        Query `/api/v5/account/max-loan` (`side == "sell"`) in chunks of 5 instruments,
+        explicitly separating confirmed `0` quota from API errors (`errors_by_symbol`).
         """
         if not (
             self.credentials.api_key
             and self.credentials.api_secret
             and self.credentials.passphrase
         ):
-            return {}
+            return {}, {s.strip().upper(): "credentials_missing" for s in spot_symbols if s.strip()}
 
         cleaned = list(dict.fromkeys(s.strip().upper() for s in spot_symbols if s.strip()))
         if not cleaned:
-            return {}
+            return {}, {}
 
-        out: dict[str, Decimal] = {}
+        loans: dict[str, Decimal] = {}
+        errors: dict[str, str] = {}
         sem = asyncio.Semaphore(4)
 
         async def _fetch_chunk(chunk: list[str]) -> None:
@@ -492,27 +649,122 @@ class OkxExchangeGateway(BaseExchangeGateway):
                         params={"instId": ",".join(chunk), "mgnMode": mgn_mode},
                         auth=True,
                     )
-                except GatewayError:
-                    rows = []
+                    seen_sell: set[str] = set()
+                    for row in rows or []:
+                        if str(row.get("side") or "").lower() != "sell":
+                            continue
+                        inst_id = str(row.get("instId") or "").upper()
+                        if inst_id:
+                            seen_sell.add(inst_id)
+                            raw_loan = row.get("maxLoan")
+                            if raw_loan in (None, ""):
+                                errors[inst_id] = "maxLoan_missing"
+                            else:
+                                loans[inst_id] = Decimal(str(raw_loan))
                     for sym in chunk:
-                        with suppress(GatewayError):
+                        if sym not in seen_sell and sym not in errors:
+                            errors[sym] = "max_loan_sell_row_missing"
+                except GatewayError as chunk_exc:
+                    for sym in chunk:
+                        try:
                             single = await self.http.get(
                                 "/api/v5/account/max-loan",
                                 params={"instId": sym, "mgnMode": mgn_mode},
                                 auth=True,
                             )
-                            if single:
-                                rows.extend(single)
-                for row in rows or []:
-                    if str(row.get("side") or "").lower() != "sell":
-                        continue
-                    inst_id = str(row.get("instId") or "").upper()
-                    if inst_id:
-                        out[inst_id] = Decimal(str(row.get("maxLoan") or "0"))
+                            matched = False
+                            for row in single or []:
+                                if str(row.get("side") or "").lower() != "sell":
+                                    continue
+                                inst_id = str(row.get("instId") or sym).upper()
+                                raw_loan = row.get("maxLoan")
+                                if raw_loan in (None, ""):
+                                    errors[inst_id] = "maxLoan_missing"
+                                else:
+                                    loans[inst_id] = Decimal(str(raw_loan))
+                                matched = True
+                            if not matched:
+                                errors[sym] = "max_loan_sell_row_missing"
+                        except GatewayError as exc:
+                            errors[sym] = str(exc) or str(chunk_exc)
 
         chunks = [cleaned[i : i + 5] for i in range(0, len(cleaned), 5)]
         await asyncio.gather(*(_fetch_chunk(chunk) for chunk in chunks))
-        return out
+        return loans, errors
+
+    async def get_interest_accrued(
+        self, ccy: str | None = None, *, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        """Query `GET /api/v5/account/interest-accrued` for real accrued interest charges."""
+        params: dict[str, Any] = {"limit": str(limit)}
+        if ccy:
+            params["ccy"] = ccy.strip().upper()
+        return await self.http.get("/api/v5/account/interest-accrued", params=params, auth=True)
+
+    async def get_account_bills(
+        self, bill_type: str | None = None, *, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        """Query `GET /api/v5/account/bills` (e.g. `type="8"` funding fee, `type="7"` interest)."""
+        params: dict[str, Any] = {"limit": str(limit)}
+        if bill_type:
+            params["type"] = bill_type
+        return await self.http.get("/api/v5/account/bills", params=params, auth=True)
+
+    async def precheck_delta_neutral(self, stgy_type: str = "1") -> dict[str, Any]:
+        """Strictly read-only eligibility check via `GET /api/v5/account/precheck-set-delta-neutral`."""
+        rows = await self.http.get(
+            "/api/v5/account/precheck-set-delta-neutral",
+            params={"stgyType": stgy_type},
+            auth=True,
+        )
+        return rows[0] if rows else {}
+
+    async def spot_manual_borrow_repay(
+        self,
+        ccy: str,
+        side: str,
+        amt: Decimal,
+        *,
+        authorized: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Execute `POST /api/v5/account/spot-manual-borrow-repay` ONLY when explicitly authorized
+        AND account mode is Spot mode with manual borrowing enabled (`acctLv == "1"`).
+        """
+        if not authorized:
+            raise PreTradeCheckError("Manual spot borrow/repay requires explicit authorization.")
+        profile = await self.get_account_config()
+        if not profile.spot_manual_borrow_supported:
+            raise PreTradeCheckError(
+                f"spot-manual-borrow-repay is not supported in OKX account mode {profile.account_mode_label} "
+                f"(acctLv={profile.acct_lv!r}); use unified cross-margin autoLoan instead."
+            )
+        side_norm = side.strip().lower()
+        if side_norm not in {"borrow", "repay"}:
+            raise ValueError(f"side must be 'borrow' or 'repay', got {side!r}")
+        rows = await self.http.post(
+            "/api/v5/account/spot-manual-borrow-repay",
+            body={
+                "ccy": ccy.strip().upper(),
+                "side": side_norm,
+                "amt": str(amt),
+            },
+            auth=True,
+        )
+        return rows[0] if rows else {}
+
+    async def get_max_borrowable_batch(
+        self,
+        spot_symbols: list[str],
+        *,
+        mgn_mode: str = "cross",
+    ) -> dict[str, Decimal]:
+        """
+        Query OKX `/api/v5/account/max-loan` (`side == "sell"`) in chunks of 5 instruments
+        to get real-time sell/borrowable base-coin capacity per USDT margin pair.
+        """
+        loans, _ = await self.get_max_loan_detailed(spot_symbols, mgn_mode=mgn_mode)
+        return loans
 
     async def get_tickers(
         self, inst_type: InstrumentType
@@ -602,6 +854,7 @@ class OkxExchangeGateway(BaseExchangeGateway):
         Fetch hourly borrow rates for all marginable currencies.
         Uses authenticated `/api/v5/account/interest-limits` when credentials are provided,
         and falls back to public `/api/v5/public/interest-rate-loan-quota`.
+        Never fabricates `0%` when `rate` is missing/empty.
         """
         rates: dict[str, BorrowRateSnapshot] = {}
         if (
@@ -615,7 +868,8 @@ class OkxExchangeGateway(BaseExchangeGateway):
                     for rec in data[0].get("records", []):
                         ccy = str(rec.get("ccy") or "").upper()
                         if ccy:
-                            rates[ccy] = parse_okx_borrow_rate(rec, ccy)
+                            with suppress(GatewayError):
+                                rates[ccy] = parse_okx_borrow_rate(rec, ccy)
                 if rates:
                     return rates
 

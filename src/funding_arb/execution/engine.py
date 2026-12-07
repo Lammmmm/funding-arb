@@ -61,6 +61,7 @@ from funding_arb.core.types import (
     now_ms,
 )
 from funding_arb.execution.accumulator import ExposureAccumulator
+from funding_arb.execution.hedge_metrics import DEFAULT_HEDGE_TIMEOUT_MS, HedgeLatencyTracker
 from funding_arb.execution.hedger import TakerHedger
 from funding_arb.execution.reconciler import PositionReconciler, TrackedOrderRef
 from funding_arb.execution.state_machine import TaskStateMachine
@@ -94,6 +95,8 @@ class ArbitrageExecutionEngine:
         tail_sweep_wait_timeout_sec: float = 5.0,
         in_flight_stale_sec: float | None = None,
         emergency_wait_timeout_sec: float = 5.0,
+        hedge_tracker: HedgeLatencyTracker | None = None,
+        hedge_timeout_ms: int = DEFAULT_HEDGE_TIMEOUT_MS,
     ) -> None:
         self.config = config
         self.gateway = gateway
@@ -180,6 +183,12 @@ class ArbitrageExecutionEngine:
         self._last_periodic_check_ts_ms = 0
         self._last_stale_check_ts_ms = 0
         self._paused_for_unknown_orders = False
+        self._paused_for_ws_disconnect = False
+        self._ws_reconnected_needs_reconcile = False
+        self.hedge_tracker = hedge_tracker or HedgeLatencyTracker(timeout_ms=hedge_timeout_ms)
+        self.hedge_timeout_ms = hedge_timeout_ms
+        self._last_maker_fill_ts_ms: int | None = None
+        self._taker_submit_meta: dict[str, tuple[int, int, Decimal, Decimal]] = {}
 
         # Runtime observability for dashboard / diagnostics
         self._last_error: str | None = None
@@ -427,6 +436,13 @@ class ArbitrageExecutionEngine:
                     historical_orders=historical_orders,
                 )
                 self._last_periodic_check_ts_ms = self._clock_ms()
+                ws_mgr = getattr(self.gateway, "ws", None)
+                set_cb = getattr(ws_mgr, "set_connection_callbacks", None)
+                if callable(set_cb):
+                    set_cb(
+                        on_disconnect=self._on_ws_disconnect,
+                        on_reconnect=self._on_ws_reconnect,
+                    )
                 await self.gateway.subscribe_market_data(instruments)
                 await self.gateway.subscribe_private_streams(instruments)
         except asyncio.CancelledError:
@@ -1169,6 +1185,26 @@ class ArbitrageExecutionEngine:
             self.reconciler.mark_order_settled(merged.client_order_id)
             if rec.purpose == OrderPurpose.TAKER:
                 self.accumulator.release_in_flight_hedge(merged.client_order_id)
+                submit_meta = self._taker_submit_meta.pop(merged.client_order_id, None)
+                if submit_meta is not None:
+                    m_fill_ts, t_sub_ts, exp_px, unhedged_usdt = submit_meta
+                    done_ts = self._clock_ms()
+                    slip_bps = Decimal("0")
+                    if exp_px > Decimal("0") and merged.avg_fill_price > Decimal("0"):
+                        slip_bps = abs((merged.avg_fill_price - exp_px) / exp_px) * Decimal("10000")
+                    sample = self.hedge_tracker.record_sample(
+                        task_id=self.config.task.task_id,
+                        symbol=merged.symbol,
+                        maker_fill_ts_ms=m_fill_ts,
+                        taker_submit_ts_ms=t_sub_ts,
+                        taker_done_ts_ms=done_ts,
+                        slippage_bps=slip_bps,
+                        unhedged_usdt=unhedged_usdt,
+                        succeeded=merged.filled_qty_base > Decimal("0"),
+                    )
+                    if self.state_store is not None and hasattr(self.state_store, "record_hedge_metric"):
+                        with suppress(Exception):
+                            await self.state_store.record_hedge_metric(sample)
             if self._active_maker_order is not None and (
                 self._active_maker_order.client_order_id == merged.client_order_id
                 or (
@@ -1241,6 +1277,8 @@ class ArbitrageExecutionEngine:
         if is_new:
             self.reconciler.record_known_fill(owned_fill)
             self._tail_sweep_zero_fill_attempts = 0
+            if rec.purpose == OrderPurpose.MAKER:
+                self._last_maker_fill_ts_ms = owned_fill.ts_ms or self._clock_ms()
             await self._persist_order_record(rec)
 
         self._wake_event.set()
@@ -1292,8 +1330,61 @@ class ArbitrageExecutionEngine:
             elif state == TaskState.EMERGENCY_UNWIND:
                 await self._advance_emergency_unwind()
 
+    async def _on_ws_disconnect(self, is_private: bool) -> None:
+        await self.on_ws_disconnected(is_private=is_private)
+
+    async def _on_ws_reconnect(self, is_private: bool) -> None:
+        await self.on_ws_reconnected(is_private=is_private)
+
+    async def on_ws_disconnected(self, *, is_private: bool = True) -> None:
+        """Pause new quoting immediately when Private WS disconnects."""
+        if not is_private or self.fsm.is_terminal or self._done_event.is_set():
+            return
+        self._paused_for_ws_disconnect = True
+        self._ws_reconnected_needs_reconcile = True
+        self._record_event("warning", "ws_disconnected", "私有 WebSocket 断开，暂停新增挂单等待重连对账")
+        if self.fsm.state in {TaskState.RUNNING, TaskState.PAUSED_BASIS, TaskState.HEDGING}:
+            await self._enter_paused_risk(
+                "ws_disconnected",
+                notify_title="Arbitrage Paused (WebSocket Disconnected)",
+                detail="Private WS connection dropped; canceling Maker quotes pending REST sync.",
+            )
+
+    async def on_ws_reconnected(self, *, is_private: bool = True) -> None:
+        """Trigger immediate REST reconciliation after Private WS reconnects."""
+        if not is_private or self.fsm.is_terminal:
+            return
+        self._paused_for_ws_disconnect = False
+        self._ws_reconnected_needs_reconcile = True
+        self._record_event("info", "ws_reconnected", "私有 WebSocket 已重连，准备执行 REST 仓位/订单对账")
+        self._wake_event.set()
+
     async def _handle_stale_or_unknown_orders_if_needed(self) -> None:
         now_ts = self._clock_ms()
+        # Trigger emergency protection if any in-flight hedge exceeds hedge_timeout_ms (3000ms default)
+        timed_out_cids = set(
+            self.accumulator.stale_in_flight_order_ids(now_ts, self.hedge_timeout_ms)
+        )
+        if timed_out_cids:
+            self._record_event(
+                "warning",
+                "hedge_timeout_3s",
+                f"检测到在途对冲超时 (>{self.hedge_timeout_ms}ms): {sorted(timed_out_cids)}，暂停挂单并立即核验",
+            )
+            async with self._quote_lock:
+                await self._cancel_owned_orders(purpose=OrderPurpose.MAKER)
+            await self.reconciler.reconcile_tracked_orders(only_cids=timed_out_cids)
+            still_timed_out = set(
+                self.accumulator.stale_in_flight_order_ids(now_ts, self.hedge_timeout_ms)
+            )
+            if still_timed_out and self.fsm.state in {TaskState.RUNNING, TaskState.HEDGING, TaskState.PAUSED_BASIS}:
+                await self._enter_paused_risk(
+                    "hedge_timeout_exceeded",
+                    notify_title="Hedge Timeout Alert (>3s)",
+                    detail=f"In-flight hedge exceeded {self.hedge_timeout_ms}ms: {sorted(still_timed_out)}",
+                )
+                return
+
         stale_cids = set(
             self.accumulator.stale_in_flight_order_ids(
                 now_ts, int(self.in_flight_stale_sec * 1000)
@@ -1788,10 +1879,54 @@ class ArbitrageExecutionEngine:
                     "taker_hedge",
                     f"触发 Taker 对冲 ({decision.reason.value}): {self.leg_plan.taker_leg.side.value.upper()} {decision.hedge_qty_base}",
                 )
-                await self.hedger.execute_hedge(
+                submit_ts = self._clock_ms()
+                maker_fill_ts = self._last_maker_fill_ts_ms or submit_ts
+                exp_taker_px = Decimal("0")
+                if taker_book is not None:
+                    if self.leg_plan.taker_leg.side.value == "buy" and taker_book.best_ask is not None:
+                        exp_taker_px = taker_book.best_ask.price
+                    elif self.leg_plan.taker_leg.side.value == "sell" and taker_book.best_bid is not None:
+                        exp_taker_px = taker_book.best_bid.price
+                self.hedge_tracker.observe_unhedged_usdt(decision.unhedged_notional_usdt)
+
+                taker_order = await self.hedger.execute_hedge(
                     qty_base=decision.hedge_qty_base,
                     taker_book=taker_book,
                 )
+                if taker_order.status.is_terminal:
+                    done_ts = self._clock_ms()
+                    slip_bps = Decimal("0")
+                    if exp_taker_px > Decimal("0") and taker_order.avg_fill_price > Decimal("0"):
+                        slip_bps = (
+                            abs((taker_order.avg_fill_price - exp_taker_px) / exp_taker_px)
+                            * Decimal("10000")
+                        )
+                    sample = self.hedge_tracker.record_sample(
+                        task_id=self.config.task.task_id,
+                        symbol=taker_order.symbol,
+                        maker_fill_ts_ms=maker_fill_ts,
+                        taker_submit_ts_ms=submit_ts,
+                        taker_done_ts_ms=done_ts,
+                        slippage_bps=slip_bps,
+                        unhedged_usdt=decision.unhedged_notional_usdt,
+                        succeeded=taker_order.filled_qty_base > Decimal("0"),
+                    )
+                    if self.state_store is not None and hasattr(self.state_store, "record_hedge_metric"):
+                        with suppress(Exception):
+                            await self.state_store.record_hedge_metric(sample)
+                    if sample.timed_out:
+                        self._record_event(
+                            "warning",
+                            "hedge_timeout",
+                            f"Taker 对冲耗时 {sample.total_latency_ms}ms > {self.hedge_timeout_ms}ms",
+                        )
+                else:
+                    self._taker_submit_meta[taker_order.client_order_id] = (
+                        maker_fill_ts,
+                        submit_ts,
+                        exp_taker_px,
+                        decision.unhedged_notional_usdt,
+                    )
                 self.risk_guard.record_api_success()
                 self._consecutive_api_pause_cycles = 0
                 self._last_error = None
@@ -2128,6 +2263,16 @@ class ArbitrageExecutionEngine:
                     self.risk_recovery_backoff_sec * 1000
                 )
             return
+
+        if self._paused_for_ws_disconnect:
+            self._next_risk_recovery_ts_ms = self._clock_ms() + int(
+                self.risk_recovery_backoff_sec * 1000
+            )
+            return
+
+        if self._ws_reconnected_needs_reconcile:
+            await self.reconciler.reconcile_once(now_ts_ms=now_ts)
+            self._ws_reconnected_needs_reconcile = False
 
         # Cancel any Maker orders discovered open during verification if target is reached
         if self._is_maker_target_reached() and self._unresolved_maker_cids():

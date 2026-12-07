@@ -10,15 +10,27 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
-from funding_arb.core.enums import ArbDirection, InstrumentType, VenueId
+from funding_arb.core.enums import ArbDirection, BorrowStatus, InstrumentType, VenueId
 from funding_arb.core.exceptions import GatewayError
 from funding_arb.core.types import (
+    BorrowQuotaDetail,
     BorrowRateSnapshot,
+    ConservativeYieldBreakdown,
     FundingSnapshot,
+    OkxAccountProfile,
     PremiumStats,
     TickerPriceSnapshot,
     extract_base_ccy,
     format_spot_symbol,
+    now_ms,
+)
+from funding_arb.strategy.borrow_classifier import (
+    classify_borrow_eligibility,
+    compute_executable_scale_usdt,
+)
+from funding_arb.strategy.funding_analysis import (
+    compute_conservative_yield,
+    summarize_funding_window,
 )
 from funding_arb.strategy.premium import fetch_premium_history, summarize_7d_premium
 
@@ -52,6 +64,26 @@ class MarketOpportunity:
     borrow_available_base: Decimal | None = None
     borrow_available_usdt: Decimal | None = None
     borrow_quota_source: str = "none"
+    # V2 extended fields (all optional for backwards compatibility)
+    spot_symbol: str = ""
+    supports_borrow: bool = False
+    borrow_status: BorrowStatus = BorrowStatus.UNKNOWN
+    borrow_status_reason: str = ""
+    account_loan_quota: Decimal | None = None
+    account_surplus_limit: Decimal | None = None
+    account_used_limit: Decimal | None = None
+    borrow_rate_confirmed: bool = True
+    actual_borrow_apr_pct: Decimal | None = None
+    instant_net_apr_pct: Decimal | None = None
+    historical_net_apr_pct: Decimal | None = None
+    conservative_net_apr_pct: Decimal | None = None
+    capital_roe_pct: Decimal | None = None
+    executable_scale_usdt: Decimal = Decimal("0")
+    expected_daily_net_profit_usdt: Decimal = Decimal("0")
+    last_borrow_check_ts_ms: int | None = None
+    in_snipe_queue: bool = False
+    zone: str = "executable"  # "executable" | "waiting_borrow" | "non_executable"
+    risk_level: str = "normal"
 
 
 def evaluate_funding_opportunity(
@@ -600,3 +632,539 @@ def format_opportunities_table(items: list[MarketOpportunity]) -> str:
         )
     lines.append(sep)
     return "\n".join(lines)
+
+
+async def scan_v2_okx_opportunities(
+    market_gateway: "OkxExchangeGateway",
+    *,
+    auth_gateway: "OkxExchangeGateway | None" = None,
+    min_volume_24h_usdt: Decimal = Decimal("5000000"),
+    direction_filter: str = "all",
+    top_n: int = 30,
+    round_trip_fee_bps: Decimal = Decimal("12"),
+    holding_days_assumption: Decimal = Decimal("7"),
+    persistence_discount: Decimal = Decimal("0.7"),
+    min_conservative_apr_pct: Decimal = Decimal("30"),
+    target_notional_usdt: Decimal = Decimal("2000"),
+    single_exec_max_usdt: Decimal = Decimal("500"),
+    risk_allowed_usdt: Decimal | None = None,
+    available_margin_usd: Decimal | None = None,
+    min_required_margin_usd: Decimal | None = None,
+    snipe_active_ccys: set[str] | None = None,
+    include_premium_history: bool = True,
+    history_fetcher: Callable[
+        [str, str, Decimal | None, Decimal | None], Awaitable[PremiumStats | None]
+    ]
+    | None = None,
+) -> dict[str, object]:
+    """
+    V2 OKX Three-Zone Opportunity Scanner:
+    1. Evaluates borrow feasibility (`BorrowStatus`) BEFORE yield ranking.
+    2. Distinguishes `WAITING` (supported, maxLoan == 0), `UNSUPPORTED`, `UNKNOWN` (missing rate/API error).
+    3. Ranks `executable` items by conservative daily net profit (`expected_daily_net_profit_usdt`) DESC.
+    4. Partitions into `executable`, `waiting_borrow`, and `non_executable`.
+    """
+    checked_ts = now_ms()
+    snipe_set = {c.upper() for c in (snipe_active_ccys or set())}
+
+    async def _safe_spot_markets() -> dict[str, str]:
+        fn = getattr(market_gateway, "list_usdt_spot_markets", None)
+        if callable(fn):
+            with suppress(GatewayError):
+                return await fn()
+        return {}
+
+    async def _safe_margin_markets() -> set[str]:
+        fn = getattr(market_gateway, "list_usdt_margin_markets", None)
+        if callable(fn):
+            with suppress(GatewayError):
+                return await fn()
+        return set()
+
+    async def _safe_spot_tickers() -> dict[str, TickerPriceSnapshot]:
+        with suppress(GatewayError):
+            return await market_gateway.get_tickers(InstrumentType.SPOT)
+        return {}
+
+    async def _safe_pub_rates() -> dict[str, BorrowRateSnapshot]:
+        with suppress(Exception):
+            return await market_gateway.get_all_borrow_rates()
+        return {}
+
+    async def _safe_account_profile() -> OkxAccountProfile | None:
+        if auth_gateway is None:
+            return None
+        fn = getattr(auth_gateway, "get_account_config", None)
+        if callable(fn):
+            with suppress(Exception):
+                return await fn()
+        return None
+
+    async def _safe_interest_limits() -> dict[str, dict]:
+        if auth_gateway is None:
+            return {}
+        fn = getattr(auth_gateway, "get_account_interest_limits", None)
+        if callable(fn):
+            with suppress(Exception):
+                return await fn()
+        return {}
+
+    (
+        markets,
+        swap_tickers,
+        spot_tickers,
+        spot_states,
+        margin_pairs,
+        pub_rates,
+        profile,
+        interest_limits,
+    ) = await asyncio.gather(
+        market_gateway.list_usdt_swap_markets(),
+        market_gateway.get_tickers(InstrumentType.PERP),
+        _safe_spot_tickers(),
+        _safe_spot_markets(),
+        _safe_margin_markets(),
+        _safe_pub_rates(),
+        _safe_account_profile(),
+        _safe_interest_limits(),
+    )
+
+    filtered: list[tuple[str, str, Decimal]] = []
+    for market in markets:
+        sym = str(market.get("instId") or "")
+        if not sym:
+            continue
+        tick = swap_tickers.get(sym)
+        vol = tick.volume_24h_usdt if tick is not None else Decimal("0")
+        if vol < min_volume_24h_usdt:
+            continue
+        base_ccy = str(market.get("ctValCcy") or extract_base_ccy(sym)).upper()
+        filtered.append((sym, base_ccy, vol))
+
+    if not filtered:
+        return {
+            "executable": [],
+            "waiting_borrow": [],
+            "non_executable": [],
+            "all_items": [],
+            "checked_ts_ms": checked_ts,
+            "account_profile": profile,
+        }
+
+    funding_map = await market_gateway.get_all_funding_snapshots(
+        symbols=[sym for sym, _, _ in filtered]
+    )
+
+    dir_norm = direction_filter.strip().lower()
+    neg_spot_symbols: list[str] = []
+    prelim: list[tuple[FundingSnapshot, str, Decimal]] = []
+    for sym, base_ccy, vol in filtered:
+        f = funding_map.get(sym)
+        if f is None:
+            continue
+        rec_dir = ArbDirection.POSITIVE if f.funding_rate >= Decimal("0") else ArbDirection.NEGATIVE
+        if dir_norm == "positive" and rec_dir != ArbDirection.POSITIVE:
+            continue
+        if dir_norm == "negative" and rec_dir != ArbDirection.NEGATIVE:
+            continue
+        prelim.append((f, base_ccy, vol))
+        if rec_dir == ArbDirection.NEGATIVE:
+            spot_sym = format_spot_symbol(VenueId.OKX, base_ccy)
+            if spot_sym in margin_pairs:
+                neg_spot_symbols.append(spot_sym)
+
+    loans_by_spot: dict[str, Decimal] = {}
+    loan_errors_by_spot: dict[str, str] = {}
+    if auth_gateway is not None and neg_spot_symbols:
+        # Check highest-rate candidates first (bounded to avoid wasting API budget)
+        neg_spot_symbols = list(dict.fromkeys(neg_spot_symbols))[: max(top_n * 3, 60)]
+        detail_fn = getattr(auth_gateway, "get_max_loan_detailed", None)
+        if callable(detail_fn):
+            with suppress(Exception):
+                loans_by_spot, loan_errors_by_spot = await detail_fn(neg_spot_symbols)
+        else:
+            batch_fn = getattr(auth_gateway, "get_max_borrowable_batch", None)
+            if callable(batch_fn):
+                with suppress(Exception):
+                    loans_by_spot = await batch_fn(neg_spot_symbols)
+
+    # Fetch 3d funding history for top negative/positive candidates to compute conservative yield
+    prelim.sort(key=lambda row: abs(row[0].annualized_apr_pct), reverse=True)
+    hist_candidates = [row[0].symbol for row in prelim[: max(top_n * 2, 30)]]
+    history_map: dict[str, list] = {}
+    sem_hist = asyncio.Semaphore(5)
+    since_3d_ms = checked_ts - 3 * 24 * 3600 * 1000
+
+    async def _load_hist(perp_sym: str) -> None:
+        async with sem_hist:
+            with suppress(Exception):
+                history_map[perp_sym] = await market_gateway.get_funding_rate_history(
+                    perp_sym, since_ts_ms=since_3d_ms, limit_per_page=100, max_pages=2
+                )
+
+    await asyncio.gather(*(_load_hist(sym) for sym in hist_candidates))
+
+    open_fee_bps = round_trip_fee_bps / Decimal("2")
+    close_fee_bps = round_trip_fee_bps - open_fee_bps
+
+    items: list[MarketOpportunity] = []
+    for funding, base_ccy, vol in prelim:
+        spot_sym = format_spot_symbol(VenueId.OKX, base_ccy)
+        spot_tick = spot_tickers.get(spot_sym)
+        swap_tick = swap_tickers.get(funding.symbol)
+        spot_px = spot_tick.ref_price if spot_tick is not None else None
+        perp_px = swap_tick.ref_price if swap_tick is not None else None
+        ref_px = spot_px or perp_px
+
+        has_spot = (spot_sym in spot_states) or (spot_tick is not None)
+        spot_state = spot_states.get(spot_sym, "live" if has_spot else "missing")
+        has_margin = spot_sym in margin_pairs
+
+        rec_dir = (
+            ArbDirection.POSITIVE if funding.funding_rate >= Decimal("0") else ArbDirection.NEGATIVE
+        )
+
+        hist_pts = history_map.get(funding.symbol, [])
+        pub_br = pub_rates.get(base_ccy)
+        limit_rec = interest_limits.get(base_ccy)
+
+        if rec_dir == ArbDirection.POSITIVE:
+            windows = [
+                summarize_funding_window(
+                    hist_pts,
+                    window=w_lbl,
+                    window_days=w_days,
+                    direction=ArbDirection.POSITIVE,
+                    borrow_apr_pct=Decimal("0"),
+                    default_interval_hours=funding.interval_hours,
+                    ref_ts_ms=checked_ts,
+                )
+                for w_lbl, w_days in (("1d", 1), ("3d", 3))
+            ]
+            yld = compute_conservative_yield(
+                current_funding_rate=funding.funding_rate,
+                interval_hours=funding.interval_hours,
+                direction=ArbDirection.POSITIVE,
+                borrow_apr_pct=Decimal("0"),
+                borrow_rate_confirmed=True,
+                windows=windows,
+                open_fee_bps=open_fee_bps,
+                close_fee_bps=close_fee_bps,
+                holding_days_assumption=holding_days_assumption,
+                persistence_discount=persistence_discount,
+            )
+            score = evaluate_funding_opportunity(
+                funding,
+                None,
+                round_trip_fee_bps=round_trip_fee_bps,
+                holding_days_assumption=holding_days_assumption,
+            )
+            exec_scale = compute_executable_scale_usdt(
+                remaining_target_usdt=target_notional_usdt,
+                risk_allowed_usdt=risk_allowed_usdt,
+                single_exec_max_usdt=single_exec_max_usdt,
+            )
+            if not has_spot or spot_state != "live":
+                zone = "non_executable"
+                b_status = BorrowStatus.UNSUPPORTED if not has_spot else BorrowStatus.RESTRICTED
+                b_reason = "无有效现货交易对" if not has_spot else f"现货交易对状态 {spot_state}"
+            elif (
+                yld.conservative_net_apr_pct is not None
+                and yld.conservative_net_apr_pct < min_conservative_apr_pct
+            ):
+                zone = "non_executable"
+                b_status = BorrowStatus.UNPROFITABLE
+                b_reason = f"保守净年化 {yld.conservative_net_apr_pct:.2f}% < 门槛 {min_conservative_apr_pct:.2f}%"
+            else:
+                zone = "executable"
+                b_status = BorrowStatus.AVAILABLE
+                b_reason = "正向套利无需借币"
+
+            daily_net = (
+                exec_scale * yld.conservative_daily_net_rate
+                if yld.conservative_daily_net_rate is not None
+                else Decimal("0")
+            )
+            items.append(
+                MarketOpportunity(
+                    symbol=funding.symbol,
+                    base_ccy=base_ccy,
+                    funding_rate=funding.funding_rate,
+                    predicted_rate=funding.predicted_rate,
+                    interval_hours=funding.interval_hours,
+                    volume_24h_usdt=vol,
+                    score=score,
+                    borrow_available_base=None,
+                    borrow_available_usdt=None,
+                    borrow_quota_source="not_needed",
+                    spot_symbol=spot_sym,
+                    supports_borrow=False,
+                    borrow_status=b_status,
+                    borrow_status_reason=b_reason,
+                    borrow_rate_confirmed=True,
+                    actual_borrow_apr_pct=Decimal("0"),
+                    instant_net_apr_pct=yld.instant_net_apr_pct,
+                    historical_net_apr_pct=yld.historical_net_apr_pct,
+                    conservative_net_apr_pct=yld.conservative_net_apr_pct,
+                    capital_roe_pct=yld.capital_roe_pct,
+                    executable_scale_usdt=exec_scale if zone == "executable" else Decimal("0"),
+                    expected_daily_net_profit_usdt=daily_net if zone == "executable" else Decimal("0"),
+                    last_borrow_check_ts_ms=checked_ts,
+                    in_snipe_queue=base_ccy in snipe_set,
+                    zone=zone,
+                    risk_level="low" if zone == "executable" else "blocked",
+                )
+            )
+            continue
+
+        # Negative arbitrage: borrow classification first
+        prelim_detail = classify_borrow_eligibility(
+            ccy=base_ccy,
+            spot_symbol=spot_sym,
+            perp_symbol=funding.symbol,
+            ref_price=ref_px,
+            has_spot_market=has_spot,
+            spot_market_state=spot_state,
+            has_margin_market=has_margin,
+            has_perp_market=True,
+            account_profile=profile,
+            interest_limit_record=limit_rec,
+            public_rate_daily=pub_br.daily_rate if pub_br is not None else None,
+            max_loan_base=loans_by_spot.get(spot_sym),
+            max_loan_error=loan_errors_by_spot.get(spot_sym),
+            available_margin_usd=available_margin_usd,
+            min_required_margin_usd=min_required_margin_usd,
+            conservative_net_apr_pct=None,
+            min_conservative_apr_pct=min_conservative_apr_pct,
+            target_notional_usdt=target_notional_usdt,
+            checked_ts_ms=checked_ts,
+        )
+        eff_borrow_apr = prelim_detail.borrow_apr_pct
+        windows = [
+            summarize_funding_window(
+                hist_pts,
+                window=w_lbl,
+                window_days=w_days,
+                direction=ArbDirection.NEGATIVE,
+                borrow_apr_pct=eff_borrow_apr if eff_borrow_apr is not None else Decimal("0"),
+                default_interval_hours=funding.interval_hours,
+                ref_ts_ms=checked_ts,
+            )
+            for w_lbl, w_days in (("1d", 1), ("3d", 3))
+        ]
+        yld = compute_conservative_yield(
+            current_funding_rate=funding.funding_rate,
+            interval_hours=funding.interval_hours,
+            direction=ArbDirection.NEGATIVE,
+            borrow_apr_pct=eff_borrow_apr,
+            borrow_rate_confirmed=prelim_detail.rate_confirmed,
+            windows=windows,
+            open_fee_bps=open_fee_bps,
+            close_fee_bps=close_fee_bps,
+            holding_days_assumption=holding_days_assumption,
+            persistence_discount=persistence_discount,
+        )
+        final_detail: BorrowQuotaDetail = classify_borrow_eligibility(
+            ccy=base_ccy,
+            spot_symbol=spot_sym,
+            perp_symbol=funding.symbol,
+            ref_price=ref_px,
+            has_spot_market=has_spot,
+            spot_market_state=spot_state,
+            has_margin_market=has_margin,
+            has_perp_market=True,
+            account_profile=profile,
+            interest_limit_record=limit_rec,
+            public_rate_daily=pub_br.daily_rate if pub_br is not None else None,
+            max_loan_base=loans_by_spot.get(spot_sym),
+            max_loan_error=loan_errors_by_spot.get(spot_sym),
+            available_margin_usd=available_margin_usd,
+            min_required_margin_usd=min_required_margin_usd,
+            conservative_net_apr_pct=yld.conservative_net_apr_pct,
+            min_conservative_apr_pct=min_conservative_apr_pct,
+            target_notional_usdt=target_notional_usdt,
+            checked_ts_ms=checked_ts,
+        )
+
+        borrow_snap_for_score = (
+            BorrowRateSnapshot(
+                venue=VenueId.OKX,
+                ccy=base_ccy,
+                hourly_rate=final_detail.borrow_hourly_rate or Decimal("0"),
+                max_borrowable=final_detail.max_borrowable_base or Decimal("0"),
+                rate_confirmed=final_detail.rate_confirmed,
+                source=final_detail.rate_source,
+            )
+            if final_detail.rate_confirmed
+            else None
+        )
+        score = evaluate_funding_opportunity(
+            funding,
+            borrow_snap_for_score,
+            round_trip_fee_bps=round_trip_fee_bps,
+            holding_days_assumption=holding_days_assumption,
+        )
+
+        if final_detail.status in {BorrowStatus.AVAILABLE, BorrowStatus.PARTIAL}:
+            zone = "executable"
+            exec_scale = compute_executable_scale_usdt(
+                remaining_target_usdt=target_notional_usdt,
+                borrow_avail_usdt=final_detail.max_borrowable_usdt,
+                risk_allowed_usdt=risk_allowed_usdt,
+                single_exec_max_usdt=single_exec_max_usdt,
+            )
+            daily_net = (
+                exec_scale * yld.conservative_daily_net_rate
+                if yld.conservative_daily_net_rate is not None
+                else Decimal("0")
+            )
+            risk_level = "normal" if final_detail.status == BorrowStatus.AVAILABLE else "medium"
+        elif final_detail.status in {BorrowStatus.WAITING, BorrowStatus.ACCOUNT_LIMIT, BorrowStatus.MARGIN_LIMIT}:
+            zone = "waiting_borrow"
+            exec_scale = Decimal("0")
+            daily_net = Decimal("0")
+            risk_level = "waiting"
+        else:
+            zone = "non_executable"
+            exec_scale = Decimal("0")
+            daily_net = Decimal("0")
+            risk_level = "blocked"
+
+        items.append(
+            MarketOpportunity(
+                symbol=funding.symbol,
+                base_ccy=base_ccy,
+                funding_rate=funding.funding_rate,
+                predicted_rate=funding.predicted_rate,
+                interval_hours=funding.interval_hours,
+                volume_24h_usdt=vol,
+                score=score,
+                borrow_available_base=final_detail.max_borrowable_base,
+                borrow_available_usdt=final_detail.max_borrowable_usdt,
+                borrow_quota_source=final_detail.quota_source,
+                spot_symbol=spot_sym,
+                supports_borrow=final_detail.supports_borrow,
+                borrow_status=final_detail.status,
+                borrow_status_reason=final_detail.reason,
+                account_loan_quota=final_detail.account_loan_quota,
+                account_surplus_limit=final_detail.account_surplus_limit,
+                account_used_limit=final_detail.account_used_limit,
+                borrow_rate_confirmed=final_detail.rate_confirmed,
+                actual_borrow_apr_pct=final_detail.borrow_apr_pct,
+                instant_net_apr_pct=yld.instant_net_apr_pct,
+                historical_net_apr_pct=yld.historical_net_apr_pct,
+                conservative_net_apr_pct=yld.conservative_net_apr_pct,
+                capital_roe_pct=yld.capital_roe_pct,
+                executable_scale_usdt=exec_scale,
+                expected_daily_net_profit_usdt=daily_net,
+                last_borrow_check_ts_ms=checked_ts,
+                in_snipe_queue=base_ccy in snipe_set,
+                zone=zone,
+                risk_level=risk_level,
+            )
+        )
+
+    executable = [i for i in items if i.zone == "executable"]
+    waiting_borrow = [i for i in items if i.zone == "waiting_borrow"]
+    non_executable = [i for i in items if i.zone == "non_executable"]
+
+    # Default ranking: actual executable expected daily net profit DESC, then conservative APR DESC
+    executable.sort(
+        key=lambda i: (
+            i.expected_daily_net_profit_usdt,
+            i.conservative_net_apr_pct if i.conservative_net_apr_pct is not None else Decimal("-9999"),
+        ),
+        reverse=True,
+    )
+    waiting_borrow.sort(
+        key=lambda i: (
+            i.conservative_net_apr_pct if i.conservative_net_apr_pct is not None else Decimal("-9999"),
+            i.volume_24h_usdt,
+        ),
+        reverse=True,
+    )
+    non_executable.sort(key=lambda i: i.volume_24h_usdt, reverse=True)
+
+    executable = executable[:top_n]
+    waiting_borrow = waiting_borrow[:top_n]
+    non_executable = non_executable[:top_n]
+
+    # Enrich premium stats for visible items
+    enrich_pool = executable + waiting_borrow
+    if enrich_pool:
+        sem_prem = asyncio.Semaphore(4)
+
+        async def _enrich_item(item: MarketOpportunity) -> MarketOpportunity:
+            spot_tick = spot_tickers.get(item.spot_symbol)
+            swap_tick = swap_tickers.get(item.symbol)
+            spot_px = spot_tick.ref_price if spot_tick is not None else None
+            perp_px = swap_tick.ref_price if swap_tick is not None else None
+            stats: PremiumStats | None = None
+            if include_premium_history and item.spot_symbol in spot_tickers:
+                async with sem_prem:
+                    if history_fetcher is not None:
+                        with suppress(GatewayError):
+                            stats = await history_fetcher(
+                                item.spot_symbol, item.symbol, spot_px, perp_px
+                            )
+                    else:
+                        with suppress(GatewayError):
+                            series = await fetch_premium_history(
+                                market_gateway,
+                                spot_symbol=item.spot_symbol,
+                                perp_symbol=item.symbol,
+                                window="7d",
+                                spot_price=spot_px,
+                                perp_price=perp_px,
+                            )
+                            stats = summarize_7d_premium(
+                                series.points, spot_price=spot_px, perp_price=perp_px
+                            )
+            if stats is None and (spot_px is not None or perp_px is not None):
+                stats = summarize_7d_premium((), spot_price=spot_px, perp_price=perp_px)
+            return MarketOpportunity(
+                symbol=item.symbol,
+                base_ccy=item.base_ccy,
+                funding_rate=item.funding_rate,
+                predicted_rate=item.predicted_rate,
+                interval_hours=item.interval_hours,
+                volume_24h_usdt=item.volume_24h_usdt,
+                score=item.score,
+                premium=stats,
+                borrow_available_base=item.borrow_available_base,
+                borrow_available_usdt=item.borrow_available_usdt,
+                borrow_quota_source=item.borrow_quota_source,
+                spot_symbol=item.spot_symbol,
+                supports_borrow=item.supports_borrow,
+                borrow_status=item.borrow_status,
+                borrow_status_reason=item.borrow_status_reason,
+                account_loan_quota=item.account_loan_quota,
+                account_surplus_limit=item.account_surplus_limit,
+                account_used_limit=item.account_used_limit,
+                borrow_rate_confirmed=item.borrow_rate_confirmed,
+                actual_borrow_apr_pct=item.actual_borrow_apr_pct,
+                instant_net_apr_pct=item.instant_net_apr_pct,
+                historical_net_apr_pct=item.historical_net_apr_pct,
+                conservative_net_apr_pct=item.conservative_net_apr_pct,
+                capital_roe_pct=item.capital_roe_pct,
+                executable_scale_usdt=item.executable_scale_usdt,
+                expected_daily_net_profit_usdt=item.expected_daily_net_profit_usdt,
+                last_borrow_check_ts_ms=item.last_borrow_check_ts_ms,
+                in_snipe_queue=item.in_snipe_queue,
+                zone=item.zone,
+                risk_level=item.risk_level,
+            )
+
+        enriched = list(await asyncio.gather(*(_enrich_item(i) for i in enrich_pool)))
+        n_exec = len(executable)
+        executable = enriched[:n_exec]
+        waiting_borrow = enriched[n_exec:]
+
+    return {
+        "executable": executable,
+        "waiting_borrow": waiting_borrow,
+        "non_executable": non_executable,
+        "all_items": executable + waiting_borrow + non_executable,
+        "checked_ts_ms": checked_ts,
+        "account_profile": profile,
+    }

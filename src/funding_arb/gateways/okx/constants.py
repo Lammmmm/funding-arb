@@ -25,6 +25,23 @@ OKX_ERR_ORDER_NOT_FOUND_GET = "51603"
 OKX_ERR_INSUFFICIENT_MARGIN_CODES = frozenset({"51008", "51009", "51119", "51120"})
 OKX_ERR_ORDER_NOT_FOUND_CODES = frozenset({"51400", "51401", "51502", "51503", "51603"})
 OKX_ERR_TRANSIENT_CODES = frozenset({"50001", "50004", "50013", "50026"})
+OKX_ERR_BORROW_QUOTA_CODES = frozenset({"51024", "51034", "51131", "51250", "51251"})
+OKX_ERR_RESTRICTED_CODES = frozenset(
+    {
+        "51001",
+        "51002",
+        "51003",
+        "51025",
+        "51026",
+        "51030",
+        "51121",
+        "51122",
+        "51126",
+        "51127",
+        "59000",
+        "59001",
+    }
+)
 OKX_ERR_PERMISSION_DENIED_CODES = frozenset(
     {
         "50100",

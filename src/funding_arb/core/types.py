@@ -7,6 +7,7 @@ import time
 from funding_arb.core.enums import (
     ArbAction,
     ArbDirection,
+    BorrowStatus,
     HedgeTriggerReason,
     InstrumentType,
     LegRole,
@@ -16,6 +17,7 @@ from funding_arb.core.enums import (
     OrderSide,
     OrderStatus,
     OrderType,
+    SnipeTaskState,
     TaskState,
     VenueId,
 )
@@ -160,6 +162,14 @@ class BorrowRateSnapshot:
     hourly_rate: Decimal
     max_borrowable: Decimal
     ts_ms: int = field(default_factory=now_ms)
+    rate_confirmed: bool = True
+    daily_rate: Decimal | None = None
+    loan_quota: Decimal | None = None
+    surplus_limit: Decimal | None = None
+    used_limit: Decimal | None = None
+    interest: Decimal | None = None
+    interest_free_liab: Decimal | None = None
+    source: str = "unknown"
 
     @property
     def annualized_apr_pct(self) -> Decimal:
@@ -497,6 +507,7 @@ class PerpPositionSnapshot:
     initial_margin_usd: Decimal | None = None
     maintenance_margin_usd: Decimal | None = None
     liquidation_price: Decimal | None = None
+    adl_level: int | None = None
 
 
 @dataclass(slots=True)
@@ -628,3 +639,209 @@ class BreakevenScenario:
     round_trip_breakeven_days: Decimal | None
     round_trip_breakeven_hours: Decimal | None
     round_trip_breakeven_periods: Decimal | None
+    pure_funding_breakeven_days: Decimal | None = None
+    basis_unchanged_breakeven_days: Decimal | None = None
+    basis_converge_projected_days: Decimal | None = None
+    basis_stress_breakeven_days: Decimal | None = None
+    basis_converge_note: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class OkxAccountProfile:
+    """Read-only OKX account configuration & capability flags."""
+
+    acct_lv: str
+    account_mode_label: str
+    pos_mode: str
+    auto_loan: bool
+    stgy_type: str
+    level: str
+    uid: str = ""
+    main_uid: str = ""
+    spot_manual_borrow_supported: bool = False
+    cross_margin_auto_borrow_supported: bool = False
+    risk_state_at_risk: bool = False
+    is_restricted: bool = False
+    restriction_reason: str = ""
+    ts_ms: int = field(default_factory=now_ms)
+
+
+@dataclass(frozen=True, slots=True)
+class BorrowQuotaDetail:
+    """Complete borrow feasibility classification & quota snapshot for a currency pair."""
+
+    ccy: str
+    spot_symbol: str
+    perp_symbol: str
+    status: BorrowStatus
+    reason: str
+    supports_borrow: bool
+    has_spot_market: bool
+    has_margin_market: bool
+    has_perp_market: bool
+    max_borrowable_base: Decimal | None
+    max_borrowable_usdt: Decimal | None
+    account_loan_quota: Decimal | None
+    account_surplus_limit: Decimal | None
+    account_used_limit: Decimal | None
+    interest_free_liab: Decimal | None
+    accrued_interest: Decimal | None
+    borrow_hourly_rate: Decimal | None
+    borrow_daily_rate: Decimal | None
+    borrow_apr_pct: Decimal | None
+    rate_confirmed: bool
+    rate_source: str
+    quota_source: str
+    checked_ts_ms: int = field(default_factory=now_ms)
+
+
+@dataclass(frozen=True, slots=True)
+class FundingDynamics:
+    """Funding settlement interval changes, decay speed, and historical coverage check."""
+
+    interval_changes: tuple[tuple[int, Decimal], ...]
+    decay_rate_pct_per_day: Decimal | None
+    history_coverage_hours: Decimal
+    meets_min_coverage: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ConservativeYieldBreakdown:
+    """Conservative, instant, and historical net yield breakdown with APR & ROE."""
+
+    instant_net_apr_pct: Decimal | None
+    historical_net_apr_pct: Decimal | None
+    conservative_net_apr_pct: Decimal | None
+    conservative_daily_funding_rate: Decimal | None
+    conservative_daily_net_rate: Decimal | None
+    capital_roe_pct: Decimal | None
+    persistence_discount: Decimal
+    borrow_apr_pct: Decimal | None
+    borrow_rate_confirmed: bool
+    notional_denominator_label: str = "single_leg_notional"
+    equity_denominator_leverage: Decimal = Decimal("1")
+
+
+@dataclass(frozen=True, slots=True)
+class BasisStressScenario:
+    """Basis adverse expansion stress test result."""
+
+    shock_pct: Decimal
+    estimated_loss_usdt: Decimal
+    projected_margin_ratio: Decimal | None
+    recovery_days: Decimal | None
+    survives: bool
+    status: str
+
+
+@dataclass(frozen=True, slots=True)
+class BasisAnalytics:
+    """Comprehensive historical basis percentiles, dispersion, velocity, and stress tests."""
+
+    percentile_24h: Decimal | None
+    percentile_7d: Decimal | None
+    max_discount_pct: Decimal | None
+    std_dev_pct: Decimal | None
+    velocity_bps_per_hour: Decimal | None
+    max_adverse_1m_pct: Decimal | None
+    max_adverse_5m_pct: Decimal | None
+    max_adverse_1h_pct: Decimal | None
+    estimated_exit_cost_bps: Decimal
+    stress_scenarios: tuple[BasisStressScenario, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class HedgeLatencySample:
+    """Single Maker-fill-to-Taker-hedge latency and slippage observation."""
+
+    task_id: str
+    symbol: str
+    maker_fill_ts_ms: int
+    taker_submit_ts_ms: int
+    taker_done_ts_ms: int | None
+    submit_latency_ms: int
+    total_latency_ms: int | None
+    slippage_bps: Decimal
+    unhedged_usdt: Decimal
+    succeeded: bool
+    timed_out: bool
+
+
+@dataclass(frozen=True, slots=True)
+class HedgeLatencySummary:
+    """Aggregated hedge latency and execution quality statistics."""
+
+    sample_count: int
+    p50_submit_ms: int | None
+    p95_submit_ms: int | None
+    p99_submit_ms: int | None
+    p50_total_ms: int | None
+    p95_total_ms: int | None
+    p99_total_ms: int | None
+    avg_slippage_bps: Decimal | None
+    max_unhedged_usdt: Decimal
+    single_leg_failure_count: int
+    timeout_breach_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class DeltaNeutralCcyComparison:
+    """Comparison of borrow quotas between general (stgyType=0) and delta-neutral (stgyType=1)."""
+
+    ccy: str
+    general_quota: Decimal | None
+    delta_neutral_quota: Decimal | None
+    vip_level: str
+    has_independent_quota: bool
+    delta_vs_general: Decimal | None
+
+
+@dataclass(frozen=True, slots=True)
+class DeltaNeutralResearchReport:
+    """Read-only Delta Neutral eligibility and independent quota research summary."""
+
+    current_stgy_type: str
+    current_acct_lv: str
+    current_vip_level: str
+    precheck_eligible: bool | None
+    precheck_raw: dict[str, str]
+    precheck_reason: str
+    independent_quota_ccys: tuple[str, ...]
+    comparisons: tuple[DeltaNeutralCcyComparison, ...]
+    pool_caveat_note: str
+    checked_ts_ms: int = field(default_factory=now_ms)
+
+
+@dataclass(frozen=True, slots=True)
+class SnipeTaskRecord:
+    """Persistent checkpoint for an adaptive borrow-sniping arbitrage task."""
+
+    task_id: str
+    ccy: str
+    spot_symbol: str
+    perp_symbol: str
+    direction: ArbDirection
+    state: SnipeTaskState
+    target_notional_usdt: Decimal
+    completed_notional_usdt: Decimal
+    remaining_notional_usdt: Decimal
+    single_exec_max_usdt: Decimal
+    min_conservative_apr_pct: Decimal
+    priority_score: Decimal
+    query_count: int = 0
+    attempt_count: int = 0
+    success_count: int = 0
+    last_borrow_avail_base: Decimal | None = None
+    last_borrow_avail_usdt: Decimal | None = None
+    last_conservative_apr_pct: Decimal | None = None
+    last_success_ts_ms: int | None = None
+    last_failure_reason: str = ""
+    created_ts_ms: int = field(default_factory=now_ms)
+    updated_ts_ms: int = field(default_factory=now_ms)
+    next_poll_ts_ms: int = field(default_factory=now_ms)
+    poll_interval_sec: float = 30.0
+    is_high_priority: bool = False
+    auto_execute_authorized: bool = False
+    reserved_margin_usdt: Decimal = Decimal("0")
+    last_execution_task_id: str | None = None
+    metadata_json: str = "{}"

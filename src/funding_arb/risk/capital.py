@@ -905,3 +905,174 @@ def analyze_account_capital(
         params=eff_params,
         ts_ms=health.ts_ms or now_ms(),
     )
+
+
+def run_extreme_stress_suite(
+    *,
+    venue: VenueId,
+    account_mode: AccountMode,
+    health: AccountHealth,
+    balances: dict[str, SpotBalanceSnapshot],
+    swap_positions: list[PerpPositionSnapshot],
+    params: CapitalSizingParams | None = None,
+    current_borrow_apr_pct: Decimal = Decimal("10"),
+    current_funding_daily_usd: Decimal = Decimal("0"),
+    fallback_prices: dict[str, Decimal] | None = None,
+) -> list[dict[str, str | bool | None]]:
+    """
+    Simulate the 7 mandatory extreme risk scenarios (Section IX):
+    1. Price +100%
+    2. Price +300%
+    3. Price -80%
+    4. Basis adverse expansion +10% & +20%
+    5. Funding rate drops to 0 or reverses sign
+    6. Borrow cost 5x spike
+    7. Single-leg ADL / forced repay leaving unhedged delta
+    """
+    cap = analyze_account_capital(
+        venue=venue,
+        account_mode=account_mode,
+        health=health,
+        balances=balances,
+        swap_positions=swap_positions,
+        params=params,
+        fallback_prices=fallback_prices,
+    )
+    liq_ratio = cap.liquidation_margin_ratio
+    e_adj = cap.adjusted_equity_usd
+    mmr = cap.maintenance_margin_usd
+    arb_notional = cap.total_arb_notional_usd
+    abs_delta = cap.abs_net_delta_usd
+    haircut_drag = cap.collateral_haircut_usd
+    liability_usd = cap.total_spot_liability_usd
+
+    def _eval_scenario(
+        key: str,
+        label: str,
+        proj_eq: Decimal,
+        proj_mmr: Decimal,
+        impact_desc: str,
+        daily_pnl_usd: Decimal | None = None,
+    ) -> dict[str, str | bool | None]:
+        if proj_mmr <= _ZERO:
+            proj_ratio: Decimal | None = None
+            survives = True
+            status = "safe"
+        else:
+            proj_ratio = proj_eq / proj_mmr
+            survives = proj_ratio > liq_ratio
+            if not survives:
+                status = "liquidated"
+            elif proj_ratio < liq_ratio + Decimal("0.25"):
+                status = "danger"
+            elif proj_ratio < cap.params.target_margin_ratio:
+                status = "warning"
+            else:
+                status = "safe"
+        return {
+            "key": key,
+            "label": label,
+            "projected_adjusted_equity_usd": _fmt_dec(max(_ZERO, proj_eq), 2),
+            "projected_mmr_usd": _fmt_dec(proj_mmr, 2),
+            "projected_margin_ratio": _fmt_dec(proj_ratio, 2) if proj_ratio is not None else None,
+            "survives": survives,
+            "status": status,
+            "daily_pnl_usd": _fmt_dec(daily_pnl_usd, 2) if daily_pnl_usd is not None else None,
+            "impact_detail": impact_desc,
+        }
+
+    results: list[dict[str, str | bool | None]] = []
+
+    # 1. Price +100%
+    p100_eq = max(_ZERO, e_adj - abs_delta * Decimal("1.0") - haircut_drag * Decimal("1.0"))
+    p100_mmr = mmr * Decimal("2.0")
+    results.append(
+        _eval_scenario(
+            "price_plus_100",
+            "币价极端上涨 +100%",
+            p100_eq,
+            p100_mmr,
+            "负债与永续维持保证金需求翻倍，空腿/质押折算受损",
+        )
+    )
+
+    # 2. Price +300%
+    p300_eq = max(_ZERO, e_adj - abs_delta * Decimal("3.0") - haircut_drag * Decimal("3.0"))
+    p300_mmr = mmr * Decimal("4.0")
+    results.append(
+        _eval_scenario(
+            "price_plus_300",
+            "币价极端上涨 +300%",
+            p300_eq,
+            p300_mmr,
+            "名义敞口放大至 4 倍，检测反套空现货爆仓抗压边界",
+        )
+    )
+
+    # 3. Price -80%
+    m80_eq = max(_ZERO, e_adj - abs_delta * Decimal("0.8"))
+    m80_mmr = mmr * Decimal("0.2")
+    results.append(
+        _eval_scenario(
+            "price_minus_80",
+            "币价暴跌 -80%",
+            m80_eq,
+            m80_mmr,
+            "合约多头大幅浮亏但现货空头同步盈利，需防单边断腿/质押变化",
+        )
+    )
+
+    # 4. Basis adverse shock 10% and 20%
+    for shock in (Decimal("10"), Decimal("20")):
+        loss = arb_notional * (shock / _PCT)
+        results.append(
+            _eval_scenario(
+                f"basis_shock_{int(shock)}",
+                f"永续-现货基差逆向扩大 {int(shock)}%",
+                max(_ZERO, e_adj - loss),
+                mmr,
+                f"组合基差浮亏约 ${ _fmt_dec(loss, 2) } USDT",
+            )
+        )
+
+    # 5. Funding drops to 0 or reverses
+    borrow_daily_usd = liability_usd * (current_borrow_apr_pct / _PCT) / Decimal("365")
+    reversed_daily_usd = -abs(current_funding_daily_usd) - borrow_daily_usd
+    results.append(
+        _eval_scenario(
+            "funding_zero_or_flip",
+            "资金费率归零或反向倒挂",
+            max(_ZERO, e_adj + reversed_daily_usd),
+            mmr,
+            f"费率转负并叠加借币利息后预计日亏 ${ _fmt_dec(abs(reversed_daily_usd), 2) }/天，应触发退出检查",
+            daily_pnl_usd=reversed_daily_usd,
+        )
+    )
+
+    # 6. Borrow rate 5x spike
+    spike_borrow_daily = borrow_daily_usd * Decimal("5")
+    spike_net_daily = current_funding_daily_usd - spike_borrow_daily
+    results.append(
+        _eval_scenario(
+            "borrow_5x_spike",
+            "借币利率暴涨 5 倍",
+            max(_ZERO, e_adj - spike_borrow_daily),
+            mmr,
+            f"5倍借币日息 ${ _fmt_dec(spike_borrow_daily, 2) }/天（净日收益 ${ _fmt_dec(spike_net_daily, 2) }）",
+            daily_pnl_usd=spike_net_daily,
+        )
+    )
+
+    # 7. Single-leg ADL / forced repay leaving 100% unhedged leg subject to 20% move
+    adl_shock_loss = arb_notional * Decimal("0.20")
+    results.append(
+        _eval_scenario(
+            "single_leg_adl_or_forced_repay",
+            "单腿发生 ADL / 强制还币后遇 20% 波动",
+            max(_ZERO, e_adj - adl_shock_loss),
+            mmr,
+            f"单腿被动减仓失去对冲后，20% 行情波动带来 ${ _fmt_dec(adl_shock_loss, 2) } 裸露风险",
+        )
+    )
+
+    return results

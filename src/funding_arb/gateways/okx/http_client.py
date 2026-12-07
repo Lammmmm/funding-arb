@@ -31,6 +31,11 @@ from funding_arb.gateways.okx.constants import (
     OKX_ERR_TRANSIENT_CODES,
     OKX_REST_URL,
 )
+from funding_arb.gateways.okx.rate_limiter import (
+    OkxRateLimiter,
+    build_identity_key,
+    classify_okx_endpoint_bucket,
+)
 
 
 def utc_iso_timestamp() -> str:
@@ -84,6 +89,8 @@ class OkxHttpClient:
         timeout_sec: float = 10.0,
         transport: httpx.AsyncBaseTransport | None = None,
         timestamp_provider: Callable[[], str] | None = None,
+        rate_limiter: OkxRateLimiter | None = None,
+        uid: str = "",
     ) -> None:
         if not isinstance(credentials.simulated, bool):
             raise ConfigValidationError(
@@ -94,7 +101,13 @@ class OkxHttpClient:
         self.timeout_sec = timeout_sec
         self._transport = transport
         self._timestamp_provider = timestamp_provider or utc_iso_timestamp
+        self.rate_limiter = rate_limiter
+        self._uid = uid
         self._client: httpx.AsyncClient | None = None
+
+    def set_uid(self, uid: str) -> None:
+        """Attach resolved OKX account UID so rate limiting scopes accurately."""
+        self._uid = uid.strip()
 
     async def connect(self) -> None:
         """Initialize the underlying `httpx.AsyncClient` if not already open."""
@@ -170,6 +183,15 @@ class OkxHttpClient:
             headers["OK-ACCESS-TIMESTAMP"] = ts
             headers["OK-ACCESS-PASSPHRASE"] = self.credentials.passphrase
 
+        bucket = classify_okx_endpoint_bucket(method, path)
+        identity_key = build_identity_key(
+            auth=auth,
+            api_key=self.credentials.api_key,
+            uid=self._uid,
+        )
+        if self.rate_limiter is not None:
+            await self.rate_limiter.acquire(bucket, identity_key)
+
         try:
             response = await self._client.request(
                 method=method.upper(),
@@ -184,6 +206,8 @@ class OkxHttpClient:
             ) from exc
 
         if response.status_code == 429:
+            if self.rate_limiter is not None:
+                await self.rate_limiter.record_rate_limit(bucket, identity_key)
             raise RateLimitError(
                 f"OKX HTTP 429 rate limited: {response.text}",
                 code=OKX_ERR_RATE_LIMIT,
@@ -207,6 +231,8 @@ class OkxHttpClient:
         if response.status_code >= 400:
             code = str(payload.get("code") or response.status_code)
             msg = str(payload.get("msg") or response.text)
+            if code == OKX_ERR_RATE_LIMIT and self.rate_limiter is not None:
+                await self.rate_limiter.record_rate_limit(bucket, identity_key)
             if code and code != "0":
                 raise_for_okx_error(code, msg)
             if response.status_code in {401, 403}:
@@ -221,12 +247,19 @@ class OkxHttpClient:
         data = payload.get("data")
 
         if top_code != "0":
+            if top_code == OKX_ERR_RATE_LIMIT and self.rate_limiter is not None:
+                await self.rate_limiter.record_rate_limit(bucket, identity_key)
             if isinstance(data, list) and data and isinstance(data[0], dict):
                 s_code = str(data[0].get("sCode") or "")
                 s_msg = str(data[0].get("sMsg") or top_msg)
+                if s_code == OKX_ERR_RATE_LIMIT and self.rate_limiter is not None:
+                    await self.rate_limiter.record_rate_limit(bucket, identity_key)
                 if s_code and s_code != "0":
                     raise_for_okx_error(s_code, s_msg)
             raise_for_okx_error(top_code, top_msg)
+
+        if self.rate_limiter is not None:
+            await self.rate_limiter.record_success(bucket, identity_key)
 
         if data is None:
             return []
