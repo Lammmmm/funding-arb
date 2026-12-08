@@ -17,7 +17,6 @@ from funding_arb.core.enums import (
     InstrumentType,
     LegRole,
     LegType,
-    OrderSide,
     OrderStatus,
     VenueId,
 )
@@ -493,3 +492,51 @@ def test_okx_ws_subscribe_waits_for_ack_and_fails_on_timeout_or_error(
 
     asyncio.run(_run())
 
+
+@pytest.mark.asyncio
+async def test_okx_gateway_books5_multi_subscriber_and_mixed_event_bus(
+    okx_btc_spot_meta: InstrumentMeta,
+) -> None:
+    from funding_arb.config.schema import ExchangeConfig
+    from funding_arb.gateways.okx.gateway import OkxExchangeGateway
+
+    bus = AsyncEventBus()
+    gw = OkxExchangeGateway(
+        ExchangeConfig(),
+        ExchangeCredentials("ak", "sec", "pass", simulated=True),
+        bus,
+    )
+    gw.ws.register_instrument_meta(okx_btc_spot_meta)
+
+    seen_engine: list[OrderBookSnapshot] = []
+    seen_sync: list[str] = []
+
+    async def on_engine_book(snap: OrderBookSnapshot) -> None:
+        seen_engine.append(snap)
+
+    def on_sync_book(snap: OrderBookSnapshot) -> None:
+        seen_sync.append(snap.symbol)
+
+    bus.subscribe(OrderBookSnapshot, on_engine_book)
+    bus.subscribe(OrderBookSnapshot, on_sync_book)
+
+    msg = json.dumps(
+        {
+            "arg": {"channel": "books5", "instId": "BTC-USDT"},
+            "data": [
+                {
+                    "asks": [["60001.5", "0.75", "0", "2"]],
+                    "bids": [["60000.0", "1.25", "0", "4"]],
+                    "ts": "1700000001000",
+                }
+            ],
+        }
+    )
+    await gw.ws.handle_public_message(msg)
+
+    assert len(seen_engine) == 1
+    assert seen_sync == ["BTC-USDT"]
+    cached = gw.get_cached_orderbook("BTC-USDT", InstrumentType.SPOT, max_age_ms=10**13)
+    assert cached is not None
+    assert cached.best_bid is not None and cached.best_bid.price == Decimal("60000.0")
+    await gw.close()

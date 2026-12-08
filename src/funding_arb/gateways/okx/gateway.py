@@ -124,7 +124,7 @@ class OkxExchangeGateway(BaseExchangeGateway):
         self.event_bus.subscribe(OrderBookSnapshot, self._on_ws_orderbook)
         self.ws.set_account_callbacks(on_account=self._on_ws_account_push)
 
-    def _on_ws_orderbook(self, snapshot: OrderBookSnapshot) -> None:
+    async def _on_ws_orderbook(self, snapshot: OrderBookSnapshot) -> None:
         inst = snapshot.inst_type or (
             InstrumentType.PERP if snapshot.symbol.endswith("-SWAP") else InstrumentType.SPOT
         )
@@ -464,7 +464,7 @@ class OkxExchangeGateway(BaseExchangeGateway):
         if not data:
             raise GatewayError(f"OKX /api/v5/market/books returned empty data for {symbol}")
         snap = parse_okx_orderbook(data[0], meta)
-        self._on_ws_orderbook(snap)
+        await self._on_ws_orderbook(snap)
         return snap
 
     async def get_funding_snapshot(self, perp_symbol: str) -> FundingSnapshot:
