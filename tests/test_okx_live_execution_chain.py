@@ -49,6 +49,7 @@ from funding_arb.risk.global_risk import (
     GlobalRiskConfig,
 )
 from funding_arb.risk.ledger import RiskLedger
+from funding_arb.server.supervisor import TaskSupervisor
 from funding_arb.storage.state_store import SqliteStateStore
 
 
@@ -75,6 +76,8 @@ class _MockOkxLiveServer:
         spot_bal_eq: str = "0",
         spot_liab: str = "0",
         perp_pos_contracts: str = "0",
+        avail_eq_usd: str = "40000",
+        total_eq_usd: str = "50000",
         reject_set_leverage: bool = False,
         unconfirmed_set_leverage: bool = False,
         missing_margin_tiers: bool = False,
@@ -118,6 +121,8 @@ class _MockOkxLiveServer:
         self.spot_bal_eq = Decimal(spot_bal_eq)
         self.spot_liab = Decimal(spot_liab)
         self.perp_pos_contracts = Decimal(perp_pos_contracts)
+        self.avail_eq_usd = str(avail_eq_usd)
+        self.total_eq_usd = str(total_eq_usd)
         self.reject_set_leverage = reject_set_leverage
         self.unconfirmed_set_leverage = unconfirmed_set_leverage
         self.on_maker_order = on_maker_order
@@ -261,10 +266,10 @@ class _MockOkxLiveServer:
             details: list[dict[str, Any]] = [
                 {
                     "ccy": "USDT",
-                    "cashBal": "50000",
-                    "eq": "50000",
-                    "availBal": "50000",
-                    "availEq": "40000",
+                    "cashBal": self.total_eq_usd,
+                    "eq": self.total_eq_usd,
+                    "availBal": self.avail_eq_usd,
+                    "availEq": self.avail_eq_usd,
                     "liab": "0",
                     "interest": "0",
                     "ordFrozen": "0",
@@ -292,9 +297,9 @@ class _MockOkxLiveServer:
                     "code": "0",
                     "data": [
                         {
-                            "totalEq": "50000",
-                            "adjEq": "50000",
-                            "availEq": "40000",
+                            "totalEq": self.total_eq_usd,
+                            "adjEq": self.total_eq_usd,
+                            "availEq": self.avail_eq_usd,
                             "imr": str(imr),
                             "mmr": str(mmr),
                             "mgnRatio": mgn_ratio,
@@ -1341,6 +1346,150 @@ def test_startup_error_classification_is_granular(
         meta = json.loads(saved[1])
         assert meta["state_reason"] == expected_category
         assert meta["error_category"] == expected_category
+        await store.close()
+
+    asyncio.run(_run())
+
+
+def test_supervisor_live_okx_auto_leverage_before_gate_and_partial_admission(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from funding_arb.core.enums import Environment
+    from funding_arb.core.exceptions import ConfigValidationError
+
+    monkeypatch.setenv("FUNDING_ARB_OKX_RISK_DB", str(tmp_path / "sup-risk.sqlite3"))
+
+    async def _run() -> None:
+        creds = ExchangeCredentials("k", "s", "p", simulated=False)
+        store = SqliteStateStore(tmp_path / "sup-state.sqlite3")
+        await store.initialize()
+
+        def _make_sup(srv: _MockOkxLiveServer) -> TaskSupervisor:
+            return TaskSupervisor(
+                state_store=store,
+                server_env=Environment.LIVE,
+                simulated=False,
+                state_db_path=str(tmp_path / "sup-state.sqlite3"),
+                credentials_provider=lambda: creds,
+                venue=VenueId.OKX,
+                gateway_factory=lambda ex_cfg, c, bus: OkxExchangeGateway(
+                    ex_cfg, c, bus, http_transport=httpx.MockTransport(srv.handler)
+                ),
+            )
+
+        # Scenario 1: Exact screenshot case (availEq=732.06, initial 5x/5x, target=2000, auto_apply=True)
+        # Upgrades & confirms 10x/10x BEFORE evaluate_open_risk -> IMR need drops from 800.00 to 400.00 <= 732.06 -> allowed!
+        tier1_wide_perp = [{"tier": "1", "minSz": "0", "maxSz": "10000", "mmr": "0.0125", "imr": "0.05", "maxLever": "20"}]
+        tier1_wide_margin = [{"tier": "1", "minSz": "0", "maxSz": "100", "mmr": "0.02", "imr": "0.10", "maxLever": "10"}]
+        srv1 = _MockOkxLiveServer(
+            bus=AsyncEventBus(),
+            direction=ArbDirection.NEGATIVE,
+            initial_perp_lever="5",
+            initial_margin_lever="5",
+            perp_tiers=tier1_wide_perp,
+            margin_tiers=tier1_wide_margin,
+            avail_eq_usd="732.06",
+            total_eq_usd="1500",
+        )
+        sup1 = _make_sup(srv1)
+        cfg1 = _make_live_okx_config(
+            db_path=tmp_path / "sup-state.sqlite3",
+            task_id="sup-auto-10x",
+            direction=ArbDirection.NEGATIVE,
+            auto_apply_open_leverage=True,
+            target_notional_usdt="2000",
+            single_slice_usdt="500",
+        )
+        gw1 = OkxExchangeGateway(cfg1.exchange, creds, AsyncEventBus(), http_transport=httpx.MockTransport(srv1.handler))
+        await gw1.connect()
+        _, planned1 = await sup1._enforce_open_risk_gate_locked(cfg1, creds, task_id=cfg1.task.task_id, gateway=gw1)
+        assert planned1 == Decimal("2000")
+        assert len(srv1.set_leverage_posts) == 2
+        assert srv1.perp_lever == "10" and srv1.margin_lever == "10"
+        await gw1.close()
+
+        # Scenario 2: auto_apply=False with 5x/5x & availEq=732.06 -> ZERO set-leverage POSTs;
+        # full 2000 needs 800 > 732.06, clamps initial reservation to <= 1830.15 (>= 25U); if availEq=5 -> rejects (< 25U)!
+        srv2 = _MockOkxLiveServer(
+            bus=AsyncEventBus(),
+            direction=ArbDirection.NEGATIVE,
+            initial_perp_lever="5",
+            initial_margin_lever="5",
+            avail_eq_usd="732.06",
+            total_eq_usd="1500",
+        )
+        sup2 = _make_sup(srv2)
+        cfg2 = _make_live_okx_config(
+            db_path=tmp_path / "sup-state.sqlite3",
+            task_id="sup-no-auto-5x",
+            direction=ArbDirection.NEGATIVE,
+            auto_apply_open_leverage=False,
+            target_notional_usdt="2000",
+            single_slice_usdt="500",
+        )
+        gw2 = OkxExchangeGateway(cfg2.exchange, creds, AsyncEventBus(), http_transport=httpx.MockTransport(srv2.handler))
+        await gw2.connect()
+        _, planned2 = await sup2._enforce_open_risk_gate_locked(cfg2, creds, task_id=cfg2.task.task_id, gateway=gw2)
+        assert srv2.set_leverage_posts == []
+        assert Decimal("25") <= planned2 <= Decimal("1830.15")
+        await gw2.close()
+
+        srv2_low = _MockOkxLiveServer(
+            bus=AsyncEventBus(),
+            direction=ArbDirection.NEGATIVE,
+            initial_perp_lever="5",
+            initial_margin_lever="5",
+            avail_eq_usd="5",
+            total_eq_usd="1500",
+        )
+        gw2_low = OkxExchangeGateway(cfg2.exchange, creds, AsyncEventBus(), http_transport=httpx.MockTransport(srv2_low.handler))
+        await gw2_low.connect()
+        with pytest.raises(ConfigValidationError, match="不足以覆盖"):
+            await _make_sup(srv2_low)._enforce_open_risk_gate_locked(cfg2, creds, task_id="sup-low", gateway=gw2_low)
+        await gw2_low.close()
+
+        # Scenario 3: auto_apply=True but set-leverage unconfirmed / missing tiers -> fails closed with LeverageSetupError
+        srv3 = _MockOkxLiveServer(
+            bus=AsyncEventBus(),
+            direction=ArbDirection.NEGATIVE,
+            initial_perp_lever="5",
+            initial_margin_lever="5",
+            avail_eq_usd="732.06",
+            total_eq_usd="1500",
+            unconfirmed_set_leverage=True,
+        )
+        gw3 = OkxExchangeGateway(cfg1.exchange, creds, AsyncEventBus(), http_transport=httpx.MockTransport(srv3.handler))
+        await gw3.connect()
+        with pytest.raises(LeverageSetupError, match="未确认"):
+            await _make_sup(srv3)._enforce_open_risk_gate_locked(cfg1, creds, task_id="sup-unconf", gateway=gw3)
+        await gw3.close()
+
+        # Scenario 4: Confirmed 10x/10x, target=4000 (needs 800 > 732.06), single_slice=500 -> partial reservation <= 3660.30
+        srv4 = _MockOkxLiveServer(
+            bus=AsyncEventBus(),
+            direction=ArbDirection.NEGATIVE,
+            initial_perp_lever="10",
+            initial_margin_lever="10",
+            perp_tiers=tier1_wide_perp,
+            margin_tiers=tier1_wide_margin,
+            avail_eq_usd="732.06",
+            total_eq_usd="1500",
+        )
+        cfg4 = _make_live_okx_config(
+            db_path=tmp_path / "sup-state.sqlite3",
+            task_id="sup-partial-4000",
+            direction=ArbDirection.NEGATIVE,
+            auto_apply_open_leverage=True,
+            target_notional_usdt="4000",
+            single_slice_usdt="500",
+        )
+        gw4 = OkxExchangeGateway(cfg4.exchange, creds, AsyncEventBus(), http_transport=httpx.MockTransport(srv4.handler))
+        await gw4.connect()
+        _, planned4 = await _make_sup(srv4)._enforce_open_risk_gate_locked(cfg4, creds, task_id=cfg4.task.task_id, gateway=gw4)
+        assert Decimal("25") <= planned4 <= Decimal("3660.30")
+        await gw4.close()
+
         await store.close()
 
     asyncio.run(_run())

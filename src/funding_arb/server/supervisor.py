@@ -895,6 +895,54 @@ class TaskSupervisor:
                 and not creds.simulated
                 and callable(getattr(gw, "get_confirmed_cross_leverage", None))
             )
+            confirmed_perp: Decimal | None = None
+            confirmed_margin: Decimal | None = None
+            v2_reducing = False
+            if self.capital_risk_gate.v2_risk_ledger is not None:
+                v2_reducing = bool(self.capital_risk_gate.v2_risk_ledger.snapshot().get("reducing"))
+            no_global_block = (
+                not global_cfg.pause_new_tasks
+                and not global_cfg.reduce_only_mode
+                and not (callable(self._emergency_closing_provider) and self._emergency_closing_provider())
+                and not (callable(self._reconcile_blocked_provider) and self._reconcile_blocked_provider())
+                and not v2_reducing
+            )
+            if (
+                is_live_okx
+                and no_global_block
+                and cfg.task.action == ArbAction.OPEN
+                and cfg.exchange.auto_apply_open_leverage
+                and callable(getattr(gw, "ensure_open_cross_leverage", None))
+            ):
+                await gw.configure_account_for_arb(
+                    perp_symbol=cfg.task.perp_symbol,
+                    leverage=cfg.exchange.leverage,
+                    margin_mode=cfg.exchange.margin_mode,
+                )
+                planned_base_qty = (
+                    cfg.task.target_base_qty
+                    if cfg.task.target_base_qty is not None
+                    else (
+                        planned_notional / ref_price
+                        if ref_price is not None and ref_price > Decimal("0")
+                        else Decimal("0")
+                    )
+                )
+                confirmed = await gw.ensure_open_cross_leverage(
+                    base_ccy=cfg.task.symbol_base,
+                    perp_symbol=cfg.task.perp_symbol,
+                    target_perp_leverage=cfg.exchange.leverage,
+                    target_margin_leverage=cfg.exchange.margin_leverage,
+                    include_margin=(cfg.task.direction == ArbDirection.NEGATIVE),
+                    planned_add_base_qty=planned_base_qty,
+                )
+                confirmed_perp = Decimal(str(confirmed["perp"]))
+                confirmed_margin = (
+                    Decimal(str(confirmed["margin"]))
+                    if cfg.task.direction == ArbDirection.NEGATIVE
+                    else None
+                )
+
             res = await self.capital_risk_gate.evaluate_open_risk(
                 ccy=cfg.task.symbol_base,
                 spot_symbol=cfg.task.spot_symbol,
@@ -910,9 +958,44 @@ class TaskSupervisor:
                 task_min_margin_ratio=eff_min_mr,
                 perp_leverage=None if is_live_okx else Decimal(str(cfg.exchange.leverage)),
                 margin_leverage=None if is_live_okx else Decimal(str(cfg.exchange.margin_leverage)),
+                confirmed_perp_leverage=confirmed_perp,
+                confirmed_margin_leverage=confirmed_margin,
                 prefer_official_simulation=True,
             )
             if not res.allowed:
+                if (
+                    is_live_okx
+                    and cfg.task.action == ArbAction.OPEN
+                    and res.simulation_mode not in {"blocked", "unavailable", "unconfirmed_leverage"}
+                    and Decimal("25") <= res.max_allowed_notional_usdt < planned_notional
+                ):
+                    clamped_notional = res.max_allowed_notional_usdt
+                    retry_res = await self.capital_risk_gate.evaluate_open_risk(
+                        ccy=cfg.task.symbol_base,
+                        spot_symbol=cfg.task.spot_symbol,
+                        perp_symbol=cfg.task.perp_symbol,
+                        direction=cfg.task.direction,
+                        planned_notional_usdt=clamped_notional,
+                        single_slice_usdt=min(cfg.quoting.single_slice_usdt, clamped_notional),
+                        ref_price=ref_price,
+                        gateway=gw,
+                        excluding_task_id=task_id,
+                        also_exclude_task_ids=also_exclude,
+                        external_active_open_usdt=ext_open,
+                        task_min_margin_ratio=eff_min_mr,
+                        perp_leverage=None,
+                        margin_leverage=None,
+                        confirmed_perp_leverage=confirmed_perp,
+                        confirmed_margin_leverage=confirmed_margin,
+                        prefer_official_simulation=True,
+                    )
+                    if retry_res.allowed:
+                        logger.info(
+                            f"Open risk gate clamped initial reservation for {task_id} from "
+                            f"{planned_notional:.2f} to {clamped_notional:.2f} USDT "
+                            f"(confirmed perp={confirmed_perp}, margin={confirmed_margin})"
+                        )
+                        return cfg, clamped_notional
                 raise ConfigValidationError(f"全局资金与保证金风控拒绝开仓: {res.reason}")
             return cfg, planned_notional
         finally:

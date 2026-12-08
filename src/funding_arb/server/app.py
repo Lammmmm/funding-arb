@@ -1155,6 +1155,8 @@ def create_app(
             return snap
         except (ConfigValidationError, PreTradeCheckError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
         except (TaskConflictError, SymbolConflictError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
