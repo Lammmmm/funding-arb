@@ -11,7 +11,7 @@ from test_risk_v2 import frame
 
 from funding_arb.config.loader import ExchangeCredentials
 from funding_arb.config.schema import ExchangeConfig
-from funding_arb.core.enums import ArbDirection, Environment, MarginMode, VenueId
+from funding_arb.core.enums import ArbDirection, Environment, InstrumentType, MarginMode, VenueId
 from funding_arb.core.events import AsyncEventBus
 from funding_arb.core.types import now_ms
 from funding_arb.gateways.okx.gateway import OkxExchangeGateway
@@ -44,6 +44,10 @@ def test_api_policy_persists_rejects_unsafe_thresholds_and_fails_closed(tmp_path
         "/api/risk/v2/simulate?venue=okx", json={"symbol": "BTC", "direction": "negative"}
     ).json()
     assert not r["valid"] and r["max_open_usdt"] == "0" and r["reasons"]
+    assert c.get("/api/risk/v2/advisor?venue=okx").status_code == 200
+    adv = c.get("/api/risk/v2/advisor?venue=okx").json()
+    assert adv["valid"] is False and adv["reason"]
+    assert c.get("/api/risk/v2/advisor?venue=binance").status_code == 409
 
 
 def test_live_maker_requires_fresh_approved_reservation(monkeypatch):
@@ -212,5 +216,140 @@ def test_failed_repayment_blocks_next_batch_after_restart(monkeypatch, repaid):
         restarted = AccountRiskMonitor(monitor.rt)
         await restarted.verify_batch(object(), restarted.ledger.batch())
         assert (ledger.batch() is None) == repaid
+
+    asyncio.run(run())
+
+
+def test_engine_partial_borrow_admission_and_slice_clamping(monkeypatch, tmp_path):
+    from funding_arb.config.schema import AppConfig
+    from funding_arb.core.types import InstrumentMeta
+    from funding_arb.execution.engine import ArbitrageExecutionEngine
+
+    async def run():
+        cfg = AppConfig.model_validate(
+            {
+                "system": {"env": "live"},
+                "task": {
+                    "task_id": "partial-engine",
+                    "symbol_base": "BTC",
+                    "spot_symbol": "BTC-USDT",
+                    "perp_symbol": "BTC-USDT-SWAP",
+                    "direction": "negative",
+                    "action": "open",
+                    "target_notional_usdt": "1000",
+                },
+                "quoting": {"single_slice_usdt": "400"},
+            }
+        )
+        gw = OkxExchangeGateway(
+            cfg.exchange, ExchangeCredentials("", "", "", simulated=False), AsyncEventBus()
+        )
+        engine = ArbitrageExecutionEngine(cfg, gw, gw.event_bus)
+        engine._risk_ledger = RiskLedger(tmp_path / "partial-eng.sqlite3")
+        engine._risk_ledger.save(
+            engine._risk_ledger.snapshot()["policy"].model_copy(
+                update={"concentration_pct": D(100)}
+            )
+        )
+        engine._maker_meta = InstrumentMeta(
+            venue=VenueId.OKX,
+            symbol="BTC-USDT",
+            base_ccy="BTC",
+            quote_ccy="USDT",
+            inst_type=InstrumentType.MARGIN,
+            tick_size=D("0.1"),
+            lot_size=D("0.01"),
+            min_size=D("0.01"),
+            min_notional=D("5"),
+            contract_val=D("1"),
+            is_contract=False,
+        )
+        gw.ws = SimpleNamespace(trading_streams_ready=True)
+        gw.list_usdt_margin_markets = AsyncMock(return_value={"BTC-USDT"})
+        f = replace(
+            frame(),
+            borrow_cap=D("180"),
+            coins=(replace(frame().coins[0], funding_apr=D("-200")), frame().coins[1]),
+        )
+        monkeypatch.setattr(
+            "funding_arb.risk.admission.read_frame", AsyncMock(return_value=(f, D(1)))
+        )
+        assert not await engine._v2_maker_allowed(D(100), now_ms())
+        await engine._admission_job
+        assert await engine._v2_maker_allowed(D(100), now_ms())
+        assert engine._admitted_batch_usdt == D("180.00")
+        assert engine._risk_ledger.has_owner("partial-engine")
+        # Even though single_slice_usdt=400, slice is clamped to admitted_batch_usdt=180 -> 1.80 BTC
+        assert engine._compute_next_slice_qty_base(D(100)) == D("1.80")
+        engine._risk_ledger.unlock_executor("partial-engine")
+
+    asyncio.run(run())
+
+
+def test_ensure_open_cross_leverage_tier_clamping_and_noop():
+    async def run():
+        gw = OkxExchangeGateway(
+            ExchangeConfig(), ExchangeCredentials("k", "s", "p", simulated=False), AsyncEventBus()
+        )
+        posted = []
+
+        async def fake_post(path, body=None, auth=False):
+            posted.append((path, body))
+            return [{}]
+
+        # Case 1: Tier 1 (ALGO) -> sets 10x perp and 10x margin
+        async def fake_get_t1(path, params=None, auth=False):
+            if path == "/api/v5/account/balance":
+                return [{"details": [{"ccy": "ALGO", "liab": "100"}]}]
+            if path == "/api/v5/account/positions":
+                return [{"instId": "ALGO-USDT-SWAP", "mgnMode": "cross", "pos": "10"}]
+            if path == "/api/v5/public/position-tiers" and params["instType"] == "SWAP":
+                return [{"tier": "1", "maxSz": "10000", "maxLever": "50"}]
+            if path == "/api/v5/public/position-tiers" and params["instType"] == "MARGIN":
+                return [{"tier": "1", "maxSz": "50000", "maxLever": "10"}]
+            if path == "/api/v5/account/leverage-info" and "instId" in params:
+                return [{"lever": "5"}]
+            if path == "/api/v5/account/leverage-info" and "ccy" in params:
+                return [{"lever": "5"}]
+            return []
+
+        gw.http.get = fake_get_t1
+        gw.http.post = fake_post
+        res1 = await gw.ensure_open_cross_leverage(
+            base_ccy="ALGO", perp_symbol="ALGO-USDT-SWAP", target_perp_leverage=10, target_margin_leverage=10
+        )
+        assert res1 == {"perp": 10, "margin": 10}
+        assert len(posted) == 2
+        assert posted[0][1] == {"instId": "ALGO-USDT-SWAP", "lever": "10", "mgnMode": "cross"}
+        assert posted[1][1] == {"ccy": "ALGO", "lever": "10", "mgnMode": "cross"}
+
+        # Case 2: Tier 2 (WLFI margin 9.09x) -> clamps margin to 8x, skips POST if already 10x/8x
+        posted.clear()
+
+        async def fake_get_t2(path, params=None, auth=False):
+            if path == "/api/v5/account/balance":
+                return [{"details": [{"ccy": "WLFI", "liab": "165000"}]}]
+            if path == "/api/v5/account/positions":
+                return [{"instId": "WLFI-USDT-SWAP", "mgnMode": "cross", "pos": "15149"}]
+            if path == "/api/v5/public/position-tiers" and params["instType"] == "SWAP":
+                return [{"tier": "1", "maxSz": "37500", "maxLever": "10"}]
+            if path == "/api/v5/public/position-tiers" and params["instType"] == "MARGIN":
+                return [
+                    {"tier": "1", "maxSz": "150000", "maxLever": "10"},
+                    {"tier": "2", "maxSz": "250000", "maxLever": "9.09"},
+                ]
+            if path == "/api/v5/account/leverage-info" and "instId" in params:
+                return [{"lever": "3"}]
+            if path == "/api/v5/account/leverage-info" and "ccy" in params:
+                return [{"lever": "8"}]
+            return []
+
+        gw.http.get = fake_get_t2
+        res2 = await gw.ensure_open_cross_leverage(
+            base_ccy="WLFI", perp_symbol="WLFI-USDT-SWAP", target_perp_leverage=10, target_margin_leverage=10
+        )
+        assert res2 == {"perp": 10, "margin": 8}
+        assert len(posted) == 1
+        assert posted[0][1] == {"instId": "WLFI-USDT-SWAP", "lever": "10", "mgnMode": "cross"}
 
     asyncio.run(run())

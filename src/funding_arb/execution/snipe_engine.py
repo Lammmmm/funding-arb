@@ -1716,6 +1716,8 @@ class BorrowSnipeEngine:
                 public_rate_daily=pub_rate_daily,
                 max_loan_base=max_loan_base,
                 max_loan_error=max_loan_err,
+                available_margin_usd=(health.available_margin_usd if health is not None else None),
+                spot_leverage=risk_cfg.planned_margin_leverage,
                 conservative_net_apr_pct=yld.conservative_net_apr_pct,
                 min_conservative_apr_pct=eff_min_apr,
                 target_notional_usdt=rec.remaining_notional_usdt,
@@ -1881,6 +1883,31 @@ class BorrowSnipeEngine:
                 margin_leverage=Decimal(str(risk_cfg.planned_margin_leverage)),
                 prefer_official_simulation=True,
             )
+            if (
+                not margin_check.allowed
+                and Decimal("25") <= margin_check.max_allowed_notional_usdt < requested_batch
+            ):
+                clamped_batch = margin_check.max_allowed_notional_usdt
+                retry_check = await self.capital_risk_gate.evaluate_open_risk(
+                    ccy=rec.ccy,
+                    spot_symbol=rec.spot_symbol,
+                    perp_symbol=rec.perp_symbol,
+                    direction=rec.direction,
+                    planned_notional_usdt=clamped_batch,
+                    single_slice_usdt=clamped_batch,
+                    ref_price=spot_px or perp_px,
+                    gateway=gw,
+                    health=health,
+                    balances=balances,
+                    swap_positions=positions,
+                    excluding_task_id=rec.task_id,
+                    perp_leverage=Decimal(str(risk_cfg.planned_perp_leverage)),
+                    margin_leverage=Decimal(str(risk_cfg.planned_margin_leverage)),
+                    prefer_official_simulation=True,
+                )
+                if retry_check.allowed:
+                    requested_batch = clamped_batch
+                    margin_check = retry_check
             if not margin_check.allowed:
                 next_sec = self._compute_next_poll_interval(rec, BorrowStatus.WAITING)
                 updated = replace(

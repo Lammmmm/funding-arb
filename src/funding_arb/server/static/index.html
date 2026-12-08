@@ -171,8 +171,10 @@
           <label>借币年化 %<input name="borrow_apr_pct" type="number" min="0" step="any" placeholder="实际值"></label>
           <label>资金费年化 %（带符号）<input name="funding_apr_pct" type="number" step="any" placeholder="实际值"></label>
           <button class="btn btn-primary" type="submit">计算容量</button>
+          <button class="btn btn-secondary" type="button" id="v2-advisor-btn">资金效率与杠杆优化体检</button>
         </form>
         <div id="v2-output" aria-live="polite"></div>
+        <div id="v2-advisor-output" aria-live="polite"></div>
       </section>
       <div class="capital-sizing-section">
         <form id="capital-params-form" class="inline-filter-bar capital-param-bar">
@@ -182,11 +184,11 @@
           </label>
           <label title="新开永续合约腿计划使用的杠杆倍数">
             永续杠杆 (x)
-            <input id="cap-perp-lev" type="number" min="1" max="20" step="1" value="3" />
+            <input id="cap-perp-lev" type="number" min="1" max="20" step="1" value="10" />
           </label>
-          <label title="反套杠杆借币卖空腿估算占用保证金比例（通常 2~3x）">
+          <label title="反套杠杆借币卖空腿估算占用保证金比例">
             借币杠杆 (x)
-            <input id="cap-margin-lev" type="number" min="1" max="10" step="0.5" value="3" />
+            <input id="cap-margin-lev" type="number" min="1" max="10" step="0.5" value="10" />
           </label>
           <label title="为防 Maker 成交后 Taker 对冲单被拒单而保留的保证金缓冲占比">
             对冲预留 (%)
@@ -557,7 +559,11 @@
               </label>
               <label>
                 合约杠杆倍数
-                <input id="f-leverage" type="number" min="1" max="20" value="3" required />
+                <input id="f-leverage" type="number" min="1" max="20" value="10" required />
+              </label>
+              <label>
+                借币杠杆倍数
+                <input id="f-margin-leverage" type="number" min="1" max="10" value="10" required />
               </label>
             </div>
 
@@ -812,12 +818,13 @@
       </div>
 
       <form id="v2-risk-form" class="inline-filter-bar">
-        <label>单币种上限(%权益)<input id="gr-single-coin-pct" type="text" value="5" /></label>
-        <label>总策略上限(%权益)<input id="gr-total-pct" type="text" value="50" /></label>
+        <label class="filter-check"><input id="gr-single-coin-cap-enabled" type="checkbox" /><span>启用单币种上限限制</span></label>
+        <label>单币种上限(%权益)<input id="gr-single-coin-pct" type="text" value="120" /></label>
+        <label>总策略上限(%权益)<input id="gr-total-pct" type="text" value="350" /></label>
         <label>单次执行上限(U)<input id="gr-single-exec" type="text" value="500" /></label>
         <label>活跃建仓上限<input id="gr-max-active" type="number" min="1" max="20" value="3" /></label>
         <label class="filter-check"><input id="gr-margin-gate-enabled" type="checkbox" /><span>启用维持保证金率限制下单</span></label>
-        <label>最低维持保证金率(%)<input id="gr-min-margin-pct" type="text" value="150" /></label>
+        <label>最低维持保证金率(%)<input id="gr-min-margin-pct" type="text" value="300" /></label>
         <label>最低保守APR(%)<input id="gr-min-apr" type="text" value="30" /></label>
         <label>退出滞回APR(%)<input id="gr-exit-apr" type="text" value="10" /></label>
         <label>持久性折扣<input id="gr-discount" type="text" value="0.7" /></label>

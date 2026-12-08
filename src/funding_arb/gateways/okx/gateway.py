@@ -404,6 +404,109 @@ class OkxExchangeGateway(BaseExchangeGateway):
             raise PreTradeCheckError("OKX /api/v5/account/set-auto-loan returned autoLoan=false")
         self._auto_loan_enabled = True
 
+    async def ensure_open_cross_leverage(
+        self,
+        *,
+        base_ccy: str,
+        perp_symbol: str,
+        target_perp_leverage: int = 10,
+        target_margin_leverage: int = 10,
+        include_margin: bool = True,
+    ) -> dict[str, int]:
+        """Set OKX cross-margin perp/margin leverages within current OKX tier ceilings."""
+        ccy_u = base_ccy.strip().upper()
+        perp_u = perp_symbol.strip().upper()
+        inst_family = f"{ccy_u}-USDT"
+
+        def _pick_tier(rows: list[dict[str, Any]], qty: Decimal) -> tuple[int, dict[str, Any]]:
+            sorted_rows = sorted(rows, key=lambda r: int(r["tier"]))
+            for idx, r in enumerate(sorted_rows, start=1):
+                if qty <= Decimal(str(r["maxSz"])):
+                    return idx, r
+            return len(sorted_rows), sorted_rows[-1]
+
+        bal_rows, pos_rows, perp_tiers, perp_lev_rows = await asyncio.gather(
+            self.http.get("/api/v5/account/balance", auth=True),
+            self.http.get("/api/v5/account/positions", auth=True),
+            self.http.get(
+                "/api/v5/public/position-tiers",
+                params={"instType": "SWAP", "tdMode": "cross", "instFamily": inst_family},
+                auth=False,
+            ),
+            self.http.get(
+                "/api/v5/account/leverage-info",
+                params={"instId": perp_u, "mgnMode": "cross"},
+                auth=True,
+            ),
+        )
+        if not perp_tiers:
+            raise PreTradeCheckError(f"{perp_u}: 缺少 OKX 永续保证金阶梯")
+
+        perp_contracts = Decimal("0")
+        for row in pos_rows:
+            if str(row.get("instId") or "").upper() == perp_u and row.get("mgnMode") == "cross":
+                perp_contracts = abs(Decimal(str(row.get("pos") or "0")))
+                break
+        _, p_tier = _pick_tier(perp_tiers, perp_contracts)
+        safe_perp = min(
+            max(1, int(target_perp_leverage)),
+            max(1, int(Decimal(str(p_tier["maxLever"])))),
+        )
+        cur_perp = (
+            Decimal(str(perp_lev_rows[0]["lever"]))
+            if perp_lev_rows and perp_lev_rows[0].get("lever")
+            else None
+        )
+        if cur_perp != Decimal(safe_perp):
+            await self.http.post(
+                "/api/v5/account/set-leverage",
+                body={"instId": perp_u, "lever": str(safe_perp), "mgnMode": "cross"},
+                auth=True,
+            )
+
+        safe_margin = max(1, min(10, int(target_margin_leverage)))
+        if include_margin:
+            margin_tiers, margin_lev_rows = await asyncio.gather(
+                self.http.get(
+                    "/api/v5/public/position-tiers",
+                    params={"instType": "MARGIN", "tdMode": "cross", "ccy": ccy_u},
+                    auth=False,
+                ),
+                self.http.get(
+                    "/api/v5/account/leverage-info",
+                    params={"ccy": ccy_u, "mgnMode": "cross"},
+                    auth=True,
+                ),
+            )
+            if margin_tiers:
+                debt_base = Decimal("0")
+                if bal_rows:
+                    for det in bal_rows[0].get("details", []):
+                        if str(det.get("ccy") or "").upper() == ccy_u:
+                            debt_base = abs(Decimal(str(det.get("liab") or "0")))
+                            break
+                m_idx, m_tier = _pick_tier(margin_tiers, debt_base)
+                m_max_dec = Decimal(str(m_tier["maxLever"]))
+                m_max_int = max(1, int(m_max_dec))
+                if m_idx > 1 and (m_max_dec - Decimal(m_max_int)) < Decimal("0.5") and m_max_int > 1:
+                    tier_safe_m = m_max_int - 1
+                else:
+                    tier_safe_m = m_max_int
+                safe_margin = min(max(1, int(target_margin_leverage)), tier_safe_m)
+                cur_margin = (
+                    Decimal(str(margin_lev_rows[0]["lever"]))
+                    if margin_lev_rows and margin_lev_rows[0].get("lever")
+                    else None
+                )
+                if cur_margin != Decimal(safe_margin):
+                    await self.http.post(
+                        "/api/v5/account/set-leverage",
+                        body={"ccy": ccy_u, "lever": str(safe_margin), "mgnMode": "cross"},
+                        auth=True,
+                    )
+
+        return {"perp": safe_perp, "margin": safe_margin}
+
     async def get_net_position_base(
         self, symbol: str, inst_type: InstrumentType
     ) -> Decimal:

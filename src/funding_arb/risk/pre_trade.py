@@ -24,7 +24,13 @@ class PreTradeChecker:
         self.config = config
         self.gateway = gateway
 
-    async def verify_all(self, ref_price: Decimal, *, queue_quota: bool = False) -> None:
+    async def verify_all(
+        self,
+        ref_price: Decimal,
+        *,
+        queue_quota: bool = False,
+        allow_partial_borrow: bool = False,
+    ) -> None:
         health = await self.gateway.get_account_health()
         min_mr = self.config.risk.min_margin_ratio
         if min_mr is not None and health.margin_ratio is not None and health.margin_ratio < min_mr:
@@ -72,6 +78,10 @@ class PreTradeChecker:
                     borrow.annualized_apr_pct,
                 )
             required_base = self.config.task.compute_required_base_qty(ref_price)
+            if allow_partial_borrow and ref_price > Decimal("0"):
+                slice_base = self.config.quoting.single_slice_usdt / ref_price
+                partial_floor = Decimal("25") / ref_price
+                required_base = min(required_base, min(slice_base, partial_floor) if slice_base >= partial_floor else slice_base)
             if not queue_quota and borrow.max_borrowable < required_base:
                 raise PreTradeCheckError(
                     f"Insufficient borrow quota for {self.config.task.symbol_base}: "

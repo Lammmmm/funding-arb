@@ -1,7 +1,7 @@
 """Pydantic v2 API & WebSocket schemas with strict Decimal-string financial serialization."""
 
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
@@ -85,7 +85,8 @@ class ExchangeCreateParams(BaseModel):
 
     account_mode: AccountMode | None = None
     margin_mode: MarginMode = MarginMode.CROSS
-    leverage: int = Field(default=3, ge=1, le=20)
+    leverage: int = Field(default=10, ge=1, le=20)
+    margin_leverage: int = Field(default=10, ge=1, le=10)
     pos_mode: PositionMode = PositionMode.NET
     recv_window_ms: int = Field(default=5000, ge=1000, le=60000)
 
@@ -204,6 +205,7 @@ class TaskCreateRequest(BaseModel):
                 account_mode=eff_account_mode,
                 margin_mode=self.exchange.margin_mode,
                 leverage=self.exchange.leverage,
+                margin_leverage=self.exchange.margin_leverage,
                 pos_mode=self.exchange.pos_mode,
                 recv_window_ms=self.exchange.recv_window_ms,
             ),
@@ -445,6 +447,46 @@ class PortfolioCloseNowRequest(BaseModel):
     notional_usdt: SafeDecimal | None = Field(default=None, gt=Decimal("0"))
 
 
+class PortfolioRebalanceRequest(BaseModel):
+    """REST payload for dual-leg delta rebalance (`add` or `reduce`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    spot_symbol: str = Field(min_length=3)
+    perp_symbol: str = Field(min_length=3)
+    direction: ArbDirection
+    mode: Literal["add", "reduce"]
+    dry_run: bool = False
+
+
+class PortfolioRebalanceResponse(BaseModel):
+    executed: bool
+    dry_run: bool
+    mode: Literal["add", "reduce"]
+    direction: str
+    action_label: str
+    leg_type: str
+    inst_type: str
+    symbol: str
+    side: str
+    qty_base: str
+    exchange_size: str
+    ref_price: str
+    estimated_notional_usdt: str
+    current_spot_base: str
+    current_perp_base: str
+    current_net_delta_base: str
+    current_net_delta_usdt: str
+    projected_net_delta_base: str
+    projected_net_delta_usdt: str
+    client_order_id: str | None = None
+    exchange_order_id: str | None = None
+    order_status: str | None = None
+    filled_qty_base: str | None = None
+    post_net_delta_base: str | None = None
+    post_net_delta_usdt: str | None = None
+
+
 class CloseDraftResponse(BaseModel):
     source_task_id: str
     source_direction: str
@@ -590,8 +632,8 @@ class StressScenarioResponse(BaseModel):
 
 class CapitalSizingParamsResponse(BaseModel):
     target_margin_ratio: str = "2.00"
-    planned_perp_leverage: str = "3"
-    planned_margin_leverage: str = "3"
+    planned_perp_leverage: str = "10"
+    planned_margin_leverage: str = "10"
     reserve_margin_pct: str = "10"
     spot_collateral_discount: str = "0.85"
     assumed_perp_mmr_pct: str | None = None

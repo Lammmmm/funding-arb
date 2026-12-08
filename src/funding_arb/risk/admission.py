@@ -26,9 +26,20 @@ class Simulation(BaseModel):
     borrow_leverage: Positive | None = None
     borrow_apr_pct: Decimal | None = Field(default=None, ge=0)
     funding_apr_pct: Decimal | None = None
+    portfolio_mode: bool = False
 
 
-def scenario(frame, target, direction, policy, payload, usd, leverage):
+def scenario(
+    frame,
+    target,
+    direction,
+    policy,
+    payload,
+    usd,
+    leverage,
+    *,
+    portfolio_leverages: dict[str, tuple[Decimal, Decimal]] | None = None,
+):
     perp, spot = leverage
     qty = payload.amount_usdt * usd / target.px
     negative = direction == ArbDirection.NEGATIVE
@@ -36,24 +47,75 @@ def scenario(frame, target, direction, policy, payload, usd, leverage):
     s_tier = tier_at(target.margin_tiers, target.debt + (qty if negative else ZERO))
     if perp > p_tier.max_leverage or negative and spot > s_tier.max_leverage:
         return dict(perp=perp, borrow=spot, supported=False, reason="超过交易所该档杠杆上限")
-    simulated = replace(target, perp_lever=perp, spot_lever=spot)
-    old = target.margins(target.debt, target.perp, target.px, target.mark)
-    new = simulated.margins(target.debt, target.perp, target.px, target.mark)
-    diff = new[1] - old[1]
+
+    lev_map: dict[str, tuple[Decimal, Decimal]] = dict(portfolio_leverages or {})
+    lev_map[target.symbol] = (perp, spot)
+
+    new_coins = []
+    imr_diff = ZERO
+    for c in frame.coins:
+        if c.symbol in lev_map:
+            new_p_lev, new_s_lev = lev_map[c.symbol]
+            if c.perp != 0:
+                cp_tier = tier_at(c.perp_tiers, abs(c.perp))
+                if new_p_lev > cp_tier.max_leverage:
+                    return dict(
+                        perp=perp,
+                        borrow=spot,
+                        supported=False,
+                        reason=f"{c.symbol} 永续杠杆超过当前阶梯上限 {cp_tier.max_leverage}x",
+                    )
+            if c.debt > 0:
+                cm_tier = tier_at(c.margin_tiers, c.debt)
+                if new_s_lev > cm_tier.max_leverage:
+                    return dict(
+                        perp=perp,
+                        borrow=spot,
+                        supported=False,
+                        reason=f"{c.symbol} 借币杠杆超过当前阶梯上限 {cm_tier.max_leverage}x",
+                    )
+            sim_c = replace(c, perp_lever=new_p_lev, spot_lever=new_s_lev)
+            old_m = c.margins(c.debt, c.perp, c.px, c.mark)
+            new_m = sim_c.margins(c.debt, c.perp, c.px, c.mark)
+            imr_diff += new_m[1] - old_m[1]
+            new_coins.append(sim_c)
+        else:
+            new_coins.append(c)
+
+    actual = leverage == (target.perp_lever, target.spot_lever) and not portfolio_leverages
+    sim_imr = max(ZERO, frame.imr + imr_diff)
+    sim_avail = frame.available - imr_diff
+    sim_exchange_cap = frame.exchange_cap
+    sim_borrow_cap = frame.borrow_cap
+    if not actual:
+        sim_exchange_cap = (
+            frame.order_size_cap_usd
+            if frame.order_size_cap_usd is not None
+            else max(frame.exchange_cap, target.perp_tiers[-1].end * target.px)
+        )
+        if negative and frame.borrow_limit_source == "account_margin":
+            sim_borrow_cap = max(ZERO, sim_avail) * spot
+            if frame.borrow_surplus_usd is not None:
+                sim_borrow_cap = min(sim_borrow_cap, frame.borrow_surplus_usd)
+
     f = replace(
         frame,
-        coins=tuple(simulated if c.symbol == target.symbol else c for c in frame.coins),
-        imr=max(ZERO, frame.imr + diff),
-        available=frame.available - diff,
+        coins=tuple(new_coins),
+        imr=sim_imr,
+        available=sim_avail,
+        exchange_cap=sim_exchange_cap,
+        borrow_cap=sim_borrow_cap,
     )
     ev = Evaluator(f, target.symbol, direction, policy)
     r = ev.report(payload.amount_usdt * usd, now_ms())
-    actual = leverage == (target.perp_lever, target.spot_lever)
     return dict(
         perp=perp,
         borrow=spot,
         supported=True,
         actual_settings=actual,
+        is_simulated=not actual,
+        portfolio_applied=bool(portfolio_leverages),
+        notice="" if actual else "模拟容量（需手动在 OKX 调整对应杠杆后生效，非当前即时委托上限）",
         admissible=actual
         and not r["reasons"]
         and r["minimum_open"] <= qty * target.px <= r["max_open"],
@@ -64,6 +126,7 @@ def scenario(frame, target, direction, policy, payload, usd, leverage):
         imr_pct=r["projected_imr_pct"],
         gross_leverage=r["projected_gross_leverage"],
         stress_mm=r["stress"]["standard"]["mm"],
+        extreme_stress_mm=r["stress"]["extreme_up"]["mm"],
     )
 
 
@@ -79,10 +142,16 @@ async def assess(
     max_borrow_apr=None,
     remaining_base=None,
     slice_base=None,
+    allow_partial=False,
+    parent_snipe_task_id=None,
 ):
     state = ledger.snapshot()
-    if owner and state["owner"] not in (None, owner):
-        raise AdmissionDenied("其他任务已预占账户资金")
+    if owner:
+        conflict = ledger.symbol_conflict(
+            request.symbol, owner=owner, parent_snipe_task_id=parent_snipe_task_id
+        )
+        if conflict:
+            raise AdmissionDenied(conflict)
     if (
         request.direction == ArbDirection.NEGATIVE
         and request.symbol + "-USDT" not in await gateway.list_usdt_margin_markets()
@@ -100,8 +169,12 @@ async def assess(
         reasons.append("上个双边减仓批次尚未通过实盘复核")
     if reducing:
         reasons.append("减仓期间暂停开仓，等待达到恢复目标")
-    if state["owner"] and state["owner"] != owner:
-        reasons.append("全局资金已由另一个未结算任务预占")
+    if owner:
+        conflict = ledger.symbol_conflict(
+            request.symbol, owner=owner, parent_snipe_task_id=parent_snipe_task_id
+        )
+        if conflict:
+            reasons.append(conflict)
     ev = Evaluator(f, request.symbol, request.direction, state["policy"])
     target = ev.target
     negative = request.direction == ArbDirection.NEGATIVE
@@ -120,7 +193,18 @@ async def assess(
     amount = request.amount_usdt * usd
     if remaining_base is not None:
         amount = max(amount, remaining_base * max(target.mark, target.px))
-    r = await asyncio.to_thread(ev.report, amount, now_ms())
+    other_reserved = ledger.other_reserved_usd(
+        owner=owner, parent_snipe_task_id=parent_snipe_task_id
+    )
+    slice_usd = slice_base * target.px if slice_base is not None else None
+    r = await asyncio.to_thread(
+        ev.report,
+        amount,
+        now_ms(),
+        other_reserved_usd=other_reserved,
+        slice_usd=slice_usd,
+    )
+    policy = state["policy"]
     r.update(
         symbol=request.symbol,
         direction=request.direction,
@@ -134,24 +218,57 @@ async def assess(
         perp_leverage=target.perp_lever,
         interest_base=target.accrued_interest,
         debt_base=target.debt,
-        reserved_usd=state["reserved_usd"],
+        reserved_usd=state["total_reserved_usd"],
         reducing=bool(reducing),
     )
     r["max_open_usdt"] = (r["max_open"] / usd).quantize(CENT, rounding=ROUND_DOWN)
     r["complete_pairs"] = int(r["max_open_usdt"] / 1000)
     if owner:
-        if r["reasons"] or amount <= 0 or not r["minimum_open"] <= amount <= r["max_open"]:
+        if r["reasons"] or amount <= 0 or r["max_open"] <= 0:
             raise AdmissionDenied("；".join(r["reasons"]) or f"{r['bottleneck']}：开仓额度不足")
-        if slice_base is not None and slice_base * target.px < r["minimum_open"]:
-            raise AdmissionDenied("单批双腿数量无法满足最小下单量或组合集中度")
+        if amount <= r["max_open"]:
+            if amount < r["minimum_open"]:
+                raise AdmissionDenied("；".join(r["reasons"]) or f"{r['bottleneck']}：低于最小委托数量")
+            admitted_usd = amount
+            partial_admitted = False
+        elif allow_partial and r["max_open"] >= max(r["minimum_open"], policy.min_partial_open_usd):
+            admitted_usd = r["max_open"]
+            partial_admitted = True
+        else:
+            raise AdmissionDenied("；".join(r["reasons"]) or f"{r['bottleneck']}：开仓额度不足")
+        if slice_base is not None and min(slice_base * target.px, admitted_usd) < f.minimum_usd:
+            raise AdmissionDenied("单批双腿数量无法满足最小下单量")
         ledger.lock_executor(owner)
         try:
-            ledger.claim(owner, amount, state["revision"], f.ts_ms, now_ms())
+            ledger.claim(
+                owner,
+                admitted_usd,
+                state["revision"],
+                f.ts_ms,
+                now_ms(),
+                symbol=request.symbol,
+                parent_snipe_task_id=parent_snipe_task_id,
+            )
         except Exception:
-            if ledger.snapshot()["owner"] != owner:
-                ledger.unlock_executor()
+            if not ledger.has_owner(owner):
+                ledger.unlock_executor(owner)
             raise
-        r.update(revision=state["revision"], reserved_usdt=request.amount_usdt)
+        admitted_usdt = (admitted_usd / usd).quantize(CENT, rounding=ROUND_DOWN)
+        r.update(
+            revision=state["revision"],
+            reserved_usdt=admitted_usdt,
+            admitted_open_usd=admitted_usd,
+            admitted_open_usdt=admitted_usdt,
+            partial_admitted=partial_admitted,
+        )
+    else:
+        admitted_usd = min(amount, r["max_open"]) if amount > 0 else ZERO
+        admitted_usdt = (admitted_usd / usd).quantize(CENT, rounding=ROUND_DOWN)
+        r.update(
+            admitted_open_usd=admitted_usd,
+            admitted_open_usdt=admitted_usdt,
+            partial_admitted=bool(amount > r["max_open"] > ZERO),
+        )
     if compare:
         combos = [(3, 3), (5, 3), (5, 5), (10, 5), (10, 10)]
         chosen = (

@@ -130,6 +130,10 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False):
     # Sequence currencies to respect per-endpoint exchange rate limits.
     coins = []
     cap = borrow = depth = ZERO
+    target_surplus_usd = None
+    order_size_cap = None
+    spot_max_size_usd = None
+    swap_max_size_usd = None
     for base in symbols:
         pair = f"{base}-USDT"
         swap = pair + "-SWAP"
@@ -197,6 +201,8 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False):
             rates = await one("account/interest-limits", ccy=base)
             rate = next((r for r in rates.get("records", []) if r.get("ccy") == base), {})
             apr = number(rate, "rate") * 365 * 100
+            if base == symbol and rate.get("surplusLmt") not in (None, ""):
+                target_surplus_usd = number(rate, "surplusLmt") * px
         coin = Coin(
             base,
             number(wallet, "eq", signed=True) if wallet else ZERO,
@@ -264,9 +270,14 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False):
         )
         # SPOT maxBuy is base, maxSell is quote for this account mode. Market-order SPOT
         # maxMktSz is quote currency, limit-order maxLmtSz is base.
-        cap = min(
-            number(spot_size, "maxSell") * usd if neg else number(spot_size, "maxBuy") * px,
-            exchange_size_to_base_qty(number(swap_size, "maxBuy" if neg else "maxSell"), meta) * px,
+        spot_max_size_usd = (
+            number(spot_size, "maxSell") * usd if neg else number(spot_size, "maxBuy") * px
+        )
+        swap_max_size_usd = (
+            exchange_size_to_base_qty(number(swap_size, "maxBuy" if neg else "maxSell"), meta)
+            * px
+        )
+        order_size_cap = min(
             exchange_size_to_base_qty(number(raw_inst, "maxMktSz"), meta) * px,
             exchange_size_to_base_qty(number(raw_inst, "maxLmtSz"), meta) * px,
             number(raw_spot, "maxLmtSz") * px,
@@ -275,7 +286,8 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False):
         for inst in (raw_inst, raw_spot):
             for key in ("maxLmtAmt", "maxMktAmt"):
                 if inst.get(key) not in (None, "", "0"):
-                    cap = min(cap, number(inst, key))
+                    order_size_cap = min(order_size_cap, number(inst, key))
+        cap = min(spot_max_size_usd, swap_max_size_usd, order_size_cap)
         if neg and not closing:
             loans = await gw.get_max_borrowable_batch([pair])
             if pair not in loans:
@@ -314,9 +326,25 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False):
         issues.append("账户存在未终结委托或冻结保证金，等待对账后放行")
     if neg and not closing and config.get("autoLoan") is not True:
         issues.append("账户未启用自动借币")
+    avail_eq = number(balance, "availEq")
+    borrow_limit_source = None
+    if direction == ArbDirection.NEGATIVE and not closing:
+        target_coin = next(c for c in coins if c.symbol == symbol)
+        if target_surplus_usd is not None and (
+            target_surplus_usd <= ZERO or borrow >= target_surplus_usd * D("0.95")
+        ):
+            borrow_limit_source = "account_surplus_limit"
+        elif (borrow <= ZERO and avail_eq <= ZERO) or (
+            avail_eq * target_coin.spot_lever > ZERO
+            and borrow >= avail_eq * target_coin.spot_lever * D("0.95")
+            and (target_surplus_usd is None or borrow < target_surplus_usd * D("0.90"))
+        ):
+            borrow_limit_source = "account_margin"
+        else:
+            borrow_limit_source = "pool_liquidity"
     return Frame(
         e,
-        number(balance, "availEq"),
+        avail_eq,
         im,
         mm,
         ratio,
@@ -331,4 +359,9 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False):
         step_usd,
         minimum_usd,
         market_max_lever,
+        target_surplus_usd,
+        borrow_limit_source,
+        order_size_cap,
+        spot_max_size_usd,
+        swap_max_size_usd,
     ), usd

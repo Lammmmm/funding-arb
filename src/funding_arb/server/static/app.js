@@ -1805,6 +1805,8 @@
               ? `${p.funding_rate_pct}% / ${p.predicted_rate_pct ?? "--"}%`
               : "--";
           const netAprStr = p.net_apr_pct != null ? `${p.net_apr_pct}%` : "--";
+          const canRebalance = Math.abs(Number(p.net_delta_usdt || 0)) >= 1;
+          const rebalTitle = canRebalance ? "按当前净敞口一键补齐/减仓拉平双腿" : "双腿已基本对齐，无需拉平";
           return `
             <tr>
               <td>
@@ -1836,6 +1838,26 @@
                     data-dir="${escapeHtml(p.direction)}"
                     data-mode="position"
                   >详情</button>
+                  <button
+                    type="button"
+                    class="btn btn-primary btn-sm btn-portfolio-rebalance"
+                    data-spot="${escapeHtml(p.spot_symbol)}"
+                    data-perp="${escapeHtml(p.perp_symbol)}"
+                    data-dir="${escapeHtml(p.direction)}"
+                    data-mode="add"
+                    title="${rebalTitle}"
+                    ${canRebalance ? "" : "disabled"}
+                  >加仓拉平</button>
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-sm btn-portfolio-rebalance"
+                    data-spot="${escapeHtml(p.spot_symbol)}"
+                    data-perp="${escapeHtml(p.perp_symbol)}"
+                    data-dir="${escapeHtml(p.direction)}"
+                    data-mode="reduce"
+                    title="${rebalTitle}"
+                    ${canRebalance ? "" : "disabled"}
+                  >减仓拉平</button>
                   <button
                     type="button"
                     class="btn btn-warn btn-sm btn-portfolio-close-now"
@@ -1884,6 +1906,63 @@
             await Promise.all([loadTasks(), loadAccountCapital(true), loadPortfolio(true)]);
           } catch (err) {
             showToast(`一键平仓失败: ${err.message}`, "error");
+          } finally {
+            btn.disabled = false;
+          }
+        });
+      });
+      tbody.querySelectorAll(".btn-portfolio-rebalance").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const spotSymbol = btn.dataset.spot;
+          const perpSymbol = btn.dataset.perp;
+          const direction = btn.dataset.dir;
+          const mode = btn.dataset.mode;
+          const modeLabel = mode === "add" ? "加仓拉平" : "减仓拉平";
+          btn.disabled = true;
+          try {
+            const preview = await apiFetch(withVenue("/api/portfolio/rebalance"), {
+              method: "POST",
+              body: JSON.stringify({
+                spot_symbol: spotSymbol,
+                perp_symbol: perpSymbol,
+                direction,
+                mode,
+                dry_run: true,
+              }),
+            });
+            const sideTxt = preview.side === "buy" ? "买入" : "卖出";
+            const envTag = state.simulated ? "模拟盘" : "实盘";
+            const ok = window.confirm(
+              `[${envTag} ${modeLabel}] ${preview.action_label}\n` +
+                `交易标的: ${preview.symbol} (${sideTxt} ${preview.qty_base}, 约 ${preview.estimated_notional_usdt} U)\n` +
+                `当前净敞口: ${preview.current_net_delta_base} (${preview.current_net_delta_usdt} U)\n` +
+                `预计拉平后: ${preview.projected_net_delta_base} (${preview.projected_net_delta_usdt} U)\n\n` +
+                `确认以市价单立即执行？`
+            );
+            if (!ok) return;
+            const res = await apiFetch(withVenue("/api/portfolio/rebalance"), {
+              method: "POST",
+              body: JSON.stringify({
+                spot_symbol: spotSymbol,
+                perp_symbol: perpSymbol,
+                direction,
+                mode,
+                dry_run: false,
+              }),
+            });
+            showToast(
+              `${modeLabel}已执行 (${res.action_label} ${res.qty_base})，拉平后净敞口 ${res.post_net_delta_base ?? res.projected_net_delta_base}`,
+              "success"
+            );
+            await Promise.all([
+              loadPortfolio(true),
+              loadAccountCapital(true),
+              loadTasks(),
+              loadV2ManagedPositions(),
+              loadV2RiskConfig(),
+            ]);
+          } catch (err) {
+            showToast(`${modeLabel}失败: ${err.message}`, "error");
           } finally {
             btn.disabled = false;
           }
@@ -2253,6 +2332,7 @@
           : null,
       exchange: {
         leverage: Number(document.getElementById("f-leverage").value),
+        margin_leverage: Number(document.getElementById("f-margin-leverage")?.value || 10),
         ...(state.venue === "binance"
           ? { account_mode: document.getElementById("f-account-mode").value }
           : {}),
@@ -3218,6 +3298,7 @@
       "f-taker-mode",
       "f-max-slippage",
       "f-leverage",
+      "f-margin-leverage",
       "f-account-mode",
     ].forEach((id) => {
       const el = document.getElementById(id);
@@ -3235,7 +3316,10 @@
       document.getElementById("f-min-basis-bps").value = "-5.0";
       document.getElementById("f-taker-mode").value = "market";
       document.getElementById("f-max-slippage").value = "20.0";
-      document.getElementById("f-leverage").value = "3";
+      document.getElementById("f-leverage").value = "10";
+      if (document.getElementById("f-margin-leverage")) {
+        document.getElementById("f-margin-leverage").value = "10";
+      }
       syncSmartAdvancedDefaults({ force: true });
       showToast("已恢复推荐默认参数");
     });
@@ -3483,10 +3567,22 @@
   const riskFields = {
     normal: "正常开仓 MM（倍）", post_open: "开仓最低 MM（倍）", reduce: "减仓 MM（倍）",
     emergency: "紧急 MM（倍）", recovery: "恢复目标 MM（倍）", max_imr_pct: "IMR 上限 %",
-    reserve_pct: "预留资金 %", stress_floor: "压力 MM 下限（倍）", concentration_pct: "单币占比 %",
-    cautious_pct: "谨慎区可用比例 %", coin_cap: "单币单边上限 USD", coin_mm_cap: "单币维持保证金上限 USD",
+    reserve_pct: "预留资金 %", stress_floor: "标准压力 MM 下限（倍）",
+    extreme_stress_floor: "极端翻倍压测底线（倍）", concentration_pct: "稳态单币占比 %",
+    cautious_pct: "谨慎区可用比例 %", single_coin_equity_mult: "单币绝对权益倍数",
+    single_coin_mm_budget_pct: "单币维持保证金预算 %", bootstrap_notional_mult: "冷启动豁免倍数",
+    min_partial_open_usd: "最小分批吃单 USD",
+    coin_cap: "单币单边上限 USD", coin_mm_cap: "单币维持保证金上限 USD",
     coin_stress_loss_cap: "单币压力亏损上限 USD", max_coins: "最多币种数"
   };
+  const optionalRiskFields = new Set([
+    "single_coin_equity_mult",
+    "single_coin_mm_budget_pct",
+    "coin_cap",
+    "coin_mm_cap",
+    "coin_stress_loss_cap",
+    "max_coins",
+  ]);
   let riskPresets = {};
   let riskSequence = 0;
   const v2el = (id) => document.getElementById("v2-" + id);
@@ -3533,6 +3629,7 @@
     v2el("panel").hidden = !okx;
     document.querySelectorAll(".capacity-actions").forEach(el => { el.hidden = okx; el.style.display = okx ? "none" : ""; });
     v2el("output").textContent = "";
+    if (v2el("advisor-output")) v2el("advisor-output").textContent = "";
     if (!okx) return;
     void refreshRiskStatus();
     try {
@@ -3562,23 +3659,60 @@
     const out = v2el("output");
     out.textContent = (r.reasons || []).join("；");
     if (!r.valid) { out.prepend("数据无效，可执行 0 USDT。"); return; }
-    const limits = {MM:"维持保证金",IMR:"初始保证金",available:"可用资金",stress:"压力",borrow:"可借额度",concentration:"集中度",depth:"深度",exchange:"交易所"};
+    const limits = {MM:"维持保证金",IMR:"初始保证金",available:"可用资金",stress:"压力",borrow:"可借额度",concentration:"集中度",depth:"深度",exchange:"交易所",reserved:"在途预占"};
+    const borrowSrcLabel = {
+      account_margin: "账户可用保证金×杠杆截断",
+      account_surplus_limit: "账户/VIP 借币剩余限额",
+      pool_liquidity: "交易所借币池实时余量",
+    };
     const title = document.createElement("h4");
     title.textContent = "实际设置下最多新增 " + r.max_open_usdt + " USDT，可开完整千元套利对 " + r.complete_pairs + " 个";
     const status = document.createElement("p");
+    const originTxt = r.limit_origin_label ? ("（" + r.limit_origin_label + "）") : "";
     status.textContent = "风险等级 " + ({normal:"正常",cautious:"谨慎",warning:"警戒",reduce:"减仓",emergency:"紧急"}[r.level]) +
-      " · 限制因素 " + (limits[r.bottleneck] || r.bottleneck) + " · 数据时间 " + new Date(r.ts_ms).toLocaleString();
+      " · 首要卡点 " + (limits[r.bottleneck] || r.bottleneck) + originTxt + " · 数据时间 " + new Date(r.ts_ms).toLocaleString();
     out.prepend(title,status);
+    if (Array.isArray(r.actionable_remediation) && r.actionable_remediation.length) {
+      const tip = document.createElement("p");
+      tip.textContent = "解锁建议：" + r.actionable_remediation.join("；");
+      out.append(tip);
+    }
+    const setLevStr = r.set_leverage ? (r.set_leverage.perp + "x / " + r.set_leverage.spot + "x") : (fmtRisk(r.perp_leverage) + "x / " + fmtRisk(r.borrow_leverage) + "x");
     out.append(riskTable(["指标","当前","模拟开仓后"], [
+      ["设置杠杆（永续 / 借币）", setLevStr, "—"],
       ["MM %",fmtRisk(r.current_mm,100),fmtRisk(r.projected_mm,100)],
       ["IMR %",fmtRisk(r.imr_pct),fmtRisk(r.projected_imr_pct)],
-      ["双边名义杠杆",fmtRisk(r.gross_leverage),fmtRisk(r.projected_gross_leverage)],
-      ["单边套利规模杠杆",fmtRisk(r.paired_leverage),fmtRisk(r.projected_paired_leverage)],
+      ["实际套利杠杆（单边配对/权益）",fmtRisk(r.paired_leverage),fmtRisk(r.projected_paired_leverage)],
+      ["双边名义杠杆（双腿总名义/权益）",fmtRisk(r.gross_leverage),fmtRisk(r.projected_gross_leverage)],
+      ["实际方向敞口杠杆（净Delta/权益）",fmtRisk(r.net_delta_leverage),fmtRisk(r.projected_net_delta_leverage)],
       ["标准压力最低 MM %",fmtRisk(r.current_standard_stress_mm,100),fmtRisk(r.stress.standard.mm,100)],
+      ["极端翻倍 (+100%) 压力 MM %","—",fmtRisk(r.stress.extreme_up?.mm,100)],
       ["净方向敞口 USD",fmtRisk(r.current_delta),fmtRisk(r.projected_delta)],
       ["有效保证金 USD",fmtRisk(r.equity),"—"], ["可用资金 USD",fmtRisk(r.available),"—"],
-      ["风险预留 USD",fmtRisk(r.reserve),"—"], ["在途预占 USD",fmtRisk(r.reserved_usd),"—"]
+      ["风险预留 USD",fmtRisk(r.reserve),"—"], ["在途预占 USD",fmtRisk(r.other_reserved_usd ?? r.reserved_usd),"—"],
+      ["借币限制归因",borrowSrcLabel[r.borrow_limit_source] || r.borrow_limit_source || "—","—"]
     ]));
+    if (Array.isArray(r.capacity_breakdown) && r.capacity_breakdown.length) {
+      out.append(riskTable(["7 维容量分解项","约束来源","容量 USD","补充说明"], r.capacity_breakdown.map(b => {
+        const notes = [];
+        if (b.mm_theoretical_usdt != null) notes.push("300%理论 " + fmtRisk(b.mm_theoretical_usdt) + " / 极端压测 " + fmtRisk(b.mm_stress_extreme_usdt));
+        if (b.avail_raw_exchange_usdt != null) notes.push("交易所物理双腿极限 " + fmtRisk(b.avail_raw_exchange_usdt));
+        if (b.tier_cap_usdt != null) notes.push("阶梯余量 " + fmtRisk(b.tier_cap_usdt));
+        if (b.borrow_limit_source) notes.push(borrowSrcLabel[b.borrow_limit_source] || b.borrow_limit_source);
+        if (b.key === "concentration" && b.usd == null) {
+          notes.push("已禁用（不限单币）");
+        } else if (b.in_bootstrap != null) {
+          notes.push((b.in_bootstrap ? "冷启动豁免期" : "稳态分散期") + " · 单币MM预算 " + fmtRisk(b.single_coin_mm_budget_usd));
+        }
+        if (b.executable_usdt != null) notes.push("最终可执行 " + fmtRisk(b.executable_usdt));
+        return [
+          b.label,
+          b.origin_label || b.origin,
+          b.key === "concentration" && b.usd == null ? "不限" : fmtRisk(b.usd),
+          notes.join("；") || "—",
+        ];
+      })));
+    }
     if (r.static_reference) {
       const model = r.static_reference;
       out.append(riskTable(["等权益、平均维持成本的静态对照","理论单边 USD"], [
@@ -3586,12 +3720,67 @@
         ["资金预留",fmtRisk(model.available)],["IMR 上限",fmtRisk(model.initial)]
       ]));
     }
-    out.append(riskTable(["单边限制","USD"],Object.entries(r.constraints).map(([key,v]) => [limits[key],fmtRisk(v)])));
     out.append(riskTable(["压力场景","最差冲击范围","价格变动 %","最低 MM %","压力后权益 USD"],Object.entries(r.stress).map(([key,s])=>[key,s.scope,fmtRisk(s.move,100),fmtRisk(s.mm,100),fmtRisk(s.equity)])));
-    out.append(riskTable(["永续 / 借币","杠杆方案","容量 USDT","预计 IMR %","预计 MM %","压力 MM %","双边杠杆","净持有年化 %"],r.comparison.map(s=>[
-      s.perp+" / "+s.borrow,s.reason || (s.actual_settings ? (s.admissible ? "实际设置，申请规模合规" : "实际设置，申请受限") : "仅模拟"),
-      fmtRisk(s.max_usdt),fmtRisk(s.imr_pct),fmtRisk(s.projected_mm,100),fmtRisk(s.stress_mm,100),fmtRisk(s.gross_leverage),fmtRisk(s.carry_apr_pct)
+    out.append(riskTable(["永续 / 借币","杠杆方案","容量 USDT","预计 IMR %","预计 MM %","标准压测 MM %","极端翻倍 MM %","双边杠杆","净持有年化 %"],r.comparison.map(s=>[
+      s.perp+" / "+s.borrow,
+      s.reason || (s.actual_settings ? (s.admissible ? "实际设置，申请规模合规" : "实际设置，申请受限") : (s.notice || "仅模拟")),
+      fmtRisk(s.max_usdt),fmtRisk(s.imr_pct),fmtRisk(s.projected_mm,100),fmtRisk(s.stress_mm,100),fmtRisk(s.extreme_stress_mm,100),fmtRisk(s.gross_leverage),fmtRisk(s.carry_apr_pct)
     ])));
+  }
+  function renderAdvisor(d) {
+    const out = v2el("advisor-output");
+    if (!out) return;
+    out.textContent = "";
+    if (!d.valid) { out.textContent = "体检失败：" + (d.reason || "未知错误"); return; }
+    const s = d.summary || {};
+    const h = document.createElement("h4");
+    h.textContent = "账户资金效率与杠杆优化体检（纯只读 · 零实盘修改）";
+    const meta = document.createElement("p");
+    meta.textContent = "有效权益 " + fmtRisk(s.equity_usd) + " USD · 当前 IMR " + fmtRisk(s.imr_usd) + " USD (" + fmtRisk(s.imr_pct) + "%) · 可释放闲置 IMR " + fmtRisk(s.releasable_imr_recommended_usd) + " USD（极限 " + fmtRisk(s.releasable_imr_tier_max_usd) + " USD）· 套利杠杆 " + fmtRisk(s.paired_leverage) + "x / 方向杠杆 " + fmtRisk(s.net_delta_leverage) + "x";
+    out.append(h, meta);
+    if (Array.isArray(d.unhedged_alerts) && d.unhedged_alerts.length) {
+      for (const al of d.unhedged_alerts) {
+        const warn = document.createElement("p");
+        warn.textContent = "⚠ " + al.message;
+        out.append(warn);
+      }
+    }
+    if (Array.isArray(d.legs) && d.legs.length) {
+      out.append(riskTable(["币种","腿","名义 USD","当前杠杆","阶梯上限","推荐杠杆","实际 IMR","阶梯最低 IMR","可释放 IMR (推荐/极限)"], d.legs.map(l => [
+        l.symbol, l.leg_label, fmtRisk(l.notional_usd), l.current_leverage + "x",
+        "T" + l.tier_index + " (" + l.tier_max_leverage + "x)", l.recommended_leverage + "x",
+        fmtRisk(l.actual_imr_usd), fmtRisk(l.tier_min_imr_usd),
+        fmtRisk(l.releasable_imr_recommended_usd) + " / " + fmtRisk(l.releasable_imr_tier_max_usd)
+      ])));
+    }
+    if (Array.isArray(d.plans) && d.plans.length) {
+      out.append(riskTable(["优化方案","IMR %","可用 availEq","释放 IMR","静态 MM %","±20% 压测","±50% 压测","+100% 极端","+开容量 U","总利用率","说明"], d.plans.map(p => [
+        p.title, fmtRisk(p.imr_pct) + "%", fmtRisk(p.avail_eq_usd), fmtRisk(p.released_imr_usd),
+        fmtRisk(p.static_mm, 100), fmtRisk(p.stress_standard_mm, 100), fmtRisk(p.stress_medium_mm, 100),
+        fmtRisk(p.stress_extreme_up_mm, 100), fmtRisk(p.max_additional_usdt), fmtRisk(p.projected_capital_utilization) + "x",
+        p.notice || "当前实际配置"
+      ])));
+    }
+  }
+  async function loadRiskAdvisor() {
+    const out = v2el("advisor-output");
+    if (!out) return;
+    const form = v2el("form");
+    const fd = form ? new FormData(form) : null;
+    const sym = fd ? String(fd.get("symbol") || "").trim().toUpperCase() : "";
+    const dir = fd ? String(fd.get("direction") || "negative") : "negative";
+    const amt = fd ? String(fd.get("amount_usdt") || "1000") : "1000";
+    const params = new URLSearchParams();
+    if (sym) params.set("symbol", sym);
+    params.set("direction", dir);
+    params.set("amount_usdt", amt);
+    out.textContent = "正在只读体检存量持仓杠杆与资金效率…";
+    try {
+      const r = await apiFetch(withVenue("/api/risk/v2/advisor?" + params.toString(), "okx"));
+      renderAdvisor(r);
+    } catch (err) {
+      out.textContent = "体检失败：" + err.message;
+    }
   }
   function bindRiskPanel() {
     v2el("preset").onchange = e => { if(riskPresets[e.target.value]) displayRiskPolicy(riskPresets[e.target.value]); };
@@ -3600,11 +3789,13 @@
       const policy = {enforced: []};
       for (const input of v2el("fields").querySelectorAll("input")) {
         if(input.name === "scenario") { if(input.checked) policy.enforced.push(input.value); }
-        else policy[input.name] = input.value || null;
+        else if (input.value !== "") policy[input.name] = input.value;
+        else if (optionalRiskFields.has(input.name)) policy[input.name] = null;
       }
       try { await apiFetch(withVenue("/api/risk/v2/policy"),{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(policy)}); await loadRiskPolicy(); showToast("账户风控配置已保存","success"); }
       catch(err) { v2el("output").textContent = err.message; }
     };
+    if (v2el("advisor-btn")) v2el("advisor-btn").onclick = loadRiskAdvisor;
     v2el("form").onsubmit = async e => {
       e.preventDefault();
       const seq = ++riskSequence;
@@ -3891,6 +4082,7 @@
       const cfg = await apiFetch("/api/v2/risk/config");
       const setVal = (id, v) => { const el = document.getElementById(id); if (el && v != null) el.value = String(v); };
       const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = Boolean(v); };
+      setChk("gr-single-coin-cap-enabled", Boolean(cfg.single_coin_cap_enabled));
       setVal("gr-single-coin-pct", cfg.single_coin_max_equity_pct);
       setVal("gr-total-pct", cfg.total_strategy_max_equity_pct);
       setVal("gr-single-exec", cfg.single_exec_max_usdt);
@@ -4107,6 +4299,7 @@
         await apiFetch("/api/v2/risk/config", {
           method: "PUT",
           body: JSON.stringify({
+            single_coin_cap_enabled: document.getElementById("gr-single-coin-cap-enabled").checked,
             single_coin_max_equity_pct: document.getElementById("gr-single-coin-pct").value.trim(),
             total_strategy_max_equity_pct: document.getElementById("gr-total-pct").value.trim(),
             single_exec_max_usdt: document.getElementById("gr-single-exec").value.trim(),

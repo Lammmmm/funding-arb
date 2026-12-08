@@ -101,6 +101,7 @@ class ArbitrageExecutionEngine:
         hedge_tracker: HedgeLatencyTracker | None = None,
         hedge_timeout_ms: int = DEFAULT_HEDGE_TIMEOUT_MS,
         pre_order_risk_gate: Callable[[OrderRequest], Awaitable[tuple[bool, str]]] | None = None,
+        parent_snipe_task_id: str | None = None,
     ) -> None:
         self.config = config
         self.gateway = gateway
@@ -134,10 +135,13 @@ class ArbitrageExecutionEngine:
         self._v2_live = (gateway.capabilities.venue == VenueId.OKX and
                          config.system.env == Environment.LIVE and config.task.action.value == "open")
         self._risk_ledger = None
+        self._parent_snipe_task_id = parent_snipe_task_id
         self._admission_job = None
         self._admission_next = 0
         self._admitted_until = 0
         self._admission_revision = -1
+        self._admitted_batch_usdt: Decimal | None = None
+        self._admitted_filled_baseline_usdt: Decimal = Decimal("0")
         self.pre_trade_checker = PreTradeChecker(config, gateway)
         self.risk_guard = RuntimeRiskGuard(config.risk)
         self.unwinder = EmergencyUnwinder(gateway)
@@ -410,7 +414,25 @@ class ArbitrageExecutionEngine:
                 await self._reconcile_on_resume()
 
                 try:
-                    await self.pre_trade_checker.verify_all(ref_price=ref_price, queue_quota=self._v2_live)
+                    await self.pre_trade_checker.verify_all(
+                        ref_price=ref_price,
+                        queue_quota=self._v2_live,
+                        allow_partial_borrow=self._v2_live,
+                    )
+                    if (
+                        self.config.task.action == ArbAction.OPEN
+                        and self.config.exchange.auto_apply_open_leverage
+                        and self.gateway.capabilities.venue == VenueId.OKX
+                        and not self.gateway.credentials.simulated
+                        and callable(getattr(self.gateway, "ensure_open_cross_leverage", None))
+                    ):
+                        await self.gateway.ensure_open_cross_leverage(
+                            base_ccy=self.config.task.symbol_base,
+                            perp_symbol=perp_leg.symbol,
+                            target_perp_leverage=self.config.exchange.leverage,
+                            target_margin_leverage=self.config.exchange.margin_leverage,
+                            include_margin=(self.config.task.direction == ArbDirection.NEGATIVE),
+                        )
                     await self.gateway.configure_account_for_arb(
                         perp_symbol=perp_leg.symbol,
                         leverage=self.config.exchange.leverage,
@@ -423,12 +445,30 @@ class ArbitrageExecutionEngine:
                         f"entering recovery-only emergency mode (new Maker quotes disabled): {exc}"
                     )
             else:
+                if (
+                    self.config.task.action == ArbAction.OPEN
+                    and self.config.exchange.auto_apply_open_leverage
+                    and self.gateway.capabilities.venue == VenueId.OKX
+                    and not self.gateway.credentials.simulated
+                    and callable(getattr(self.gateway, "ensure_open_cross_leverage", None))
+                ):
+                    await self.gateway.ensure_open_cross_leverage(
+                        base_ccy=self.config.task.symbol_base,
+                        perp_symbol=perp_leg.symbol,
+                        target_perp_leverage=self.config.exchange.leverage,
+                        target_margin_leverage=self.config.exchange.margin_leverage,
+                        include_margin=(self.config.task.direction == ArbDirection.NEGATIVE),
+                    )
                 await self.gateway.configure_account_for_arb(
                     perp_symbol=perp_leg.symbol,
                     leverage=self.config.exchange.leverage,
                     margin_mode=self.config.exchange.margin_mode,
                 )
-                await self.pre_trade_checker.verify_all(ref_price=ref_price, queue_quota=self._v2_live)
+                await self.pre_trade_checker.verify_all(
+                    ref_price=ref_price,
+                    queue_quota=self._v2_live,
+                    allow_partial_borrow=self._v2_live,
+                )
 
                 b_spot, b_perp = await self.reconciler.capture_baseline()
                 if self.state_store is not None:
@@ -530,7 +570,7 @@ class ArbitrageExecutionEngine:
                     await self._run_shielded(self._settle_admission())
             finally:
                 if self._risk_ledger:
-                    self._risk_ledger.unlock_executor()
+                    self._risk_ledger.unlock_executor(self.config.task.task_id)
                 await self._run_shielded(self.gateway.close())
 
     def _validate_gateway_environment(self) -> None:
@@ -1493,12 +1533,23 @@ class ArbitrageExecutionEngine:
             return False
         if self._active_maker_order is not None:
             state = ledger.snapshot()
-            return (now < self._admitted_until and not state["reducing"] and
-                    self._admission_revision == state["revision"] and state["owner"] == owner)
+            return (
+                now < self._admitted_until
+                and not state["reducing"]
+                and self._admission_revision == state["revision"]
+                and ledger.has_owner(owner)
+            )
         if self._unresolved_taker_cids() or self._unresolved_unwind_cids():
             return False
         if now < self._admission_next:
             return False
+        if self._admitted_batch_usdt is not None:
+            batch_spent = max(
+                Decimal("0"),
+                self.accumulator.maker_filled_notional_usdt - self._admitted_filled_baseline_usdt,
+            )
+            if self._admitted_batch_usdt - batch_spent <= Decimal("0"):
+                self._admitted_batch_usdt = None
         if self._admission_job is None:
             wait = ledger.waiting(owner)
             if wait and now >= wait["deadline"]:
@@ -1508,12 +1559,26 @@ class ArbitrageExecutionEngine:
             if wait and now < wait["next_check"]:
                 self._admission_next = wait["next_check"]
                 return False
-            request = Simulation(symbol=cfg.task.symbol_base, direction=cfg.task.direction,
-                                 amount_usdt=self._remaining_maker_base_qty(price)*price)
-            self._admission_job = asyncio.create_task(assess(
-                self.gateway, ledger, request, cfg.hedging.max_slippage_bps, owner=owner,
-                min_apr=cfg.risk.min_net_funding_apr_pct, max_borrow_apr=cfg.risk.max_borrow_apr_pct,
-                remaining_base=self._remaining_maker_base_qty(price), slice_base=self._compute_next_slice_qty_base(price)))
+            request = Simulation(
+                symbol=cfg.task.symbol_base,
+                direction=cfg.task.direction,
+                amount_usdt=self._remaining_maker_base_qty(price) * price,
+            )
+            self._admission_job = asyncio.create_task(
+                assess(
+                    self.gateway,
+                    ledger,
+                    request,
+                    cfg.hedging.max_slippage_bps,
+                    owner=owner,
+                    min_apr=cfg.risk.min_net_funding_apr_pct,
+                    max_borrow_apr=cfg.risk.max_borrow_apr_pct,
+                    remaining_base=self._remaining_maker_base_qty(price),
+                    slice_base=self._compute_next_slice_qty_base(price),
+                    allow_partial=True,
+                    parent_snipe_task_id=self._parent_snipe_task_id,
+                )
+            )
             return False
         if not self._admission_job.done():
             return False
@@ -1523,10 +1588,17 @@ class ArbitrageExecutionEngine:
             state = ledger.snapshot()
             self._admitted_until = r["ts_ms"] + 20000
             self._admission_revision = r["revision"]
-            remaining = self._remaining_maker_base_qty(price)*price
-            if (self._admitted_until <= now or state["reducing"] or state["revision"] != r["revision"]
-                    or remaining > r["reserved_usdt"] or state["owner"] != owner):
+            admitted_usdt = r.get("admitted_open_usdt", r["reserved_usdt"])
+            if (
+                self._admitted_until <= now
+                or state["reducing"]
+                or state["revision"] != r["revision"]
+                or admitted_usdt <= Decimal("0")
+                or not ledger.has_owner(owner)
+            ):
                 return False
+            self._admitted_batch_usdt = admitted_usdt
+            self._admitted_filled_baseline_usdt = self.accumulator.maker_filled_notional_usdt
             ledger.clear_wait(owner)
             return True
         except Exception as exc:
@@ -2764,6 +2836,13 @@ class ArbitrageExecutionEngine:
         max_slice_base = self.config.quoting.single_slice_usdt / desired_price
         raw_slice = min(rem_base, max_slice_base)
         if self._risk_ledger:
+            if self._admitted_batch_usdt is not None:
+                batch_spent = max(
+                    Decimal("0"),
+                    self.accumulator.maker_filled_notional_usdt - self._admitted_filled_baseline_usdt,
+                )
+                batch_rem_usdt = max(Decimal("0"), self._admitted_batch_usdt - batch_spent)
+                raw_slice = min(raw_slice, batch_rem_usdt / desired_price)
             used = abs(self.accumulator.confirmed_net_exposure_base) + self.accumulator.in_flight_hedge_qty_base
             room = max(Decimal("0"), self.config.risk.hard_max_unhedged_usdt/desired_price-used)
             raw_slice = min(raw_slice, room)

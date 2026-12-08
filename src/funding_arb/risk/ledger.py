@@ -1,5 +1,6 @@
-"""Durable, account-wide admission and reduction state. One open task owns the budget at a time."""
+"""Durable, account-wide admission and reduction state supporting multi-coin budgets."""
 
+from decimal import Decimal
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -12,6 +13,34 @@ class AdmissionDenied(ValueError):
     pass
 
 
+def _is_family_linked(
+    row_owner: str,
+    row_parent: str | None,
+    *,
+    owner: str | None,
+    parent_snipe_task_id: str | None,
+) -> bool:
+    if owner is not None and row_owner == owner:
+        return True
+    if parent_snipe_task_id and row_owner == parent_snipe_task_id:
+        return True
+    if owner is not None and row_parent == owner:
+        return True
+    if parent_snipe_task_id and row_parent == parent_snipe_task_id:
+        return True
+    return False
+
+
+def _dedup_reserved_total(rows) -> Decimal:
+    groups: dict[str, Decimal] = {}
+    for r in rows:
+        grp = r["parent_snipe_task_id"] or r["owner"]
+        amt = Decimal(str(r["reserved_usd"] or "0"))
+        if grp not in groups or amt > groups[grp]:
+            groups[grp] = amt
+    return sum(groups.values(), Decimal("0"))
+
+
 class RiskLedger:
     def __init__(self, path=None):
         self.path = Path(
@@ -19,8 +48,7 @@ class RiskLedger:
             or os.environ.get("FUNDING_ARB_OKX_RISK_DB")
             or Path.home() / ".funding-arb" / "okx-cross-risk.sqlite3"
         )
-        self._execution_connection = None
-        self._execution_owner = None
+        self._execution_connections: dict[str, sqlite3.Connection] = {}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.transaction() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS risk_state (
@@ -31,6 +59,10 @@ class RiskLedger:
                 "INSERT OR IGNORE INTO risk_state VALUES (1, ?, 0, 0, 0, NULL, NULL, NULL, 0)",
                 (RiskPolicy().model_dump_json(),),
             )
+            db.execute("""CREATE TABLE IF NOT EXISTS task_reservations (
+                owner TEXT PRIMARY KEY, parent_snipe_task_id TEXT,
+                symbol TEXT NOT NULL DEFAULT '', reserved_usd TEXT NOT NULL,
+                updated_ts INTEGER NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS currency_observation (
                 symbol TEXT PRIMARY KEY, apr TEXT NOT NULL, funding TEXT NOT NULL,
                 price TEXT NOT NULL, ts INTEGER NOT NULL)""")
@@ -59,30 +91,101 @@ class RiskLedger:
     def lock_executor(self, owner):
         # A second process must not execute the same persisted task ID concurrently.
         # SQLite's OS lock dies with the process; the financial reservation survives.
-        if self._execution_connection is not None:
-            if self._execution_owner != owner:
-                raise AdmissionDenied("任务执行锁已被占用")
+        if owner in self._execution_connections:
             return
-        db = sqlite3.connect(str(self.path) + ".executor", timeout=0)
+        safe_owner = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(owner))
+        db = sqlite3.connect(f"{self.path}.executor.{safe_owner}", timeout=0)
         try:
             db.execute("BEGIN IMMEDIATE")
         except sqlite3.OperationalError as exc:
             db.close()
-            raise AdmissionDenied("其他执行进程正在使用该账户") from exc
-        self._execution_connection = db
-        self._execution_owner = owner
+            raise AdmissionDenied("其他执行进程正在使用该任务执行锁") from exc
+        self._execution_connections[owner] = db
 
-    def unlock_executor(self):
-        if self._execution_connection is not None:
-            self._execution_connection.close()
-            self._execution_connection = None
-            self._execution_owner = None
+    def unlock_executor(self, owner=None):
+        if owner is None:
+            for conn in self._execution_connections.values():
+                conn.close()
+            self._execution_connections.clear()
+            return
+        conn = self._execution_connections.pop(owner, None)
+        if conn is not None:
+            conn.close()
 
     def snapshot(self):
         with self.transaction() as db:
             row = dict(db.execute("SELECT * FROM risk_state").fetchone())
+            res_rows = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT owner, parent_snipe_task_id, symbol, reserved_usd, updated_ts FROM task_reservations ORDER BY updated_ts"
+                ).fetchall()
+            ]
         row["policy"] = RiskPolicy.model_validate_json(row["policy"])
+        row["reservations"] = res_rows
+        total_res = _dedup_reserved_total(res_rows) if res_rows else Decimal(str(row["reserved_usd"] or "0"))
+        row["total_reserved_usd"] = str(total_res)
         return row
+
+    def has_owner(self, owner: str) -> bool:
+        with self.transaction() as db:
+            if db.execute("SELECT 1 FROM task_reservations WHERE owner=?", (owner,)).fetchone():
+                return True
+            row = db.execute("SELECT owner FROM risk_state").fetchone()
+            return bool(row and row["owner"] == owner)
+
+    def symbol_conflict(
+        self, symbol: str, *, owner: str, parent_snipe_task_id: str | None = None
+    ) -> str | None:
+        sym = symbol.strip().upper()
+        with self.transaction() as db:
+            rows = db.execute("SELECT owner, parent_snipe_task_id, symbol FROM task_reservations").fetchall()
+            if not rows:
+                st = db.execute("SELECT owner FROM risk_state").fetchone()
+                if st and st["owner"] and st["owner"] not in (owner, parent_snipe_task_id):
+                    return "其他任务已预占账户资金"
+                return None
+            for r in rows:
+                if _is_family_linked(
+                    r["owner"],
+                    r["parent_snipe_task_id"],
+                    owner=owner,
+                    parent_snipe_task_id=parent_snipe_task_id,
+                ):
+                    continue
+                r_sym = str(r["symbol"] or "").strip().upper()
+                if not sym or not r_sym:
+                    return "其他任务已预占账户资金"
+                if r_sym == sym:
+                    return f"币种 {sym} 已被任务 {r['owner']} 预占"
+            return None
+
+    def other_reserved_usd(
+        self, *, owner: str | None = None, parent_snipe_task_id: str | None = None
+    ) -> Decimal:
+        with self.transaction() as db:
+            rows = db.execute("SELECT owner, parent_snipe_task_id, reserved_usd FROM task_reservations").fetchall()
+            if not rows:
+                st = db.execute("SELECT owner, reserved_usd FROM risk_state").fetchone()
+                if (
+                    st
+                    and st["owner"]
+                    and st["owner"] not in (owner, parent_snipe_task_id)
+                    and st["reserved_usd"]
+                ):
+                    return Decimal(str(st["reserved_usd"]))
+                return Decimal("0")
+        filtered = [
+            r
+            for r in rows
+            if not _is_family_linked(
+                r["owner"],
+                r["parent_snipe_task_id"],
+                owner=owner,
+                parent_snipe_task_id=parent_snipe_task_id,
+            )
+        ]
+        return _dedup_reserved_total(filtered)
 
     def save(self, policy):
         with self.transaction() as db:
@@ -111,7 +214,18 @@ class RiskLedger:
             )
             return reducing
 
-    def claim(self, owner, amount, revision, stamp, now):
+    def claim(
+        self,
+        owner,
+        amount,
+        revision,
+        stamp,
+        now,
+        *,
+        symbol: str = "",
+        parent_snipe_task_id: str | None = None,
+    ):
+        sym = symbol.strip().upper()
         with self.transaction() as db:
             row = db.execute("SELECT * FROM risk_state").fetchone()
             if (
@@ -122,17 +236,63 @@ class RiskLedger:
                 or not 0 <= now - stamp <= 20_000
             ):
                 raise AdmissionDenied("账户风控状态已变化，请重新评估")
-            if row["owner"] not in (None, owner):
+            existing_rows = db.execute(
+                "SELECT owner, parent_snipe_task_id, symbol, reserved_usd FROM task_reservations"
+            ).fetchall()
+            if not existing_rows and row["owner"] not in (None, owner):
                 raise AdmissionDenied("其他任务已预占账户资金")
-            db.execute("UPDATE risk_state SET owner=?, reserved_usd=?", (owner, str(amount)))
+            for r in existing_rows:
+                if _is_family_linked(
+                    r["owner"],
+                    r["parent_snipe_task_id"],
+                    owner=owner,
+                    parent_snipe_task_id=parent_snipe_task_id,
+                ):
+                    continue
+                r_sym = str(r["symbol"] or "").strip().upper()
+                if not sym or not r_sym:
+                    raise AdmissionDenied("其他任务已预占账户资金")
+                if r_sym == sym:
+                    raise AdmissionDenied(f"币种 {sym} 已被任务 {r['owner']} 预占")
+            db.execute(
+                "INSERT OR REPLACE INTO task_reservations VALUES (?,?,?,?,?)",
+                (owner, parent_snipe_task_id, sym, str(amount), now),
+            )
+            all_rows = db.execute(
+                "SELECT owner, parent_snipe_task_id, reserved_usd FROM task_reservations ORDER BY updated_ts"
+            ).fetchall()
+            total_res = _dedup_reserved_total(all_rows)
+            primary_owner = row["owner"] if row["owner"] in {r["owner"] for r in all_rows} else owner
+            db.execute(
+                "UPDATE risk_state SET owner=?, reserved_usd=?",
+                (primary_owner, str(total_res)),
+            )
 
     def release(self, owner, reconciled_ts):
         with self.transaction() as db:
-            db.execute(
-                """UPDATE risk_state SET owner=NULL, reserved_usd=NULL, released=?,
-                       revision=revision+1 WHERE owner=?""",
-                (reconciled_ts, owner),
-            )
+            deleted = db.execute("DELETE FROM task_reservations WHERE owner=?", (owner,)).rowcount
+            remaining = db.execute(
+                "SELECT owner, parent_snipe_task_id, reserved_usd FROM task_reservations ORDER BY updated_ts"
+            ).fetchall()
+            if remaining:
+                total_res = _dedup_reserved_total(remaining)
+                db.execute(
+                    """UPDATE risk_state SET owner=?, reserved_usd=?, released=?,
+                           revision=revision+1""",
+                    (remaining[0]["owner"], str(total_res), reconciled_ts),
+                )
+            elif deleted:
+                db.execute(
+                    """UPDATE risk_state SET owner=NULL, reserved_usd=NULL, released=?,
+                           revision=revision+1""",
+                    (reconciled_ts,),
+                )
+            else:
+                db.execute(
+                    """UPDATE risk_state SET owner=NULL, reserved_usd=NULL, released=?,
+                           revision=revision+1 WHERE owner=?""",
+                    (reconciled_ts, owner),
+                )
 
     def sample_coin(self, symbol, apr, funding, price, ts):
         with self.transaction() as db:
@@ -153,7 +313,8 @@ class RiskLedger:
     def begin_batch(self, task, evidence, revision):
         with self.transaction() as db:
             state = db.execute("SELECT * FROM risk_state").fetchone()
-            if not state["reducing"] or state["revision"] != revision or state["owner"]:
+            has_res = db.execute("SELECT 1 FROM task_reservations").fetchone()
+            if not state["reducing"] or state["revision"] != revision or state["owner"] or has_res:
                 return False
             return (
                 db.execute(

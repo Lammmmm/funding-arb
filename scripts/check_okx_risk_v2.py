@@ -13,10 +13,11 @@ from funding_arb.core.enums import ArbDirection, VenueId
 from funding_arb.core.events import AsyncEventBus
 from funding_arb.gateways.okx.gateway import OkxExchangeGateway
 from funding_arb.risk.admission import Simulation, assess
+from funding_arb.risk.advisor import run_capital_efficiency_advisor
 from funding_arb.risk.ledger import RiskLedger
 
 
-async def check(symbols, policy_source=None):
+async def check(symbols, policy_source=None, *, run_advisor=False):
     creds = load_credentials(VenueId.OKX)
     if creds.simulated or not all((creds.api_key, creds.api_secret, creds.passphrase)):
         raise RuntimeError("OKX live read access is required")
@@ -52,7 +53,12 @@ async def check(symbols, policy_source=None):
                         "complete_pairs",
                         "reasons",
                         "bottleneck",
+                        "primary_bottleneck",
+                        "limit_origin",
+                        "actionable_remediation",
+                        "borrow_limit_source",
                         "constraints",
+                        "capacity_breakdown",
                         "minimum_open",
                         "borrow_leverage",
                         "perp_leverage",
@@ -60,7 +66,7 @@ async def check(symbols, policy_source=None):
                         "account_bound",
                     )
                     print(
-                        json.dumps({k: r[k] for k in fields}, ensure_ascii=False, default=str),
+                        json.dumps({k: r.get(k) for k in fields}, ensure_ascii=False, default=str),
                         flush=True,
                     )
                 except Exception as exc:
@@ -72,6 +78,11 @@ async def check(symbols, policy_source=None):
                         flush=True,
                     )
                     raise
+            if run_advisor:
+                adv = await run_capital_efficiency_advisor(
+                    gateway, ledger, symbol=symbols[0] if symbols else None
+                )
+                print(json.dumps({"advisor": adv}, ensure_ascii=False, default=str), flush=True)
     finally:
         await gateway.close()
 
@@ -80,5 +91,6 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("symbols", nargs="+")
     p.add_argument("--policy-source")
+    p.add_argument("--advisor", action="store_true")
     args = p.parse_args()
-    asyncio.run(check(args.symbols, args.policy_source))
+    asyncio.run(check(args.symbols, args.policy_source, run_advisor=args.advisor))

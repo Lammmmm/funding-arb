@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import secrets
 from typing import Any
+from uuid import uuid4
 
 from dotenv import find_dotenv, load_dotenv
 from fastapi import (
@@ -39,13 +40,15 @@ from funding_arb.core.enums import (
     ArbDirection,
     BorrowStatus,
     Environment,
+    InstrumentType,
     LegType,
+    OrderType,
     SnipeTaskState,
     VenueId,
 )
 from funding_arb.core.events import AsyncEventBus
 from funding_arb.core.exceptions import ConfigValidationError, GatewayError, PreTradeCheckError
-from funding_arb.core.types import SnipeTaskRecord, now_ms
+from funding_arb.core.types import OrderRequest, SnipeTaskRecord, extract_base_ccy, now_ms
 from funding_arb.execution.engine import ArbitrageExecutionEngine
 from funding_arb.execution.hedge_metrics import HedgeLatencyTracker, SnipeLatencyTracker
 from funding_arb.execution.snipe_engine import BorrowSnipeEngine
@@ -55,6 +58,7 @@ from funding_arb.monitor.alerts_v2 import ArbitrageAlertDispatcher, build_daily_
 from funding_arb.monitor.notifier import BaseNotifier, build_notifier_from_env
 from pydantic import TypeAdapter
 from funding_arb.risk.admission import Simulation, assess
+from funding_arb.risk.advisor import run_capital_efficiency_advisor
 from funding_arb.risk.ledger import RiskLedger
 from funding_arb.risk.v2 import PRESETS, RiskPolicy
 from funding_arb.risk.capital import CapitalSizingParams
@@ -76,6 +80,8 @@ from funding_arb.server.schemas import (
     OpportunityDetailResponse,
     PortfolioCloseNowRequest,
     PortfolioPairDetailResponse,
+    PortfolioRebalanceRequest,
+    PortfolioRebalanceResponse,
     PortfolioSummaryResponse,
     PremiumHistoryResponse,
     RiskMonitorToggleRequest,
@@ -97,6 +103,7 @@ from funding_arb.server.supervisor import (
     TaskNotFoundError,
     TaskSupervisor,
 )
+from funding_arb.strategy.rebalance import plan_dual_leg_rebalance
 from funding_arb.storage.state_store import SqliteStateStore
 from funding_arb.strategy.borrow_stats import compute_borrow_stats
 
@@ -399,6 +406,7 @@ def create_app(
             risk_config_provider=_live_risk_cfg,
             reconcile_blocked_provider=_is_reconcile_blocked,
             emergency_closing_provider=_is_emergency_closing,
+            v2_risk_ledger=RiskLedger() if (v == VenueId.OKX and not v_simulated) else None,
             venue=v.value,
             account_mode=v_account_mode,
         )
@@ -802,6 +810,31 @@ def create_app(
         except Exception as exc:
             reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
             return {"valid": False, "max_open_usdt": "0", "complete_pairs": 0, "reasons": [reason]}
+
+    @app.get("/api/risk/v2/advisor", dependencies=[Depends(require_auth)])
+    async def get_risk_advisor(
+        venue: str | None = None,
+        symbol: str | None = Query(default=None),
+        direction: ArbDirection = Query(default=ArbDirection.NEGATIVE),
+        amount_usdt: Decimal = Query(default=Decimal("1000"), ge=0),
+    ):
+        rt = okx_risk_runtime(venue)
+        try:
+            if not rt.portfolio._has_credentials():
+                raise ValueError("未配置只读账户访问")
+            async with rt.portfolio._gateway_lock:
+                gateway = await rt.portfolio._get_gateway()
+                result = await run_capital_efficiency_advisor(
+                    gateway,
+                    RiskLedger(),
+                    symbol=symbol,
+                    direction=direction,
+                    amount_usdt=amount_usdt,
+                )
+            return TypeAdapter(dict).dump_python(result, mode="json")
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+            return {"valid": False, "reason": reason}
 
     @app.get(
         "/api/account/capital",
@@ -1221,6 +1254,166 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ConfigValidationError, PreTradeCheckError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/portfolio/rebalance",
+        response_model=PortfolioRebalanceResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def rebalance_portfolio_pair(
+        payload: PortfolioRebalanceRequest,
+        venue: str | None = Query(default=None),
+    ) -> PortfolioRebalanceResponse:
+        rt = _resolve_runtime(venue)
+        spot_u = payload.spot_symbol.strip().upper()
+        perp_u = payload.perp_symbol.strip().upper()
+        base_ccy = extract_base_ccy(perp_u)
+        if not rt.portfolio._has_credentials():
+            raise HTTPException(status_code=400, detail="未配置实盘或模拟盘 API 凭据，无法拉平双腿")
+
+        try:
+            if not payload.dry_run:
+                await rt.supervisor._check_symbol_available((spot_u, perp_u), "")
+
+            async with rt.portfolio._gateway_lock:
+                gw = await rt.portfolio._get_gateway()
+                get_hb = getattr(gw, "get_account_health_and_balances", None)
+                get_pos = getattr(gw, "get_all_swap_positions", None)
+                if callable(get_hb) and callable(get_pos):
+                    (_, balances), positions = await asyncio.gather(get_hb(), get_pos())
+                else:
+                    balances = {}
+                    positions = await gw.get_all_swap_positions() if callable(get_pos) else []
+
+                bal = balances.get(base_ccy)
+                spot_base = bal.equity_base if bal is not None else Decimal("0")
+                pos = next(
+                    (p for p in positions if p.symbol.upper() == perp_u),
+                    next((p for p in positions if p.base_ccy.upper() == base_ccy), None),
+                )
+                perp_base = pos.position_base if pos is not None else Decimal("0")
+                ref_price = pos.mark_price if pos is not None and pos.mark_price > Decimal("0") else Decimal("0")
+                if ref_price <= Decimal("0"):
+                    ob = await gw.get_orderbook(perp_u, InstrumentType.PERP, depth=5)
+                    if ob is not None and ob.mid_price is not None:
+                        ref_price = ob.mid_price
+
+                spot_inst = (
+                    InstrumentType.MARGIN
+                    if payload.direction == ArbDirection.NEGATIVE
+                    else InstrumentType.SPOT
+                )
+                spot_meta, perp_meta = await asyncio.gather(
+                    gw.get_instrument_meta(spot_u, spot_inst),
+                    gw.get_instrument_meta(perp_u, InstrumentType.PERP),
+                )
+                plan = plan_dual_leg_rebalance(
+                    direction=payload.direction,
+                    mode=payload.mode,
+                    spot_symbol=spot_u,
+                    perp_symbol=perp_u,
+                    spot_base=spot_base,
+                    perp_base=perp_base,
+                    spot_meta=spot_meta,
+                    perp_meta=perp_meta,
+                    ref_price=ref_price,
+                )
+                if payload.dry_run:
+                    return PortfolioRebalanceResponse(
+                        executed=False,
+                        dry_run=True,
+                        mode=payload.mode,
+                        direction=plan.direction.value,
+                        action_label=plan.action_label,
+                        leg_type=plan.leg_type.value,
+                        inst_type=plan.inst_type.value,
+                        symbol=plan.symbol,
+                        side=plan.side.value,
+                        qty_base=dec_to_str(plan.qty_base) or "0",
+                        exchange_size=dec_to_str(plan.exchange_size) or "0",
+                        ref_price=dec_to_str(plan.ref_price) or "0",
+                        estimated_notional_usdt=quantize_str(plan.estimated_notional_usdt, 2) or "0",
+                        current_spot_base=dec_to_str(plan.current_spot_base) or "0",
+                        current_perp_base=dec_to_str(plan.current_perp_base) or "0",
+                        current_net_delta_base=dec_to_str(plan.current_net_delta_base) or "0",
+                        current_net_delta_usdt=quantize_str(plan.current_net_delta_usdt, 2) or "0",
+                        projected_net_delta_base=dec_to_str(plan.projected_net_delta_base) or "0",
+                        projected_net_delta_usdt=quantize_str(plan.projected_net_delta_usdt, 2) or "0",
+                    )
+
+                req = OrderRequest(
+                    client_order_id=f"rbl{uuid4().hex[:20]}",
+                    venue=rt.venue,
+                    symbol=plan.symbol,
+                    inst_type=plan.inst_type,
+                    side=plan.side,
+                    order_type=OrderType.MARKET,
+                    qty_base=plan.qty_base,
+                    price=plan.ref_price,
+                    margin_mode=plan.margin_mode,
+                    reduce_only=plan.reduce_only,
+                    auto_borrow_repay=plan.auto_borrow_repay,
+                    tag="arbrebal",
+                )
+                ord_state = await gw.place_order(req)
+
+                post_net_delta_base = plan.projected_net_delta_base
+                post_net_delta_usdt = plan.projected_net_delta_usdt
+                if callable(get_hb) and callable(get_pos):
+                    with suppress(Exception):
+                        (_, post_bals), post_pos = await asyncio.gather(get_hb(), get_pos())
+                        p_bal = post_bals.get(base_ccy)
+                        p_pos = next(
+                            (p for p in post_pos if p.symbol.upper() == perp_u),
+                            next((p for p in post_pos if p.base_ccy.upper() == base_ccy), None),
+                        )
+                        post_spot = p_bal.equity_base if p_bal is not None else Decimal("0")
+                        post_perp = p_pos.position_base if p_pos is not None else Decimal("0")
+                        post_px = (
+                            p_pos.mark_price
+                            if p_pos is not None and p_pos.mark_price > Decimal("0")
+                            else plan.ref_price
+                        )
+                        post_net_delta_base = post_spot + post_perp
+                        post_net_delta_usdt = post_net_delta_base * post_px
+
+            with suppress(Exception):
+                await rt.position_manager.run_patrol_once()
+            rt.ws_hub.notify_change()
+
+            return PortfolioRebalanceResponse(
+                executed=True,
+                dry_run=False,
+                mode=payload.mode,
+                direction=plan.direction.value,
+                action_label=plan.action_label,
+                leg_type=plan.leg_type.value,
+                inst_type=plan.inst_type.value,
+                symbol=plan.symbol,
+                side=plan.side.value,
+                qty_base=dec_to_str(plan.qty_base) or "0",
+                exchange_size=dec_to_str(plan.exchange_size) or "0",
+                ref_price=dec_to_str(plan.ref_price) or "0",
+                estimated_notional_usdt=quantize_str(plan.estimated_notional_usdt, 2) or "0",
+                current_spot_base=dec_to_str(plan.current_spot_base) or "0",
+                current_perp_base=dec_to_str(plan.current_perp_base) or "0",
+                current_net_delta_base=dec_to_str(plan.current_net_delta_base) or "0",
+                current_net_delta_usdt=quantize_str(plan.current_net_delta_usdt, 2) or "0",
+                projected_net_delta_base=dec_to_str(plan.projected_net_delta_base) or "0",
+                projected_net_delta_usdt=quantize_str(plan.projected_net_delta_usdt, 2) or "0",
+                client_order_id=ord_state.client_order_id,
+                exchange_order_id=ord_state.exchange_order_id or None,
+                order_status=ord_state.status.value,
+                filled_qty_base=dec_to_str(ord_state.filled_qty_base),
+                post_net_delta_base=dec_to_str(post_net_delta_base),
+                post_net_delta_usdt=quantize_str(post_net_delta_usdt, 2),
+            )
+        except (TaskConflictError, SymbolConflictError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ConfigValidationError, PreTradeCheckError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.get(
         "/api/tasks",

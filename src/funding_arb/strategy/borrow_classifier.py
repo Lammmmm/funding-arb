@@ -8,6 +8,35 @@ from funding_arb.core.types import BorrowQuotaDetail, OkxAccountProfile, now_ms
 _ZERO = Decimal("0")
 
 
+def classify_borrow_limit_source(
+    *,
+    max_loan_usdt: Decimal | None,
+    available_margin_usd: Decimal | None,
+    spot_leverage: Decimal | None,
+    surplus_limit_usdt: Decimal | None = None,
+) -> str:
+    """Distinguish account-margin truncation from OKX pool liquidity or account borrow limits."""
+    if surplus_limit_usdt is not None and (
+        surplus_limit_usdt <= _ZERO
+        or (max_loan_usdt is not None and max_loan_usdt >= surplus_limit_usdt * Decimal("0.95"))
+    ):
+        return "account_surplus_limit"
+    if available_margin_usd is not None and spot_leverage is not None and spot_leverage > _ZERO:
+        margin_cap = max(_ZERO, available_margin_usd) * spot_leverage
+        if max_loan_usdt is not None and (
+            (max_loan_usdt <= _ZERO and available_margin_usd <= _ZERO)
+            or (
+                margin_cap > _ZERO
+                and max_loan_usdt >= margin_cap * Decimal("0.95")
+                and (surplus_limit_usdt is None or max_loan_usdt < surplus_limit_usdt * Decimal("0.90"))
+            )
+        ):
+            return "account_margin"
+    if max_loan_usdt is not None:
+        return "pool_liquidity"
+    return "unknown"
+
+
 def compute_executable_scale_usdt(
     *,
     remaining_target_usdt: Decimal | None = None,
@@ -58,6 +87,7 @@ def classify_borrow_eligibility(
     max_avail_sell_base: Decimal | None = None,
     available_margin_usd: Decimal | None = None,
     min_required_margin_usd: Decimal | None = None,
+    spot_leverage: Decimal | None = None,
     conservative_net_apr_pct: Decimal | None = None,
     min_conservative_apr_pct: Decimal = Decimal("30"),
     target_notional_usdt: Decimal = Decimal("500"),
@@ -133,6 +163,24 @@ def classify_borrow_eligibility(
     eff_avail_usdt: Decimal | None = None
     if eff_avail_base is not None and ref_price is not None and ref_price > _ZERO:
         eff_avail_usdt = eff_avail_base * ref_price
+
+    surplus_usdt = (
+        surplus_limit * ref_price
+        if surplus_limit is not None and ref_price is not None and ref_price > _ZERO
+        else None
+    )
+    limit_source = (
+        classify_borrow_limit_source(
+            max_loan_usdt=eff_avail_usdt,
+            available_margin_usd=available_margin_usd,
+            spot_leverage=spot_leverage,
+            surplus_limit_usdt=surplus_usdt,
+        )
+        if (available_margin_usd is not None and spot_leverage is not None and spot_leverage > _ZERO and eff_avail_usdt is not None)
+        else None
+    )
+    if limit_source == "account_margin":
+        quota_source = "account_margin_capped"
 
     supports_borrow = bool(has_spot_market and has_margin_market and has_perp_market)
 
@@ -264,9 +312,14 @@ def classify_borrow_eligibility(
 
     # 8. PARTIAL vs AVAILABLE
     if eff_avail_usdt < target_notional_usdt:
+        suffix = (
+            "（受本账户可用保证金/杠杆约束，提高杠杆释放 IMR 后可放大）"
+            if limit_source == "account_margin"
+            else ""
+        )
         return _build(
             BorrowStatus.PARTIAL,
-            f"可借价值 {eff_avail_usdt:.2f} U < 目标规模 {target_notional_usdt:.2f} U，可分批建仓",
+            f"可借价值 {eff_avail_usdt:.2f} U < 目标规模 {target_notional_usdt:.2f} U，可分批建仓{suffix}",
         )
 
     return _build(

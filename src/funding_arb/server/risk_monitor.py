@@ -178,7 +178,7 @@ class AccountRiskMonitor:
             raise ValueError("逐币压力快照过期")
         worst = Evaluator(frame, pair.base_ccy, direction, policy).stress(ZERO, policy.enforced)
         for name, risk in worst.items():
-            failed = risk["mm"] is not None and risk["mm"] < policy.stress_floor
+            failed = risk["mm"] is not None and risk["mm"] < policy.scenario_floor(name)
             await self.alert(
                 "压力-" + name, str(failed), f"{risk['scope']} 压力 MM={risk['mm']}。" + metrics
             )
@@ -245,8 +245,13 @@ class AccountRiskMonitor:
             health = await gw.get_account_health()
         state = self.ledger.snapshot()
         policy = state["policy"]
-        if state["owner"]:
-            await self.reconcile_terminal_owner(gw, state["owner"])
+        active_owners = [
+            row["owner"] for row in (state.get("reservations") or []) if row.get("owner")
+        ]
+        if not active_owners and state["owner"]:
+            active_owners = [state["owner"]]
+        for active_owner in active_owners:
+            await self.reconcile_terminal_owner(gw, active_owner)
         if (
             health.adjusted_equity_usd is None
             or health.adjusted_equity_usd <= 0

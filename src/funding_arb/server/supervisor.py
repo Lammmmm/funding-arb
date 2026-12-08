@@ -768,7 +768,7 @@ class TaskSupervisor:
                     cfg.risk.min_margin_ratio if global_cfg.margin_ratio_gate_enabled else None
                 ),
                 perp_leverage=Decimal(str(cfg.exchange.leverage)),
-                margin_leverage=Decimal(str(cfg.exchange.leverage)),
+                margin_leverage=Decimal(str(cfg.exchange.margin_leverage)),
                 prefer_official_simulation=False,
             )
             return res.allowed, res.reason
@@ -878,7 +878,7 @@ class TaskSupervisor:
                 external_active_open_usdt=ext_open,
                 task_min_margin_ratio=eff_min_mr,
                 perp_leverage=Decimal(str(cfg.exchange.leverage)),
-                margin_leverage=Decimal(str(cfg.exchange.leverage)),
+                margin_leverage=Decimal(str(cfg.exchange.margin_leverage)),
                 prefer_official_simulation=True,
             )
             if not res.allowed:
@@ -923,6 +923,8 @@ class TaskSupervisor:
                 engine_kwargs["pre_order_risk_gate"] = self._build_pre_order_risk_gate(
                     cfg, parent_snipe_task_id, gateway
                 )
+            if parent_snipe_task_id and (has_kw or "parent_snipe_task_id" in sig.parameters):
+                engine_kwargs["parent_snipe_task_id"] = parent_snipe_task_id
         except (TypeError, ValueError):
             pass
         engine = self._engine_factory(

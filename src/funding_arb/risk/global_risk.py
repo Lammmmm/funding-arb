@@ -60,9 +60,10 @@ class GlobalRiskConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    # Section IX global risk limits
-    single_coin_max_equity_pct: Decimal = Field(default=Decimal("5"), gt=Decimal("0"), le=Decimal("100"))
-    total_strategy_max_equity_pct: Decimal = Field(default=Decimal("50"), gt=Decimal("0"), le=Decimal("100"))
+    # Section IX global risk limits (aligned with V2 paired-notional model)
+    single_coin_cap_enabled: bool = False
+    single_coin_max_equity_pct: Decimal = Field(default=Decimal("120"), gt=Decimal("0"), le=Decimal("500"))
+    total_strategy_max_equity_pct: Decimal = Field(default=Decimal("350"), gt=Decimal("0"), le=Decimal("1000"))
     single_exec_max_usdt: Decimal = Field(default=Decimal("500"), gt=Decimal("0"))
     max_active_open_tasks: int = Field(default=3, ge=1, le=20)
     min_conservative_net_apr_pct: Decimal = Field(default=Decimal("30"))
@@ -75,10 +76,10 @@ class GlobalRiskConfig(BaseModel):
     max_borrow_apr_enabled: bool = False
     max_borrow_apr_pct: Decimal = Field(default=Decimal("80"), gt=Decimal("0"))
     margin_ratio_gate_enabled: bool = False
-    min_margin_ratio: Decimal = Field(default=Decimal("1.50"), ge=Decimal("1.15"), le=Decimal("100"))
+    min_margin_ratio: Decimal = Field(default=Decimal("3.00"), ge=Decimal("1.15"), le=Decimal("100"))
     min_depth_coverage_ratio: Decimal = Field(default=Decimal("1.0"), ge=Decimal("0.1"))
-    planned_perp_leverage: Decimal = Field(default=Decimal("3"), ge=Decimal("1"), le=Decimal("20"))
-    planned_margin_leverage: Decimal = Field(default=Decimal("3"), ge=Decimal("1"), le=Decimal("10"))
+    planned_perp_leverage: Decimal = Field(default=Decimal("10"), ge=Decimal("1"), le=Decimal("20"))
+    planned_margin_leverage: Decimal = Field(default=Decimal("10"), ge=Decimal("1"), le=Decimal("10"))
 
     # Data freshness thresholds (seconds)
     max_orderbook_age_sec: float = Field(default=10.0, ge=1.0, le=120.0)
@@ -252,12 +253,14 @@ class CapitalReservationManager:
 
             coin_room = single_coin_cap - existing_coin_notional_usdt
             total_room = total_cap - existing_total_notional_usdt - already_reserved_other
-            allowed = min(
+            cap_candidates = [
                 requested_usdt,
                 risk_cfg.single_exec_max_usdt,
-                coin_room,
                 total_room,
-            )
+            ]
+            if risk_cfg.single_coin_cap_enabled:
+                cap_candidates.append(coin_room)
+            allowed = min(cap_candidates)
             if allowed <= Decimal("0"):
                 return (
                     False,
@@ -329,6 +332,7 @@ class GlobalCapitalRiskGate:
         risk_config_provider: Any,
         reconcile_blocked_provider: Any = None,
         emergency_closing_provider: Any = None,
+        v2_risk_ledger: Any = None,
         venue: VenueId = VenueId.OKX,
         account_mode: AccountMode = AccountMode.UNIFIED_MULTI_CCY,
     ) -> None:
@@ -336,6 +340,7 @@ class GlobalCapitalRiskGate:
         self._risk_config_provider = risk_config_provider
         self._reconcile_blocked_provider = reconcile_blocked_provider
         self._emergency_closing_provider = emergency_closing_provider
+        self.v2_risk_ledger = v2_risk_ledger
         self.venue = venue
         self.account_mode = account_mode
 
@@ -425,6 +430,21 @@ class GlobalCapitalRiskGate:
                 concurrent_reserved_usdt=_ZERO,
                 max_allowed_notional_usdt=_ZERO,
             )
+        if self.v2_risk_ledger is not None and str(self.venue).lower() == VenueId.OKX.value:
+            v2_state = self.v2_risk_ledger.snapshot()
+            if v2_state.get("reducing"):
+                return MarginRiskCheckResult(
+                    allowed=False,
+                    reason="V2 账户风控处于减仓恢复期 (reducing=True)，暂停新增开仓",
+                    current_margin_ratio=None,
+                    projected_dual_leg_margin_ratio=None,
+                    projected_single_leg_margin_ratio=None,
+                    min_margin_ratio=eff_min_mr,
+                    simulation_mode="blocked",
+                    model_limitations="",
+                    concurrent_reserved_usdt=_ZERO,
+                    max_allowed_notional_usdt=_ZERO,
+                )
 
         if planned_notional_usdt <= _ZERO:
             return MarginRiskCheckResult(
@@ -635,11 +655,12 @@ class GlobalCapitalRiskGate:
             if (eff_min_mr * per_u_mmr + per_u_haircut) > _ZERO
             else planned_notional_usdt
         )
-        max_allowed = (
-            max(_ZERO, min(coin_room, total_room, margin_room, ratio_room))
-            if margin_gate_active
-            else max(_ZERO, min(coin_room, total_room, margin_room))
-        )
+        cap_parts = [total_room, margin_room]
+        if risk_cfg.single_coin_cap_enabled:
+            cap_parts.append(coin_room)
+        if margin_gate_active:
+            cap_parts.append(ratio_room)
+        max_allowed = max(_ZERO, min(cap_parts))
 
         # Check all hard rejection conditions
         if margin_gate_active and proj_dual_mr is not None and proj_dual_mr < eff_min_mr:
@@ -694,7 +715,7 @@ class GlobalCapitalRiskGate:
                 max_allowed_notional_usdt=max_allowed,
             )
 
-        if planned_notional_usdt > coin_room + Decimal("0.01"):
+        if risk_cfg.single_coin_cap_enabled and planned_notional_usdt > coin_room + Decimal("0.01"):
             return MarginRiskCheckResult(
                 allowed=False,
                 reason=(
