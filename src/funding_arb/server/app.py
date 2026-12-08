@@ -75,6 +75,7 @@ from funding_arb.server.schemas import (
     FillItemResponse,
     OpportunityDetailResponse,
     PortfolioCloseNowRequest,
+    PortfolioPairDetailResponse,
     PortfolioSummaryResponse,
     PremiumHistoryResponse,
     RiskMonitorToggleRequest,
@@ -1047,6 +1048,41 @@ def create_app(
                 maker_fee_bps=maker_fee_dec,
                 taker_fee_bps=taker_fee_dec,
                 use_account_fees=use_account_fees,
+                force_refresh=refresh,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get(
+        "/api/portfolio/pair-detail",
+        response_model=PortfolioPairDetailResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def get_portfolio_pair_detail(
+        perp_symbol: str = Query(..., min_length=3),
+        spot_symbol: str | None = Query(default=None),
+        direction: str | None = Query(default=None),
+        refresh: bool = Query(default=False),
+        venue: str | None = Query(default=None),
+    ) -> PortfolioPairDetailResponse:
+        rt = _resolve_runtime(venue)
+        dir_enum: ArbDirection | None = None
+        if direction is not None and direction.strip():
+            dir_norm = direction.strip().lower()
+            if dir_norm not in {"positive", "negative"}:
+                raise HTTPException(
+                    status_code=400,
+                    detail="direction must be one of: positive, negative",
+                )
+            dir_enum = ArbDirection(dir_norm)
+        try:
+            return await rt.portfolio.get_portfolio_pair_detail(
+                perp_symbol=perp_symbol,
+                spot_symbol=spot_symbol,
+                direction=dir_enum,
+                state_store=rt.store,
                 force_refresh=refresh,
             )
         except ValueError as exc:

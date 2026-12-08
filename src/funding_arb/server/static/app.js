@@ -30,6 +30,8 @@
     },
     detailModal: {
       open: false,
+      mode: "opportunity",
+      oppLoaded: false,
       spotSymbol: "",
       perpSymbol: "",
       direction: "positive",
@@ -1159,6 +1161,7 @@
           spotSymbol: btn.dataset.spot,
           perpSymbol: btn.dataset.perp,
           direction: btn.dataset.dir || "positive",
+          mode: btn.dataset.mode || "opportunity",
         });
       });
     });
@@ -1318,8 +1321,11 @@
         return;
       }
       dm.lastData = data;
+      dm.oppLoaded = true;
 
-      document.getElementById("dm-title").textContent = `${data.perp_symbol} 费率历史与开仓成本测算`;
+      if (dm.mode !== "position") {
+        document.getElementById("dm-title").textContent = `${data.perp_symbol} 费率历史与开仓成本测算`;
+      }
       const dirBadge =
         data.direction === "positive"
           ? '<span class="tag tag-pos">正套 (买现+空永续)</span>'
@@ -1504,9 +1510,210 @@
     }
   }
 
-  function openDetailModal({ spotSymbol, perpSymbol, direction = "positive" }) {
+  function fmtUsdFixed(val, digits = 4, { signed = false } = {}) {
+    if (val == null || val === "") return "--";
+    const num = Number(val);
+    if (!Number.isFinite(num)) return String(val);
+    const body = num.toFixed(digits);
+    if (signed && num > 0 && !body.startsWith("+")) return `+${body}`;
+    return body;
+  }
+
+  async function loadPositionDetail(refresh = false) {
+    const dm = state.detailModal;
+    if (!dm.perpSymbol) return;
+
+    const errEl = document.getElementById("dm-error");
+    errEl.classList.add("hidden");
+    document.getElementById("dm-pos-scope").textContent = "正在加载实盘借币利息、开仓手续费/滑点与资金费结算明细...";
+
+    const params = new URLSearchParams({
+      perp_symbol: dm.perpSymbol,
+      spot_symbol: dm.spotSymbol,
+      direction: dm.direction,
+      refresh: refresh ? "true" : "false",
+    });
+
+    const reqVenue = state.venue;
+    const reqSeq = state.venueSwitchSeq;
+    try {
+      const d = await apiFetch(withVenue(`/api/portfolio/pair-detail?${params.toString()}`, reqVenue));
+      if (reqVenue !== state.venue || reqSeq !== state.venueSwitchSeq) {
+        return;
+      }
+
+      document.getElementById("dm-title").textContent = `${d.perp_symbol} 已开仓持仓实盘详情`;
+      const dirBadge =
+        d.direction === "positive"
+          ? '<span class="tag tag-pos">正套 (买现+空永续)</span>'
+          : '<span class="tag tag-neg">反套 (借卖现+多永续)</span>';
+      const spotBadge = `<span class="tag tag-info">${escapeHtml(venueLabel())} ${escapeHtml(d.spot_symbol)} / ${escapeHtml(d.perp_symbol)}</span>`;
+      const scopeBadge = `<span class="tag tag-muted">${escapeHtml(d.bill_scope_label)}</span>`;
+      document.getElementById("dm-badges").innerHTML = `${dirBadge}${spotBadge}${scopeBadge}`;
+
+      if (d.warnings && d.warnings.length > 0) {
+        errEl.textContent = d.warnings.join("；");
+        errEl.classList.remove("hidden");
+      }
+
+      const openTimeText = d.opened_since_ts_ms
+        ? `${new Date(d.opened_since_ts_ms).toLocaleString()} (已持 ${d.holding_hours || "--"}h)`
+        : "未定位到开仓时间戳";
+      document.getElementById("dm-pos-scope").textContent =
+        `统计口径：${d.bill_scope_label} · 现/借币持仓 ${d.spot_position_base} ${d.base_ccy} · 永续 ${d.perp_position_base} ${d.base_ccy} · 参考价 ${d.ref_price}`;
+      document.getElementById("dm-pos-size").textContent =
+        `${d.arb_notional_usdt} U · ${openTimeText}`;
+
+      const fundSumEl = document.getElementById("dm-pos-sum-funding");
+      fundSumEl.className = `metric-val ${Number(d.realized_funding_usdt || 0) >= 0 ? "text-pos" : "text-neg"}`;
+      fundSumEl.textContent =
+        d.realized_funding_usdt != null
+          ? `${fmtUsdFixed(d.realized_funding_usdt, 4, { signed: true })} U (${d.funding_bill_count} 笔)`
+          : "--";
+
+      const intSumEl = document.getElementById("dm-pos-sum-interest");
+      intSumEl.className = `metric-val ${Number(d.paid_interest_usdt || 0) > 0 ? "text-neg" : ""}`;
+      intSumEl.textContent =
+        d.paid_interest_usdt != null
+          ? `-${fmtUsdFixed(d.paid_interest_usdt, 4)} U (${d.paid_interest_base} ${d.base_ccy})`
+          : "--";
+
+      const openCostSumEl = document.getElementById("dm-pos-sum-open-cost");
+      openCostSumEl.className = `metric-val ${Number(d.open_total_cost_usdt || 0) > 0 ? "text-neg" : ""}`;
+      openCostSumEl.textContent =
+        d.open_total_cost_usdt != null
+          ? `-${fmtUsdFixed(d.open_total_cost_usdt, 4)} U (${d.open_total_cost_bps || "--"} bps)`
+          : "--";
+
+      const netSumEl = document.getElementById("dm-pos-sum-net");
+      if (d.net_realized_carry_usdt != null) {
+        netSumEl.className = `metric-val ${Number(d.net_realized_carry_usdt) >= 0 ? "text-pos" : "text-neg"}`;
+        netSumEl.textContent = `${fmtUsdFixed(d.net_realized_carry_usdt, 4, { signed: true })} U`;
+      } else {
+        netSumEl.className = "metric-val";
+        netSumEl.textContent = "--";
+      }
+
+      // Section 1: Borrow interest
+      document.getElementById("dm-pos-debt").textContent =
+        `${d.spot_liability_base} ${d.base_ccy}` +
+        (Number(d.accrued_interest_base || 0) > 0
+          ? ` (待扣计息 ${d.accrued_interest_base} ${d.base_ccy})`
+          : "");
+      document.getElementById("dm-pos-borrow-rate").textContent =
+        `${d.borrow_hourly_rate_pct}% / 小时 · 年化 ${d.borrow_apr_pct}%`;
+      document.getElementById("dm-pos-hourly-est").textContent =
+        `${d.hourly_interest_est_base} ${d.base_ccy} / 小时 (≈ ${fmtUsdFixed(d.hourly_interest_est_usdt, 4)} U/h)`;
+      document.getElementById("dm-pos-hourly-latest").textContent =
+        d.latest_interest_bill_base != null
+          ? `${d.latest_interest_bill_base} ${d.base_ccy} (≈ ${fmtUsdFixed(d.latest_interest_bill_usdt, 4)} U · ${new Date(d.latest_interest_bill_ts_ms).toLocaleTimeString()})`
+          : "暂无实扣记录";
+      document.getElementById("dm-pos-paid-interest").textContent =
+        d.paid_interest_base != null
+          ? `${d.paid_interest_base} ${d.base_ccy} (≈ ${fmtUsdFixed(d.paid_interest_usdt, 4)} U · ${d.interest_bill_count} 笔)`
+          : "--";
+
+      const intTbody = document.getElementById("dm-pos-interest-tbody");
+      if (!d.interest_bills || d.interest_bills.length === 0) {
+        intTbody.innerHTML = '<tr><td colspan="4" class="empty-cell">暂无扣息账单记录</td></tr>';
+      } else {
+        intTbody.innerHTML = d.interest_bills
+          .map(
+            (b) => `
+            <tr>
+              <td class="mono">${escapeHtml(new Date(b.ts_ms).toLocaleString())}</td>
+              <td>${escapeHtml(b.ccy)}</td>
+              <td class="num text-neg">-${escapeHtml(b.amount_base || "--")}</td>
+              <td class="num text-neg">-${escapeHtml(fmtUsdFixed(b.amount_usdt, 4))} U</td>
+            </tr>
+          `
+          )
+          .join("");
+      }
+
+      // Section 2: Open fees & slippage
+      document.getElementById("dm-pos-spot-fee").textContent =
+        d.open_spot_fee_usdt != null
+          ? `${fmtUsdFixed(d.open_spot_fee_usdt, 4)} U (${d.open_spot_order_count} 笔 · ${d.open_spot_notional_usdt} U)`
+          : "--";
+      document.getElementById("dm-pos-perp-fee").textContent =
+        d.open_perp_fee_usdt != null
+          ? `${fmtUsdFixed(d.open_perp_fee_usdt, 4)} U (${d.open_perp_order_count} 笔 · ${d.open_perp_notional_usdt} U)`
+          : "--";
+      document.getElementById("dm-pos-total-fee").textContent =
+        d.open_total_fee_usdt != null ? `${fmtUsdFixed(d.open_total_fee_usdt, 4)} U` : "--";
+
+      const slipSrcLabel =
+        d.open_slippage_source === "hedge_metrics"
+          ? "实时追踪"
+          : d.open_slippage_source === "taker_fills_sweep"
+            ? "扫盘成交明细"
+            : "未知";
+      document.getElementById("dm-pos-slippage").textContent =
+        d.open_slippage_usdt != null
+          ? `${fmtUsdFixed(d.open_slippage_usdt, 4)} U (${d.open_slippage_bps || "0.00"} bps · ${slipSrcLabel})`
+          : `-- (${slipSrcLabel})`;
+      document.getElementById("dm-pos-total-cost").textContent =
+        d.open_total_cost_usdt != null
+          ? `${fmtUsdFixed(d.open_total_cost_usdt, 4)} U (${d.open_total_cost_bps || "--"} bps)`
+          : "--";
+      document.getElementById("dm-pos-vwap-basis").textContent =
+        d.spot_open_vwap && d.perp_open_vwap
+          ? `现 ${d.spot_open_vwap} / 约 ${d.perp_open_vwap} (基差 ${formatSignedBps(d.entry_basis_bps)} · ${fmtUsdFixed(d.entry_basis_pnl_usdt, 2, { signed: true })} U)`
+          : "--";
+
+      // Section 3: Realized funding & next settlement
+      const fundTotEl = document.getElementById("dm-pos-funding-total");
+      fundTotEl.className = `metric-val ${Number(d.realized_funding_usdt || 0) >= 0 ? "text-pos" : "text-neg"}`;
+      fundTotEl.textContent =
+        d.realized_funding_usdt != null
+          ? `${fmtUsdFixed(d.realized_funding_usdt, 4, { signed: true })} U (${d.funding_bill_count} 笔)`
+          : "--";
+
+      document.getElementById("dm-pos-next-funding-time").textContent =
+        d.next_funding_ts_ms
+          ? `${new Date(d.next_funding_ts_ms).toLocaleString()}${d.funding_interval_hours ? ` (每 ${d.funding_interval_hours}h)` : ""}`
+          : "--";
+      const cdEl = document.getElementById("dm-pos-next-funding-countdown");
+      cdEl.setAttribute("data-next-funding-ts", d.next_funding_ts_ms || "");
+      cdEl.textContent = formatCountdown(d.next_funding_ts_ms);
+
+      const estFundEl = document.getElementById("dm-pos-next-funding-est");
+      estFundEl.className = `metric-val ${Number(d.estimated_next_funding_usdt || 0) >= 0 ? "text-pos" : "text-neg"}`;
+      estFundEl.textContent =
+        `${d.current_funding_rate_pct != null ? formatSignedPct(d.current_funding_rate_pct) : "--"}` +
+        (d.estimated_next_funding_usdt != null
+          ? ` (预计 ${fmtUsdFixed(d.estimated_next_funding_usdt, 4, { signed: true })} U)`
+          : "");
+
+      const fundTbody = document.getElementById("dm-pos-funding-tbody");
+      if (!d.funding_bills || d.funding_bills.length === 0) {
+        fundTbody.innerHTML = '<tr><td colspan="3" class="empty-cell">暂无资金费实收记录</td></tr>';
+      } else {
+        fundTbody.innerHTML = d.funding_bills
+          .map((b) => {
+            const cls = Number(b.amount_usdt) >= 0 ? "text-pos" : "text-neg";
+            return `
+              <tr>
+                <td class="mono">${escapeHtml(new Date(b.ts_ms).toLocaleString())}</td>
+                <td class="num ${cls}">${escapeHtml(fmtUsdFixed(b.amount_usdt, 4, { signed: true }))} U</td>
+                <td class="num">${escapeHtml(b.price || "--")}</td>
+              </tr>
+            `;
+          })
+          .join("");
+      }
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+    }
+  }
+
+  function openDetailModal({ spotSymbol, perpSymbol, direction = "positive", mode = "opportunity" }) {
     const dm = state.detailModal;
     dm.open = true;
+    dm.mode = mode === "position" ? "position" : "opportunity";
+    dm.oppLoaded = false;
     dm.perpSymbol = perpSymbol;
     dm.spotSymbol =
       spotSymbol || (state.venue === "binance" ? perpSymbol : `${perpSymbol.split("-")[0]}-USDT`);
@@ -1522,9 +1729,27 @@
     document.getElementById("dm-slice").value = formSlice;
     document.getElementById("dm-maker-fee").value = "";
     document.getElementById("dm-taker-fee").value = "";
-    document.getElementById("dm-title").textContent = `${perpSymbol} 费率历史与开仓成本测算`;
+
+    const isPosition = dm.mode === "position";
+    document.getElementById("dm-position-section").classList.toggle("hidden", !isPosition);
+    document.getElementById("dm-opp-kpis").classList.toggle("hidden", isPosition);
+    document.getElementById("dm-opp-sections").classList.toggle("hidden", isPosition);
+    document.getElementById("btn-dm-prefill").classList.toggle("hidden", isPosition);
+    const toggleOppBtn = document.getElementById("btn-dm-toggle-opp");
+    if (toggleOppBtn) {
+      toggleOppBtn.classList.toggle("hidden", !isPosition);
+      toggleOppBtn.textContent = "查看费率走势";
+    }
+
+    document.getElementById("dm-title").textContent = isPosition
+      ? `${perpSymbol} 已开仓持仓实盘详情`
+      : `${perpSymbol} 费率历史与开仓成本测算`;
     document.getElementById("detail-modal").classList.remove("hidden");
-    loadOpportunityDetail(false);
+    if (isPosition) {
+      loadPositionDetail(false);
+    } else {
+      loadOpportunityDetail(false);
+    }
   }
 
   function closeDetailModal() {
@@ -1609,6 +1834,7 @@
                     data-spot="${escapeHtml(p.spot_symbol)}"
                     data-perp="${escapeHtml(p.perp_symbol)}"
                     data-dir="${escapeHtml(p.direction)}"
+                    data-mode="position"
                   >详情</button>
                   <button
                     type="button"
@@ -3127,8 +3353,26 @@
       });
     });
     document.getElementById("btn-dm-refresh").addEventListener("click", () => {
-      loadOpportunityDetail(true);
+      if (state.detailModal.mode === "position") {
+        loadPositionDetail(true);
+      } else {
+        loadOpportunityDetail(true);
+      }
     });
+    const toggleOppBtn = document.getElementById("btn-dm-toggle-opp");
+    if (toggleOppBtn) {
+      toggleOppBtn.addEventListener("click", () => {
+        const oppKpis = document.getElementById("dm-opp-kpis");
+        const oppSections = document.getElementById("dm-opp-sections");
+        const currentlyHidden = oppSections.classList.contains("hidden");
+        oppKpis.classList.toggle("hidden", !currentlyHidden);
+        oppSections.classList.toggle("hidden", !currentlyHidden);
+        toggleOppBtn.textContent = currentlyHidden ? "隐藏费率走势" : "查看费率走势";
+        if (currentlyHidden && !state.detailModal.oppLoaded) {
+          loadOpportunityDetail(false);
+        }
+      });
+    }
     document.getElementById("btn-dm-close").addEventListener("click", closeDetailModal);
     document.getElementById("btn-dm-premium").addEventListener("click", () => {
       const { spotSymbol, perpSymbol } = state.detailModal;

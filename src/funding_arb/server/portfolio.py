@@ -20,6 +20,8 @@ from funding_arb.core.enums import (
     InstrumentType,
     LegRole,
     LegType,
+    OrderSide,
+    TaskState,
     VenueId,
 )
 from funding_arb.core.events import AsyncEventBus
@@ -66,8 +68,10 @@ from funding_arb.server.schemas import (
     FundingHistoryItemResponse,
     FundingWindowStatsResponse,
     OpportunityDetailResponse,
+    PortfolioPairDetailResponse,
     PortfolioPairResponse,
     PortfolioSummaryResponse,
+    PositionBillItemResponse,
     PremiumHistoryPointResponse,
     PremiumHistoryResponse,
     ScanOpportunityResponse,
@@ -1968,6 +1972,595 @@ class VenuePortfolioService:
             "total_trading_cost_usd": total_fees,
             "note": "；".join(notes),
         }
+
+    async def _fetch_paginated_bills(
+        self,
+        gw: Any,
+        *,
+        bill_type: str,
+        since_ts_ms: int | None = None,
+        ccy: str | None = None,
+        inst_type: str | None = None,
+        max_pages: int = 6,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Fetch recent (and >7d archive if needed) OKX bills filtered safely by `since_ts_ms`."""
+        bills_fn = getattr(gw, "get_account_bills", None)
+        if not callable(bills_fn):
+            raise RuntimeError("网关不支持账户账单接口")
+
+        sig = inspect.signature(bills_fn)
+        params = sig.parameters
+        supports_ccy = "ccy" in params
+        supports_inst_type = "inst_type" in params
+        supports_after = "after" in params
+        supports_archive = "archive" in params
+
+        seen_ids: set[str] = set()
+        collected: list[dict[str, Any]] = []
+
+        async def _collect_endpoint(*, use_archive: bool) -> None:
+            after_cursor: str | None = None
+            for _ in range(max_pages):
+                kwargs: dict[str, Any] = {"limit": limit}
+                if supports_ccy and ccy:
+                    kwargs["ccy"] = ccy
+                if supports_inst_type and inst_type:
+                    kwargs["inst_type"] = inst_type
+                if supports_after and after_cursor:
+                    kwargs["after"] = after_cursor
+                if supports_archive:
+                    kwargs["archive"] = use_archive
+                rows = await bills_fn(bill_type, **kwargs)
+                if not rows:
+                    break
+                oldest_ts_in_page: int | None = None
+                last_bill_id: str | None = None
+                for row in rows:
+                    raw_id = str(row.get("billId") or "")
+                    if raw_id:
+                        last_bill_id = raw_id
+                        if raw_id in seen_ids:
+                            continue
+                        seen_ids.add(raw_id)
+                    ts_val = int(row.get("ts") or 0)
+                    if ts_val > 0 and (oldest_ts_in_page is None or ts_val < oldest_ts_in_page):
+                        oldest_ts_in_page = ts_val
+                    if since_ts_ms is not None and ts_val and ts_val < since_ts_ms:
+                        continue
+                    collected.append(row)
+                if not supports_after or len(rows) < limit or not last_bill_id:
+                    break
+                if (
+                    since_ts_ms is not None
+                    and oldest_ts_in_page is not None
+                    and oldest_ts_in_page < since_ts_ms
+                ):
+                    break
+                if last_bill_id == after_cursor:
+                    break
+                after_cursor = last_bill_id
+
+        await _collect_endpoint(use_archive=False)
+        if (
+            supports_archive
+            and since_ts_ms is not None
+            and (now_ms() - since_ts_ms) > 561_600_000
+        ):
+            with suppress(Exception):
+                await _collect_endpoint(use_archive=True)
+
+        collected.sort(key=lambda r: int(r.get("ts") or 0), reverse=True)
+        return collected
+
+    async def get_portfolio_pair_detail(
+        self,
+        *,
+        perp_symbol: str,
+        spot_symbol: str | None = None,
+        direction: ArbDirection | None = None,
+        state_store: SqliteStateStore | None = None,
+        force_refresh: bool = False,
+    ) -> PortfolioPairDetailResponse:
+        """Build realized borrow interest, open fee/slippage, and funding detail for a held pair."""
+        perp_clean = perp_symbol.strip().upper()
+        base_ccy = extract_base_ccy(perp_clean)
+        spot_clean = (
+            spot_symbol.strip().upper()
+            if spot_symbol and spot_symbol.strip()
+            else format_spot_symbol(self.venue, base_ccy)
+        )
+        now_ts = now_ms()
+        warnings: list[str] = []
+
+        summary = await self.get_portfolio_snapshot(force_refresh=force_refresh)
+        matched_pair = next(
+            (
+                p
+                for p in summary.pairs
+                if p.perp_symbol.upper() == perp_clean or p.base_ccy.upper() == base_ccy
+            ),
+            None,
+        )
+
+        eff_dir = direction or (
+            ArbDirection(matched_pair.direction)
+            if matched_pair is not None and matched_pair.direction in {"positive", "negative"}
+            else ArbDirection.NEGATIVE
+        )
+
+        spot_pos_base = Decimal(matched_pair.spot_base) if matched_pair else Decimal("0")
+        spot_liab_base = Decimal(matched_pair.spot_liability_base) if matched_pair else Decimal("0")
+        perp_pos_base = Decimal(matched_pair.perp_base) if matched_pair else Decimal("0")
+        arb_notional_usdt = Decimal(matched_pair.arb_notional_usdt) if matched_pair else Decimal("0")
+
+        accrued_interest_base = Decimal("0")
+        if self._cached_raw_account is not None:
+            cached_bal = self._cached_raw_account[2].get(base_ccy)
+            if cached_bal is not None:
+                accrued_interest_base = abs(cached_bal.interest_base)
+
+        ref_price = Decimal("0")
+        if matched_pair is not None:
+            for cand in (matched_pair.mark_price, matched_pair.perp_price, matched_pair.spot_price):
+                if cand is not None and Decimal(cand) > Decimal("0"):
+                    ref_price = Decimal(cand)
+                    break
+
+        funding_snap: FundingSnapshot | None = None
+        try:
+            market = await self._get_market_gateway()
+            funding_snap = await market.get_funding_snapshot(perp_clean)
+            if ref_price <= Decimal("0"):
+                for cand in (funding_snap.mark_price, funding_snap.index_price):
+                    if cand is not None and cand > Decimal("0"):
+                        ref_price = cand
+                        break
+        except Exception as exc:
+            warnings.append(f"实时资金费率查询失败: {exc}")
+
+        borrow_snap: BorrowRateSnapshot | None = None
+        if self._has_credentials():
+            async with self._gateway_lock:
+                gw = await self._get_gateway()
+                with suppress(Exception):
+                    borrow_snap = await gw.get_borrow_rate(base_ccy)
+
+        if borrow_snap is not None:
+            borrow_hourly_rate = borrow_snap.hourly_rate
+            borrow_apr_pct = borrow_snap.annualized_apr_pct
+        elif matched_pair is not None and Decimal(matched_pair.borrow_apr_pct) > Decimal("0"):
+            borrow_apr_pct = Decimal(matched_pair.borrow_apr_pct)
+            borrow_hourly_rate = borrow_apr_pct / Decimal("876000")
+        else:
+            borrow_apr_pct = Decimal("0")
+            borrow_hourly_rate = Decimal("0")
+
+        borrow_hourly_rate_pct = borrow_hourly_rate * _PCT_MULTIPLIER
+        hourly_interest_est_base = spot_liab_base * borrow_hourly_rate
+        hourly_interest_est_usdt = hourly_interest_est_base * ref_price
+        accrued_interest_usdt = accrued_interest_base * ref_price
+
+        # 2. Local SQLite open orders, fees, VWAPs & slippage
+        eff_store = state_store or self.state_store
+        opened_since_ts_ms: int | None = None
+        open_orders_found = False
+        open_spot_order_count = 0
+        open_perp_order_count = 0
+        open_spot_qty_base = Decimal("0")
+        open_perp_qty_base = Decimal("0")
+        open_spot_notional_usdt = Decimal("0")
+        open_perp_notional_usdt = Decimal("0")
+        open_spot_fee_usdt: Decimal | None = None
+        open_perp_fee_usdt: Decimal | None = None
+        open_total_fee_usdt: Decimal | None = None
+        open_slippage_usdt: Decimal | None = None
+        open_slippage_bps: Decimal | None = None
+        open_slippage_source = "unavailable"
+        spot_open_vwap: Decimal | None = None
+        perp_open_vwap: Decimal | None = None
+        entry_basis_pnl_usdt: Decimal | None = None
+        entry_basis_bps: Decimal | None = None
+
+        if eff_store is not None:
+            try:
+                all_tasks = await eff_store.list_task_records(limit=500)
+                pair_tasks = [
+                    t
+                    for t in all_tasks
+                    if t.perp_symbol.upper() == perp_clean
+                    or t.spot_symbol.upper() == spot_clean
+                ]
+                task_by_id = {t.task_id: t for t in pair_tasks}
+                all_orders = await eff_store.load_all_managed_orders(
+                    symbols={spot_clean, perp_clean}, limit=5000
+                )
+                filled_orders_by_task: dict[str, list[Any]] = {}
+                for rec in all_orders:
+                    if rec.task_id in task_by_id and rec.order.filled_qty_base > Decimal("0"):
+                        filled_orders_by_task.setdefault(rec.task_id, []).append(rec)
+
+                # Determine the active open-task cycle (reset if an earlier CLOSE completed >=95% of open qty).
+                ordered_tasks = sorted(
+                    pair_tasks,
+                    key=lambda t: (
+                        min(
+                            (r.order.created_ts_ms for r in filled_orders_by_task.get(t.task_id, [])),
+                            default=t.updated_ts_ms,
+                        ),
+                        t.updated_ts_ms,
+                    ),
+                )
+                active_open_task_ids: list[str] = []
+                cum_open_qty = Decimal("0")
+                cum_close_qty = Decimal("0")
+                for task_rec in ordered_tasks:
+                    t_orders = filled_orders_by_task.get(task_rec.task_id, [])
+                    perp_filled = sum(
+                        (
+                            r.order.filled_qty_base
+                            for r in t_orders
+                            if r.order.inst_type == InstrumentType.PERP
+                        ),
+                        Decimal("0"),
+                    )
+                    spot_filled = sum(
+                        (
+                            r.order.filled_qty_base
+                            for r in t_orders
+                            if r.order.inst_type != InstrumentType.PERP
+                        ),
+                        Decimal("0"),
+                    )
+                    task_qty = max(perp_filled, spot_filled)
+                    if task_rec.action == ArbAction.CLOSE:
+                        cum_close_qty += task_qty
+                        if (
+                            task_rec.state == TaskState.COMPLETED
+                            or (cum_open_qty > Decimal("0") and cum_close_qty >= cum_open_qty * Decimal("0.95"))
+                        ):
+                            active_open_task_ids = []
+                            cum_open_qty = Decimal("0")
+                            cum_close_qty = Decimal("0")
+                    elif task_rec.action == ArbAction.OPEN and t_orders:
+                        active_open_task_ids.append(task_rec.task_id)
+                        cum_open_qty += task_qty
+
+                open_task_set = set(active_open_task_ids)
+                open_orders = [
+                    rec
+                    for tid in active_open_task_ids
+                    for rec in filled_orders_by_task.get(tid, [])
+                ]
+                if open_orders:
+                    open_orders_found = True
+                    opened_since_ts_ms = min(r.order.created_ts_ms for r in open_orders)
+                    spot_fee_acc = Decimal("0")
+                    perp_fee_acc = Decimal("0")
+                    for rec in open_orders:
+                        ord_obj = rec.order
+                        qty = ord_obj.filled_qty_base
+                        avg_px = ord_obj.avg_fill_price if ord_obj.avg_fill_price > Decimal("0") else ref_price
+                        notional = qty * avg_px
+                        fee_abs = abs(ord_obj.fee_paid)
+                        fee_ccy = ord_obj.fee_ccy.upper()
+                        if fee_ccy in {"USDT", "USDC", "USD", ""}:
+                            fee_usd = fee_abs
+                        elif fee_ccy == base_ccy:
+                            fee_usd = fee_abs * (avg_px if avg_px > Decimal("0") else ref_price)
+                        else:
+                            fee_usd = Decimal("0")
+                            warnings.append(f"存在非 USDT/基础币手续费币种 {fee_ccy}，未折算计入")
+
+                        if ord_obj.inst_type == InstrumentType.PERP:
+                            open_perp_order_count += 1
+                            open_perp_qty_base += qty
+                            open_perp_notional_usdt += notional
+                            perp_fee_acc += fee_usd
+                        else:
+                            open_spot_order_count += 1
+                            open_spot_qty_base += qty
+                            open_spot_notional_usdt += notional
+                            spot_fee_acc += fee_usd
+
+                    open_spot_fee_usdt = spot_fee_acc
+                    open_perp_fee_usdt = perp_fee_acc
+                    open_total_fee_usdt = spot_fee_acc + perp_fee_acc
+                    if ref_price <= Decimal("0") and open_perp_qty_base > Decimal("0"):
+                        ref_price = open_perp_notional_usdt / open_perp_qty_base
+                    if open_spot_qty_base > Decimal("0"):
+                        spot_open_vwap = open_spot_notional_usdt / open_spot_qty_base
+                    if open_perp_qty_base > Decimal("0"):
+                        perp_open_vwap = open_perp_notional_usdt / open_perp_qty_base
+                    if spot_open_vwap and perp_open_vwap and spot_open_vwap > Decimal("0"):
+                        paired_open_qty = min(open_spot_qty_base, open_perp_qty_base)
+                        entry_basis_bps = (
+                            (perp_open_vwap - spot_open_vwap) / spot_open_vwap * _BPS_MULTIPLIER
+                        )
+                        if eff_dir == ArbDirection.NEGATIVE:
+                            entry_basis_pnl_usdt = (spot_open_vwap - perp_open_vwap) * paired_open_qty
+                        else:
+                            entry_basis_pnl_usdt = (perp_open_vwap - spot_open_vwap) * paired_open_qty
+
+                    # Slippage: prefer persisted hedge_metrics if present, otherwise taker fills sweep slippage.
+                    hm_samples = [
+                        s
+                        for s in await eff_store.query_hedge_metrics(limit=2000)
+                        if s.task_id in open_task_set and s.succeeded
+                    ]
+                    if hm_samples:
+                        slip_acc = sum(
+                            (s.unhedged_usdt * s.slippage_bps / _BPS_MULTIPLIER for s in hm_samples),
+                            Decimal("0"),
+                        )
+                        denom = sum((s.unhedged_usdt for s in hm_samples), Decimal("0"))
+                        open_slippage_usdt = slip_acc
+                        open_slippage_bps = (
+                            (slip_acc / denom * _BPS_MULTIPLIER) if denom > Decimal("0") else Decimal("0")
+                        )
+                        open_slippage_source = "hedge_metrics"
+                    else:
+                        fills_by_order: dict[str, list[Any]] = {}
+                        for tid in active_open_task_ids:
+                            for f in await eff_store.load_task_fills(tid):
+                                if f.leg_role == LegRole.TAKER or f.inst_type == InstrumentType.PERP:
+                                    fills_by_order.setdefault(f.client_order_id, []).append(f)
+                        if fills_by_order:
+                            sweep_cost = Decimal("0")
+                            sweep_notional = Decimal("0")
+                            for ord_fills in fills_by_order.values():
+                                prices = [f.fill_price for f in ord_fills if f.fill_price > Decimal("0")]
+                                if not prices:
+                                    continue
+                                is_buy = ord_fills[0].side == OrderSide.BUY
+                                best_px = min(prices) if is_buy else max(prices)
+                                for f in ord_fills:
+                                    sweep_notional += f.fill_price * f.fill_qty_base
+                                    diff = (f.fill_price - best_px) if is_buy else (best_px - f.fill_price)
+                                    sweep_cost += diff * f.fill_qty_base
+                            open_slippage_usdt = sweep_cost
+                            open_slippage_bps = (
+                                (sweep_cost / sweep_notional * _BPS_MULTIPLIER)
+                                if sweep_notional > Decimal("0")
+                                else Decimal("0")
+                            )
+                            open_slippage_source = "taker_fills_sweep"
+                        elif open_perp_order_count > 0:
+                            warnings.append("本地成交明细缺失，无法精确计算吃单滑点")
+                else:
+                    warnings.append("本地任务数据库未找到该品种的开仓成交记录")
+            except Exception as exc:
+                warnings.append(f"本地开仓成交读取失败: {exc}")
+        else:
+            warnings.append("未连接本地状态库，无法读取开仓手续费与滑点")
+
+        open_total_cost_usdt: Decimal | None = None
+        open_total_cost_bps: Decimal | None = None
+        if open_total_fee_usdt is not None:
+            open_total_cost_usdt = open_total_fee_usdt + (open_slippage_usdt or Decimal("0"))
+            denom_notional = max(open_spot_notional_usdt, open_perp_notional_usdt)
+            if denom_notional > Decimal("0"):
+                open_total_cost_bps = open_total_cost_usdt / denom_notional * _BPS_MULTIPLIER
+
+        # 3. Realized interest bills & funding bills from exchange
+        bill_since_ts_ms = (
+            max(0, opened_since_ts_ms - 60_000)
+            if opened_since_ts_ms is not None
+            else max(0, now_ts - 7 * 86_400_000)
+        )
+        bill_scope_label = (
+            "本次持仓周期（自开仓时间起）"
+            if opened_since_ts_ms is not None
+            else "近 7 天账户账单（无本地开仓时间戳）"
+        )
+
+        paid_interest_base: Decimal | None = None
+        paid_interest_usdt: Decimal | None = None
+        latest_interest_bill_base: Decimal | None = None
+        latest_interest_bill_usdt: Decimal | None = None
+        latest_interest_bill_ts_ms: int | None = None
+        interest_bill_count = 0
+        interest_bills_resp: list[PositionBillItemResponse] = []
+
+        realized_funding_usdt: Decimal | None = None
+        funding_bill_count = 0
+        funding_bills_resp: list[PositionBillItemResponse] = []
+
+        if self._has_credentials():
+            async with self._gateway_lock:
+                gw = await self._get_gateway()
+                try:
+                    raw_int_rows = await self._fetch_paginated_bills(
+                        gw,
+                        bill_type="7",
+                        since_ts_ms=bill_since_ts_ms,
+                        ccy=base_ccy,
+                    )
+                    int_rows = [
+                        r
+                        for r in raw_int_rows
+                        if str(r.get("ccy") or "").upper() == base_ccy
+                        and int(r.get("ts") or 0) >= bill_since_ts_ms
+                    ]
+                    paid_int_acc = Decimal("0")
+                    for idx, r in enumerate(int_rows):
+                        raw_amt = r.get("interest")
+                        if raw_amt in (None, "", "0"):
+                            raw_amt = r.get("balChg")
+                        amt_coin = abs(Decimal(str(raw_amt or "0")))
+                        amt_usd = amt_coin * ref_price
+                        paid_int_acc += amt_coin
+                        ts_item = int(r.get("ts") or 0)
+                        if idx == 0:
+                            latest_interest_bill_base = amt_coin
+                            latest_interest_bill_usdt = amt_usd
+                            latest_interest_bill_ts_ms = ts_item
+                        if len(interest_bills_resp) < 30:
+                            interest_bills_resp.append(
+                                PositionBillItemResponse(
+                                    bill_id=str(r.get("billId") or f"int-{ts_item}-{idx}"),
+                                    ts_ms=ts_item,
+                                    ccy=base_ccy,
+                                    amount_base=quantize_str(amt_coin, 8),
+                                    amount_usdt=quantize_str(amt_usd, 6) or "0.000000",
+                                )
+                            )
+                    interest_bill_count = len(int_rows)
+                    paid_interest_base = paid_int_acc
+                    paid_interest_usdt = paid_int_acc * ref_price
+                except Exception as exc:
+                    warnings.append(f"借币扣息账单查询失败: {exc}")
+
+                try:
+                    raw_fund_rows = await self._fetch_paginated_bills(
+                        gw,
+                        bill_type="8",
+                        since_ts_ms=bill_since_ts_ms,
+                        inst_type="SWAP",
+                    )
+                    fund_rows = [
+                        r
+                        for r in raw_fund_rows
+                        if str(r.get("instId") or "").upper() == perp_clean
+                        and int(r.get("ts") or 0) >= bill_since_ts_ms
+                    ]
+                    fund_acc = Decimal("0")
+                    for idx, r in enumerate(fund_rows):
+                        raw_amt = r.get("pnl")
+                        if raw_amt in (None, ""):
+                            raw_amt = r.get("balChg")
+                        amt = Decimal(str(raw_amt or "0"))
+                        bill_ccy = str(r.get("ccy") or "USDT").upper()
+                        amt_usd = (
+                            amt
+                            if bill_ccy in {"USDT", "USDC", "USD"}
+                            else amt * ref_price
+                        )
+                        fund_acc += amt_usd
+                        ts_item = int(r.get("ts") or 0)
+                        if len(funding_bills_resp) < 30:
+                            funding_bills_resp.append(
+                                PositionBillItemResponse(
+                                    bill_id=str(r.get("billId") or f"fund-{ts_item}-{idx}"),
+                                    ts_ms=ts_item,
+                                    ccy=bill_ccy,
+                                    amount_base=None,
+                                    amount_usdt=quantize_str(amt_usd, 6) or "0.000000",
+                                    price=dec_to_str(Decimal(str(r["px"]))) if r.get("px") else None,
+                                )
+                            )
+                    funding_bill_count = len(fund_rows)
+                    realized_funding_usdt = fund_acc
+                except Exception as exc:
+                    warnings.append(f"资金费账单查询失败: {exc}")
+        else:
+            warnings.append("未配置账户 API 凭据，无法查询实盘账单")
+
+        current_funding_rate_pct: Decimal | None = None
+        predicted_funding_rate_pct: Decimal | None = None
+        funding_interval_hours: int | None = None
+        next_funding_ts_ms: int | None = None
+        estimated_next_funding_usdt: Decimal | None = None
+
+        if funding_snap is not None:
+            current_funding_rate_pct = funding_snap.funding_rate * _PCT_MULTIPLIER
+            if funding_snap.predicted_rate is not None:
+                predicted_funding_rate_pct = funding_snap.predicted_rate * _PCT_MULTIPLIER
+            funding_interval_hours = (
+                int(funding_snap.interval_hours)
+                if funding_snap.interval_hours is not None
+                else None
+            )
+            next_funding_ts_ms = funding_snap.next_funding_ts_ms
+            if perp_pos_base != Decimal("0") and ref_price > Decimal("0"):
+                estimated_next_funding_usdt = -perp_pos_base * ref_price * funding_snap.funding_rate
+        elif matched_pair is not None:
+            if matched_pair.funding_rate_pct is not None:
+                current_funding_rate_pct = Decimal(matched_pair.funding_rate_pct)
+            if matched_pair.predicted_rate_pct is not None:
+                predicted_funding_rate_pct = Decimal(matched_pair.predicted_rate_pct)
+            if matched_pair.interval_hours is not None:
+                funding_interval_hours = int(Decimal(matched_pair.interval_hours))
+            next_funding_ts_ms = matched_pair.next_funding_ts_ms
+
+        holding_hours: Decimal | None = None
+        if opened_since_ts_ms is not None and now_ts >= opened_since_ts_ms:
+            holding_hours = Decimal(now_ts - opened_since_ts_ms) / Decimal("3600000")
+
+        eff_interest_for_net = paid_interest_usdt
+        if (
+            eff_interest_for_net is None
+            and eff_dir == ArbDirection.POSITIVE
+            and spot_liab_base == Decimal("0")
+        ):
+            eff_interest_for_net = Decimal("0")
+
+        net_realized_carry_usdt: Decimal | None = None
+        if realized_funding_usdt is not None and eff_interest_for_net is not None:
+            net_realized_carry_usdt = (
+                realized_funding_usdt
+                - eff_interest_for_net
+                - (open_total_cost_usdt or Decimal("0"))
+            )
+
+        return PortfolioPairDetailResponse(
+            venue=self.venue.value,
+            base_ccy=base_ccy,
+            spot_symbol=spot_clean,
+            perp_symbol=perp_clean,
+            direction=eff_dir.value,
+            spot_position_base=dec_to_str(spot_pos_base) or "0",
+            spot_liability_base=dec_to_str(spot_liab_base) or "0",
+            perp_position_base=dec_to_str(perp_pos_base) or "0",
+            arb_notional_usdt=quantize_str(arb_notional_usdt, 2) or "0.00",
+            ref_price=dec_to_str(ref_price) or "0",
+            opened_since_ts_ms=opened_since_ts_ms,
+            holding_hours=quantize_str(holding_hours, 2),
+            bill_scope_label=bill_scope_label,
+            warnings=warnings,
+            ts_ms=now_ts,
+            borrow_apr_pct=quantize_str(borrow_apr_pct, 2) or "0.00",
+            borrow_hourly_rate_pct=quantize_str(borrow_hourly_rate_pct, 6) or "0.000000",
+            hourly_interest_est_base=quantize_str(hourly_interest_est_base, 8) or "0.00000000",
+            hourly_interest_est_usdt=quantize_str(hourly_interest_est_usdt, 6) or "0.000000",
+            latest_interest_bill_base=quantize_str(latest_interest_bill_base, 8),
+            latest_interest_bill_usdt=quantize_str(latest_interest_bill_usdt, 6),
+            latest_interest_bill_ts_ms=latest_interest_bill_ts_ms,
+            paid_interest_base=quantize_str(paid_interest_base, 8),
+            paid_interest_usdt=quantize_str(paid_interest_usdt, 6),
+            accrued_interest_base=quantize_str(accrued_interest_base, 8) or "0.00000000",
+            accrued_interest_usdt=quantize_str(accrued_interest_usdt, 6) or "0.000000",
+            interest_bill_count=interest_bill_count,
+            interest_bills=interest_bills_resp,
+            open_orders_found=open_orders_found,
+            open_spot_order_count=open_spot_order_count,
+            open_perp_order_count=open_perp_order_count,
+            open_spot_qty_base=dec_to_str(open_spot_qty_base) or "0",
+            open_perp_qty_base=dec_to_str(open_perp_qty_base) or "0",
+            open_spot_notional_usdt=quantize_str(open_spot_notional_usdt, 2) or "0.00",
+            open_perp_notional_usdt=quantize_str(open_perp_notional_usdt, 2) or "0.00",
+            open_spot_fee_usdt=quantize_str(open_spot_fee_usdt, 6),
+            open_perp_fee_usdt=quantize_str(open_perp_fee_usdt, 6),
+            open_total_fee_usdt=quantize_str(open_total_fee_usdt, 6),
+            open_slippage_usdt=quantize_str(open_slippage_usdt, 6),
+            open_slippage_bps=quantize_str(open_slippage_bps, 2),
+            open_slippage_source=open_slippage_source,
+            open_total_cost_usdt=quantize_str(open_total_cost_usdt, 6),
+            open_total_cost_bps=quantize_str(open_total_cost_bps, 2),
+            spot_open_vwap=quantize_str(spot_open_vwap, 6),
+            perp_open_vwap=quantize_str(perp_open_vwap, 6),
+            entry_basis_pnl_usdt=quantize_str(entry_basis_pnl_usdt, 4),
+            entry_basis_bps=quantize_str(entry_basis_bps, 2),
+            realized_funding_usdt=quantize_str(realized_funding_usdt, 6),
+            funding_bill_count=funding_bill_count,
+            funding_bills=funding_bills_resp,
+            current_funding_rate_pct=quantize_str(current_funding_rate_pct, 4),
+            predicted_funding_rate_pct=quantize_str(predicted_funding_rate_pct, 4),
+            funding_interval_hours=funding_interval_hours,
+            next_funding_ts_ms=next_funding_ts_ms,
+            estimated_next_funding_usdt=quantize_str(estimated_next_funding_usdt, 4),
+            net_realized_carry_usdt=quantize_str(net_realized_carry_usdt, 4),
+        )
 
     async def get_managed_positions(
         self,

@@ -831,13 +831,33 @@ class OkxExchangeGateway(BaseExchangeGateway):
         return await self.http.get("/api/v5/account/interest-accrued", params=params, auth=True)
 
     async def get_account_bills(
-        self, bill_type: str | None = None, *, limit: int = 100
+        self,
+        bill_type: str | None = None,
+        *,
+        ccy: str | None = None,
+        inst_type: str | None = None,
+        after: str | None = None,
+        begin: int | None = None,
+        end: int | None = None,
+        limit: int = 100,
+        archive: bool = False,
     ) -> list[dict[str, Any]]:
-        """Query `GET /api/v5/account/bills` (e.g. `type="8"` funding fee, `type="7"` interest)."""
+        """Query `GET /api/v5/account/bills` (or `bills-archive` when `archive=True`)."""
         params: dict[str, Any] = {"limit": str(limit)}
         if bill_type:
             params["type"] = bill_type
-        return await self.http.get("/api/v5/account/bills", params=params, auth=True)
+        if ccy:
+            params["ccy"] = ccy.strip().upper()
+        if inst_type:
+            params["instType"] = inst_type.strip().upper()
+        if after:
+            params["after"] = str(after)
+        if begin is not None:
+            params["begin"] = str(int(begin))
+        if end is not None:
+            params["end"] = str(int(end))
+        path = "/api/v5/account/bills-archive" if archive else "/api/v5/account/bills"
+        return await self.http.get(path, params=params, auth=True)
 
     async def precheck_delta_neutral(self, stgy_type: str = "1") -> dict[str, Any]:
         """Strictly read-only eligibility check via `GET /api/v5/account/precheck-set-delta-neutral`."""

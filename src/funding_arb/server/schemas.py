@@ -927,3 +927,80 @@ class EmergencyToggleRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool = True
+
+
+class PositionBillItemResponse(BaseModel):
+    bill_id: str
+    ts_ms: int
+    ccy: str
+    amount_base: str | None = None
+    amount_usdt: str
+    price: str | None = None
+    note: str | None = None
+
+
+class PortfolioPairDetailResponse(BaseModel):
+    venue: str
+    base_ccy: str
+    spot_symbol: str
+    perp_symbol: str
+    direction: str
+    spot_position_base: str
+    spot_liability_base: str
+    perp_position_base: str
+    arb_notional_usdt: str
+    ref_price: str
+    opened_since_ts_ms: int | None = None
+    holding_hours: str | None = None
+    bill_scope_label: str
+    warnings: list[str] = Field(default_factory=list)
+    ts_ms: int
+
+    # 1. Borrow interest
+    borrow_apr_pct: str
+    borrow_hourly_rate_pct: str
+    hourly_interest_est_base: str
+    hourly_interest_est_usdt: str
+    latest_interest_bill_base: str | None = None
+    latest_interest_bill_usdt: str | None = None
+    latest_interest_bill_ts_ms: int | None = None
+    paid_interest_base: str | None = None
+    paid_interest_usdt: str | None = None
+    accrued_interest_base: str = "0"
+    accrued_interest_usdt: str = "0"
+    interest_bill_count: int = 0
+    interest_bills: list[PositionBillItemResponse] = Field(default_factory=list)
+
+    # 2. Open fees & slippage
+    open_orders_found: bool = False
+    open_spot_order_count: int = 0
+    open_perp_order_count: int = 0
+    open_spot_qty_base: str = "0"
+    open_perp_qty_base: str = "0"
+    open_spot_notional_usdt: str = "0"
+    open_perp_notional_usdt: str = "0"
+    open_spot_fee_usdt: str | None = None
+    open_perp_fee_usdt: str | None = None
+    open_total_fee_usdt: str | None = None
+    open_slippage_usdt: str | None = None
+    open_slippage_bps: str | None = None
+    open_slippage_source: str = "unavailable"
+    open_total_cost_usdt: str | None = None
+    open_total_cost_bps: str | None = None
+    spot_open_vwap: str | None = None
+    perp_open_vwap: str | None = None
+    entry_basis_pnl_usdt: str | None = None
+    entry_basis_bps: str | None = None
+
+    # 3. Realized funding & next funding
+    realized_funding_usdt: str | None = None
+    funding_bill_count: int = 0
+    funding_bills: list[PositionBillItemResponse] = Field(default_factory=list)
+    current_funding_rate_pct: str | None = None
+    predicted_funding_rate_pct: str | None = None
+    funding_interval_hours: int | None = None
+    next_funding_ts_ms: int | None = None
+    estimated_next_funding_usdt: str | None = None
+
+    # Summary
+    net_realized_carry_usdt: str | None = None

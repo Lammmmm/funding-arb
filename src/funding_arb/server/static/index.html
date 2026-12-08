@@ -934,6 +934,7 @@
           <div id="dm-badges" class="detail-badges"></div>
         </div>
         <div class="premium-modal-controls">
+          <button id="btn-dm-toggle-opp" class="btn btn-ghost btn-sm hidden" type="button">查看费率走势</button>
           <button id="btn-dm-premium" class="btn btn-ghost btn-sm" type="button">查看溢价曲线</button>
           <button id="btn-dm-prefill" class="btn btn-secondary btn-sm" type="button">带入下单表单</button>
           <button id="btn-dm-refresh" class="btn btn-secondary btn-sm" type="button">刷新</button>
@@ -943,8 +944,152 @@
 
       <div id="dm-error" class="inline-alert hidden"></div>
 
+      <!-- 已持仓订单实盘详情视图 (从持仓看板点开详情时显示) -->
+      <div id="dm-position-section" class="hidden">
+        <div id="dm-pos-scope" class="panel-desc" style="margin-bottom:8px">--</div>
+
+        <div class="premium-kpis" id="dm-pos-overview-kpis">
+          <div class="metric-cell">
+            <div class="metric-label">持仓规模 / 开仓时间</div>
+            <div id="dm-pos-size" class="metric-val">--</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-label">累计已收资金费</div>
+            <div id="dm-pos-sum-funding" class="metric-val">--</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-label">累计已付借币利息</div>
+            <div id="dm-pos-sum-interest" class="metric-val">--</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-label">开仓总成本 (手续费+滑点)</div>
+            <div id="dm-pos-sum-open-cost" class="metric-val">--</div>
+          </div>
+          <div class="metric-cell exposure-highlight">
+            <div class="metric-label">净已实现收益 (资金费-利息-开仓成本)</div>
+            <div id="dm-pos-sum-net" class="metric-val">--</div>
+          </div>
+        </div>
+
+        <!-- 1. 杠杆借币利息 -->
+        <div class="detail-section" style="margin-top:10px">
+          <div class="detail-section-title">1. 杠杆借币利息（每小时扣息与累计实付）</div>
+          <div class="premium-kpis">
+            <div class="metric-cell">
+              <div class="metric-label">当前借币负债</div>
+              <div id="dm-pos-debt" class="metric-val">--</div>
+            </div>
+            <div class="metric-cell">
+              <div class="metric-label">借币利率 (每小时 / 年化)</div>
+              <div id="dm-pos-borrow-rate" class="metric-val">--</div>
+            </div>
+            <div class="metric-cell">
+              <div class="metric-label">每小时预计利息</div>
+              <div id="dm-pos-hourly-est" class="metric-val">--</div>
+            </div>
+            <div class="metric-cell">
+              <div class="metric-label">最近一次每小时实扣利息</div>
+              <div id="dm-pos-hourly-latest" class="metric-val">--</div>
+            </div>
+            <div class="metric-cell">
+              <div class="metric-label">累计已付利息 (账单实扣)</div>
+              <div id="dm-pos-paid-interest" class="metric-val">--</div>
+            </div>
+          </div>
+          <details style="margin-top:4px">
+            <summary class="panel-desc" style="cursor:pointer">查看每小时扣息账单明细（最新 30 笔）</summary>
+            <div class="table-wrap table-scroll-sm" style="margin-top:6px">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>扣息时间 (本地)</th>
+                    <th>币种</th>
+                    <th class="num">实扣数量</th>
+                    <th class="num">折合 USDT</th>
+                  </tr>
+                </thead>
+                <tbody id="dm-pos-interest-tbody">
+                  <tr><td colspan="4" class="empty-cell">暂无扣息记录</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </details>
+        </div>
+
+        <!-- 2. 开仓手续费与滑点总成本 -->
+        <div class="detail-section" style="margin-top:10px">
+          <div class="detail-section-title">2. 开仓手续费与滑点总成本</div>
+          <div class="premium-kpis">
+            <div class="metric-cell">
+              <div class="metric-label">现货 / 杠杆开仓手续费</div>
+              <div id="dm-pos-spot-fee" class="metric-val">--</div>
+            </div>
+            <div class="metric-cell">
+              <div class="metric-label">永续开仓手续费</div>
+              <div id="dm-pos-perp-fee" class="metric-val">--</div>
+            </div>
+            <div class="metric-cell">
+              <div class="metric-label">开仓手续费合计</div>
+              <div id="dm-pos-total-fee" class="metric-val">--</div>
+            </div>
+            <div class="metric-cell">
+              <div class="metric-label">开仓滑点成本</div>
+              <div id="dm-pos-slippage" class="metric-val">--</div>
+            </div>
+            <div class="metric-cell exposure-highlight">
+              <div class="metric-label">开仓总成本 (手续费+滑点)</div>
+              <div id="dm-pos-total-cost" class="metric-val">--</div>
+            </div>
+            <div class="metric-cell">
+              <div class="metric-label">开仓成交均价与入场基差</div>
+              <div id="dm-pos-vwap-basis" class="metric-val">--</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 3. 资金费实收与下笔结算 -->
+        <div class="detail-section" style="margin-top:10px">
+          <div class="detail-section-title">3. 资金费实收与下笔结算</div>
+          <div class="premium-kpis">
+            <div class="metric-cell">
+              <div class="metric-label">累计已收资金费</div>
+              <div id="dm-pos-funding-total" class="metric-val">--</div>
+            </div>
+            <div class="metric-cell">
+              <div class="metric-label">下一笔资金费时间</div>
+              <div id="dm-pos-next-funding-time" class="metric-val">--</div>
+            </div>
+            <div class="metric-cell">
+              <div class="metric-label">距下笔结算倒计时</div>
+              <div id="dm-pos-next-funding-countdown" class="metric-val mono" data-next-funding-ts="">--</div>
+            </div>
+            <div class="metric-cell">
+              <div class="metric-label">当期费率 / 预计下笔实收</div>
+              <div id="dm-pos-next-funding-est" class="metric-val">--</div>
+            </div>
+          </div>
+          <details style="margin-top:4px" open>
+            <summary class="panel-desc" style="cursor:pointer">查看资金费实收账单明细（最新 30 笔）</summary>
+            <div class="table-wrap table-scroll-sm" style="margin-top:6px">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>结算时间 (本地)</th>
+                    <th class="num">实收金额 (USDT)</th>
+                    <th class="num">结算参考价</th>
+                  </tr>
+                </thead>
+                <tbody id="dm-pos-funding-tbody">
+                  <tr><td colspan="3" class="empty-cell">暂无资金费结算记录</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </details>
+        </div>
+      </div>
+
       <!-- 1. 顶部实时费率概况 -->
-      <div class="premium-kpis">
+      <div id="dm-opp-kpis" class="premium-kpis">
         <div class="metric-cell">
           <div class="metric-label">当期资金费率 / 预测</div>
           <div id="dm-kpi-rate" class="metric-val">--</div>
@@ -964,6 +1109,7 @@
       </div>
 
       <!-- 2. 最近 1d / 3d / 7d 资金费率统计表 -->
+      <div id="dm-opp-sections">
       <div class="detail-section">
         <div class="detail-section-title">最近 1d / 3d / 7d 实际结算资金费率统计</div>
         <div class="table-wrap">
@@ -1141,6 +1287,7 @@
             </tbody>
           </table>
         </div>
+      </div>
       </div>
     </div>
   </div>
