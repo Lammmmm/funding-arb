@@ -223,6 +223,7 @@ class RiskLedger:
         now,
         *,
         symbol: str = "",
+        expected_other_reserved: Decimal | None = None,
         parent_snipe_task_id: str | None = None,
     ):
         sym = symbol.strip().upper()
@@ -241,6 +242,12 @@ class RiskLedger:
             ).fetchall()
             if not existing_rows and row["owner"] not in (None, owner):
                 raise AdmissionDenied("其他任务已预占账户资金")
+            if expected_other_reserved is not None:
+                other = _dedup_reserved_total(r for r in existing_rows if not _is_family_linked(
+                    r["owner"], r["parent_snipe_task_id"], owner=owner, parent_snipe_task_id=parent_snipe_task_id
+                ))
+                if other != expected_other_reserved:
+                    raise AdmissionDenied("其他任务预占已变化，请按最新账户容量重算")
             for r in existing_rows:
                 if _is_family_linked(
                     r["owner"],

@@ -468,7 +468,8 @@ class OkxExchangeGateway(BaseExchangeGateway):
         include_margin: bool = True,
         planned_add_base_qty: Decimal = Decimal("0"),
         perp_contract_val: Decimal | None = None,
-    ) -> dict[str, int]:
+        read_only: bool = False,
+    ) -> dict[str, Decimal]:
         """Set and confirm OKX cross-margin perp/margin leverages within tier & instrument ceilings."""
         ccy_u = base_ccy.strip().upper()
         perp_u = perp_symbol.strip().upper()
@@ -570,7 +571,11 @@ class OkxExchangeGateway(BaseExchangeGateway):
             if perp_lev_rows and perp_lev_rows[0].get("lever") not in (None, "")
             else None
         )
-        if cur_perp != Decimal(safe_perp):
+        if read_only:
+            if cur_perp is None or cur_perp > min(tier_perp_max, inst_perp_max_lever):
+                raise LeverageSetupError(f"{perp_u}: 当前杠杆无法通过成交后阶梯复核")
+            confirmed_perp = cur_perp
+        elif cur_perp != Decimal(safe_perp):
             post_rows = await self.http.post(
                 "/api/v5/account/set-leverage",
                 body={"instId": perp_u, "lever": str(safe_perp), "mgnMode": "cross"},
@@ -607,7 +612,7 @@ class OkxExchangeGateway(BaseExchangeGateway):
             confirmed_perp = cur_perp
 
         if not include_margin:
-            return {"perp": int(confirmed_perp)}
+            return {"perp": confirmed_perp}
 
         margin_tiers, margin_inst_rows, margin_lev_rows = await asyncio.gather(
             self.http.get(
@@ -672,7 +677,11 @@ class OkxExchangeGateway(BaseExchangeGateway):
             if margin_lev_rows and margin_lev_rows[0].get("lever") not in (None, "")
             else None
         )
-        if cur_margin != Decimal(safe_margin):
+        if read_only:
+            if cur_margin is None or cur_margin > min(inst_margin_max_lever, Decimal(cur_m_tier["maxLever"]), Decimal(proj_m_tier["maxLever"])):
+                raise LeverageSetupError(f"{ccy_u}: 当前借币杠杆无法通过成交后阶梯复核")
+            confirmed_margin = cur_margin
+        elif cur_margin != Decimal(safe_margin):
             post_m_rows = await self.http.post(
                 "/api/v5/account/set-leverage",
                 body={"ccy": ccy_u, "lever": str(safe_margin), "mgnMode": "cross"},
@@ -708,7 +717,7 @@ class OkxExchangeGateway(BaseExchangeGateway):
             assert cur_margin is not None
             confirmed_margin = cur_margin
 
-        return {"perp": int(confirmed_perp), "margin": int(confirmed_margin)}
+        return {"perp": confirmed_perp, "margin": confirmed_margin}
 
     async def get_net_position_base(
         self, symbol: str, inst_type: InstrumentType

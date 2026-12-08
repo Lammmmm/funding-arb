@@ -88,7 +88,7 @@ def test_screenshot_static_reference_and_official_mm():
     assert abs(evaluate().project(D(0)).mm - frame().mm) < D("1e-23")
     balanced = RiskPolicy()
     assert balanced.max_imr_pct == D("92") and balanced.reserve_pct == D("8")
-    assert balanced.extreme_stress_floor == D("1.75") and balanced.cautious_pct == D("100")
+    assert balanced.extreme_stress_floor == D("3") and balanced.cautious_pct == D("100")
     assert balanced.enforced == ("standard", "extreme_up")
 
 
@@ -157,10 +157,10 @@ def test_stress_single_coin_can_be_worse_than_common_shock():
 
 
 def test_concentration_bootstrap_and_monotonic_diversification():
-    # Default RiskPolicy disables single-coin cap enforcement (`concentration` is None)
+    # Balanced defaults bound the first coin while allowing an orderable seed.
     empty = replace(frame(), imr=ZERO, available=D(1000), mmr=ZERO, mm=None, coins=(coin("BTC", "0"),))
     r_default = evaluate(empty, RiskPolicy()).report(D(100), empty.ts_ms)
-    assert r_default["constraints"]["concentration"] is None
+    assert r_default["constraints"]["concentration"] == D(350)
     assert r_default["max_open"] > 0
 
     opt_in = RiskPolicy(
@@ -176,7 +176,7 @@ def test_concentration_bootstrap_and_monotonic_diversification():
     # Two-coin bootstrap (< 3 coins / < 2.5x equity): 3rd coin is NOT deadlocked
     two = replace(frame(), coins=(*frame().coins, coin("SOL", "0")), borrow_cap=D(100))
     r_sol = Evaluator(two, "SOL", ArbDirection.NEGATIVE, opt_in).report(D(80), two.ts_ms)
-    assert r_sol["constraints"]["concentration"] == D(1200)
+    assert r_sol["constraints"]["concentration"] == D("538.46")
     assert r_sol["max_open"] == D(100)
 
     # Steady-state (>= 2.5x equity and >= 3 coins): overweight coin blocked, underweight coin allowed
@@ -195,7 +195,7 @@ def test_concentration_bootstrap_and_monotonic_diversification():
     ).report(D(100), steady.ts_ms)
     assert r_btc["constraints"]["concentration"] == ZERO
     assert r_eth["constraints"]["concentration"] == D("200")
-    assert r_eth_rel["constraints"]["concentration"] == D("346.15")
+    assert r_eth_rel["constraints"]["concentration"] == D(500)
 
     # Single-coin MMR budget caps high-MMR coins even in bootstrap
     high_mmr_tiers = (Tier(D(100000), D(".25"), D(".30"), D(3)),)
@@ -493,14 +493,13 @@ def test_live_1000u_snapshot_no_deadlock_and_advisor():
     f = _live_1000u_snapshot()
     p = RiskPolicy()
     r = Evaluator(f, "STRK", ArbDirection.NEGATIVE, p).report(D("1000"), f.ts_ms)
-    # Single-coin cap disabled by default (`None`)
-    assert r["constraints"]["concentration"] is None
+    assert r["constraints"]["concentration"] > 0  # A smaller third coin improves diversification.
     assert len(r["capacity_breakdown"]) == 7
-    # Current low-leverage availEq limits exchange capacity to two-leg physical max (~86U)
-    assert D("80") <= r["constraints"]["exchange"] <= D("95")
+    assert r["constraints"]["exchange"] == f.exchange_cap
+    assert D("80") <= r["capacity_breakdown"][2]["avail_raw_exchange_usdt"] <= D("95")
     assert r["max_open"] == ZERO
-    assert r["limit_origin"] == "mixed" and r["primary_bottleneck"] == "available"
-    assert any("手动上调杠杆" in h for h in r["actionable_remediation"])
+    assert r["constraints"]["available"] == r["constraints"]["IMR"] == r["constraints"]["stress"] == 0
+    assert r["limit_origin"] == "internal" and r["primary_bottleneck"] == "stress"
 
     adv = analyze_capital_efficiency(
         f, p, target_symbol="STRK", target_direction=ArbDirection.NEGATIVE, planned_add_usdt=D("1000")
@@ -518,7 +517,7 @@ def test_live_1000u_snapshot_no_deadlock_and_advisor():
     assert plan_c["static_mm"] == plan_cur["static_mm"]
     assert plan_c["stress_extreme_up_mm"] == plan_cur["stress_extreme_up_mm"]
     assert plan_c["released_imr_usd"] > D("500")
-    assert plan_c["max_additional_usdt"] >= D("1000")
+    assert plan_c["max_additional_usdt"] == ZERO  # Releasing IM cannot repair tail-stress MM.
     assert "模拟容量" in plan_c["notice"]
 
 
@@ -555,7 +554,7 @@ def test_extreme_up_blocks_oversized_tier2_smallcap():
     )
     p = RiskPolicy(single_coin_equity_mult=D("2.0"), single_coin_mm_budget_pct=D("80"))
     limits = Evaluator(f_unlocked, "ALT2", ArbDirection.NEGATIVE, p).limits()
-    # At +1500 U ALT2 crosses Tier 2 (7% MMR) and breaches extreme_up MM>=1.75; must cap below 1500 U
+    # At +1500 U ALT2 crosses Tier 2 (7% MMR) and breaches the stress floor; must cap below 1500 U
     assert limits["stress"] < D("1500")
 
 
@@ -623,6 +622,18 @@ def test_partial_quota_admission_and_portfolio_simulation(monkeypatch, tmp_path)
         assert r["partial_admitted"] is True
         assert r["admitted_open_usdt"] == D("180.00")
         assert ledger.snapshot()["reservations"][0]["reserved_usd"] == "180.00"
+
+        ledger.release("partial-task", now_ms())
+        # A short-lived pocket of liquidity only funds a common-step slice.
+        f = replace(f, ts_ms=now_ms()+1, borrow_cap=D("8.75"), step_usd=D("1"), minimum_usd=D("5"))
+        await asyncio.sleep(.003)
+        small = await assess(Gateway(), ledger, req, D(20), owner="small", remaining_base=D(10),
+                             slice_base=D(1), allow_partial=True)
+        assert small["approved_base"] == D(".08") and small["reserved_usdt"] == D(8)
+        assert ledger.other_reserved_usd(owner="another") == D(8)
+        with pytest.raises(AdmissionDenied, match="预占已变化"):
+            ledger.claim("another", D(8), small["revision"], f.ts_ms, now_ms(),
+                         symbol="ETH", expected_other_reserved=D(0))
 
         # Portfolio simulation unlocks leverage across existing coins
         sim_row = scenario(

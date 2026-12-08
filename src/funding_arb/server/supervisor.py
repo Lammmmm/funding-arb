@@ -650,6 +650,9 @@ class TaskSupervisor:
                 )
 
             self._last_errors.pop(task_id, None)
+            if cfg.exchange.venue == VenueId.OKX and not creds.simulated:
+                # Persisted tasks may contain the old default True. Recovery grants no new authority.
+                cfg = cfg.model_copy(update={"exchange": cfg.exchange.model_copy(update={"auto_apply_open_leverage": False})})
             src_open = rec.source_open_task_id or self._source_open_task_ids.get(task_id)
             if src_open:
                 self._source_open_task_ids[task_id] = src_open
@@ -967,7 +970,7 @@ class TaskSupervisor:
                     is_live_okx
                     and cfg.task.action == ArbAction.OPEN
                     and res.simulation_mode not in {"blocked", "unavailable", "unconfirmed_leverage"}
-                    and Decimal("25") <= res.max_allowed_notional_usdt < planned_notional
+                    and Decimal("0") < res.max_allowed_notional_usdt < planned_notional
                 ):
                     clamped_notional = res.max_allowed_notional_usdt
                     retry_res = await self.capital_risk_gate.evaluate_open_risk(

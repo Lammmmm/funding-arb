@@ -955,16 +955,12 @@ def test_okx_live_negative_resume_partial_and_unhedged_recovery(
         )
         await asyncio.wait_for(engine.start(), timeout=5.0)
         assert engine.fsm.state == TaskState.COMPLETED
-        assert engine.accumulator.gross_maker_filled_base >= Decimal("0.199")
+        # The last unhedgeable fraction stays unfilled.
+        assert Decimal("0.19") <= engine.accumulator.gross_maker_filled_base <= Decimal("0.2")
         assert abs(engine.accumulator.confirmed_net_exposure_base) < Decimal("0.01")
-        if auto_lev:
-            assert len(srv.set_leverage_posts) == 2
-            assert engine.confirmed_perp_leverage == Decimal("10")
-            assert engine.confirmed_margin_leverage == Decimal("10")
-        else:
-            assert srv.set_leverage_posts == []
-            assert engine.confirmed_perp_leverage == Decimal("3")
-            assert engine.confirmed_margin_leverage == Decimal("3")
+        assert srv.set_leverage_posts == []
+        assert engine.confirmed_perp_leverage == Decimal("3")
+        assert engine.confirmed_margin_leverage == Decimal("3")
         await store.close()
 
     asyncio.run(_run())
@@ -1356,7 +1352,6 @@ def test_supervisor_live_okx_auto_leverage_before_gate_and_partial_admission(
     tmp_path: Path,
 ) -> None:
     from funding_arb.core.enums import Environment
-    from funding_arb.core.exceptions import ConfigValidationError
 
     monkeypatch.setenv("FUNDING_ARB_OKX_RISK_DB", str(tmp_path / "sup-risk.sqlite3"))
 
@@ -1445,8 +1440,8 @@ def test_supervisor_live_okx_auto_leverage_before_gate_and_partial_admission(
         )
         gw2_low = OkxExchangeGateway(cfg2.exchange, creds, AsyncEventBus(), http_transport=httpx.MockTransport(srv2_low.handler))
         await gw2_low.connect()
-        with pytest.raises(ConfigValidationError, match="不足以覆盖"):
-            await _make_sup(srv2_low)._enforce_open_risk_gate_locked(cfg2, creds, task_id="sup-low", gateway=gw2_low)
+        _, small = await _make_sup(srv2_low)._enforce_open_risk_gate_locked(cfg2, creds, task_id="sup-low", gateway=gw2_low)
+        assert small == Decimal("12.50") and srv2_low.set_leverage_posts == []
         await gw2_low.close()
 
         # Scenario 3: auto_apply=True but set-leverage unconfirmed / missing tiers -> fails closed with LeverageSetupError

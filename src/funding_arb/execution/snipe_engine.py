@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import replace
-from decimal import Decimal
+from decimal import ROUND_CEILING, Decimal
 import json
 import random
 import time
@@ -24,6 +24,7 @@ from funding_arb.core.enums import (
     VenueId,
 )
 from funding_arb.core.exceptions import GatewayError, PermissionDeniedError, RateLimitError
+from funding_arb.core.precision import exchange_size_to_base_qty, paired_order_increment
 from funding_arb.core.types import (
     AccountFeeRates,
     AccountHealth,
@@ -1175,7 +1176,7 @@ class BorrowSnipeEngine:
             new_remaining = max(_ZERO, rec.target_notional_usdt - new_completed)
             next_state = (
                 SnipeTaskState.ACTIVE
-                if new_remaining <= Decimal("5")
+                if new_remaining == _ZERO
                 else SnipeTaskState.WAITING_BORROW
             )
             next_sec = self._compute_next_poll_interval(rec, BorrowStatus.PARTIAL)
@@ -1667,7 +1668,8 @@ class BorrowSnipeEngine:
                 else Decimal("10")
             )
             close_fee_bps = open_fee_bps
-            clip_est = min(rec.remaining_notional_usdt, rec.single_exec_max_usdt)
+            clip_est = min(rec.remaining_notional_usdt, rec.single_exec_max_usdt, risk_cfg.single_exec_max_usdt,
+                           prelim.max_borrowable_usdt or _ZERO)
             perp_vwap, _, _, _ = walk_orderbook_vwap_usdt(perp_book.asks, clip_est)
             open_slip_bps = (
                 max(Decimal("1"), ((perp_vwap - perp_px) / perp_px) * Decimal("10000"))
@@ -1882,7 +1884,20 @@ class BorrowSnipeEngine:
                 perp_depth_usdt=perp_depth_usdt / depth_ratio,
                 single_exec_max_usdt=min(rec.single_exec_max_usdt, risk_cfg.single_exec_max_usdt),
             )
-            if requested_batch < Decimal("10"):
+            minimum_batch = _ZERO
+            if is_live_okx_gw:
+                spot_meta, perp_meta = await asyncio.gather(
+                    gw.get_instrument_meta(rec.spot_symbol, InstrumentType.SPOT),
+                    gw.get_instrument_meta(rec.perp_symbol, InstrumentType.PERP),
+                )
+                if not spot_px or not perp_px:
+                    raise ValueError("缺少双腿委托价格")
+                common_step = paired_order_increment(spot_meta, perp_meta)
+                min_qty = max(spot_meta.min_size, exchange_size_to_base_qty(perp_meta.min_size, perp_meta),
+                              spot_meta.min_notional/spot_px, perp_meta.min_notional/perp_px, common_step)
+                min_qty = (min_qty/common_step).to_integral_value(rounding=ROUND_CEILING)*common_step
+                minimum_batch = min_qty * max(spot_px, perp_px)
+            if requested_batch <= _ZERO or requested_batch < minimum_batch:
                 next_sec = self._compute_next_poll_interval(rec, BorrowStatus.WAITING)
                 updated = replace(
                     rec,
@@ -1893,7 +1908,7 @@ class BorrowSnipeEngine:
                     last_borrow_avail_usdt=detail.max_borrowable_usdt,
                     last_conservative_apr_pct=yld.conservative_net_apr_pct,
                     last_failure_reason=(
-                        f"可用规模或盘口深度覆盖({depth_ratio}x)不足，仅 {requested_batch:.2f} U < 10 U"
+                        f"可用批次 {requested_batch:.4f} U，双腿委托下限 {minimum_batch:.4f} U，深度要求 {depth_ratio}x"
                     ),
                     poll_interval_sec=next_sec,
                     next_poll_ts_ms=now + int(next_sec * 1000),
@@ -1925,7 +1940,8 @@ class BorrowSnipeEngine:
             )
             if (
                 not margin_check.allowed
-                and Decimal("25") <= margin_check.max_allowed_notional_usdt < requested_batch
+                and _ZERO < margin_check.max_allowed_notional_usdt < requested_batch
+                and margin_check.max_allowed_notional_usdt >= minimum_batch
             ):
                 clamped_batch = margin_check.max_allowed_notional_usdt
                 retry_check = await self.capital_risk_gate.evaluate_open_risk(
@@ -1999,6 +2015,9 @@ class BorrowSnipeEngine:
                 risk_cfg=risk_cfg,
                 active_open_count=active_open_cnt,
             )
+            if granted and batch_usdt < minimum_batch:
+                await self.reservations.release(rec.task_id, rec.ccy)
+                granted, res_reason = False, "剩余可预占额度低于双腿委托下限"
             if not granted:
                 next_sec = self._compute_next_poll_interval(rec, BorrowStatus.WAITING)
                 updated = replace(

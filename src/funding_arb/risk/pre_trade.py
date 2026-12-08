@@ -88,12 +88,9 @@ class PreTradeChecker:
             if required_base <= Decimal("0"):
                 return
             if allow_partial_borrow and ref_price > Decimal("0"):
-                slice_base = self.config.quoting.single_slice_usdt / ref_price
-                partial_floor = Decimal("25") / ref_price
-                required_base = min(
-                    required_base,
-                    min(slice_base, partial_floor) if slice_base >= partial_floor else slice_base,
-                )
+                # Preflight checks availability. Exact dual-leg minima are enforced at order admission.
+                if borrow.max_borrowable > 0:
+                    required_base = min(required_base, borrow.max_borrowable)
             if not queue_quota and borrow.max_borrowable < required_base:
                 raise InsufficientBorrowError(
                     f"Insufficient borrow quota for {self.config.task.symbol_base}: "

@@ -87,7 +87,7 @@ class ExchangeCreateParams(BaseModel):
     margin_mode: MarginMode = MarginMode.CROSS
     leverage: int = Field(default=10, ge=1, le=20)
     margin_leverage: int = Field(default=10, ge=1, le=10)
-    auto_apply_open_leverage: bool = True
+    auto_apply_open_leverage: bool = False
     pos_mode: PositionMode = PositionMode.NET
     recv_window_ms: int = Field(default=5000, ge=1000, le=60000)
 

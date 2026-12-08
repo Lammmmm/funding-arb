@@ -1,5 +1,6 @@
 """Read-only capital efficiency auditor and tier-aware leverage advisor (Decimal only)."""
 
+import asyncio
 from dataclasses import replace
 from decimal import ROUND_DOWN, Decimal
 
@@ -27,7 +28,7 @@ def _recommended_leg_leverages(coin: Coin) -> tuple[Decimal, Decimal, Decimal, D
     tier_max_perp = D(max(1, min(int(p_tier.max_leverage), 10)))
     rec_perp = tier_max_perp
 
-    tier_max_spot = D(max(1, min(int(m_tier.max_leverage), 10)))
+    tier_max_spot = D(max(1, min(int(m_tier.max_leverage), int(coin.market_borrow_lever or m_tier.max_leverage), 10)))
     if m_idx > 1 and (m_tier.max_leverage - tier_max_spot) < D("0.5") and int(tier_max_spot) > 1:
         rec_spot = D(int(tier_max_spot) - 1)
     else:
@@ -348,7 +349,7 @@ def analyze_capital_efficiency(
         ),
         _evaluate_portfolio_plan(
             plan_id="tier_ceiling_safe",
-            title="全组合阶梯上限（释放极限安全保证金）",
+            title="全组合阶梯上限试算（最多 10 倍）",
             frame=frame,
             policy=policy,
             eval_symbol=eval_symbol,
@@ -412,8 +413,8 @@ async def run_capital_efficiency_advisor(
             sym = "BTC"
     frame, usd = await read_frame(gateway, sym, direction, slippage_bps)
     policy = ledger.snapshot()["policy"]
-    return analyze_capital_efficiency(
-        frame,
+    report = await asyncio.to_thread(
+        analyze_capital_efficiency, frame,
         policy,
         usd_per_usdt=usd,
         target_symbol=sym,
@@ -421,3 +422,6 @@ async def run_capital_efficiency_advisor(
         planned_add_usdt=amount_usdt,
         now_ts_ms=now_ms(),
     )
+    if not 0 <= now_ms() - frame.ts_ms <= 20000:
+        raise ValueError("资金效率试算的账户快照已过期")
+    return report

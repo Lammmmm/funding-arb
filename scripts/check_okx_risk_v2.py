@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import sqlite3
 import tempfile
 from decimal import Decimal
 from pathlib import Path
@@ -15,6 +16,7 @@ from funding_arb.gateways.okx.gateway import OkxExchangeGateway
 from funding_arb.risk.admission import Simulation, assess
 from funding_arb.risk.advisor import run_capital_efficiency_advisor
 from funding_arb.risk.ledger import RiskLedger
+from funding_arb.risk.v2 import RiskPolicy
 
 
 async def check(symbols, policy_source=None, *, run_advisor=False):
@@ -32,7 +34,10 @@ async def check(symbols, policy_source=None, *, run_advisor=False):
         with tempfile.TemporaryDirectory() as tmp:
             ledger = RiskLedger(Path(tmp) / "acceptance.sqlite3")
             if policy_source:
-                ledger.save(RiskLedger(policy_source).snapshot()["policy"])
+                uri = Path(policy_source).resolve().as_uri() + "?mode=ro"
+                with sqlite3.connect(uri, uri=True) as db:
+                    policy = db.execute("SELECT policy FROM risk_state").fetchone()[0]
+                ledger.save(RiskPolicy.model_validate_json(policy))
             for symbol in symbols:
                 try:
                     r = await assess(

@@ -53,7 +53,7 @@ from funding_arb.core.exceptions import (
     PreTradeCheckError,
     RiskAdmissionError,
 )
-from funding_arb.core.precision import base_qty_to_exchange_size
+from funding_arb.core.precision import base_qty_to_exchange_size, truncate_to_step
 from funding_arb.core.types import (
     AmendOrderRequest,
     FillEvent,
@@ -161,6 +161,7 @@ class ArbitrageExecutionEngine:
         )
         self._v2_live = (gateway.capabilities.venue == VenueId.OKX and
                          config.system.env == Environment.LIVE and config.task.action.value == "open")
+        self._approved_base = self._approved_step = self._approved_min = Decimal("0")
         self._risk_ledger = None
         self._parent_snipe_task_id = parent_snipe_task_id
         self._admission_job = None
@@ -490,6 +491,7 @@ class ArbitrageExecutionEngine:
                         await self._prepare_open_leverage(
                             perp_leg=perp_leg,
                             planned_add_base=remaining_base,
+                            read_only=True,
                         )
                 except (PreTradeCheckError, GatewayError, AdmissionDenied) as exc:
                     err_category, _ = classify_startup_error(exc)
@@ -634,6 +636,7 @@ class ArbitrageExecutionEngine:
         *,
         perp_leg: LegSpec,
         planned_add_base: Decimal,
+        read_only: bool = False,
     ) -> None:
         self._confirmed_perp_leverage = None
         self._confirmed_margin_leverage = None
@@ -645,7 +648,7 @@ class ArbitrageExecutionEngine:
             return
 
         include_margin = self.config.task.direction == ArbDirection.NEGATIVE
-        if self.config.exchange.auto_apply_open_leverage and callable(
+        if (read_only or self.config.exchange.auto_apply_open_leverage) and callable(
             getattr(self.gateway, "ensure_open_cross_leverage", None)
         ):
             confirmed = await self.gateway.ensure_open_cross_leverage(
@@ -656,6 +659,7 @@ class ArbitrageExecutionEngine:
                 include_margin=include_margin,
                 planned_add_base_qty=planned_add_base,
                 perp_contract_val=self._perp_meta.contract_val if self._perp_meta else None,
+                read_only=read_only,
             )
             self._confirmed_perp_leverage = Decimal(str(confirmed["perp"]))
             self._confirmed_margin_leverage = (
@@ -1660,6 +1664,7 @@ class ArbitrageExecutionEngine:
             if wait and now < wait["next_check"]:
                 self._admission_next = wait["next_check"]
                 return False
+            self._admitted_batch_usdt = None  # A new claim uses a fresh snapshot and slice budget.
             request = Simulation(
                 symbol=cfg.task.symbol_base,
                 direction=cfg.task.direction,
@@ -1698,6 +1703,9 @@ class ArbitrageExecutionEngine:
                 or not ledger.has_owner(owner)
             ):
                 return False
+            self._approved_base = r["approved_base"]
+            self._approved_step = r["step_base"]
+            self._approved_min = r["minimum_base"]
             self._admitted_batch_usdt = admitted_usdt
             self._admitted_filled_baseline_usdt = self.accumulator.maker_filled_notional_usdt
             ledger.clear_wait(owner)
@@ -1810,6 +1818,12 @@ class ArbitrageExecutionEngine:
                 if self._unresolved_maker_cids():
                     return
                 slice_qty = self._compute_next_slice_qty_base(desired_price)
+                if self._risk_ledger:
+                    slice_qty = min(slice_qty, self._approved_base)
+                    if self._approved_step:
+                        slice_qty = truncate_to_step(slice_qty, self._approved_step)
+                    if slice_qty < self._approved_min:
+                        return
                 if slice_qty <= Decimal("0"):
                     return
                 await self._place_maker_order(desired_price, slice_qty, now_ts)
@@ -1869,6 +1883,13 @@ class ArbitrageExecutionEngine:
                     notify_title="Arbitrage Paused (Global Risk Gate)",
                     detail=gate_reason,
                 )
+                return
+        if self._risk_ledger:
+            state = self._risk_ledger.snapshot()
+            if (self._clock_ms() >= self._admitted_until or state["reducing"]
+                    or state["revision"] != self._admission_revision
+                    or not self._risk_ledger.has_owner(self.config.task.task_id)
+                    or not self.gateway.ws.trading_streams_ready):
                 return
         rec = await self._register_order_intent(
             req,
@@ -2946,6 +2967,12 @@ class ArbitrageExecutionEngine:
         rem_base = self._remaining_maker_base_qty(ref_price)
         if rem_base <= Decimal("0"):
             return True
+        if self._risk_ledger and self._approved_step:
+            if self._last_quote_target_price and self._last_quote_target_price > 0:
+                rem_base = self._remaining_maker_base_qty(self._last_quote_target_price)
+            aligned = truncate_to_step(rem_base, self._approved_step)
+            if aligned <= 0 or aligned < self._approved_min:
+                return True
         _, orderable_rem = base_qty_to_exchange_size(
             rem_base, self._maker_meta, strict_min_check=False, ref_price=ref_price
         )

@@ -3568,9 +3568,9 @@
     normal: "正常开仓 MM（倍）", post_open: "开仓最低 MM（倍）", reduce: "减仓 MM（倍）",
     emergency: "紧急 MM（倍）", recovery: "恢复目标 MM（倍）", max_imr_pct: "IMR 上限 %",
     reserve_pct: "预留资金 %", stress_floor: "标准压力 MM 下限（倍）",
-    extreme_stress_floor: "极端翻倍压测底线（倍）", concentration_pct: "稳态单币占比 %",
+    extreme_stress_floor: "极端场景加严线（实际至少为减仓线）", concentration_pct: "稳态单币占比 %",
     cautious_pct: "谨慎区可用比例 %", single_coin_equity_mult: "单币绝对权益倍数",
-    single_coin_mm_budget_pct: "单币维持保证金预算 %", bootstrap_notional_mult: "冷启动豁免倍数",
+    single_coin_mm_budget_pct: "单币维持保证金预算 %", bootstrap_notional_mult: "初始建仓规模（权益倍数）",
     min_partial_open_usd: "最小分批吃单 USD",
     coin_cap: "单币单边上限 USD", coin_mm_cap: "单币维持保证金上限 USD",
     coin_stress_loss_cap: "单币压力亏损上限 USD", max_coins: "最多币种数"
@@ -3606,7 +3606,7 @@
       const input = document.createElement("input");
       input.type = "checkbox"; input.name = "scenario"; input.value = key;
       input.checked = policy.enforced.includes(key); input.disabled = key === "standard";
-      wrapper.append(input, "强制" + label + "压力");
+      wrapper.append(input, label + "采用配置压力线（所有场景至少达到减仓线）");
       fields.append(wrapper);
     }
   }
@@ -3659,14 +3659,14 @@
     const out = v2el("output");
     out.textContent = (r.reasons || []).join("；");
     if (!r.valid) { out.prepend("数据无效，可执行 0 USDT。"); return; }
-    const limits = {MM:"维持保证金",IMR:"初始保证金",available:"可用资金",stress:"压力",borrow:"可借额度",concentration:"集中度",depth:"深度",exchange:"交易所",reserved:"在途预占"};
+    const limits = {MM:"维持保证金",IMR:"初始保证金",available:"可用资金",stress:"压力",borrow:"可借额度",concentration:"集中度",depth:"深度",exchange:"交易所",reserved:"在途预占",global_gate:"全局开仓风控",single_leg:"单腿成交压力"};
     const borrowSrcLabel = {
-      account_margin: "账户可用保证金×杠杆截断",
+      account_margin: "推测为账户保证金限制",
       account_surplus_limit: "账户/VIP 借币剩余限额",
-      pool_liquidity: "交易所借币池实时余量",
+      pool_liquidity: "可能受借币池流动性限制",
     };
     const title = document.createElement("h4");
-    title.textContent = "实际设置下最多新增 " + r.max_open_usdt + " USDT，可开完整千元套利对 " + r.complete_pairs + " 个";
+    title.textContent = "当前资金与风控允许新增 " + fmtRisk(r.max_open_usdt) + " USDT，折合 " + r.complete_pairs + " 个千元单边仓位。成交前仍须复核收益与盘口。";
     const status = document.createElement("p");
     const originTxt = r.limit_origin_label ? ("（" + r.limit_origin_label + "）") : "";
     status.textContent = "风险等级 " + ({normal:"正常",cautious:"谨慎",warning:"警戒",reduce:"减仓",emergency:"紧急"}[r.level]) +
@@ -3680,6 +3680,9 @@
     const setLevStr = r.set_leverage ? (r.set_leverage.perp + "x / " + r.set_leverage.spot + "x") : (fmtRisk(r.perp_leverage) + "x / " + fmtRisk(r.borrow_leverage) + "x");
     out.append(riskTable(["指标","当前","模拟开仓后"], [
       ["设置杠杆（永续 / 借币）", setLevStr, "—"],
+      ["策略总名义上限（权益 %）",fmtRisk(r.global_total_pct),"—"],
+      ["自动实盘授权",r.auto_enabled ? "已开启，另查任务授权" : "关闭","—"],
+      ["单腿先成交压力容量 USD",fmtRisk(r.constraints.single_leg),"—"],
       ["MM %",fmtRisk(r.current_mm,100),fmtRisk(r.projected_mm,100)],
       ["IMR %",fmtRisk(r.imr_pct),fmtRisk(r.projected_imr_pct)],
       ["实际套利杠杆（单边配对/权益）",fmtRisk(r.paired_leverage),fmtRisk(r.projected_paired_leverage)],
@@ -3693,16 +3696,16 @@
       ["借币限制归因",borrowSrcLabel[r.borrow_limit_source] || r.borrow_limit_source || "—","—"]
     ]));
     if (Array.isArray(r.capacity_breakdown) && r.capacity_breakdown.length) {
-      out.append(riskTable(["7 维容量分解项","约束来源","容量 USD","补充说明"], r.capacity_breakdown.map(b => {
+      out.append(riskTable(["容量分项","约束来源","容量 USD","补充说明"], r.capacity_breakdown.map(b => {
         const notes = [];
         if (b.mm_theoretical_usdt != null) notes.push("300%理论 " + fmtRisk(b.mm_theoretical_usdt) + " / 极端压测 " + fmtRisk(b.mm_stress_extreme_usdt));
-        if (b.avail_raw_exchange_usdt != null) notes.push("交易所物理双腿极限 " + fmtRisk(b.avail_raw_exchange_usdt));
+        if (b.avail_raw_exchange_usdt != null) notes.push( "未扣内部预留的资金模型 " + fmtRisk(b.avail_raw_exchange_usdt));
         if (b.tier_cap_usdt != null) notes.push("阶梯余量 " + fmtRisk(b.tier_cap_usdt));
         if (b.borrow_limit_source) notes.push(borrowSrcLabel[b.borrow_limit_source] || b.borrow_limit_source);
         if (b.key === "concentration" && b.usd == null) {
           notes.push("已禁用（不限单币）");
         } else if (b.in_bootstrap != null) {
-          notes.push((b.in_bootstrap ? "冷启动豁免期" : "稳态分散期") + " · 单币MM预算 " + fmtRisk(b.single_coin_mm_budget_usd));
+          notes.push((b.in_bootstrap ? "初始建仓期" : "稳态分散期") + " · 单币MM预算 " + fmtRisk(b.single_coin_mm_budget_usd));
         }
         if (b.executable_usdt != null) notes.push("最终可执行 " + fmtRisk(b.executable_usdt));
         return [
@@ -3723,7 +3726,7 @@
     out.append(riskTable(["压力场景","最差冲击范围","价格变动 %","最低 MM %","压力后权益 USD"],Object.entries(r.stress).map(([key,s])=>[key,s.scope,fmtRisk(s.move,100),fmtRisk(s.mm,100),fmtRisk(s.equity)])));
     out.append(riskTable(["永续 / 借币","杠杆方案","容量 USDT","预计 IMR %","预计 MM %","标准压测 MM %","极端翻倍 MM %","双边杠杆","净持有年化 %"],r.comparison.map(s=>[
       s.perp+" / "+s.borrow,
-      s.reason || (s.actual_settings ? (s.admissible ? "实际设置，申请规模合规" : "实际设置，申请受限") : (s.notice || "仅模拟")),
+      s.reason || (s.actual_settings ? (s.admissible ? "实际设置，V2 通过" : "实际设置，申请受限") : (s.notice || "仅模拟")),
       fmtRisk(s.max_usdt),fmtRisk(s.imr_pct),fmtRisk(s.projected_mm,100),fmtRisk(s.stress_mm,100),fmtRisk(s.extreme_stress_mm,100),fmtRisk(s.gross_leverage),fmtRisk(s.carry_apr_pct)
     ])));
   }
@@ -3746,7 +3749,7 @@
       }
     }
     if (Array.isArray(d.legs) && d.legs.length) {
-      out.append(riskTable(["币种","腿","名义 USD","当前杠杆","阶梯上限","推荐杠杆","实际 IMR","阶梯最低 IMR","可释放 IMR (推荐/极限)"], d.legs.map(l => [
+      out.append(riskTable(["币种","腿","名义 USD","当前杠杆","阶梯上限","推荐杠杆","估算占用 USD","阶梯最低占用 USD","可释放 IMR (推荐/极限)"], d.legs.map(l => [
         l.symbol, l.leg_label, fmtRisk(l.notional_usd), l.current_leverage + "x",
         "T" + l.tier_index + " (" + l.tier_max_leverage + "x)", l.recommended_leverage + "x",
         fmtRisk(l.actual_imr_usd), fmtRisk(l.tier_min_imr_usd),
@@ -3754,7 +3757,7 @@
       ])));
     }
     if (Array.isArray(d.plans) && d.plans.length) {
-      out.append(riskTable(["优化方案","IMR %","可用 availEq","释放 IMR","静态 MM %","±20% 压测","±50% 压测","+100% 极端","+开容量 U","总利用率","说明"], d.plans.map(p => [
+      out.append(riskTable(["优化方案","IMR %","可用 availEq","释放 IMR","静态 MM %","±20% 压测","±50% 压测","+100% 极端","V2 模型容量 USDT","预计单边规模 / 权益","说明"], d.plans.map(p => [
         p.title, fmtRisk(p.imr_pct) + "%", fmtRisk(p.avail_eq_usd), fmtRisk(p.released_imr_usd),
         fmtRisk(p.static_mm, 100), fmtRisk(p.stress_standard_mm, 100), fmtRisk(p.stress_medium_mm, 100),
         fmtRisk(p.stress_extreme_up_mm, 100), fmtRisk(p.max_additional_usdt), fmtRisk(p.projected_capital_utilization) + "x",

@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from funding_arb.core.enums import ArbDirection
 from funding_arb.core.types import now_ms
+from funding_arb.core.precision import truncate_to_step
 from funding_arb.risk.ledger import AdmissionDenied
 from funding_arb.risk.okx_v2 import read_frame
 from funding_arb.risk.v2 import CENT, HUNDRED, ZERO, Evaluator, tier_at
@@ -45,7 +46,7 @@ def scenario(
     negative = direction == ArbDirection.NEGATIVE
     p_tier = tier_at(target.perp_tiers, abs(target.perp) + qty)
     s_tier = tier_at(target.margin_tiers, target.debt + (qty if negative else ZERO))
-    if perp > p_tier.max_leverage or negative and spot > s_tier.max_leverage:
+    if perp > p_tier.max_leverage or negative and spot > min(s_tier.max_leverage, target.market_borrow_lever or s_tier.max_leverage):
         return dict(perp=perp, borrow=spot, supported=False, reason="超过交易所该档杠杆上限")
 
     lev_map: dict[str, tuple[Decimal, Decimal]] = dict(portfolio_leverages or {})
@@ -67,7 +68,7 @@ def scenario(
                     )
             if c.debt > 0:
                 cm_tier = tier_at(c.margin_tiers, c.debt)
-                if new_s_lev > cm_tier.max_leverage:
+                if new_s_lev > min(cm_tier.max_leverage, c.market_borrow_lever or cm_tier.max_leverage):
                     return dict(
                         perp=perp,
                         borrow=spot,
@@ -199,7 +200,7 @@ async def assess(
     slice_usd = slice_base * target.px if slice_base is not None else None
     r = await asyncio.to_thread(
         ev.report,
-        amount,
+        ZERO if owner and slice_base is not None else amount,
         now_ms(),
         other_reserved_usd=other_reserved,
         slice_usd=slice_usd,
@@ -211,6 +212,9 @@ async def assess(
         currency="USD",
         usd_per_usdt=usd,
         valid=True,
+        price_usdt=target.px / usd,
+        step_usdt=f.step_usd / usd,
+        minimum_usdt=f.minimum_usd / usd,
         net_carry_apr_pct=actual_net,
         borrow_apr_pct=target.borrow_apr,
         funding_apr_pct=target.funding_apr,
@@ -236,8 +240,18 @@ async def assess(
             partial_admitted = True
         else:
             raise AdmissionDenied("；".join(r["reasons"]) or f"{r['bottleneck']}：开仓额度不足")
-        if slice_base is not None and min(slice_base * target.px, admitted_usd) < f.minimum_usd:
-            raise AdmissionDenied("单批双腿数量无法满足最小下单量")
+        if slice_base is not None:
+            price = max(target.px, target.mark)
+            if remaining_base and remaining_base > ZERO:
+                price = max(price, request.amount_usdt * usd / remaining_base)
+            qty = min(slice_base, admitted_usd / price)
+            step = f.step_usd / target.px
+            if step:
+                qty = truncate_to_step(qty, step)
+            if qty <= ZERO or qty * target.px < f.minimum_usd:
+                raise AdmissionDenied("单批双腿数量无法满足最小下单量")
+            admitted_usd = qty * price
+            r.update(approved_base=qty, step_base=step, minimum_base=f.minimum_usd/target.px)
         ledger.lock_executor(owner)
         try:
             ledger.claim(
@@ -247,13 +261,14 @@ async def assess(
                 f.ts_ms,
                 now_ms(),
                 symbol=request.symbol,
+                expected_other_reserved=other_reserved,
                 parent_snipe_task_id=parent_snipe_task_id,
             )
         except Exception:
             if not ledger.has_owner(owner):
                 ledger.unlock_executor(owner)
             raise
-        admitted_usdt = (admitted_usd / usd).quantize(CENT, rounding=ROUND_DOWN)
+        admitted_usdt = admitted_usd / usd
         r.update(
             revision=state["revision"],
             reserved_usdt=admitted_usdt,

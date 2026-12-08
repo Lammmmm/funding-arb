@@ -219,6 +219,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False):
             abs(number(wallet, "interest", signed=True)) if need_borrow and wallet else ZERO,
             apr,
             funding.annualized_apr_pct,
+            number(markets[base], "lever") if base in markets else number(loan_lever, "lever"),
         )
         coins.append(coin)
         if base != symbol:

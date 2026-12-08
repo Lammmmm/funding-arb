@@ -34,13 +34,13 @@ class RiskPolicy(BaseModel):
     max_imr_pct: Decimal = Field(default=D("92"), gt=0, le=100)
     reserve_pct: Decimal = Field(default=D("8"), ge=0, lt=100)
     stress_floor: Decimal = Field(default=D("3"), ge=3)
-    extreme_stress_floor: Decimal = Field(default=D("1.75"), ge=D("1.2"), le=D("10"))
-    concentration_pct: Decimal = Field(default=D("100"), gt=0, le=100)
+    extreme_stress_floor: Decimal = Field(default=D("3"), ge=D("1.2"), le=D("10"))
+    concentration_pct: Decimal = Field(default=D("35"), gt=0, le=100)
     cautious_pct: Decimal = Field(default=D("100"), gt=0, le=100)
     single_coin_equity_mult: Decimal | None = Field(default=None, gt=0)
     single_coin_mm_budget_pct: Decimal | None = Field(default=None, gt=0, le=100)
     bootstrap_notional_mult: Decimal = Field(default=D("2.5"), ge=0)
-    min_partial_open_usd: Decimal = Field(default=D("25"), ge=0)
+    min_partial_open_usd: Decimal = Field(default=ZERO, ge=0)
     coin_cap: Decimal | None = Field(default=None, gt=0)
     coin_mm_cap: Decimal | None = Field(default=None, gt=0)
     coin_stress_loss_cap: Decimal | None = Field(default=None, gt=0)
@@ -58,7 +58,7 @@ class RiskPolicy(BaseModel):
     def scenario_floor(self, scenario_name: str) -> Decimal:
         """Return the minimum allowed MM ratio for a given stress scenario."""
         if scenario_name in _EXTREME_SCENARIOS:
-            return self.extreme_stress_floor
+            return max(self.reduce, self.extreme_stress_floor)
         return self.stress_floor
 
     def level(self, mm: Decimal) -> str:
@@ -84,7 +84,7 @@ PRESETS = {
         max_imr_pct=D("80"),
         reserve_pct=D("15"),
         stress_floor=D("3.5"),
-        extreme_stress_floor=D("2.2"),
+        extreme_stress_floor=D("3.5"),
         concentration_pct=D("30"),
         cautious_pct=D("75"),
         single_coin_equity_mult=D("1.0"),
@@ -101,7 +101,7 @@ PRESETS = {
         max_imr_pct=D("94"),
         reserve_pct=D("6"),
         stress_floor=D("3"),
-        extreme_stress_floor=D("1.5"),
+        extreme_stress_floor=D("3"),
         concentration_pct=D("100"),
         cautious_pct=D("100"),
         single_coin_equity_mult=None,
@@ -145,6 +145,7 @@ class Coin:
     accrued_interest: Decimal = ZERO
     borrow_apr: Decimal = ZERO
     funding_apr: Decimal = ZERO
+    market_borrow_lever: Decimal | None = None
 
     def discounted(self, qty: Decimal) -> Decimal:
         if qty <= 0:
@@ -243,7 +244,7 @@ class Evaluator:
         self.target = self.assets[coin]
         self.sign = ONE if direction == ArbDirection.POSITIVE else -ONE
 
-    def project(self, amount: Decimal, move=ZERO, basis=ZERO, only=None) -> Projection:
+    def project(self, amount: Decimal, move=ZERO, basis=ZERO, only=None, *, first_leg=None) -> Projection:
         f = self.f
         eq, mmr, imr = f.equity, f.mmr, f.imr
         liq = max(ZERO, f.equity / f.mm - f.mmr) if f.mm else ZERO
@@ -251,12 +252,18 @@ class Evaluator:
         assets = debt_value = pnl = basis_pnl = ZERO
         for c in f.coins:
             change = amount * self.sign / c.px if c.symbol == self.symbol else ZERO
-            spot, perp = c.spot + change, c.perp - change
+            spot_change = ZERO if first_leg == "perp" else change
+            perp_change = ZERO if first_leg == "spot" else -change
+            spot, perp = c.spot + spot_change, c.perp + perp_change
             debt = max(ZERO, c.debt + max(-spot, ZERO) - max(-c.spot, ZERO))
             price, mark = c.px, c.mark
             if only is None or only == c.symbol:
                 price *= ONE + move
                 mark *= (ONE + move) * (ONE - basis if perp >= 0 else ONE + basis)
+            if move or basis:
+                interest = debt * c.borrow_apr / (HUNDRED * 365)
+                debt += interest
+                spot -= interest
             assets += max(ZERO, spot + debt) * price
             debt_value += debt * price
             pnl += perp * (mark - c.mark)
@@ -264,11 +271,11 @@ class Evaluator:
                 basis_pnl += perp * (mark - c.mark * (ONE + move))
             old_mm, old_im, old_fee = c.margins(c.debt, c.perp, c.px, c.mark)
             new_mm, new_im, new_fee = c.margins(debt, perp, price, mark)
-            fees += abs(change) * (c.px + c.mark) * c.fee
+            fees += (abs(spot_change)*c.px + abs(perp_change)*c.mark) * c.fee
             eq += (
                 c.discounted(spot) * price
                 - c.discounted(c.spot) * c.px
-                - change * c.px
+                - spot_change * c.px
                 + perp * (mark - c.mark)
             )
             mmr += new_mm - old_mm
@@ -366,8 +373,14 @@ class Evaluator:
         in_bootstrap = (total < p.bootstrap_notional_mult * f.equity) or (count < min_coins)
         rel_room = None
         room = abs_room
-        if not in_bootstrap and share < ONE:
+        if share < ONE:
+            largest = max(levels.values(), default=ZERO)
             rel_room = max(ZERO, (share * total - own) / (ONE - share))
+            if total and own < largest and largest > share * total:
+                rel_room = max(rel_room, largest - own)
+            elif in_bootstrap and (not total or total == own):
+                seed = abs_notional_cap if abs_notional_cap is not None else f.equity * share
+                rel_room = max(rel_room, seed - own)
             room = min(room, rel_room)
         if p.max_coins and count + int(not own) > p.max_coins:
             room = ZERO
@@ -423,6 +436,13 @@ class Evaluator:
                         for shock in SCENARIOS["standard"][0]
                     )
                 return True
+            if kind == "single_leg":
+                for leg in ("spot", "perp"):
+                    for shock in (D("-.05"), D(".05")):
+                        first = self.project(x, shock, D(".015"), self.symbol, first_leg=leg)
+                        if first.equity <= 0 or (first.mm is not None and first.mm < p.reduce):
+                            return False
+                return True
             if kind == "stress_standard":
                 return all(
                     r["equity"] > 0 and (r["mm"] is None or r["mm"] >= p.stress_floor)
@@ -430,12 +450,12 @@ class Evaluator:
                 )
             if kind == "stress_extreme":
                 return all(
-                    r["equity"] > 0 and (r["mm"] is None or r["mm"] >= p.extreme_stress_floor)
+                    r["equity"] > 0 and (r["mm"] is None or r["mm"] >= p.scenario_floor("extreme_up"))
                     for r in self.stress(x, ("extreme_up",)).values()
                 )
             return all(
-                r["equity"] > 0 and (r["mm"] is None or r["mm"] >= p.scenario_floor(name))
-                for name, r in self.stress(x, p.enforced).items()
+                r["equity"] > 0 and (r["mm"] is None or r["mm"] >= (max(p.reduce, p.scenario_floor(name)) if name in p.enforced else p.reduce))
+                for name, r in self.stress(x, SCENARIOS).items()
             )
 
         def bound(kind):
@@ -453,7 +473,7 @@ class Evaluator:
                     hi = mid - 1
             return D(lo) / 100
 
-        limits = {k: bound(k) for k in ("MM", "IMR", "available", "stress")}
+        limits = {k: bound(k) for k in ("MM", "IMR", "available", "stress", "single_leg")}
         limits["concentration"] = bound("concentration") if single_coin_cap_active else None
         mm_reduce = bound("MM_reduce")
         avail_raw = bound("available_raw")
@@ -477,7 +497,7 @@ class Evaluator:
         limits.update(
             borrow=f.borrow_cap if sign < 0 else None,
             depth=f.book_cap,
-            exchange=min(f.exchange_cap, tier_cap, avail_raw),
+            exchange=min(f.exchange_cap, tier_cap),
         )
         details = dict(
             mm_theoretical_usdt=mm_reduce,
@@ -524,7 +544,7 @@ class Evaluator:
                         rec_spot = max_m - 1
                     else:
                         rec_spot = min(max_m, 10)
-                    rec_spot = min(rec_spot, 10)
+                    rec_spot = min(rec_spot, 10, int(coin_item.market_borrow_lever or m_tier.max_leverage))
                     if coin_item.spot_lever < rec_spot:
                         leverage_candidates.append(
                             f"{coin_item.symbol} 借币 {coin_item.spot_lever}x->{rec_spot}x"
@@ -551,6 +571,8 @@ class Evaluator:
                 hints.append("交易所借币池实时可借余量不足，可启用抢币队列等待短暂释放或分批吃单")
         elif bottleneck == "concentration":
             hints.append("目标币种触及单币绝对上限/维持保证金预算或稳态占比上限，建议分散至其他低集中度标的")
+        elif bottleneck == "single_leg":
+            hints.append("一腿先成交时压力 MM 不足，核对现有净敞口和本批次规模")
         elif bottleneck in ("MM", "stress"):
             hints.append("触及维持保证金率或极端行情压测底线，建议分散配置低 MMR 主流标的并控制总杠杆")
         elif bottleneck == "depth":
@@ -590,14 +612,24 @@ class Evaluator:
             capacity = truncate_to_step(capacity, f.step_usd)
         minimum = f.minimum_usd
         if capacity < minimum:
-            reasons.append("剩余额度不足以满足双腿最小委托数量")
+            if 0 < capacity < minimum:
+                reasons.append("剩余额度不足以满足双腿最小委托数量")
             if valid[bottleneck] >= minimum and other_reserved_usd > ZERO:
                 bottleneck = "reserved"
-            elif capacity == ZERO and valid[bottleneck] < minimum:
-                pass
-            else:
+            elif ZERO < capacity < minimum:
                 bottleneck = "exchange"
             capacity = ZERO
+        before_stress = self.stress(ZERO, SCENARIOS)
+        if limits["stress"] == ZERO:
+            failing = [(s["mm"], name, s) for name, s in before_stress.items()
+                       if s["mm"] is not None and s["mm"] < (p.scenario_floor(name) if name in p.enforced else p.reduce)]
+            if failing:
+                ratio, name, state = min(failing, key=lambda item: item[0])
+                reasons.append(f"现仓压力 MM {ratio*HUNDRED:.1f}%（{state['scope']}，价格冲击 {state['move']*HUNDRED:+.0f}%），低于安全线")
+            else:
+                reasons.append("新增仓位未通过组合压力测试")
+        if limits["single_leg"] == ZERO:
+            reasons.append("单腿先成交压力测试未达到减仓安全线")
         if capacity == 0 and not reasons:
             reasons.append(f"{bottleneck} 约束下可新增规模为零")
 
@@ -611,6 +643,7 @@ class Evaluator:
             "concentration": ("internal", "系统风控 (组合分散)"),
             "depth": ("mixed", "盘口深度"),
             "reserved": ("internal", "在途任务预占"),
+            "single_leg": ("internal", "单腿成交压力"),
         }
         limit_origin, limit_origin_label = origin_map.get(bottleneck, ("internal", "系统风控"))
         secondary_bottlenecks = [
@@ -626,7 +659,7 @@ class Evaluator:
                 label="MM 约束理论最大容量",
                 origin="internal",
                 origin_label="系统风控 (核心安全线)",
-                usd=min(limits["MM"], limits["stress"]),
+                usd=details["mm_theoretical_usdt"],
                 mm_theoretical_usdt=details["mm_theoretical_usdt"],
                 mm_post_open_usdt=details["mm_post_open_usdt"],
                 mm_stress_standard_usdt=details["mm_stress_standard_usdt"],
@@ -699,7 +732,6 @@ class Evaluator:
             - values[self.symbol]
             + (min(abs(spot), abs(perp)) * self.target.px if spot * perp < 0 else ZERO)
         )
-        before_stress = self.stress(ZERO, p.enforced)
         forecast_stress = self.stress(amount, SCENARIOS)
         return dict(
             max_open=capacity,

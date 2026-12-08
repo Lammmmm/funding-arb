@@ -806,6 +806,46 @@ def create_app(
             async with rt.portfolio._gateway_lock:
                 gateway = await rt.portfolio._get_gateway()
                 result = await assess(gateway, RiskLedger(), payload, Decimal("20"), compare=True)
+                cfg = rt.snipe_engine.risk_config
+                model_cap = result["max_open_usdt"]
+                probe = model_cap or max(Decimal(".01"), result["minimum_usdt"])
+                gate_args = dict(
+                    ccy=payload.symbol, spot_symbol=payload.symbol+"-USDT",
+                    perp_symbol=payload.symbol+"-USDT-SWAP", direction=payload.direction,
+                    ref_price=result["price_usdt"], gateway=gateway,
+                    confirmed_perp_leverage=result["perp_leverage"],
+                    confirmed_margin_leverage=result["borrow_leverage"],
+                    external_active_open_usdt=await rt.supervisor._compute_external_active_open_usdt(),
+                    prefer_official_simulation=False,
+                )
+                gate = await rt.risk_gate.evaluate_open_risk(planned_notional_usdt=probe,
+                    single_slice_usdt=min(probe, cfg.single_exec_max_usdt), **gate_args)
+                if not gate.allowed and 0 < gate.max_allowed_notional_usdt < probe:
+                    probe = gate.max_allowed_notional_usdt
+                    gate = await rt.risk_gate.evaluate_open_risk(planned_notional_usdt=probe,
+                        single_slice_usdt=min(probe, cfg.single_exec_max_usdt), **gate_args)
+                capacity = min(model_cap, probe, gate.max_allowed_notional_usdt) if gate.allowed else Decimal("0")
+                if result["step_usdt"]:
+                    capacity = (capacity // result["step_usdt"]) * result["step_usdt"]
+                if capacity < result["minimum_usdt"]:
+                    capacity = Decimal("0")
+                if not gate.allowed or capacity < model_cap:
+                    result["bottleneck"] = result["primary_bottleneck"] = "global_gate"
+                    result["limit_origin"] = "internal"
+                    result["limit_origin_label"] = "全局开仓风控"
+                    if not gate.allowed:
+                        result["reasons"].insert(0, gate.reason)
+                    result["actionable_remediation"].insert(0, "核对策略名义预算、并发预占与对账状态")
+                result.update(v2_capacity_usdt=model_cap, max_open_usdt=capacity, max_open=capacity*result["usd_per_usdt"],
+                              admitted_open_usdt=min(capacity, result["admitted_open_usdt"]),
+                              complete_pairs=int(capacity / 1000), auto_enabled=cfg.auto_live_execution_enabled,
+                              global_total_pct=cfg.total_strategy_max_equity_pct)
+                result["admitted_open_usd"] = result["admitted_open_usdt"] * result["usd_per_usdt"]
+                for item in result["capacity_breakdown"]:
+                    if item["key"] == "depth_executable":
+                        item["executable_usdt"] = capacity
+                if not 0 <= now_ms() - result["ts_ms"] <= 20000:
+                    raise ValueError("全局风控复核期间市场快照已过期")
             return TypeAdapter(dict).dump_python(result, mode="json")
         except Exception as exc:
             reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__

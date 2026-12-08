@@ -50,6 +50,26 @@ def test_api_policy_persists_rejects_unsafe_thresholds_and_fails_closed(tmp_path
     assert c.get("/api/risk/v2/advisor?venue=binance").status_code == 409
 
 
+def test_dashboard_applies_runtime_interlock_to_v2_capacity(monkeypatch, tmp_path):
+    app = create_app(venues=[VenueId.OKX], server_envs={VenueId.OKX: Environment.LIVE}, db_path=tmp_path / "state",
+                     credentials_provider=lambda: ExchangeCredentials("k", "s", "p", simulated=False),
+                     dashboard_token="test")
+    rt = app.state.runtimes[VenueId.OKX]
+    gateway = SimpleNamespace(list_usdt_margin_markets=AsyncMock(return_value={"BTC-USDT"}))
+    monkeypatch.setattr(rt.portfolio, "_get_gateway", AsyncMock(return_value=gateway))
+    f = frame()
+    monkeypatch.setattr("funding_arb.risk.admission.read_frame", AsyncMock(return_value=(f, D(1))))
+    ledger = RiskLedger()
+    ledger.save(ledger.snapshot()["policy"].model_copy(update={"concentration_pct": D(100)}))
+    check = AsyncMock(return_value=SimpleNamespace(allowed=False, max_allowed_notional_usdt=D(0), reason="未对冲敞口"))
+    monkeypatch.setattr(rt.risk_gate, "evaluate_open_risk", check)
+    response = TestClient(app).post("/api/risk/v2/simulate?venue=okx", headers={"X-Dashboard-Token":"test"},
+                                   json={"symbol":"BTC","direction":"negative"}).json()
+    assert response["valid"] and D(response["v2_capacity_usdt"]) > 0
+    assert D(response["max_open_usdt"]) == 0 and response["bottleneck"] == "global_gate"
+    assert check.await_args.kwargs["prefer_official_simulation"] is False
+
+
 def test_live_maker_requires_fresh_approved_reservation(monkeypatch):
     from funding_arb.config.schema import AppConfig
     from funding_arb.execution.engine import ArbitrageExecutionEngine
