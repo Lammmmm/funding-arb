@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "master", "codex/**"]
+  pull_request:
+    branches: ["main", "master"]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,okx,binance]"
+      - name: Ruff critical undefined-name & runtime check
+        run: |
+          ruff check --select F821,F822,F823,F811,F402,F601,F602,F632,B023 src tests scripts
+      - name: Python syntax compilation check
+        run: |
+          python -m py_compile $(find src tests scripts -name '*.py')
+      - name: Run full pytest suite
+        run: |
+          python -m pytest -v

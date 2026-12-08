@@ -1,0 +1,16 @@
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.11.0
+    hooks:
+      - id: ruff
+        args:
+          - --select=F821,F822,F823,F811,F402,F601,F602,F632,B023
+        files: ^(src|tests|scripts)/.*\.py$
+  - repo: local
+    hooks:
+      - id: py-compile
+        name: Python syntax check (py_compile)
+        entry: python3 -m py_compile
+        language: system
+        types: [python]
+        files: ^(src|tests|scripts)/.*\.py$

@@ -675,6 +675,11 @@ class TaskSupervisor:
                     if rem_base <= Decimal("0"):
                         rem_notional = Decimal("0")
                 if rem_notional is None or rem_notional > Decimal("0"):
+                    has_open_exposure = (
+                        acc_hist.confirmed_net_exposure_base != Decimal("0")
+                        or acc_hist.in_flight_hedge_qty_base > Decimal("0")
+                        or any((not o.order.status.is_terminal) or o.submission_unknown for o in orders)
+                    )
                     created_bus = AsyncEventBus()
                     created_gw = self._create_gateway(cfg.exchange, creds, created_bus)
                     try:
@@ -687,15 +692,25 @@ class TaskSupervisor:
                             planned_notional_override=rem_notional,
                             gateway=created_gw,
                         )
+                        if not parent_snipe:
+                            await self.reservations.restore_reservation(
+                                task_id, cfg.task.symbol_base, planned_notional
+                            )
+                            self._self_reserved_open_tasks.add(task_id)
+                    except ConfigValidationError as exc:
+                        if has_open_exposure:
+                            logger.warning(
+                                f"Resumed task {task_id} blocked by open risk gate ({exc}); "
+                                "launching in recovery/unwind mode (new Maker orders remain gated)."
+                            )
+                        else:
+                            with suppress(Exception):
+                                await created_gw.close()
+                            raise
                     except Exception:
                         with suppress(Exception):
                             await created_gw.close()
                         raise
-                    if not parent_snipe:
-                        await self.reservations.restore_reservation(
-                            task_id, cfg.task.symbol_base, planned_notional
-                        )
-                        self._self_reserved_open_tasks.add(task_id)
 
             try:
                 managed = self._launch_engine_locked(
@@ -738,6 +753,7 @@ class TaskSupervisor:
         cfg: AppConfig,
         parent_snipe_task_id: str | None,
         gateway: BaseExchangeGateway,
+        engine_ref: list[ArbitrageExecutionEngine] | None = None,
     ) -> Callable[[OrderRequest], Awaitable[tuple[bool, str]]]:
         async def _gate(req: OrderRequest) -> tuple[bool, str]:
             ref_price = req.price if req.price is not None and req.price > Decimal("0") else None
@@ -752,6 +768,14 @@ class TaskSupervisor:
                 also_exclude_task_ids=also_exclude,
             )
             global_cfg = self._risk_config_provider()
+            is_live_okx = (
+                cfg.exchange.venue == VenueId.OKX
+                and not getattr(getattr(gateway, "credentials", None), "simulated", True)
+                and callable(getattr(gateway, "get_confirmed_cross_leverage", None))
+            )
+            eng = engine_ref[0] if engine_ref else None
+            confirmed_perp = eng.confirmed_perp_leverage if eng is not None else None
+            confirmed_margin = eng.confirmed_margin_leverage if eng is not None else None
             res = await self.capital_risk_gate.evaluate_open_risk(
                 ccy=cfg.task.symbol_base,
                 spot_symbol=cfg.task.spot_symbol,
@@ -767,8 +791,10 @@ class TaskSupervisor:
                 task_min_margin_ratio=(
                     cfg.risk.min_margin_ratio if global_cfg.margin_ratio_gate_enabled else None
                 ),
-                perp_leverage=Decimal(str(cfg.exchange.leverage)),
-                margin_leverage=Decimal(str(cfg.exchange.margin_leverage)),
+                perp_leverage=None if is_live_okx else Decimal(str(cfg.exchange.leverage)),
+                margin_leverage=None if is_live_okx else Decimal(str(cfg.exchange.margin_leverage)),
+                confirmed_perp_leverage=confirmed_perp,
+                confirmed_margin_leverage=confirmed_margin,
                 prefer_official_simulation=False,
             )
             return res.allowed, res.reason
@@ -864,6 +890,11 @@ class TaskSupervisor:
                 excluding_task_id=task_id,
                 also_exclude_task_ids=also_exclude,
             )
+            is_live_okx = (
+                cfg.exchange.venue == VenueId.OKX
+                and not creds.simulated
+                and callable(getattr(gw, "get_confirmed_cross_leverage", None))
+            )
             res = await self.capital_risk_gate.evaluate_open_risk(
                 ccy=cfg.task.symbol_base,
                 spot_symbol=cfg.task.spot_symbol,
@@ -877,8 +908,8 @@ class TaskSupervisor:
                 also_exclude_task_ids=also_exclude,
                 external_active_open_usdt=ext_open,
                 task_min_margin_ratio=eff_min_mr,
-                perp_leverage=Decimal(str(cfg.exchange.leverage)),
-                margin_leverage=Decimal(str(cfg.exchange.margin_leverage)),
+                perp_leverage=None if is_live_okx else Decimal(str(cfg.exchange.leverage)),
+                margin_leverage=None if is_live_okx else Decimal(str(cfg.exchange.margin_leverage)),
                 prefer_official_simulation=True,
             )
             if not res.allowed:
@@ -910,6 +941,7 @@ class TaskSupervisor:
             )
         bus = bus or AsyncEventBus()
         gateway = gateway or self._create_gateway(cfg.exchange, creds, bus)
+        engine_ref: list[ArbitrageExecutionEngine] = []
         engine_kwargs: dict[str, Any] = {
             "state_store": self.state_store,
             "notifier": self.notifier,
@@ -920,9 +952,15 @@ class TaskSupervisor:
             if self.hedge_tracker is not None and (has_kw or "hedge_tracker" in sig.parameters):
                 engine_kwargs["hedge_tracker"] = self.hedge_tracker
             if has_kw or "pre_order_risk_gate" in sig.parameters:
-                engine_kwargs["pre_order_risk_gate"] = self._build_pre_order_risk_gate(
-                    cfg, parent_snipe_task_id, gateway
-                )
+                gate_sig = inspect.signature(self._build_pre_order_risk_gate)
+                if "engine_ref" in gate_sig.parameters:
+                    engine_kwargs["pre_order_risk_gate"] = self._build_pre_order_risk_gate(
+                        cfg, parent_snipe_task_id, gateway, engine_ref=engine_ref
+                    )
+                else:
+                    engine_kwargs["pre_order_risk_gate"] = self._build_pre_order_risk_gate(
+                        cfg, parent_snipe_task_id, gateway
+                    )
             if parent_snipe_task_id and (has_kw or "parent_snipe_task_id" in sig.parameters):
                 engine_kwargs["parent_snipe_task_id"] = parent_snipe_task_id
         except (TypeError, ValueError):
@@ -933,6 +971,7 @@ class TaskSupervisor:
             bus,
             **engine_kwargs,
         )
+        engine_ref.append(engine)
         managed = _ManagedTask(
             task_id=cfg.task.task_id,
             config=cfg,

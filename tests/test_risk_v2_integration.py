@@ -292,9 +292,16 @@ def test_ensure_open_cross_leverage_tier_clamping_and_noop():
             ExchangeConfig(), ExchangeCredentials("k", "s", "p", simulated=False), AsyncEventBus()
         )
         posted = []
+        state = {"perp": "5", "margin": "5"}
 
         async def fake_post(path, body=None, auth=False):
             posted.append((path, body))
+            if path == "/api/v5/account/set-leverage" and isinstance(body, dict):
+                if "instId" in body:
+                    state["perp"] = str(body["lever"])
+                elif "ccy" in body:
+                    state["margin"] = str(body["lever"])
+                return [{"lever": str(body["lever"]), "mgnMode": "cross"}]
             return [{}]
 
         # Case 1: Tier 1 (ALGO) -> sets 10x perp and 10x margin
@@ -307,10 +314,14 @@ def test_ensure_open_cross_leverage_tier_clamping_and_noop():
                 return [{"tier": "1", "maxSz": "10000", "maxLever": "50"}]
             if path == "/api/v5/public/position-tiers" and params["instType"] == "MARGIN":
                 return [{"tier": "1", "maxSz": "50000", "maxLever": "10"}]
+            if path == "/api/v5/public/instruments" and params["instType"] == "SWAP":
+                return [{"instId": "ALGO-USDT-SWAP", "lever": "50", "ctVal": "1"}]
+            if path == "/api/v5/public/instruments" and params["instType"] == "MARGIN":
+                return [{"instId": "ALGO-USDT", "lever": "10"}]
             if path == "/api/v5/account/leverage-info" and "instId" in params:
-                return [{"lever": "5"}]
+                return [{"lever": state["perp"]}]
             if path == "/api/v5/account/leverage-info" and "ccy" in params:
-                return [{"lever": "5"}]
+                return [{"lever": state["margin"]}]
             return []
 
         gw.http.get = fake_get_t1
@@ -325,6 +336,8 @@ def test_ensure_open_cross_leverage_tier_clamping_and_noop():
 
         # Case 2: Tier 2 (WLFI margin 9.09x) -> clamps margin to 8x, skips POST if already 10x/8x
         posted.clear()
+        state["perp"] = "3"
+        state["margin"] = "8"
 
         async def fake_get_t2(path, params=None, auth=False):
             if path == "/api/v5/account/balance":
@@ -338,10 +351,14 @@ def test_ensure_open_cross_leverage_tier_clamping_and_noop():
                     {"tier": "1", "maxSz": "150000", "maxLever": "10"},
                     {"tier": "2", "maxSz": "250000", "maxLever": "9.09"},
                 ]
+            if path == "/api/v5/public/instruments" and params["instType"] == "SWAP":
+                return [{"instId": "WLFI-USDT-SWAP", "lever": "10", "ctVal": "1"}]
+            if path == "/api/v5/public/instruments" and params["instType"] == "MARGIN":
+                return [{"instId": "WLFI-USDT", "lever": "10"}]
             if path == "/api/v5/account/leverage-info" and "instId" in params:
-                return [{"lever": "3"}]
+                return [{"lever": state["perp"]}]
             if path == "/api/v5/account/leverage-info" and "ccy" in params:
-                return [{"lever": "8"}]
+                return [{"lever": state["margin"]}]
             return []
 
         gw.http.get = fake_get_t2

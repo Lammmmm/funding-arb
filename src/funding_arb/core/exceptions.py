@@ -99,5 +99,21 @@ class PreTradeCheckError(FundingArbError):
     """Account mode, leverage, margin ratio, or borrow quota failed pre-flight validation."""
 
 
+class InsufficientBorrowError(PreTradeCheckError):
+    """Insufficient borrow quota or borrow unsupported for negative arbitrage."""
+
+
+class InsufficientFundsError(PreTradeCheckError):
+    """Insufficient available margin, funds, or equity during pre-flight validation."""
+
+
+class RiskAdmissionError(PreTradeCheckError):
+    """Margin ratio, borrow APR, or risk admission constraints rejected task entry."""
+
+
+class LeverageSetupError(PreTradeCheckError):
+    """Missing/invalid risk tiers, size above published tier, or leverage unconfirmed."""
+
+
 class LeggingEmergencyError(FundingArbError):
     """Critical failure hedging accumulated exposure on the Taker leg."""

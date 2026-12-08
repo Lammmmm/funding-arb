@@ -369,6 +369,8 @@ class GlobalCapitalRiskGate:
         task_min_margin_ratio: Decimal | None = None,
         perp_leverage: Decimal | None = None,
         margin_leverage: Decimal | None = None,
+        confirmed_perp_leverage: Decimal | None = None,
+        confirmed_margin_leverage: Decimal | None = None,
         prefer_official_simulation: bool = True,
     ) -> MarginRiskCheckResult:
         risk_cfg = self.current_risk_config()
@@ -512,8 +514,50 @@ class GlobalCapitalRiskGate:
         if eff_positions is None:
             eff_positions = []
 
-        eff_perp_lev = perp_leverage or risk_cfg.planned_perp_leverage
-        eff_mgn_lev = margin_leverage or risk_cfg.planned_margin_leverage
+        is_live_okx_gw = (
+            gateway is not None
+            and str(self.venue).lower() == VenueId.OKX.value
+            and not getattr(getattr(gateway, "credentials", None), "simulated", True)
+            and callable(getattr(gateway, "get_confirmed_cross_leverage", None))
+        )
+        if is_live_okx_gw:
+            need_margin_lev = direction == ArbDirection.NEGATIVE
+            if confirmed_perp_leverage is not None and (
+                not need_margin_lev or confirmed_margin_leverage is not None
+            ):
+                eff_perp_lev = confirmed_perp_leverage
+                eff_mgn_lev = confirmed_margin_leverage or _ONE
+            else:
+                try:
+                    confirmed_levs = await gateway.get_confirmed_cross_leverage(
+                        base_ccy=ccy,
+                        perp_symbol=perp_symbol,
+                        include_margin=need_margin_lev,
+                    )
+                    eff_perp_lev = Decimal(str(confirmed_levs["perp"]))
+                    eff_mgn_lev = (
+                        Decimal(str(confirmed_levs["margin"]))
+                        if need_margin_lev
+                        else _ONE
+                    )
+                    if eff_perp_lev < _ONE or (need_margin_lev and eff_mgn_lev < _ONE):
+                        raise ValueError("confirmed leverage < 1")
+                except Exception as exc:
+                    return MarginRiskCheckResult(
+                        allowed=False,
+                        reason=f"无法确认交易所实际生效杠杆，拒绝使用目标杠杆计算容量 ({exc})",
+                        current_margin_ratio=eff_health.margin_ratio,
+                        projected_dual_leg_margin_ratio=None,
+                        projected_single_leg_margin_ratio=None,
+                        min_margin_ratio=eff_min_mr,
+                        simulation_mode="unconfirmed_leverage",
+                        model_limitations="实际杠杆未确认",
+                        concurrent_reserved_usdt=_ZERO,
+                        max_allowed_notional_usdt=_ZERO,
+                    )
+        else:
+            eff_perp_lev = confirmed_perp_leverage or perp_leverage or risk_cfg.planned_perp_leverage
+            eff_mgn_lev = confirmed_margin_leverage or margin_leverage or risk_cfg.planned_margin_leverage
 
         concurrent_res = await self.reservations.reserved_usdt_excluding(
             excluding_task_id, also_exclude=also_exclude_task_ids

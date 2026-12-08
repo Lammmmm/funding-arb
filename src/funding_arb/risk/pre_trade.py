@@ -6,7 +6,10 @@ from loguru import logger
 
 from funding_arb.config.schema import AppConfig
 from funding_arb.core.enums import ArbAction, ArbDirection
-from funding_arb.core.exceptions import PreTradeCheckError
+from funding_arb.core.exceptions import (
+    InsufficientBorrowError,
+    RiskAdmissionError,
+)
 from funding_arb.gateways.base import BaseExchangeGateway
 
 
@@ -30,6 +33,7 @@ class PreTradeChecker:
         *,
         queue_quota: bool = False,
         allow_partial_borrow: bool = False,
+        required_base_override: Decimal | None = None,
     ) -> None:
         health = await self.gateway.get_account_health()
         min_mr = self.config.risk.min_margin_ratio
@@ -42,7 +46,7 @@ class PreTradeChecker:
                     min_mr,
                 )
             else:
-                raise PreTradeCheckError(
+                raise RiskAdmissionError(
                     f"Account margin ratio {health.margin_ratio} is below minimum {min_mr}"
                 )
         elif (
@@ -67,7 +71,7 @@ class PreTradeChecker:
             borrow = await self.gateway.get_borrow_rate(self.config.task.symbol_base)
             max_borrow_apr = self.config.risk.max_borrow_apr_pct
             if max_borrow_apr is not None and borrow.annualized_apr_pct > max_borrow_apr:
-                raise PreTradeCheckError(
+                raise RiskAdmissionError(
                     f"{self.config.task.symbol_base} borrow APR {borrow.annualized_apr_pct:.2f}% "
                     f"exceeds max_borrow_apr_pct {max_borrow_apr:.2f}%"
                 )
@@ -77,13 +81,21 @@ class PreTradeChecker:
                     self.config.task.symbol_base,
                     borrow.annualized_apr_pct,
                 )
-            required_base = self.config.task.compute_required_base_qty(ref_price)
+            if required_base_override is not None:
+                required_base = max(Decimal("0"), required_base_override)
+            else:
+                required_base = self.config.task.compute_required_base_qty(ref_price)
+            if required_base <= Decimal("0"):
+                return
             if allow_partial_borrow and ref_price > Decimal("0"):
                 slice_base = self.config.quoting.single_slice_usdt / ref_price
                 partial_floor = Decimal("25") / ref_price
-                required_base = min(required_base, min(slice_base, partial_floor) if slice_base >= partial_floor else slice_base)
+                required_base = min(
+                    required_base,
+                    min(slice_base, partial_floor) if slice_base >= partial_floor else slice_base,
+                )
             if not queue_quota and borrow.max_borrowable < required_base:
-                raise PreTradeCheckError(
+                raise InsufficientBorrowError(
                     f"Insufficient borrow quota for {self.config.task.symbol_base}: "
                     f"max_borrowable={borrow.max_borrowable}, required={required_base:.6f}"
                 )

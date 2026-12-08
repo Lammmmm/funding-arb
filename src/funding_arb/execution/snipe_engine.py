@@ -1680,10 +1680,46 @@ class BorrowSnipeEngine:
                 if close_vwap is not None and perp_px is not None and perp_px > _ZERO
                 else Decimal("3")
             )
+            is_live_okx_gw = (
+                not getattr(getattr(gw, "credentials", None), "simulated", True)
+                and callable(getattr(gw, "get_confirmed_cross_leverage", None))
+            )
+            confirmed_perp_lev: Decimal | None = None
+            confirmed_margin_lev: Decimal | None = None
+            if is_live_okx_gw:
+                try:
+                    confirmed_levs = await gw.get_confirmed_cross_leverage(
+                        base_ccy=rec.ccy,
+                        perp_symbol=rec.perp_symbol,
+                        include_margin=(rec.direction == ArbDirection.NEGATIVE),
+                    )
+                    confirmed_perp_lev = Decimal(str(confirmed_levs["perp"]))
+                    confirmed_margin_lev = (
+                        Decimal(str(confirmed_levs["margin"]))
+                        if rec.direction == ArbDirection.NEGATIVE
+                        else Decimal("1")
+                    )
+                except Exception as exc:
+                    next_sec = self._compute_next_poll_interval(rec, BorrowStatus.WAITING)
+                    updated = replace(
+                        rec,
+                        state=SnipeTaskState.WAITING_BORROW,
+                        query_count=rec.query_count + 1,
+                        last_failure_reason=(
+                            f"无法确认交易所实际生效杠杆，拒绝使用目标杠杆计算容量 ({exc})"
+                        ),
+                        poll_interval_sec=next_sec,
+                        next_poll_ts_ms=now + int(next_sec * 1000),
+                        updated_ts_ms=now,
+                    )
+                    return await self._save_task_cas(updated, expected_version=expected_version)
+
+            eff_perp_lev = confirmed_perp_lev or Decimal(str(risk_cfg.planned_perp_leverage))
+            eff_margin_lev = confirmed_margin_lev or Decimal(str(risk_cfg.planned_margin_leverage))
             inc_mgn = compute_incremental_margin_ratio(
                 rec.direction,
-                perp_leverage=Decimal(str(risk_cfg.planned_perp_leverage)),
-                margin_leverage=Decimal(str(risk_cfg.planned_margin_leverage)),
+                perp_leverage=eff_perp_lev,
+                margin_leverage=eff_margin_lev,
             )
 
             yld = compute_conservative_yield(
@@ -1717,7 +1753,7 @@ class BorrowSnipeEngine:
                 max_loan_base=max_loan_base,
                 max_loan_error=max_loan_err,
                 available_margin_usd=(health.available_margin_usd if health is not None else None),
-                spot_leverage=risk_cfg.planned_margin_leverage,
+                spot_leverage=eff_margin_lev,
                 conservative_net_apr_pct=yld.conservative_net_apr_pct,
                 min_conservative_apr_pct=eff_min_apr,
                 target_notional_usdt=rec.remaining_notional_usdt,
@@ -1879,8 +1915,12 @@ class BorrowSnipeEngine:
                 balances=balances,
                 swap_positions=positions,
                 excluding_task_id=rec.task_id,
-                perp_leverage=Decimal(str(risk_cfg.planned_perp_leverage)),
-                margin_leverage=Decimal(str(risk_cfg.planned_margin_leverage)),
+                perp_leverage=None if is_live_okx_gw else eff_perp_lev,
+                margin_leverage=None if is_live_okx_gw else eff_margin_lev,
+                confirmed_perp_leverage=confirmed_perp_lev,
+                confirmed_margin_leverage=(
+                    confirmed_margin_lev if rec.direction == ArbDirection.NEGATIVE else None
+                ),
                 prefer_official_simulation=True,
             )
             if (
@@ -1901,8 +1941,12 @@ class BorrowSnipeEngine:
                     balances=balances,
                     swap_positions=positions,
                     excluding_task_id=rec.task_id,
-                    perp_leverage=Decimal(str(risk_cfg.planned_perp_leverage)),
-                    margin_leverage=Decimal(str(risk_cfg.planned_margin_leverage)),
+                    perp_leverage=None if is_live_okx_gw else eff_perp_lev,
+                    margin_leverage=None if is_live_okx_gw else eff_margin_lev,
+                    confirmed_perp_leverage=confirmed_perp_lev,
+                    confirmed_margin_leverage=(
+                        confirmed_margin_lev if rec.direction == ArbDirection.NEGATIVE else None
+                    ),
                     prefer_official_simulation=True,
                 )
                 if retry_check.allowed:

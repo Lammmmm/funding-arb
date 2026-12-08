@@ -294,13 +294,13 @@ class BinanceWsManager:
                 if not listen_key:
                     raise RuntimeError(f"Empty listenKey from {target} {listen_path}")
 
-                async def _renew() -> None:
+                async def _renew(key: str = listen_key) -> None:
                     while self._running:
                         await asyncio.sleep(self.listen_key_renew_sec)
                         await http_client.put(
                             target,
                             listen_path,
-                            params={"listenKey": listen_key},
+                            params={"listenKey": key},
                             auth=True,
                             signed=False,
                         )

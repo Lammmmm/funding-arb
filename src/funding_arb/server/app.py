@@ -491,8 +491,8 @@ def create_app(
             try:
                 snap = await _sup.start_task(req)
                 if snap.spot_orderbook and snap.perp_orderbook:
-                    sp_mid = snap.spot_orderbook.best_bid_price or snap.spot_orderbook.best_ask_price
-                    pp_mid = snap.perp_orderbook.best_ask_price or snap.perp_orderbook.best_bid_price
+                    sp_mid = snap.spot_orderbook.best_bid or snap.spot_orderbook.best_ask
+                    pp_mid = snap.perp_orderbook.best_ask or snap.perp_orderbook.best_bid
                     if sp_mid and pp_mid:
                         _pm.record_entry_basis(
                             snipe_rec.ccy, Decimal(sp_mid), Decimal(pp_mid)

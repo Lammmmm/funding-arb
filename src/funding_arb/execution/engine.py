@@ -26,6 +26,7 @@ from loguru import logger
 from funding_arb.config.schema import AppConfig
 from funding_arb.core.enums import (
     ArbAction,
+    ArbDirection,
     Environment,
     InstrumentType,
     LegRole,
@@ -40,12 +41,17 @@ from funding_arb.core.events import AsyncEventBus
 from funding_arb.core.exceptions import (
     ConfigValidationError,
     GatewayError,
+    InsufficientBorrowError,
+    InsufficientFundsError,
+    InsufficientMarginError,
     LeggingEmergencyError,
+    LeverageSetupError,
     OrderNotFoundError,
     OrderOutcomeUnknownError,
     PermissionDeniedError,
     PostOnlyRejectedError,
     PreTradeCheckError,
+    RiskAdmissionError,
 )
 from funding_arb.core.precision import base_qty_to_exchange_size
 from funding_arb.core.types import (
@@ -76,6 +82,27 @@ from funding_arb.risk.unwind import EmergencyUnwinder, compute_safe_unwind_delta
 from funding_arb.storage.state_store import BaseStateStore
 from funding_arb.strategy.leg_planner import ArbitrageLegPlan, build_leg_plan
 from funding_arb.strategy.quoter import MakerQuoter
+
+
+def classify_startup_error(exc: Exception) -> tuple[str, str]:
+    """Classify startup/pre-check exceptions without masking bugs as pre_trade_failed."""
+    if isinstance(exc, (InsufficientFundsError, InsufficientMarginError)):
+        return "insufficient_funds", "Insufficient Funds / Margin"
+    if isinstance(exc, InsufficientBorrowError):
+        return "insufficient_borrow", "Insufficient Borrow Quota"
+    if isinstance(exc, (RiskAdmissionError, AdmissionDenied)):
+        return "risk_admission_failed", "Risk Admission Failed"
+    if isinstance(exc, LeverageSetupError):
+        return "leverage_setup_failed", "Leverage Setup Failed"
+    if isinstance(exc, PermissionDeniedError):
+        return "exchange_permission_denied", "Exchange Permission Denied"
+    if isinstance(exc, GatewayError):
+        return "exchange_rejected", "Exchange Request Rejected"
+    if isinstance(exc, ConfigValidationError):
+        return "config_invalid", "Configuration Validation Failed"
+    if isinstance(exc, PreTradeCheckError):
+        return "pre_trade_failed", "Pre-Trade Check Failed"
+    return "program_error", "Internal Program Error"
 
 
 class ArbitrageExecutionEngine:
@@ -207,7 +234,10 @@ class ArbitrageExecutionEngine:
         self._taker_submit_meta: dict[str, tuple[int, int, Decimal, Decimal]] = {}
 
         # Runtime observability for dashboard / diagnostics
+        self._confirmed_perp_leverage: Decimal | None = None
+        self._confirmed_margin_leverage: Decimal | None = None
         self._last_error: str | None = None
+        self._last_error_category: str | None = None
         self._last_state_reason: str = ""
         self._last_quote_target_price: Decimal | None = None
         self._last_quote_allowed: bool | None = None
@@ -225,8 +255,20 @@ class ArbitrageExecutionEngine:
         return self.accumulator.maker_filled_notional_usdt
 
     @property
+    def confirmed_perp_leverage(self) -> Decimal | None:
+        return self._confirmed_perp_leverage
+
+    @property
+    def confirmed_margin_leverage(self) -> Decimal | None:
+        return self._confirmed_margin_leverage
+
+    @property
     def last_error(self) -> str | None:
         return self._last_error
+
+    @property
+    def last_error_category(self) -> str | None:
+        return self._last_error_category
 
     @property
     def last_state_reason(self) -> str:
@@ -311,9 +353,16 @@ class ArbitrageExecutionEngine:
                 historical_orders=historical_orders,
             )
 
-        has_history = (
-            task_record is not None or bool(historical_fills) or bool(historical_orders)
+        has_baseline = (
+            task_record is not None
+            and task_record.baseline_spot_base is not None
+            and task_record.baseline_perp_base is not None
         )
+        traded_before = bool(historical_fills) or bool(historical_orders) or (
+            task_record is not None
+            and task_record.state not in {TaskState.IDLE, TaskState.PRE_CHECKING}
+        )
+        has_history = has_baseline or traded_before
 
         await self._transition_to(TaskState.PRE_CHECKING, "start_pre_check")
         pre_trade_block_reason: str | None = None
@@ -353,7 +402,9 @@ class ArbitrageExecutionEngine:
 
             ref_price = self._get_ref_price()
             if ref_price is None:
-                raise RuntimeError("Initial order books are empty; cannot derive reference price")
+                raise PreTradeCheckError(
+                    "Initial order books are empty; cannot derive reference price"
+                )
 
             assert self._taker_meta is not None
             self.hedger = TakerHedger(
@@ -408,57 +459,49 @@ class ArbitrageExecutionEngine:
                     historical_orders=historical_orders,
                 )
                 self._last_periodic_check_ts_ms = self._clock_ms()
+                self._bind_ws_connection_callbacks()
 
                 await self.gateway.subscribe_market_data(instruments)
                 await self.gateway.subscribe_private_streams(instruments)
                 await self._reconcile_on_resume()
 
+                remaining_base = self._remaining_maker_base_qty(ref_price)
+                target_reached = self._is_maker_target_reached()
+                has_unconfirmed = (
+                    self._has_unknown_orders()
+                    or self._has_stale_in_flight_orders(self._clock_ms())
+                )
+
                 try:
-                    await self.pre_trade_checker.verify_all(
-                        ref_price=ref_price,
-                        queue_quota=self._v2_live,
-                        allow_partial_borrow=self._v2_live,
-                    )
-                    if (
-                        self.config.task.action == ArbAction.OPEN
-                        and self.config.exchange.auto_apply_open_leverage
-                        and self.gateway.capabilities.venue == VenueId.OKX
-                        and not self.gateway.credentials.simulated
-                        and callable(getattr(self.gateway, "ensure_open_cross_leverage", None))
-                    ):
-                        await self.gateway.ensure_open_cross_leverage(
-                            base_ccy=self.config.task.symbol_base,
-                            perp_symbol=perp_leg.symbol,
-                            target_perp_leverage=self.config.exchange.leverage,
-                            target_margin_leverage=self.config.exchange.margin_leverage,
-                            include_margin=(self.config.task.direction == ArbDirection.NEGATIVE),
-                        )
                     await self.gateway.configure_account_for_arb(
                         perp_symbol=perp_leg.symbol,
                         leverage=self.config.exchange.leverage,
                         margin_mode=self.config.exchange.margin_mode,
                     )
-                except PreTradeCheckError as exc:
-                    pre_trade_block_reason = str(exc)
+                    await self.pre_trade_checker.verify_all(
+                        ref_price=ref_price,
+                        queue_quota=self._v2_live,
+                        allow_partial_borrow=self._v2_live,
+                        required_base_override=(
+                            Decimal("0") if target_reached else remaining_base
+                        ),
+                    )
+                    if not target_reached and remaining_base > Decimal("0") and not has_unconfirmed:
+                        await self._prepare_open_leverage(
+                            perp_leg=perp_leg,
+                            planned_add_base=remaining_base,
+                        )
+                except (PreTradeCheckError, GatewayError, AdmissionDenied) as exc:
+                    err_category, _ = classify_startup_error(exc)
+                    self._last_error = str(exc)
+                    self._last_error_category = err_category
+                    pre_trade_block_reason = f"{err_category}: {exc}"
                     logger.warning(
-                        f"Pre-trade check failed on resumed task {self.config.task.task_id}; "
-                        f"entering recovery-only emergency mode (new Maker quotes disabled): {exc}"
+                        f"Pre-trade check failed on resumed task {self.config.task.task_id} "
+                        f"[{err_category}]; entering recovery-only emergency mode "
+                        f"(new Maker quotes disabled): {exc}"
                     )
             else:
-                if (
-                    self.config.task.action == ArbAction.OPEN
-                    and self.config.exchange.auto_apply_open_leverage
-                    and self.gateway.capabilities.venue == VenueId.OKX
-                    and not self.gateway.credentials.simulated
-                    and callable(getattr(self.gateway, "ensure_open_cross_leverage", None))
-                ):
-                    await self.gateway.ensure_open_cross_leverage(
-                        base_ccy=self.config.task.symbol_base,
-                        perp_symbol=perp_leg.symbol,
-                        target_perp_leverage=self.config.exchange.leverage,
-                        target_margin_leverage=self.config.exchange.margin_leverage,
-                        include_margin=(self.config.task.direction == ArbDirection.NEGATIVE),
-                    )
                 await self.gateway.configure_account_for_arb(
                     perp_symbol=perp_leg.symbol,
                     leverage=self.config.exchange.leverage,
@@ -468,6 +511,10 @@ class ArbitrageExecutionEngine:
                     ref_price=ref_price,
                     queue_quota=self._v2_live,
                     allow_partial_borrow=self._v2_live,
+                )
+                await self._prepare_open_leverage(
+                    perp_leg=perp_leg,
+                    planned_add_base=self.config.task.compute_required_base_qty(ref_price),
                 )
 
                 b_spot, b_perp = await self.reconciler.capture_baseline()
@@ -492,13 +539,7 @@ class ArbitrageExecutionEngine:
                     historical_orders=historical_orders,
                 )
                 self._last_periodic_check_ts_ms = self._clock_ms()
-                ws_mgr = getattr(self.gateway, "ws", None)
-                set_cb = getattr(ws_mgr, "set_connection_callbacks", None)
-                if callable(set_cb):
-                    set_cb(
-                        on_disconnect=self._on_ws_disconnect,
-                        on_reconnect=self._on_ws_reconnect,
-                    )
+                self._bind_ws_connection_callbacks()
                 await self.gateway.subscribe_market_data(instruments)
                 await self.gateway.subscribe_private_streams(instruments)
         except asyncio.CancelledError:
@@ -506,22 +547,28 @@ class ArbitrageExecutionEngine:
             await self._run_shielded(self.gateway.close())
             raise
         except Exception as exc:
-            logger.exception(f"Pre-trade check failed for task {self.config.task.task_id}: {exc}")
+            err_category, alert_title = classify_startup_error(exc)
+            logger.exception(
+                f"Startup failed [{err_category}] for task {self.config.task.task_id}: {exc}"
+            )
             self._last_error = str(exc)
-            self._record_event("error", "pre_trade_failed", str(exc))
+            self._last_error_category = err_category
+            self._record_event("error", err_category, str(exc))
             if not self.fsm.is_terminal:
                 await self._transition_to(
                     TaskState.HALTED,
-                    f"pre_trade_failed: {exc}",
+                    f"{err_category}: {exc}",
                     metadata={
-                        "halt_reason": f"pre_trade_failed: {exc}",
+                        "halt_reason": f"{err_category}: {exc}",
                         "last_error": str(exc),
-                        "state_reason": "pre_trade_failed",
+                        "state_reason": err_category,
+                        "error_category": err_category,
+                        "error_type": type(exc).__name__,
                     },
                 )
             await self._notify(
-                "Pre-Trade Check Failed",
-                f"Task {self.config.task.task_id} halted during pre-check: {exc}",
+                alert_title,
+                f"Task {self.config.task.task_id} halted during startup [{err_category}]: {exc}",
                 AlertSeverity.CRITICAL,
             )
             await self.gateway.close()
@@ -572,6 +619,60 @@ class ArbitrageExecutionEngine:
                 if self._risk_ledger:
                     self._risk_ledger.unlock_executor(self.config.task.task_id)
                 await self._run_shielded(self.gateway.close())
+
+    def _bind_ws_connection_callbacks(self) -> None:
+        ws_mgr = getattr(self.gateway, "ws", None)
+        set_cb = getattr(ws_mgr, "set_connection_callbacks", None)
+        if callable(set_cb):
+            set_cb(
+                on_disconnect=self._on_ws_disconnect,
+                on_reconnect=self._on_ws_reconnect,
+            )
+
+    async def _prepare_open_leverage(
+        self,
+        *,
+        perp_leg: LegSpec,
+        planned_add_base: Decimal,
+    ) -> None:
+        self._confirmed_perp_leverage = None
+        self._confirmed_margin_leverage = None
+        if not (
+            self.config.task.action == ArbAction.OPEN
+            and self.gateway.capabilities.venue == VenueId.OKX
+            and not self.gateway.credentials.simulated
+        ):
+            return
+
+        include_margin = self.config.task.direction == ArbDirection.NEGATIVE
+        if self.config.exchange.auto_apply_open_leverage and callable(
+            getattr(self.gateway, "ensure_open_cross_leverage", None)
+        ):
+            confirmed = await self.gateway.ensure_open_cross_leverage(
+                base_ccy=self.config.task.symbol_base,
+                perp_symbol=perp_leg.symbol,
+                target_perp_leverage=self.config.exchange.leverage,
+                target_margin_leverage=self.config.exchange.margin_leverage,
+                include_margin=include_margin,
+                planned_add_base_qty=planned_add_base,
+                perp_contract_val=self._perp_meta.contract_val if self._perp_meta else None,
+            )
+            self._confirmed_perp_leverage = Decimal(str(confirmed["perp"]))
+            self._confirmed_margin_leverage = (
+                Decimal(str(confirmed["margin"])) if include_margin else None
+            )
+            return
+
+        if callable(getattr(self.gateway, "get_confirmed_cross_leverage", None)):
+            confirmed_ro = await self.gateway.get_confirmed_cross_leverage(
+                base_ccy=self.config.task.symbol_base,
+                perp_symbol=perp_leg.symbol,
+                include_margin=include_margin,
+            )
+            self._confirmed_perp_leverage = confirmed_ro["perp"]
+            self._confirmed_margin_leverage = (
+                confirmed_ro.get("margin") if include_margin else None
+            )
 
     def _validate_gateway_environment(self) -> None:
         if self.gateway.capabilities.venue == VenueId.MOCK:
@@ -1601,8 +1702,8 @@ class ArbitrageExecutionEngine:
             self._admitted_filled_baseline_usdt = self.accumulator.maker_filled_notional_usdt
             ledger.clear_wait(owner)
             return True
-        except Exception as exc:
-            reason = str(exc) if isinstance(exc, (ValueError, AdmissionDenied)) else type(exc).__name__
+        except (AdmissionDenied, ValueError) as exc:
+            reason = str(exc)
             self._last_quote_reason = reason
             self._last_quote_allowed = False
             self._record_event("warning", "risk_admission", reason)
@@ -1612,6 +1713,30 @@ class ArbitrageExecutionEngine:
                 await self._transition_to(TaskState.TAIL_SWEEPING, reason)
             else:
                 self._admission_next = ledger.retry(owner, cfg.task.spot_symbol, reason, now)
+            return False
+        except GatewayError as exc:
+            err_cat, _ = classify_startup_error(exc)
+            reason = str(exc)
+            self._last_quote_reason = reason
+            self._last_quote_allowed = False
+            self._record_event("warning", err_cat, reason)
+            if ledger.event("admission-"+cfg.task.symbol_base, reason, now):
+                await self._notify("V2 暂停新增 Maker", cfg.task.symbol_base+" "+reason, AlertSeverity.WARNING)
+            self._admission_next = ledger.retry(owner, cfg.task.spot_symbol, reason, now)
+            return False
+        except Exception as exc:
+            logger.exception(f"Unexpected program error during V2 admission for {cfg.task.task_id}: {exc}")
+            reason = f"{type(exc).__name__}: {exc}"
+            self._last_quote_reason = reason
+            self._last_quote_allowed = False
+            self._last_error = reason
+            self._last_error_category = "program_error"
+            self._record_event("error", "program_error", reason)
+            await self._enter_paused_risk(
+                "program_error",
+                notify_title="Internal Program Error",
+                detail=reason,
+            )
             return False
 
     async def _manage_maker_quote(self) -> None:

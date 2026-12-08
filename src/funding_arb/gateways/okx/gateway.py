@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import suppress
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import time
 from typing import Any
 
@@ -25,6 +25,7 @@ from funding_arb.core.enums import (
 from funding_arb.core.events import AsyncEventBus
 from funding_arb.core.exceptions import (
     GatewayError,
+    LeverageSetupError,
     OrderNotFoundError,
     PreTradeCheckError,
 )
@@ -404,6 +405,59 @@ class OkxExchangeGateway(BaseExchangeGateway):
             raise PreTradeCheckError("OKX /api/v5/account/set-auto-loan returned autoLoan=false")
         self._auto_loan_enabled = True
 
+    @staticmethod
+    def _parse_leverage_dec(raw: Any, label: str, *, min_val: Decimal = Decimal("1")) -> Decimal:
+        if raw in (None, ""):
+            raise LeverageSetupError(f"{label}: 缺少有效的杠杆或阶梯数值")
+        try:
+            val = Decimal(str(raw).strip())
+        except (InvalidOperation, ValueError) as exc:
+            raise LeverageSetupError(f"{label}: 无效数值 {raw!r}") from exc
+        if not val.is_finite() or val < min_val:
+            raise LeverageSetupError(f"{label}: 数值 {val} 低于最小允许值 {min_val}")
+        return val
+
+    async def get_confirmed_cross_leverage(
+        self,
+        *,
+        base_ccy: str,
+        perp_symbol: str,
+        include_margin: bool = True,
+    ) -> dict[str, Decimal]:
+        """Read-only confirmation of current OKX cross-margin perp & margin leverage."""
+        ccy_u = base_ccy.strip().upper()
+        perp_u = perp_symbol.strip().upper()
+        if include_margin:
+            perp_rows, margin_rows = await asyncio.gather(
+                self.http.get(
+                    "/api/v5/account/leverage-info",
+                    params={"instId": perp_u, "mgnMode": "cross"},
+                    auth=True,
+                ),
+                self.http.get(
+                    "/api/v5/account/leverage-info",
+                    params={"ccy": ccy_u, "mgnMode": "cross"},
+                    auth=True,
+                ),
+            )
+            if not perp_rows:
+                raise LeverageSetupError(f"{perp_u}: 无法确认永续当前全仓杠杆 (leverage-info 为空)")
+            if not margin_rows:
+                raise LeverageSetupError(f"{ccy_u}: 无法确认借币当前全仓杠杆 (leverage-info 为空)")
+            perp_lev = self._parse_leverage_dec(perp_rows[0].get("lever"), f"{perp_u} 永续杠杆")
+            margin_lev = self._parse_leverage_dec(margin_rows[0].get("lever"), f"{ccy_u} 借币杠杆")
+            return {"perp": perp_lev, "margin": margin_lev}
+
+        perp_rows = await self.http.get(
+            "/api/v5/account/leverage-info",
+            params={"instId": perp_u, "mgnMode": "cross"},
+            auth=True,
+        )
+        if not perp_rows:
+            raise LeverageSetupError(f"{perp_u}: 无法确认永续当前全仓杠杆 (leverage-info 为空)")
+        perp_lev = self._parse_leverage_dec(perp_rows[0].get("lever"), f"{perp_u} 永续杠杆")
+        return {"perp": perp_lev}
+
     async def ensure_open_cross_leverage(
         self,
         *,
@@ -412,25 +466,48 @@ class OkxExchangeGateway(BaseExchangeGateway):
         target_perp_leverage: int = 10,
         target_margin_leverage: int = 10,
         include_margin: bool = True,
+        planned_add_base_qty: Decimal = Decimal("0"),
+        perp_contract_val: Decimal | None = None,
     ) -> dict[str, int]:
-        """Set OKX cross-margin perp/margin leverages within current OKX tier ceilings."""
+        """Set and confirm OKX cross-margin perp/margin leverages within tier & instrument ceilings."""
         ccy_u = base_ccy.strip().upper()
         perp_u = perp_symbol.strip().upper()
         inst_family = f"{ccy_u}-USDT"
+        planned_add = max(Decimal("0"), planned_add_base_qty)
 
-        def _pick_tier(rows: list[dict[str, Any]], qty: Decimal) -> tuple[int, dict[str, Any]]:
-            sorted_rows = sorted(rows, key=lambda r: int(r["tier"]))
+        def _pick_tier(
+            rows: list[dict[str, Any]], qty: Decimal, label: str
+        ) -> tuple[int, dict[str, Any]]:
+            if not rows:
+                raise LeverageSetupError(f"{label}: 缺少 OKX 保证金阶梯")
+            try:
+                sorted_rows = sorted(rows, key=lambda r: int(r["tier"]))
+            except (KeyError, TypeError, ValueError) as exc:
+                raise LeverageSetupError(f"{label}: OKX 保证金阶梯格式无效") from exc
+            max_end = Decimal("0")
             for idx, r in enumerate(sorted_rows, start=1):
-                if qty <= Decimal(str(r["maxSz"])):
+                tier_max_sz = self._parse_leverage_dec(
+                    r.get("maxSz"), f"{label} 阶梯 maxSz", min_val=Decimal("0.00000001")
+                )
+                self._parse_leverage_dec(r.get("maxLever"), f"{label} 阶梯 maxLever")
+                max_end = max(max_end, tier_max_sz)
+                if qty <= tier_max_sz:
                     return idx, r
-            return len(sorted_rows), sorted_rows[-1]
+            raise LeverageSetupError(
+                f"{label}: 预计仓位 {qty} 超过 OKX 最高风险阶梯上限 {max_end}"
+            )
 
-        bal_rows, pos_rows, perp_tiers, perp_lev_rows = await asyncio.gather(
+        bal_rows, pos_rows, perp_tiers, perp_inst_rows, perp_lev_rows = await asyncio.gather(
             self.http.get("/api/v5/account/balance", auth=True),
             self.http.get("/api/v5/account/positions", auth=True),
             self.http.get(
                 "/api/v5/public/position-tiers",
                 params={"instType": "SWAP", "tdMode": "cross", "instFamily": inst_family},
+                auth=False,
+            ),
+            self.http.get(
+                "/api/v5/public/instruments",
+                params={"instType": "SWAP", "instId": perp_u},
                 auth=False,
             ),
             self.http.get(
@@ -440,72 +517,198 @@ class OkxExchangeGateway(BaseExchangeGateway):
             ),
         )
         if not perp_tiers:
-            raise PreTradeCheckError(f"{perp_u}: 缺少 OKX 永续保证金阶梯")
+            raise LeverageSetupError(f"{perp_u}: 缺少 OKX 永续保证金阶梯")
+        if not perp_inst_rows:
+            raise LeverageSetupError(f"{perp_u}: 缺少 OKX 永续交易对配置")
+        inst_perp_max_lever = self._parse_leverage_dec(
+            perp_inst_rows[0].get("lever"), f"{perp_u} 交易对最大杠杆"
+        )
 
-        perp_contracts = Decimal("0")
+        current_perp_contracts = Decimal("0")
         for row in pos_rows:
             if str(row.get("instId") or "").upper() == perp_u and row.get("mgnMode") == "cross":
-                perp_contracts = abs(Decimal(str(row.get("pos") or "0")))
-                break
-        _, p_tier = _pick_tier(perp_tiers, perp_contracts)
+                pos_raw = row.get("pos")
+                if pos_raw not in (None, ""):
+                    try:
+                        pos_dec = Decimal(str(pos_raw).strip())
+                    except (InvalidOperation, ValueError) as exc:
+                        raise LeverageSetupError(f"{perp_u}: 无效持仓数量 {pos_raw!r}") from exc
+                    if not pos_dec.is_finite():
+                        raise LeverageSetupError(f"{perp_u}: 非有限持仓数量 {pos_raw!r}")
+                    current_perp_contracts += abs(pos_dec)
+
+        planned_perp_contracts = Decimal("0")
+        if planned_add > Decimal("0"):
+            ct_val = perp_contract_val
+            if ct_val is None:
+                raw_ct = perp_inst_rows[0].get("ctVal")
+                if raw_ct not in (None, ""):
+                    ct_val = self._parse_leverage_dec(
+                        raw_ct, f"{perp_u} 合约面值", min_val=Decimal("0.00000001")
+                    )
+                else:
+                    meta = await self.get_instrument_meta(perp_u, InstrumentType.PERP)
+                    ct_val = meta.contract_val
+            if ct_val <= Decimal("0"):
+                raise LeverageSetupError(f"{perp_u}: 无效合约面值 ctVal={ct_val}")
+            planned_perp_contracts = planned_add / ct_val
+
+        projected_perp_contracts = current_perp_contracts + planned_perp_contracts
+        _, cur_p_tier = _pick_tier(perp_tiers, current_perp_contracts, perp_u)
+        _, proj_p_tier = _pick_tier(perp_tiers, projected_perp_contracts, perp_u)
+        tier_perp_max = min(
+            int(self._parse_leverage_dec(cur_p_tier.get("maxLever"), f"{perp_u} 当前阶梯杠杆")),
+            int(self._parse_leverage_dec(proj_p_tier.get("maxLever"), f"{perp_u} 成交后阶梯杠杆")),
+        )
         safe_perp = min(
             max(1, int(target_perp_leverage)),
-            max(1, int(Decimal(str(p_tier["maxLever"])))),
+            max(1, tier_perp_max),
+            max(1, int(inst_perp_max_lever)),
         )
         cur_perp = (
-            Decimal(str(perp_lev_rows[0]["lever"]))
-            if perp_lev_rows and perp_lev_rows[0].get("lever")
+            self._parse_leverage_dec(perp_lev_rows[0].get("lever"), f"{perp_u} 当前杠杆")
+            if perp_lev_rows and perp_lev_rows[0].get("lever") not in (None, "")
             else None
         )
         if cur_perp != Decimal(safe_perp):
-            await self.http.post(
+            post_rows = await self.http.post(
                 "/api/v5/account/set-leverage",
                 body={"instId": perp_u, "lever": str(safe_perp), "mgnMode": "cross"},
                 auth=True,
             )
-
-        safe_margin = max(1, min(10, int(target_margin_leverage)))
-        if include_margin:
-            margin_tiers, margin_lev_rows = await asyncio.gather(
-                self.http.get(
-                    "/api/v5/public/position-tiers",
-                    params={"instType": "MARGIN", "tdMode": "cross", "ccy": ccy_u},
-                    auth=False,
-                ),
-                self.http.get(
-                    "/api/v5/account/leverage-info",
-                    params={"ccy": ccy_u, "mgnMode": "cross"},
-                    auth=True,
-                ),
-            )
-            if margin_tiers:
-                debt_base = Decimal("0")
-                if bal_rows:
-                    for det in bal_rows[0].get("details", []):
-                        if str(det.get("ccy") or "").upper() == ccy_u:
-                            debt_base = abs(Decimal(str(det.get("liab") or "0")))
-                            break
-                m_idx, m_tier = _pick_tier(margin_tiers, debt_base)
-                m_max_dec = Decimal(str(m_tier["maxLever"]))
-                m_max_int = max(1, int(m_max_dec))
-                if m_idx > 1 and (m_max_dec - Decimal(m_max_int)) < Decimal("0.5") and m_max_int > 1:
-                    tier_safe_m = m_max_int - 1
-                else:
-                    tier_safe_m = m_max_int
-                safe_margin = min(max(1, int(target_margin_leverage)), tier_safe_m)
-                cur_margin = (
-                    Decimal(str(margin_lev_rows[0]["lever"]))
-                    if margin_lev_rows and margin_lev_rows[0].get("lever")
-                    else None
+            if (
+                post_rows
+                and isinstance(post_rows[0], dict)
+                and post_rows[0].get("lever") not in (None, "")
+            ):
+                post_lev = self._parse_leverage_dec(
+                    post_rows[0].get("lever"), f"{perp_u} 设置返回杠杆"
                 )
-                if cur_margin != Decimal(safe_margin):
-                    await self.http.post(
-                        "/api/v5/account/set-leverage",
-                        body={"ccy": ccy_u, "lever": str(safe_margin), "mgnMode": "cross"},
-                        auth=True,
+                if post_lev != Decimal(safe_perp):
+                    raise LeverageSetupError(
+                        f"{perp_u}: 永续杠杆设置返回不匹配 (期望 {safe_perp}x, 返回 {post_lev}x)"
                     )
+            verify_perp_rows = await self.http.get(
+                "/api/v5/account/leverage-info",
+                params={"instId": perp_u, "mgnMode": "cross"},
+                auth=True,
+            )
+            if not verify_perp_rows:
+                raise LeverageSetupError(f"{perp_u}: 永续杠杆设置后确认查询返回为空")
+            confirmed_perp = self._parse_leverage_dec(
+                verify_perp_rows[0].get("lever"), f"{perp_u} 确认杠杆"
+            )
+            if confirmed_perp != Decimal(safe_perp):
+                raise LeverageSetupError(
+                    f"{perp_u}: 永续杠杆设置后未确认 (期望 {safe_perp}x, 实际 {confirmed_perp}x)"
+                )
+        else:
+            assert cur_perp is not None
+            confirmed_perp = cur_perp
 
-        return {"perp": safe_perp, "margin": safe_margin}
+        if not include_margin:
+            return {"perp": int(confirmed_perp)}
+
+        margin_tiers, margin_inst_rows, margin_lev_rows = await asyncio.gather(
+            self.http.get(
+                "/api/v5/public/position-tiers",
+                params={"instType": "MARGIN", "tdMode": "cross", "ccy": ccy_u},
+                auth=False,
+            ),
+            self.http.get(
+                "/api/v5/public/instruments",
+                params={"instType": "MARGIN", "instId": inst_family},
+                auth=False,
+            ),
+            self.http.get(
+                "/api/v5/account/leverage-info",
+                params={"ccy": ccy_u, "mgnMode": "cross"},
+                auth=True,
+            ),
+        )
+        if not margin_tiers:
+            raise LeverageSetupError(f"{ccy_u}: 缺少 OKX 借币保证金阶梯")
+        if not margin_inst_rows:
+            raise LeverageSetupError(f"{inst_family}: 缺少 OKX 杠杆交易对配置")
+        inst_margin_max_lever = self._parse_leverage_dec(
+            margin_inst_rows[0].get("lever"), f"{inst_family} 杠杆交易对最大杠杆"
+        )
+
+        current_debt_base = Decimal("0")
+        if bal_rows:
+            for det in bal_rows[0].get("details", []):
+                if str(det.get("ccy") or "").upper() == ccy_u:
+                    liab_raw = det.get("liab")
+                    if liab_raw not in (None, ""):
+                        try:
+                            current_debt_base = abs(Decimal(str(liab_raw).strip()))
+                        except (InvalidOperation, ValueError) as exc:
+                            raise LeverageSetupError(f"{ccy_u}: 无效负债字段 {liab_raw!r}") from exc
+                    break
+
+        def _safe_margin_from_tier(idx: int, tier_row: dict[str, Any]) -> int:
+            m_max_dec = self._parse_leverage_dec(
+                tier_row.get("maxLever"), f"{ccy_u} 借币阶梯 maxLever"
+            )
+            m_max_int = max(1, int(m_max_dec))
+            if idx > 1 and (m_max_dec - Decimal(m_max_int)) < Decimal("0.5") and m_max_int > 1:
+                return m_max_int - 1
+            return m_max_int
+
+        projected_debt_base = current_debt_base + planned_add
+        cur_m_idx, cur_m_tier = _pick_tier(margin_tiers, current_debt_base, f"{ccy_u}-MARGIN")
+        proj_m_idx, proj_m_tier = _pick_tier(margin_tiers, projected_debt_base, f"{ccy_u}-MARGIN")
+        tier_safe_m = min(
+            _safe_margin_from_tier(cur_m_idx, cur_m_tier),
+            _safe_margin_from_tier(proj_m_idx, proj_m_tier),
+        )
+        safe_margin = min(
+            max(1, min(10, int(target_margin_leverage))),
+            tier_safe_m,
+            max(1, int(inst_margin_max_lever)),
+        )
+        cur_margin = (
+            self._parse_leverage_dec(margin_lev_rows[0].get("lever"), f"{ccy_u} 当前借币杠杆")
+            if margin_lev_rows and margin_lev_rows[0].get("lever") not in (None, "")
+            else None
+        )
+        if cur_margin != Decimal(safe_margin):
+            post_m_rows = await self.http.post(
+                "/api/v5/account/set-leverage",
+                body={"ccy": ccy_u, "lever": str(safe_margin), "mgnMode": "cross"},
+                auth=True,
+            )
+            if (
+                post_m_rows
+                and isinstance(post_m_rows[0], dict)
+                and post_m_rows[0].get("lever") not in (None, "")
+            ):
+                post_m_lev = self._parse_leverage_dec(
+                    post_m_rows[0].get("lever"), f"{ccy_u} 借币杠杆设置返回"
+                )
+                if post_m_lev != Decimal(safe_margin):
+                    raise LeverageSetupError(
+                        f"{ccy_u}: 借币杠杆设置返回不匹配 (期望 {safe_margin}x, 返回 {post_m_lev}x)"
+                    )
+            verify_margin_rows = await self.http.get(
+                "/api/v5/account/leverage-info",
+                params={"ccy": ccy_u, "mgnMode": "cross"},
+                auth=True,
+            )
+            if not verify_margin_rows:
+                raise LeverageSetupError(f"{ccy_u}: 借币杠杆设置后确认查询返回为空")
+            confirmed_margin = self._parse_leverage_dec(
+                verify_margin_rows[0].get("lever"), f"{ccy_u} 确认借币杠杆"
+            )
+            if confirmed_margin != Decimal(safe_margin):
+                raise LeverageSetupError(
+                    f"{ccy_u}: 借币杠杆设置后未确认 (期望 {safe_margin}x, 实际 {confirmed_margin}x)"
+                )
+        else:
+            assert cur_margin is not None
+            confirmed_margin = cur_margin
+
+        return {"perp": int(confirmed_perp), "margin": int(confirmed_margin)}
 
     async def get_net_position_base(
         self, symbol: str, inst_type: InstrumentType

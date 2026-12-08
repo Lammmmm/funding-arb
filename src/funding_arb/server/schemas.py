@@ -87,6 +87,7 @@ class ExchangeCreateParams(BaseModel):
     margin_mode: MarginMode = MarginMode.CROSS
     leverage: int = Field(default=10, ge=1, le=20)
     margin_leverage: int = Field(default=10, ge=1, le=10)
+    auto_apply_open_leverage: bool = True
     pos_mode: PositionMode = PositionMode.NET
     recv_window_ms: int = Field(default=5000, ge=1000, le=60000)
 
@@ -206,6 +207,7 @@ class TaskCreateRequest(BaseModel):
                 margin_mode=self.exchange.margin_mode,
                 leverage=self.exchange.leverage,
                 margin_leverage=self.exchange.margin_leverage,
+                auto_apply_open_leverage=self.exchange.auto_apply_open_leverage,
                 pos_mode=self.exchange.pos_mode,
                 recv_window_ms=self.exchange.recv_window_ms,
             ),

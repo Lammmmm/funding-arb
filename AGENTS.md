@@ -35,13 +35,19 @@
    - `core/` 与 `config/` 不得反向依赖 `gateways/` 或 `execution/`。
 7. **安全红线与测试门禁**
    - 严禁将任何真实 API Key / Secret / Passphrase 写入代码、YAML 或测试文件（统一通过 `.env` 加载）。
-   - 每次完成任务包后必须运行 `python -m pytest`，确保原有契约单测与新增单测 100% 通过。
+   - 每次提交前必须执行强制静态检查与全量单测，确保无 `F821` 未定义名称、`F811` 重复定义、`B023` 闭包绑定及语法错误，且原有契约单测与新增单测 100% 通过：
+     - `./scripts/pre_commit_check.sh`（Git `core.hooksPath=.githooks` 已自动挂载 pre-commit 检查）
+     - `ruff check --select F821,F822,F823,F811,F402,F601,F602,F632,B023 src tests scripts`
+     - `python -m pytest -v`
 
 ---
 
 ## 3. 常用研发与验证命令
 
 ```powershell
+# 运行提交前强制静态检查（含 Ruff F821 等关键检查与 py_compile）
+./scripts/pre_commit_check.sh
+
 # 运行全部单元测试
 python -m pytest -v
 
