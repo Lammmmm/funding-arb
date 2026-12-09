@@ -611,7 +611,7 @@ def create_app(
             )
         return dedicated_borrow_gateway
 
-    if auth_token and okx_runtime is not None and not okx_runtime.simulated:
+    if okx_runtime is not None and not okx_runtime.simulated:
         spot_borrow_queue = SpotBorrowQueue(
             SpotBorrowStore(Path(okx_runtime.db_path).with_name("spot_borrow.sqlite3")),
             get_spot_borrow_gateway, effective_notifier,
@@ -736,7 +736,7 @@ def create_app(
 
     def require_spot_borrow_queue() -> SpotBorrowQueue:
         if spot_borrow_queue is None:
-            raise HTTPException(403, detail="独立借币需启用 OKX 实盘及 DASHBOARD_TOKEN")
+            raise HTTPException(403, detail="独立借币需启用 OKX 实盘环境")
         return spot_borrow_queue
 
     @app.get("/api/spot-borrow/tasks", dependencies=[Depends(require_auth)])

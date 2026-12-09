@@ -238,3 +238,20 @@ def test_live_borrow_rejects_demo_configuration(monkeypatch):
     result = CliRunner().invoke(cli.main, ["borrow", "--ccy", "SOL", "--amount", "1"])
     assert result.exit_code == 1
     assert "Environment conflict" in result.output
+
+
+def test_dashboard_borrow_works_without_dashboard_token(tmp_path):
+    gateway = Exchange()
+    app = create_app(
+        db_path=tmp_path / "okx.sqlite3", server_env=Environment.LIVE, dashboard_token="",
+        credentials_provider=lambda: gateway.credentials, portfolio_gateway_factory=lambda *args, **kwargs: gateway,
+    )
+    async def connect():
+        pass
+    gateway.connect = connect
+    client = TestClient(app)
+    route = "/api/spot-borrow/tasks"
+    result = client.post(route, json={"ccy": "ZETA", "amount": "2"})
+    assert result.status_code == 201, result.text
+    assert client.get(route).json()[0]["ccy"] == "ZETA"
+    assert client.post(f"{route}/{result.json()['task_id']}/stop").status_code == 204
