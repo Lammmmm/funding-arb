@@ -93,6 +93,20 @@ funding-arb serve --host 127.0.0.1 --port 8787
 python -m pytest -v
 ```
 
+### OKX 独立借币与 Telegram 通知
+
+使用已开通借币的 OKX 现货模式账户。在 `.env` 中配置 `OKX_API_KEY`、`OKX_API_SECRET`、`OKX_PASSPHRASE`、`TELEGRAM_BOT_TOKEN` 和 `TELEGRAM_CHAT_ID`。
+
+```powershell
+funding-arb borrow
+```
+
+命令会提示输入币种和目标数量（按币），使用 OKX 实盘现货账户。`OKX_SIMULATED` 如有设置，请设为 `0`。任务按实时额度分批借币，累计达到目标后停止。保证金不足时暂停，币种借币关闭时每 45 秒重新检查。借币请求超时会先核对历史记录，结果不明确时持续等待，不重复提交。按 `Ctrl+C` 暂停前台任务。
+
+控制台的「OKX 独立循环借币」可创建、暂停、恢复和终止任务，并查看累计数量、重试状态和预计利息。Web 入口需要 `DASHBOARD_TOKEN` 和 OKX 实盘环境。若套利账户与独立借币账户不同，设置 `OKX_SPOT_BORROW_ENV_FILE` 指向独立现货账户的凭据文件。页面通知使用控制台现有通知渠道。
+
+命令行和控制台可通过同一个 SQLite 文件共享任务和限频。命令行默认为 `data/spot_borrow.sqlite3`，可通过 `--state-db` 指定。控制台使用 OKX 状态数据库同目录下的 `spot_borrow.sqlite3`。
+
 ---
 
 ## 后续 Agent 开发路线图

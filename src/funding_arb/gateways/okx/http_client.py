@@ -103,11 +103,13 @@ class OkxHttpClient:
         self._timestamp_provider = timestamp_provider or utc_iso_timestamp
         self.rate_limiter = rate_limiter
         self._uid = uid
+        self._main_uid = ""
         self._client: httpx.AsyncClient | None = None
 
-    def set_uid(self, uid: str) -> None:
+    def set_uid(self, uid: str, *, main_uid: str = "") -> None:
         """Attach resolved OKX account UID so rate limiting scopes accurately."""
         self._uid = uid.strip()
+        self._main_uid = main_uid.strip()
 
     async def connect(self) -> None:
         """Initialize the underlying `httpx.AsyncClient` if not already open."""
@@ -166,6 +168,12 @@ class OkxHttpClient:
             request_path = f"{path}?{urlencode(clean_params)}"
 
         body_str = json.dumps(body, separators=(",", ":")) if body is not None else ""
+        bucket = classify_okx_endpoint_bucket(method, path)
+        uid = (self._main_uid or self._uid) if bucket == "spot_manual_borrow_repay" else self._uid
+        identity_key = build_identity_key(auth=auth, api_key=self.credentials.api_key, uid=uid)
+        if self.rate_limiter is not None:
+            await self.rate_limiter.acquire(bucket, identity_key)
+
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if self.credentials.simulated:
             headers["x-simulated-trading"] = "1"
@@ -182,15 +190,6 @@ class OkxHttpClient:
             )
             headers["OK-ACCESS-TIMESTAMP"] = ts
             headers["OK-ACCESS-PASSPHRASE"] = self.credentials.passphrase
-
-        bucket = classify_okx_endpoint_bucket(method, path)
-        identity_key = build_identity_key(
-            auth=auth,
-            api_key=self.credentials.api_key,
-            uid=self._uid,
-        )
-        if self.rate_limiter is not None:
-            await self.rate_limiter.acquire(bucket, identity_key)
 
         try:
             response = await self._client.request(
@@ -228,6 +227,12 @@ class OkxHttpClient:
                 outcome_unknown=(200 <= response.status_code < 300),
             ) from exc
 
+        if not isinstance(payload, dict):
+            raise GatewayError(
+                f"Unexpected OKX JSON envelope type: {type(payload).__name__}",
+                outcome_unknown=True,
+            )
+
         if response.status_code >= 400:
             code = str(payload.get("code") or response.status_code)
             msg = str(payload.get("msg") or response.text)
@@ -238,9 +243,6 @@ class OkxHttpClient:
             if response.status_code in {401, 403}:
                 raise PermissionDeniedError(msg, code=str(response.status_code))
             raise GatewayError(msg, code=str(response.status_code))
-
-        if not isinstance(payload, dict):
-            raise GatewayError(f"Unexpected OKX JSON envelope type: {type(payload).__name__}")
 
         top_code = str(payload.get("code", ""))
         top_msg = str(payload.get("msg", ""))

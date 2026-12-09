@@ -881,7 +881,7 @@ class OkxExchangeGateway(BaseExchangeGateway):
         acct = cfg_data[0]
         uid = str(acct.get("uid") or "")
         if uid:
-            self.http.set_uid(uid)
+            self.http.set_uid(uid, main_uid=str(acct.get("mainUid") or ""))
 
         risk_state: dict[str, Any] | None = None
         with suppress(GatewayError):
@@ -1183,6 +1183,43 @@ class OkxExchangeGateway(BaseExchangeGateway):
         )
         return rows[0] if rows else {}
 
+    async def get_spot_manual_max_loan(self, ccy: str) -> Decimal | None:
+        """Return the currency-level Spot manual borrowing quota in units of ccy."""
+        symbol = ccy.strip().upper()
+        rows = await self.http.get(
+            "/api/v5/account/max-loan", params={"ccy": symbol, "mgnMode": "cross"}, auth=True
+        )
+        for row in rows:
+            if isinstance(row, dict) and row.get("ccy") == symbol:
+                try:
+                    quota = Decimal(str(row.get("maxLoan")))
+                except InvalidOperation:
+                    continue
+                if quota.is_finite() and quota >= 0:
+                    return quota
+        return None
+
+    async def get_spot_manual_borrow_history(self, ccy: str) -> list[tuple[int, Decimal, Decimal]]:
+        """Return manual borrow events as timestamp, amount and accumulated debt."""
+        rows = await self.http.get(
+            "/api/v5/account/spot-borrow-repay-history",
+            params={"ccy": ccy, "type": "manual_borrow", "limit": "100"}, auth=True,
+        )
+        events = []
+        for row in rows:
+            if not isinstance(row, dict) or row.get("ccy") != ccy or row.get("type") != "manual_borrow":
+                raise GatewayError("无法确认 OKX 手动借币记录的币种或类型")
+            try:
+                stamp = int(row["ts"])
+                qty = Decimal(str(row["amt"]))
+                debt = Decimal(str(row["accBorrowed"]))
+            except (KeyError, ValueError, TypeError, InvalidOperation) as exc:
+                raise GatewayError("OKX 手动借币记录字段无效") from exc
+            if not qty.is_finite() or not debt.is_finite() or qty <= 0 or debt < 0 or stamp <= 0:
+                raise GatewayError("OKX 手动借币记录数值无效")
+            events.append((stamp, qty, debt))
+        return events
+
     async def spot_manual_borrow_repay(
         self,
         ccy: str,
@@ -1201,21 +1238,29 @@ class OkxExchangeGateway(BaseExchangeGateway):
         if not profile.spot_manual_borrow_supported:
             raise PreTradeCheckError(
                 f"spot-manual-borrow-repay is not supported in OKX account mode {profile.account_mode_label} "
-                f"(acctLv={profile.acct_lv!r}); use unified cross-margin autoLoan instead."
+                f"(acctLv={profile.acct_lv!r}) unless Spot borrowing is enabled."
             )
         side_norm = side.strip().lower()
         if side_norm not in {"borrow", "repay"}:
             raise ValueError(f"side must be 'borrow' or 'repay', got {side!r}")
+        if not amt.is_finite() or amt <= 0:
+            raise ValueError("Manual spot borrow/repay amount must be positive and finite")
         rows = await self.http.post(
             "/api/v5/account/spot-manual-borrow-repay",
             body={
                 "ccy": ccy.strip().upper(),
                 "side": side_norm,
-                "amt": str(amt),
+                "amt": format(amt, "f"),
             },
             auth=True,
         )
-        return rows[0] if rows else {}
+        if len(rows) != 1 or not isinstance(rows[0], dict):
+            return {}
+        row = rows[0]
+        code = str(row.get("sCode") or "0")
+        if code != "0":
+            raise_for_okx_error(code, str(row.get("sMsg") or ""))
+        return row
 
     async def get_max_borrowable_batch(
         self,

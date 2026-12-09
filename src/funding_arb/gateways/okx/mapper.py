@@ -653,12 +653,8 @@ def parse_okx_account_profile(
         "4": "组合保证金模式",
     }
     mode_label = mode_labels.get(acct_lv, f"未知模式 (acctLv={acct_lv or '?'})")
-    spot_role = str(acct.get("spotBorrowAutoRepay") or "").lower()
-    # OKX acctLv=1 only supports manual spot borrow when explicitly enabled (`spotBorrowAutoRepay` / `enableSpotBorrow`);
-    # acctLv=2/3/4 use unified cross-margin auto-borrow (`autoLoan`) and reject `spot-manual-borrow-repay`.
-    spot_manual_supported = acct_lv == "1" and (
-        bool(acct.get("enableSpotBorrow")) or spot_role in {"true", "1"}
-    )
+    spot_borrow_enabled = str(acct.get("enableSpotBorrow") or "").lower() in {"true", "1"}
+    spot_manual_supported = acct_lv == "1" and spot_borrow_enabled
     cross_auto_supported = acct_lv in {"2", "3", "4"}
     at_risk = False
     is_restricted = False

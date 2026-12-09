@@ -178,6 +178,14 @@ class CompositeNotifier(BaseNotifier):
                 logger.warning(f"CompositeNotifier channel error (non-blocking): {result}")
 
 
+def build_telegram_notifier_from_env() -> TelegramNotifier | None:
+    tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    tg_chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if tg_token and tg_chat_id:
+        return TelegramNotifier(bot_token=tg_token, chat_id=tg_chat_id)
+    return None
+
+
 def build_notifier_from_env() -> BaseNotifier:
     """Build a configured notifier from environment variables / `.env`."""
     found = find_dotenv(usecwd=True)
@@ -185,10 +193,9 @@ def build_notifier_from_env() -> BaseNotifier:
         load_dotenv(dotenv_path=found, override=False)
     channels: list[BaseNotifier] = []
 
-    tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    tg_chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-    if tg_token and tg_chat_id:
-        channels.append(TelegramNotifier(bot_token=tg_token, chat_id=tg_chat_id))
+    telegram = build_telegram_notifier_from_env()
+    if telegram is not None:
+        channels.append(telegram)
 
     wx_token = os.getenv("WXPUSHER_APP_TOKEN", "").strip()
     wx_uids_raw = os.getenv("WXPUSHER_UID", "").strip()

@@ -20,6 +20,8 @@ class RateLimitRule:
 
 OKX_RATE_LIMIT_RULES: dict[str, RateLimitRule] = {
     "max_loan": RateLimitRule(max_requests=20, window_sec=2.0, is_write=False),
+    "spot_manual_borrow_repay": RateLimitRule(max_requests=1, window_sec=3.0, is_write=True),
+    "spot_borrow_history": RateLimitRule(max_requests=5, window_sec=2.0, is_write=False),
     "interest_limits": RateLimitRule(max_requests=5, window_sec=2.0, is_write=False),
     "interest_rate": RateLimitRule(max_requests=5, window_sec=2.0, is_write=False),
     "max_avail_size": RateLimitRule(max_requests=20, window_sec=2.0, is_write=False),
@@ -38,6 +40,8 @@ def classify_okx_endpoint_bucket(method: str, path: str) -> str:
     clean_path = path.split("?", 1)[0].strip().lower()
     m = method.strip().upper()
     if m == "POST":
+        if clean_path == "/api/v5/account/spot-manual-borrow-repay":
+            return "spot_manual_borrow_repay"
         if clean_path == "/api/v5/account/position-builder":
             return "account_read"
         if clean_path.startswith("/api/v5/trade/"):
@@ -46,6 +50,8 @@ def classify_okx_endpoint_bucket(method: str, path: str) -> str:
 
     if clean_path == "/api/v5/account/max-loan":
         return "max_loan"
+    if clean_path == "/api/v5/account/spot-borrow-repay-history":
+        return "spot_borrow_history"
     if clean_path == "/api/v5/account/interest-limits":
         return "interest_limits"
     if clean_path == "/api/v5/account/interest-rate":

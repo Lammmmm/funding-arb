@@ -1,0 +1,240 @@
+import asyncio
+from decimal import Decimal
+from types import SimpleNamespace
+
+from click.testing import CliRunner
+from fastapi.testclient import TestClient
+import pytest
+
+from funding_arb import cli
+from funding_arb.config.loader import ExchangeCredentials
+from funding_arb.core.enums import Environment
+from funding_arb.core.exceptions import GatewayError, NetworkTransientError
+from funding_arb.execution.spot_borrow import CLOSED_MS, POLL_MS, RECHECK_MS, WRITE_GAP_MS, SpotBorrowQueue
+from funding_arb.gateways.okx.rate_limiter import OKX_RATE_LIMIT_RULES, classify_okx_endpoint_bucket
+from funding_arb.monitor.notifier import BaseNotifier
+from funding_arb.server.app import create_app
+from funding_arb.storage.spot_borrow import SpotBorrowStore
+
+
+class Notices(BaseNotifier):
+    def __init__(self):
+        self.titles = []
+
+    async def send_alert(self, title, message, severity):
+        self.titles.append(title)
+
+
+class Exchange:
+    credentials = ExchangeCredentials("mock-key", "mock-secret", "mock-passphrase", simulated=False)
+
+    def __init__(self):
+        self.quota = Decimal("100")
+        self.mode = "1"
+        self.replies = []
+        self.submitted = []
+        self.history = []
+
+    async def get_account_config(self):
+        return SimpleNamespace(
+            uid="mock-account", main_uid="mock-master", acct_lv=self.mode,
+            spot_manual_borrow_supported=self.mode == "1", risk_state_at_risk=False,
+        )
+
+    async def get_borrow_rate(self, ccy):
+        return SimpleNamespace(hourly_rate=Decimal("0.00001"), rate_confirmed=True)
+
+    async def get_spot_manual_max_loan(self, ccy):
+        if isinstance(self.quota, Exception):
+            raise self.quota
+        return self.quota
+
+    async def get_spot_manual_borrow_history(self, ccy):
+        return list(self.history)
+
+    async def spot_manual_borrow_repay(self, ccy, side, amt, *, authorized=False):
+        assert side == "borrow" and authorized
+        self.submitted.append((ccy, amt))
+        result = self.replies.pop(0) if self.replies else amt
+        if isinstance(result, Exception):
+            raise result
+        return {"ccy": ccy, "side": "borrow", "amt": str(result)}
+
+    async def close(self):
+        pass
+
+
+class Scenario:
+    def __init__(self, tmp_path):
+        self.now = 100_000
+        self.exchange = Exchange()
+        self.notices = Notices()
+        self.store = SpotBorrowStore(tmp_path / "borrow.sqlite3")
+        self.queue = SpotBorrowQueue(self.store, self.gateway, self.notices, clock=lambda: self.now)
+
+    async def gateway(self):
+        return self.exchange
+
+    async def step(self, task, delay=None):
+        if delay is not None:
+            self.now += delay
+        assert await self.queue.tick()
+        return self.store.get(task.task_id)
+
+
+@pytest.mark.asyncio
+async def test_disabled_zero_and_partial_batches_recover_to_target(tmp_path):
+    s = Scenario(tmp_path)
+    task = await s.queue.add("zeta", "10")
+    assert not s.exchange.submitted
+    with pytest.raises(ValueError, match="已有"):
+        await s.queue.add("ZETA", "1")
+    s.exchange.replies = [GatewayError("closed", code="59410")]
+    row = await s.step(task)
+    assert (row.status, row.error_code, row.next_ts_ms - s.now) == ("disabled", "59410", CLOSED_MS)
+    s.now += CLOSED_MS - 1
+    assert not await s.queue.tick()
+    s.exchange.quota = Decimal("0")
+    row = await s.step(task, 1)
+    assert row.status == "disabled" and row.attempts == 1
+
+    s.exchange.quota = Decimal("4")
+    s.exchange.replies = [Decimal("3")]
+    row = await s.step(task, CLOSED_MS)
+    assert row.borrowed == Decimal("3") and row.remaining == Decimal("7")
+    assert s.notices.titles == ["OKX 借币已恢复", "OKX 分批借币成功"]
+    s.exchange.quota = Decimal("100")
+    row = await s.step(task, WRITE_GAP_MS)
+    assert row.status == "completed" and row.borrowed == Decimal("10") and row.attempts == 3
+    assert s.exchange.submitted == [("ZETA", Decimal("10")), ("ZETA", Decimal("4")), ("ZETA", Decimal("7"))]
+    assert row.snapshot(s.now)["estimated_daily_cost"] == "0.00240"
+    assert not await s.queue.tick()
+
+
+@pytest.mark.asyncio
+async def test_quota_shrink_utilization_pause_resume_and_stop(tmp_path):
+    s = Scenario(tmp_path)
+    task = await s.queue.add("SOL", "10")
+    s.exchange.replies = [
+        GatewayError("utilized", code="59417"), GatewayError("too much", code="59412"),
+        GatewayError("margin", code="59411"),
+    ]
+    row = await s.step(task)
+    assert (row.error_code, row.next_ts_ms - s.now) == ("59417", POLL_MS)
+    row = await s.step(task, POLL_MS)
+    assert row.error_code == "59412" and row.batch_cap == Decimal("5")
+    row = await s.step(task, WRITE_GAP_MS)
+    assert row.control == "pause" and s.exchange.submitted[-1][1] == Decimal("5")
+    s.now += 30_000
+    assert not await s.queue.tick()
+    assert s.notices.titles == ["OKX 借币保证金不足，已暂停"]
+    await s.queue.control(task.task_id, "run")
+    row = await s.step(task)
+    assert row.borrowed == Decimal("5")
+    await s.queue.control(task.task_id, "stop")
+    row = await s.step(task)
+    assert row.status == "stopped" and row.borrowed == Decimal("5")
+
+
+@pytest.mark.asyncio
+async def test_zero_quota_network_backoff_and_minimum(tmp_path):
+    s = Scenario(tmp_path)
+    task = await s.queue.add("BTC", "2")
+    s.exchange.quota = Decimal("0")
+    row = await s.step(task)
+    assert row.attempts == 0 and row.next_ts_ms - s.now == POLL_MS
+    s.exchange.quota = NetworkTransientError("timeout")
+    assert (await s.step(task, POLL_MS)).next_ts_ms - s.now == 5_000
+    assert (await s.step(task, 5_000)).next_ts_ms - s.now == 10_000
+    s.exchange.quota = Decimal("0.4")
+    s.exchange.replies = [GatewayError("Minimum borrowing limit is 1.5.", code="59414"), Decimal("1.5")]
+    row = await s.step(task, 10_000)
+    assert row.min_qty == Decimal("1.5")
+    row = await s.step(task, WRITE_GAP_MS)
+    assert row.attempts == 1
+    s.exchange.quota = Decimal("2")
+    assert (await s.step(task, POLL_MS)).borrowed == Decimal("1.5")
+    row = await s.step(task, WRITE_GAP_MS)
+    assert row.status == "failed" and row.error_code == "59414"
+    assert len(s.exchange.submitted) == 2
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_submission_survives_restart_and_never_repeats(tmp_path):
+    s = Scenario(tmp_path)
+    task = await s.queue.add("DOGE", "2")
+    s.exchange.replies = [NetworkTransientError("read timeout")]
+    row = await s.step(task)
+    assert row.pending is not None and row.status == "reconciling"
+    assert row.borrowed == 0
+    s.store = SpotBorrowStore(s.store.path)
+    s.queue = SpotBorrowQueue(s.store, s.gateway, s.notices, clock=lambda: s.now)
+    row = await s.step(task, RECHECK_MS)
+    assert row.pending is not None and row.attempts == 1
+    stamp = row.pending.sent_ts_ms + 500
+    s.exchange.history = [(stamp, Decimal("1"), Decimal("1")), (stamp + 1, Decimal("2"), Decimal("3"))]
+    assert (await s.step(task, RECHECK_MS)).status == "reconciling"
+    s.exchange.history = [(stamp + 1, Decimal("2"), Decimal("2"))]
+    row = await s.step(task, RECHECK_MS)
+    assert row.status == "completed" and row.borrowed == Decimal("2")
+    assert len(s.exchange.submitted) == 1
+
+
+@pytest.mark.asyncio
+async def test_master_account_write_budget_shared_across_currencies(tmp_path):
+    s = Scenario(tmp_path)
+    await s.queue.add("ETH", "1")
+    task2 = await s.queue.add("SOL", "1")
+    first, second = await asyncio.gather(s.queue.tick(), s.queue.tick())
+    assert first or second
+    assert len(s.exchange.submitted) == 1
+    row = await s.step(task2, WRITE_GAP_MS)
+    assert row.status == "completed" and len(s.exchange.submitted) == 2
+    bucket = classify_okx_endpoint_bucket("POST", "/api/v5/account/spot-manual-borrow-repay")
+    rule = OKX_RATE_LIMIT_RULES[bucket]
+    assert rule.is_write and (rule.max_requests, rule.window_sec) == (1, 3)
+
+
+def test_cli_borrow_uses_live_creds_and_shared_queue(monkeypatch, tmp_path):
+    gateway = Exchange()
+    notices = Notices()
+    monkeypatch.setattr(cli, "load_credentials", lambda *args, **kwargs: gateway.credentials)
+    monkeypatch.setattr(cli, "OkxExchangeGateway", lambda *args, **kwargs: gateway)
+    monkeypatch.setattr(cli, "build_telegram_notifier_from_env", lambda: notices)
+    result = CliRunner().invoke(
+        cli.main, ["borrow", "--state-db", str(tmp_path / "borrow.sqlite3")], input="sol\n1.25\n"
+    )
+    assert result.exit_code == 0, result.output
+    assert "LIVE |" in result.output
+    assert gateway.submitted == [("SOL", Decimal("1.25"))]
+    assert notices.titles == ["OKX 借币目标已达成"]
+
+
+def test_dashboard_borrow_task_requires_auth_and_controls_own_task(tmp_path):
+    gateway = Exchange()
+    app = create_app(
+        db_path=tmp_path / "okx.sqlite3", server_env=Environment.LIVE, dashboard_token="mock-dashboard",
+        credentials_provider=lambda: gateway.credentials, portfolio_gateway_factory=lambda *args, **kwargs: gateway,
+    )
+    async def connect():
+        pass
+    gateway.connect = connect
+    client = TestClient(app)
+    route = "/api/spot-borrow/tasks"
+    headers = {"X-Dashboard-Token": "mock-dashboard"}
+    assert client.post(route, json={"ccy": "ZETA", "amount": "2"}).status_code == 401
+    result = client.post(route, json={"ccy": "ZETA", "amount": "2"}, headers=headers)
+    assert result.status_code == 201, result.text
+    task_id = result.json()["task_id"]
+    assert client.post(f"{route}/{task_id}/pause", headers=headers).status_code == 204
+    assert client.get(route, headers=headers).json()[0]["status"] == "paused"
+    assert client.post(f"{route}/{task_id}/resume", headers=headers).status_code == 204
+    assert client.post(f"{route}/{task_id}/stop", headers=headers).status_code == 204
+    assert not gateway.submitted
+
+
+def test_live_borrow_rejects_demo_configuration(monkeypatch):
+    monkeypatch.setenv("OKX_SIMULATED", "1")
+    result = CliRunner().invoke(cli.main, ["borrow", "--ccy", "SOL", "--amount", "1"])
+    assert result.exit_code == 1
+    assert "Environment conflict" in result.output

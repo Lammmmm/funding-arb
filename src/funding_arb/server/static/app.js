@@ -3856,6 +3856,7 @@
       loadAccountCapital(true),
       loadPortfolio(true),
       loadTasks(),
+      loadSpotBorrowTasks(),
       loadV2SnipeTasks(),
       loadV2BorrowStats(),
       loadV2RiskConfig(),
@@ -4236,6 +4237,78 @@
     }
   }
 
+  let loadingSpotBorrow = false;
+
+  async function loadSpotBorrowTasks() {
+    const panel = document.getElementById("spot-borrow-panel");
+    const body = document.getElementById("spot-borrow-rows");
+    panel?.classList.toggle("hidden", state.venue !== "okx");
+    if (!body || state.venue !== "okx" || loadingSpotBorrow) return;
+    loadingSpotBorrow = true;
+    const labels = {
+      waiting: "等待额度", disabled: "借币暂未开放", paused: "已暂停",
+      reconciling: "核对借币回执", completed: "已达目标", stopped: "已终止", failed: "已停止",
+    };
+    try {
+      const tasks = await apiFetch("/api/spot-borrow/tasks");
+      document.querySelector("#spot-borrow-form button").disabled = false;
+      body.innerHTML = tasks.map((task) => {
+        const next = task.next_retry_ts_ms ? new Date(task.next_retry_ts_ms).toLocaleTimeString("zh-CN") : "—";
+        const control = task.control === "pause" ? "resume" : "pause";
+        const active = !["completed", "stopped", "failed"].includes(task.status) && task.control !== "stop";
+        const id = escapeHtml(task.task_id);
+        const reason = [task.error_code, task.error].filter(Boolean).join(" · ");
+        const rate = task.hourly_rate_pct === null ? "—" : `${task.hourly_rate_pct}%`;
+        const cost = task.estimated_daily_cost === null ? "—" :
+          `${task.estimated_daily_cost} / ${task.estimated_daily_target_cost} ${task.ccy}`;
+        const status = task.control === "stop" && task.status === "reconciling"
+          ? "已请求终止，等待对账" : (labels[task.status] || task.status);
+        return `<tr><td>${escapeHtml(task.ccy)}</td>
+          <td>${escapeHtml([task.target, task.borrowed, task.remaining].join(" / "))}</td>
+          <td>${escapeHtml(status)}<br>${escapeHtml(reason)}</td>
+          <td>${task.attempts} 次 / ${task.elapsed_sec}s / ${escapeHtml(next)}</td>
+          <td>${escapeHtml(rate)} / ${escapeHtml(cost)}</td>
+          <td>${active ? `<button class="btn btn-secondary btn-sm" data-borrow-id="${id}" data-borrow-action="${control}">${control === "pause" ? "暂停" : "恢复"}</button>
+            <button class="btn btn-secondary btn-sm" data-borrow-id="${id}" data-borrow-action="stop">终止</button>` : "—"}</td></tr>`;
+      }).join("") || '<tr><td colspan="6" class="empty-cell">暂无独立借币任务</td></tr>';
+    } catch (err) {
+      document.querySelector("#spot-borrow-form button").disabled = true;
+      body.innerHTML = `<tr><td colspan="6" class="empty-cell">${escapeHtml(err.message)}</td></tr>`;
+    } finally {
+      loadingSpotBorrow = false;
+    }
+  }
+
+  function bindSpotBorrowEvents() {
+    document.getElementById("spot-borrow-form")?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const fields = new FormData(event.currentTarget);
+      try {
+        await apiFetch("/api/spot-borrow/tasks", {
+          method: "POST",
+          body: JSON.stringify({ccy: fields.get("ccy").trim(), amount: fields.get("amount").trim()}),
+        });
+        await loadSpotBorrowTasks();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+    document.getElementById("spot-borrow-rows")?.addEventListener("click", async (event) => {
+      const button = event.target.closest("button[data-borrow-id]");
+      if (!button) return;
+      button.disabled = true;
+      try {
+        const id = encodeURIComponent(button.dataset.borrowId);
+        await apiFetch(`/api/spot-borrow/tasks/${id}/${button.dataset.borrowAction}`, {method: "POST"});
+        await loadSpotBorrowTasks();
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        button.disabled = false;
+      }
+    });
+  }
+
   function bindV2Events() {
     document.getElementById("btn-v2-scan")?.addEventListener("click", loadV2Scan);
     document.querySelectorAll(".v2-zone-tab").forEach((btn) => {
@@ -4377,11 +4450,13 @@
     applyCapitalParamsToDom();
     bindEvents();
     bindV2Events();
+    bindSpotBorrowEvents();
     bindRiskPanel();
     syncSmartAdvancedDefaults({ force: true });
     updateTaskBorrowWarning();
     bootstrap();
     setInterval(refreshCountdowns, 1000);
+    setInterval(() => { if (!document.hidden) loadSpotBorrowTasks(); }, 5000);
     setInterval(() => { loadStatus(); refreshRiskStatus(); }, 15000);
   });
 })();

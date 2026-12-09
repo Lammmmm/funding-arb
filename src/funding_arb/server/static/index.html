@@ -700,6 +700,24 @@
       </div>
     </section>
 
+    <section class="panel panel-v2-full" id="spot-borrow-panel">
+      <div class="panel-header"><h2>OKX 独立循环借币</h2></div>
+      <form id="spot-borrow-form" class="inline-filter-bar">
+        <label>币种 <input name="ccy" type="text" placeholder="如 ZETA" maxlength="32" required /></label>
+        <label>目标数量（按币） <input name="amount" type="text" inputmode="decimal" maxlength="28" required /></label>
+        <button class="btn btn-primary btn-sm" type="submit">开始实盘借币</button>
+      </form>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr>
+            <th>币种</th><th>目标 / 已借 / 剩余</th><th>状态 / 最近失败</th>
+            <th>尝试 / 已运行 / 下次</th><th>小时利率 / 预计 24h 利息（已借 / 目标）</th><th>操作</th>
+          </tr></thead>
+          <tbody id="spot-borrow-rows"><tr><td colspan="6" class="empty-cell">暂无独立借币任务</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
     <!-- 6. V2 循环抢币中心 -->
     <section class="panel panel-v2-full" id="snipe-center-panel">
       <div class="panel-header">

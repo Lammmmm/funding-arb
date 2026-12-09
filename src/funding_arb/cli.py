@@ -1,7 +1,10 @@
 """Command-line interface for the Funding Rate Arbitrage Execution Engine."""
 
 import asyncio
+from contextlib import suppress
 from decimal import Decimal
+from pathlib import Path
+
 import click
 
 from funding_arb.config.loader import (
@@ -11,13 +14,17 @@ from funding_arb.config.loader import (
     resolve_runtime_environment,
 )
 from funding_arb.config.schema import ExchangeConfig
-from funding_arb.core.enums import AccountMode, VenueId
+from funding_arb.core.enums import AccountMode, Environment, VenueId
 from funding_arb.core.events import AsyncEventBus
+from funding_arb.core.exceptions import FundingArbError
 from funding_arb.execution.engine import ArbitrageExecutionEngine
+from funding_arb.execution.spot_borrow import SpotBorrowQueue, borrow_inputs
 from funding_arb.gateways.okx.gateway import OkxExchangeGateway
+from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
 from funding_arb.gateways.registry import create_gateway
 from funding_arb.monitor.logger import setup_logging
-from funding_arb.monitor.notifier import build_notifier_from_env
+from funding_arb.monitor.notifier import build_notifier_from_env, build_telegram_notifier_from_env
+from funding_arb.storage.spot_borrow import SpotBorrowStore, TERMINAL
 from funding_arb.storage.state_store import SqliteStateStore
 from funding_arb.strategy.leg_planner import build_leg_plan
 from funding_arb.strategy.scanner import (
@@ -125,6 +132,63 @@ def run_cmd(config_path: str) -> None:
         asyncio.run(_run())
     except KeyboardInterrupt:
         click.echo("Engine stopped gracefully by user interrupt (Ctrl+C).")
+
+
+@main.command("borrow")
+@click.option("--ccy", prompt="借币币种（例如 SOL）", help="OKX currency code, such as SOL.")
+@click.option("--amount", prompt="借币数量（按币）", help="Quantity in units of the selected coin.")
+@click.option("--state-db", type=click.Path(path_type=Path, dir_okay=False),
+              default=Path("data/spot_borrow.sqlite3"), show_default=True)
+@click.option("--live", is_flag=True, hidden=True, expose_value=False)
+def borrow_cmd(ccy: str, amount: str, state_db: Path) -> None:
+    """Borrow in batches on live OKX Spot until the target is reached."""
+    try:
+        symbol, qty = borrow_inputs(ccy, amount)
+        credentials = load_credentials(VenueId.OKX, expected_env=Environment.LIVE)
+    except (FundingArbError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    if not (credentials.api_key and credentials.api_secret and credentials.passphrase):
+        raise click.ClickException("请先配置 OKX API Key、Secret 和 Passphrase。")
+    telegram = build_telegram_notifier_from_env()
+    if telegram is None:
+        raise click.ClickException("请先配置 TELEGRAM_BOT_TOKEN 和 TELEGRAM_CHAT_ID。")
+
+    async def run_borrow() -> None:
+        gateway = OkxExchangeGateway(
+            ExchangeConfig(), credentials, AsyncEventBus(), rate_limiter=OkxRateLimiter()
+        )
+
+        async def get_gateway() -> OkxExchangeGateway:
+            return gateway
+
+        try:
+            queue = SpotBorrowQueue(SpotBorrowStore(state_db), get_gateway, telegram)
+            task = await queue.add(symbol, format(qty, "f"))
+            click.echo(f"LIVE | 已启动 {symbol} 借币任务，目标 {qty:f}。按 Ctrl+C 暂停。")
+            worker = asyncio.create_task(queue.run())
+            try:
+                while True:
+                    current = queue.store.get(task.task_id)
+                    if current.status in TERMINAL or (current.control == "pause" and not current.pending):
+                        click.echo(f"{symbol} 已借入 {current.borrowed:f}，剩余 {current.remaining:f}")
+                        if current.status != "completed":
+                            raise click.ClickException(current.error or "借币任务已停止")
+                        break
+                    await asyncio.sleep(0.5)
+            except asyncio.CancelledError:
+                with suppress(KeyError):
+                    queue.store.control(task.task_id, task.account, "pause")
+                click.echo("借币任务已暂停，可以在控制台查看。")
+                raise
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+        finally:
+            await gateway.close()
+    try:
+        asyncio.run(run_borrow())
+    except (FundingArbError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 @main.command("scan")

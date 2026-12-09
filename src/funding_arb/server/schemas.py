@@ -80,6 +80,11 @@ def _parse_safe_decimal(raw: Any) -> Decimal:
 SafeDecimal = Annotated[Decimal, BeforeValidator(_parse_safe_decimal)]
 
 
+class SpotBorrowRequest(BaseModel):
+    ccy: str = Field(min_length=1, max_length=32)
+    amount: str = Field(min_length=1, max_length=28)
+
+
 class ExchangeCreateParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

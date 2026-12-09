@@ -69,3 +69,13 @@ ssh -N -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailur
 随后在本地浏览器打开：
 - 未启用 `DASHBOARD_TOKEN`：`http://127.0.0.1:8787/`
 - 已启用 `DASHBOARD_TOKEN`：`http://127.0.0.1:8787/?token=你的密钥`（或在页面弹窗中输入密钥）。
+
+## 4. 独立实盘借币试验入口
+
+东京 VPS 的借币试验版本装在 `/opt/tokyo-scripts/funding-arb-borrow/releases/`，从 `current` 启动。使用已开通借币的 OKX 现货模式账户，将它的 API 凭据和 Telegram 配置写入 `/etc/funding-arb-borrow/.env`。配置文件由 `root` 持有，权限为 `0600`。
+
+```powershell
+ssh -t lam-jp-root /opt/tokyo-scripts/funding-arb-borrow/current/trial
+```
+
+终端提示输入币种和币数量。试验版本在 `tokyo-scripts.slice` 内前台运行，使用 `trial --help` 可以校验入口。升级到持久化循环借币版本时，使用 `--state-db` 指定服务可写的状态文件，并将其父目录纳入该试验服务的可写路径。与控制台共用任务时，指向 OKX 状态数据库同目录的 `spot_borrow.sqlite3`。凭据目录仍由 `LoadCredential` 只读挂载。

@@ -9,10 +9,10 @@ import json
 import os
 from pathlib import Path
 import secrets
-from typing import Any
+from typing import Any, Literal, cast
 from uuid import uuid4
 
-from dotenv import find_dotenv, load_dotenv
+from dotenv import dotenv_values, find_dotenv, load_dotenv
 from fastapi import (
     Depends,
     FastAPI,
@@ -52,7 +52,9 @@ from funding_arb.core.types import OrderRequest, SnipeTaskRecord, extract_base_c
 from funding_arb.execution.engine import ArbitrageExecutionEngine
 from funding_arb.execution.hedge_metrics import HedgeLatencyTracker, SnipeLatencyTracker
 from funding_arb.execution.snipe_engine import BorrowSnipeEngine
+from funding_arb.execution.spot_borrow import SpotBorrowQueue
 from funding_arb.gateways.base import BaseExchangeGateway
+from funding_arb.gateways.okx.gateway import OkxExchangeGateway
 from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
 from funding_arb.monitor.alerts_v2 import ArbitrageAlertDispatcher, build_daily_arbitrage_report
 from funding_arb.monitor.notifier import BaseNotifier, build_notifier_from_env
@@ -85,6 +87,7 @@ from funding_arb.server.schemas import (
     PortfolioSummaryResponse,
     PremiumHistoryResponse,
     RiskMonitorToggleRequest,
+    SpotBorrowRequest,
     ScanOpportunityResponse,
     ServiceStatusResponse,
     SnipeTaskCreateRequest,
@@ -104,6 +107,7 @@ from funding_arb.server.supervisor import (
     TaskSupervisor,
 )
 from funding_arb.strategy.rebalance import plan_dual_leg_rebalance
+from funding_arb.storage.spot_borrow import SpotBorrowStore
 from funding_arb.storage.state_store import SqliteStateStore
 from funding_arb.strategy.borrow_stats import compute_borrow_stats
 
@@ -576,6 +580,42 @@ def create_app(
 
     default_rt = runtimes[default_venue]
     available_venue_values = [v.value for v in runtimes.keys()]
+    spot_borrow_queue: SpotBorrowQueue | None = None
+    dedicated_borrow_gateway: OkxExchangeGateway | None = None
+    borrow_env_file = os.getenv("OKX_SPOT_BORROW_ENV_FILE", "").strip()
+    okx_runtime = runtimes.get(VenueId.OKX)
+
+    async def get_spot_borrow_gateway() -> OkxExchangeGateway:
+        nonlocal dedicated_borrow_gateway
+        assert okx_runtime is not None
+        if not borrow_env_file:
+            return cast(OkxExchangeGateway, await okx_runtime.portfolio._get_gateway())
+        if dedicated_borrow_gateway is None:
+            try:
+                with Path(borrow_env_file).open(encoding="utf-8-sig") as source:
+                    values = dotenv_values(stream=source, interpolate=False)
+            except OSError as exc:
+                raise PreTradeCheckError("无法读取 OKX_SPOT_BORROW_ENV_FILE") from exc
+            if _parse_strict_bool_env("OKX_SIMULATED", values.get("OKX_SIMULATED", "0") or ""):
+                raise PreTradeCheckError("独立借币配置必须使用实盘凭据")
+            creds = ExchangeCredentials(
+                api_key=(values.get("OKX_API_KEY") or "").strip(),
+                api_secret=(values.get("OKX_API_SECRET") or "").strip(),
+                passphrase=(values.get("OKX_PASSPHRASE") or "").strip(),
+                simulated=False,
+            )
+            if not (creds.api_key and creds.api_secret and creds.passphrase):
+                raise PreTradeCheckError("独立借币配置的 OKX 凭据不完整")
+            dedicated_borrow_gateway = OkxExchangeGateway(
+                ExchangeConfig(), creds, AsyncEventBus(), rate_limiter=okx_runtime.rate_limiter
+            )
+        return dedicated_borrow_gateway
+
+    if auth_token and okx_runtime is not None and not okx_runtime.simulated:
+        spot_borrow_queue = SpotBorrowQueue(
+            SpotBorrowStore(Path(okx_runtime.db_path).with_name("spot_borrow.sqlite3")),
+            get_spot_borrow_gateway, effective_notifier,
+        )
 
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
@@ -600,6 +640,8 @@ def create_app(
             rt.ws_hub.start()
             if rt.venue == VenueId.OKX and not rt.simulated and rt.portfolio._has_credentials():
                 monitors.append(asyncio.create_task(AccountRiskMonitor(rt).run()))
+        if spot_borrow_queue is not None:
+            monitors.append(asyncio.create_task(spot_borrow_queue.run(), name="spot-borrow"))
         app_instance.state.runtimes = runtimes
         app_instance.state.default_venue = default_venue
         app_instance.state.supervisor = default_rt.supervisor
@@ -610,6 +652,8 @@ def create_app(
             for job in monitors:
                 job.cancel()
             await asyncio.gather(*monitors, return_exceptions=True)
+            if dedicated_borrow_gateway is not None:
+                await dedicated_borrow_gateway.close()
             for rt in reversed(list(runtimes.values())):
                 with suppress(Exception):
                     await rt.position_manager.stop()
@@ -689,6 +733,47 @@ def create_app(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Unauthorized: valid DASHBOARD_TOKEN required.",
             )
+
+    def require_spot_borrow_queue() -> SpotBorrowQueue:
+        if spot_borrow_queue is None:
+            raise HTTPException(403, detail="独立借币需启用 OKX 实盘及 DASHBOARD_TOKEN")
+        return spot_borrow_queue
+
+    @app.get("/api/spot-borrow/tasks", dependencies=[Depends(require_auth)])
+    async def spot_borrow_tasks() -> list[dict]:
+        queue = require_spot_borrow_queue()
+        try:
+            tasks = await queue.tasks()
+        except (ConfigValidationError, PreTradeCheckError) as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(503, detail="无法读取 OKX 账户配置") from exc
+        return [task.snapshot(now_ms()) for task in tasks]
+
+    @app.post("/api/spot-borrow/tasks", status_code=201, dependencies=[Depends(require_auth)])
+    async def create_spot_borrow_task(request: SpotBorrowRequest) -> dict:
+        queue = require_spot_borrow_queue()
+        try:
+            task = await queue.add(request.ccy, request.amount)
+        except (ValueError, ConfigValidationError, PreTradeCheckError) as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(503, detail="无法读取 OKX 账户配置") from exc
+        return task.snapshot(now_ms())
+
+    @app.post("/api/spot-borrow/tasks/{task_id}/{action}", status_code=204,
+              dependencies=[Depends(require_auth)])
+    async def control_spot_borrow_task(task_id: str, action: Literal["pause", "resume", "stop"]) -> Response:
+        queue = require_spot_borrow_queue()
+        try:
+            await queue.control(task_id, "run" if action == "resume" else action)
+        except KeyError as exc:
+            raise HTTPException(404, detail="借币任务不存在或已结束") from exc
+        except (ConfigValidationError, PreTradeCheckError) as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(503, detail="无法读取 OKX 账户配置") from exc
+        return Response(status_code=204)
 
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     async def index(request: Request, response: Response) -> HTMLResponse:

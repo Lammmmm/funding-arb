@@ -1,0 +1,326 @@
+"""Independent OKX Spot borrowing driven by currency quota and confirmed receipts."""
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from decimal import Decimal, InvalidOperation, localcontext
+import hashlib
+import re
+from uuid import uuid4
+
+from loguru import logger
+
+from funding_arb.core.exceptions import GatewayError, PermissionDeniedError, PreTradeCheckError
+from funding_arb.core.types import OkxAccountProfile, now_ms
+from funding_arb.gateways.okx.gateway import OkxExchangeGateway
+from funding_arb.monitor.notifier import AlertSeverity, BaseNotifier
+from funding_arb.storage.spot_borrow import BorrowAttempt, Control, SpotBorrowStore, SpotBorrowTask
+
+
+POLL_MS = 4_000
+CLOSED_MS = 45_000
+WRITE_GAP_MS = 3_100
+HISTORY_WINDOW_MS = 60_000
+RECHECK_MS = 10_000
+RATE_REFRESH_MS = 60_000
+
+
+def borrow_inputs(ccy: str, amount: str) -> tuple[str, Decimal]:
+    symbol, amount = ccy.strip().upper(), amount.strip()
+    if not re.fullmatch(r"[A-Z0-9]{1,32}", symbol):
+        raise ValueError("请输入 OKX 币种代码，例如 ZETA")
+    if not re.fullmatch(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", amount) or len(amount) > 28:
+        raise ValueError("请输入大于 0 的十进制币数量")
+    qty = Decimal(amount)
+    if qty <= 0:
+        raise ValueError("请输入大于 0 的十进制币数量")
+    return symbol, qty
+
+
+class SpotBorrowQueue:
+    def __init__(
+        self,
+        store: SpotBorrowStore,
+        gateway: Callable[[], Awaitable[OkxExchangeGateway]],
+        notifier: BaseNotifier,
+        *,
+        clock: Callable[[], int] = now_ms,
+    ) -> None:
+        self.store = store
+        self.gateway = gateway
+        self.notifier = notifier
+        self.clock = clock
+
+    async def _account(self) -> tuple[OkxExchangeGateway, OkxAccountProfile, str]:
+        gateway = await self.gateway()
+        creds = gateway.credentials
+        if not (creds.api_key and creds.api_secret and creds.passphrase):
+            raise PreTradeCheckError("请先配置 OKX 实盘现货账户凭据")
+        profile = await gateway.get_account_config()
+        account = profile.uid or hashlib.sha256(creds.api_key.encode()).hexdigest()
+        return gateway, profile, account
+
+    async def add(self, ccy: str, amount: str) -> SpotBorrowTask:
+        symbol, target = borrow_inputs(ccy, amount)
+        gateway, profile, account = await self._account()
+        if gateway.credentials.simulated or profile.acct_lv != "1":
+            raise PreTradeCheckError("独立借币需要 OKX 实盘现货模式账户")
+        now = self.clock()
+        task = SpotBorrowTask(
+            task_id=uuid4().hex, account=account, ccy=symbol, target=target,
+            created_ts_ms=now, next_ts_ms=now,
+        )
+        self.store.create(task)
+        return task
+
+    async def tasks(self) -> list[SpotBorrowTask]:
+        if not self.store.list():
+            return []
+        _, _, account = await self._account()
+        return sorted(self.store.list(account), key=lambda task: task.created_ts_ms, reverse=True)
+
+    async def control(self, task_id: str, action: Control) -> None:
+        _, _, account = await self._account()
+        self.store.control(task_id, account, action)
+
+    async def run(self) -> None:
+        failures = 0
+        while True:
+            try:
+                worked = await self.tick()
+            except Exception as exc:
+                failures += 1
+                if failures == 1:
+                    logger.warning("Spot borrowing worker delayed by {}", type(exc).__name__)
+                await asyncio.sleep(min(60, 5 * 2 ** min(failures - 1, 4)))
+            else:
+                failures = 0
+                if not worked:
+                    await asyncio.sleep(0.5)
+
+    def _due(self, task: SpotBorrowTask, now: int) -> bool:
+        if task.pending is not None:
+            return task.next_ts_ms <= now
+        return task.control == "stop" or (task.control == "run" and task.next_ts_ms <= now)
+
+    async def tick(self) -> bool:
+        if not any(self._due(task, self.clock()) for task in self.store.list(active_only=True)):
+            return False
+        with self.store.worker() as owned:
+            if not owned:
+                return False
+            gateway, profile, account = await self._account()
+            tasks = [task for task in self.store.list(account, active_only=True)
+                     if self._due(task, self.clock())]
+            if not tasks:
+                return False
+            task = min(tasks, key=lambda task: (task.next_ts_ms, task.created_ts_ms))
+            await self._step(task, gateway, profile, profile.main_uid or account)
+            return True
+
+    def _wait(self, task: SpotBorrowTask, status: str, ms: int) -> None:
+        task.status = status
+        task.next_ts_ms = self.clock() + ms
+        self.store.save(task)
+
+    def _finish(self, task: SpotBorrowTask, status: str) -> None:
+        task.status = status
+        task.ended_ts_ms = self.clock()
+        self.store.save(task)
+
+    async def _notify(self, task: SpotBorrowTask, title: str, warning: bool = False) -> None:
+        try:
+            await self.notifier.send_alert(
+                title,
+                f"{task.ccy} | 累计 {task.borrowed:f} / {task.target:f} | 剩余 {task.remaining:f}",
+                AlertSeverity.WARNING if warning else AlertSeverity.INFO,
+            )
+        except Exception:
+            logger.warning("Spot borrow notification failed for task {}", task.task_id)
+
+    async def _error(self, task: SpotBorrowTask, exc: GatewayError, attempted: Decimal | None) -> None:
+        task.error_code = exc.code or ("network" if exc.retryable else "invalid_response")
+        code = task.error_code
+        if code == "59410":
+            task.disabled = True
+            task.error = "币种借币关闭或不支持，继续低频查询"
+            self._wait(task, "disabled", CLOSED_MS)
+        elif code == "59417":
+            task.error = "借贷资金利用率过高"
+            self._wait(task, "waiting", POLL_MS)
+        elif code == "59412":
+            task.error = "超过可借额度，下一次尝试缩量"
+            if attempted is not None:
+                task.batch_cap = max(attempted / 2, task.min_qty or Decimal("0"))
+            self._wait(task, "waiting", WRITE_GAP_MS)
+        elif code == "59411":
+            task.error = "保证金不足"
+            self._wait(task, "waiting", 0)
+            if self.store.pause_if_running(task):
+                await self._notify(task, "OKX 借币保证金不足，已暂停", warning=True)
+        elif code == "59414":
+            message = str(exc)
+            if "]:" in message:
+                message = message.partition("]:")[2]
+            numbers = re.findall(r"(?<![A-Za-z\d])\d+(?:\.\d+)?", message)
+            minimum = Decimal(numbers[-1]) if numbers else Decimal("0")
+            task.error = f"最小借币数量 {minimum:f}" if minimum > 0 else "无法识别最小借币数量"
+            if minimum <= 0 or minimum > task.remaining:
+                self._finish(task, "failed")
+            else:
+                task.min_qty = minimum
+                if task.batch_cap is not None:
+                    task.batch_cap = max(task.batch_cap, minimum)
+                self._wait(task, "waiting", WRITE_GAP_MS)
+        elif not isinstance(exc, PermissionDeniedError) and (exc.retryable or exc.code is None):
+            task.network_failures += 1
+            task.error = "接口暂不可用，退避重试"
+            self._wait(task, "waiting", min(60_000, 5_000 * 2 ** min(task.network_failures - 1, 4)))
+        else:
+            task.error = "OKX 拒绝借币请求，请核对错误码及账户权限"
+            self._finish(task, "failed")
+
+    async def _step(
+        self, task: SpotBorrowTask, gateway: OkxExchangeGateway, profile: OkxAccountProfile, master: str
+    ) -> None:
+        if task.pending is not None:
+            await self._reconcile(task, gateway)
+            return
+        if task.control == "stop":
+            self._finish(task, "stopped")
+            return
+        if gateway.credentials.simulated or profile.acct_lv != "1":
+            task.error = "账户不再处于实盘现货模式"
+            self._finish(task, "failed")
+            return
+        if not profile.spot_manual_borrow_supported:
+            await self._error(task, GatewayError("现货借币开关关闭", code="59410"), None)
+            return
+        if profile.risk_state_at_risk:
+            await self._error(task, GatewayError("账户处于风险状态", code="59411"), None)
+            return
+        if task.min_qty is not None and task.remaining < task.min_qty:
+            task.error_code = "59414"
+            task.error = "剩余目标低于最小借币数量"
+            self._finish(task, "failed")
+            return
+
+        if not task.rate_ts_ms or self.clock() - task.rate_ts_ms >= RATE_REFRESH_MS:
+            task.rate_ts_ms = self.clock()
+            try:
+                rate = await gateway.get_borrow_rate(task.ccy)
+                task.hourly_rate = (
+                    rate.hourly_rate if rate.rate_confirmed and rate.hourly_rate.is_finite() else None
+                )
+            except GatewayError:
+                task.hourly_rate = None
+            # Rate refresh must also be throttled when the remaining quota is zero.
+            self.store.save(task)
+        try:
+            quota = await gateway.get_spot_manual_max_loan(task.ccy)
+        except GatewayError as exc:
+            await self._error(task, exc, None)
+            return
+        if quota is None:
+            await self._error(task, GatewayError("额度回执不完整"), None)
+            return
+        task.network_failures = 0
+        qty = min(quota, task.remaining, task.batch_cap or task.remaining)
+        if qty <= 0 or (task.min_qty is not None and qty < task.min_qty):
+            if not task.disabled and task.error_code is None:
+                task.error = "当前可借额度为零" if qty <= 0 else "当前额度低于最小借币量"
+            self._wait(task, "disabled" if task.disabled else "waiting", CLOSED_MS if task.disabled else POLL_MS)
+            return
+        until = self.store.write_until(master)
+        if until > self.clock():
+            self._wait(task, "waiting", until - self.clock())
+            return
+        try:
+            history = await gateway.get_spot_manual_borrow_history(task.ccy)
+        except GatewayError as exc:
+            await self._error(task, exc, None)
+            return
+        await self._submit(task, gateway, master, qty, history)
+
+    async def _submit(
+        self, task: SpotBorrowTask, gateway: OkxExchangeGateway, master: str, qty: Decimal,
+        history: list[tuple[int, Decimal, Decimal]],
+    ) -> None:
+        now = self.clock()
+        task.pending = BorrowAttempt(qty=qty, sent_ts_ms=now, prior_events=history)
+        task.attempts += 1
+        task.status = "reconciling"
+        task.next_ts_ms = now + RECHECK_MS
+        if not self.store.save(task, require_running=True):
+            return
+        # Until the POST returns, recovery must assume it may have taken effect.
+        self.store.write_until(master, now + HISTORY_WINDOW_MS)
+        try:
+            receipt = await gateway.spot_manual_borrow_repay(task.ccy, "borrow", qty, authorized=True)
+        except PreTradeCheckError:
+            task.pending = None
+            await self._error(task, GatewayError("现货借币开关关闭", code="59410"), qty)
+            return
+        except GatewayError as exc:
+            if not exc.outcome_unknown and exc.code and exc.code not in {"50000", "50004", "50013", "50026"}:
+                task.pending = None
+                await self._error(task, exc, qty)
+                return
+            task.error_code = exc.code or "unknown_outcome"
+        else:
+            try:
+                actual = Decimal(str(receipt.get("amt")))
+            except InvalidOperation:
+                actual = Decimal("NaN")
+            if (
+                receipt.get("ccy") == task.ccy and receipt.get("side") == "borrow"
+                and receipt.get("sCode") in (None, "", "0", 0)
+                and actual.is_finite() and 0 < actual <= qty
+            ):
+                await self._credit(task, actual)
+                return
+            task.error_code = "unknown_outcome"
+        finally:
+            self.store.write_until(master, self.clock() + WRITE_GAP_MS)
+        task.error = "借币结果未确认，正在核对 OKX 借币记录"
+        self._wait(task, "reconciling", RECHECK_MS)
+
+    async def _reconcile(self, task: SpotBorrowTask, gateway: OkxExchangeGateway) -> None:
+        pending = task.pending
+        assert pending is not None
+        try:
+            history = await gateway.get_spot_manual_borrow_history(task.ccy)
+        except GatewayError:
+            self._wait(task, "reconciling", RECHECK_MS)
+            return
+        fresh = {
+            event for event in history
+            if event not in pending.prior_events
+            and pending.sent_ts_ms - 2_000 <= event[0] <= pending.sent_ts_ms + HISTORY_WINDOW_MS
+        }
+        if len(fresh) == 1:
+            _, qty, debt = next(iter(fresh))
+            prior = max(pending.prior_events, default=None)
+            prior_debt = prior[2] if prior is not None else Decimal("0")
+            with localcontext(prec=80):
+                matched = qty == pending.qty and debt - prior_debt == qty
+            if matched:
+                await self._credit(task, qty)
+                return
+        task.error_code = task.error_code or "unknown_outcome"
+        task.error = "借币结果未确认，等待可唯一匹配的记录；核实前不会重复提交"
+        self._wait(task, "reconciling", RECHECK_MS)
+
+    async def _credit(self, task: SpotBorrowTask, actual: Decimal) -> None:
+        reopened = task.disabled
+        task.pending = None
+        task.disabled = False
+        with localcontext(prec=80):
+            task.borrowed += actual
+        task.batch_cap = None
+        if task.remaining == 0:
+            self._finish(task, "completed")
+        else:
+            self._wait(task, "waiting", WRITE_GAP_MS)
+        if reopened:
+            await self._notify(task, "OKX 借币已恢复")
+        await self._notify(task, "OKX 借币目标已达成" if task.remaining == 0 else "OKX 分批借币成功")
