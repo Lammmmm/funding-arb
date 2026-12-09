@@ -4238,10 +4238,12 @@
   }
 
   let loadingSpotBorrow = false;
+  let spotBorrowConfig = null;
 
   async function loadSpotBorrowTasks() {
     const panel = document.getElementById("spot-borrow-panel");
     const body = document.getElementById("spot-borrow-rows");
+    const mode = document.getElementById("spot-borrow-mode");
     panel?.classList.toggle("hidden", state.venue !== "okx");
     if (!body || state.venue !== "okx" || loadingSpotBorrow) return;
     loadingSpotBorrow = true;
@@ -4250,7 +4252,12 @@
       reconciling: "核对借币回执", completed: "已达目标", stopped: "已终止", failed: "已停止",
     };
     try {
+      spotBorrowConfig ||= await apiFetch("/api/spot-borrow/config");
       const tasks = await apiFetch("/api/spot-borrow/tasks");
+      const route = spotBorrowConfig.mode === "margin_transfer"
+        ? "跨币种全仓借币 · 借到的币进入资金账户" : "现货模式借币";
+      mode.textContent = spotBorrowConfig.telegram_configured ? route : `${route} · Telegram 未配置`;
+      mode.classList.remove("hidden");
       document.querySelector("#spot-borrow-form button").disabled = false;
       body.innerHTML = tasks.map((task) => {
         const next = task.next_retry_ts_ms ? new Date(task.next_retry_ts_ms).toLocaleTimeString("zh-CN") : "—";
@@ -4272,6 +4279,7 @@
             <button class="btn btn-secondary btn-sm" data-borrow-id="${id}" data-borrow-action="stop">终止</button>` : "—"}</td></tr>`;
       }).join("") || '<tr><td colspan="6" class="empty-cell">暂无独立借币任务</td></tr>';
     } catch (err) {
+      mode.classList.add("hidden");
       document.querySelector("#spot-borrow-form button").disabled = true;
       body.innerHTML = `<tr><td colspan="6" class="empty-cell">${escapeHtml(err.message)}</td></tr>`;
     } finally {

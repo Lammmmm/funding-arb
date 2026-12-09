@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 
 Control = Literal["run", "pause", "stop"]
+BorrowMode = Literal["spot", "margin_transfer"]
 TERMINAL = frozenset({"completed", "stopped", "failed"})
 
 
@@ -18,6 +19,9 @@ class BorrowAttempt(BaseModel):
     qty: Decimal
     sent_ts_ms: int
     prior_events: list[tuple[int, Decimal, Decimal]] = Field(default_factory=list)
+    transfer_client_id: str | None = None
+    cash_before: Decimal | None = None
+    debt_before: Decimal | None = None
 
 
 class SpotBorrowTask(BaseModel):
@@ -27,6 +31,7 @@ class SpotBorrowTask(BaseModel):
     target: Decimal
     created_ts_ms: int
     next_ts_ms: int
+    mode: BorrowMode = "spot"
     control: Control = "run"
     status: str = "waiting"
     borrowed: Decimal = Decimal("0")
@@ -53,7 +58,7 @@ class SpotBorrowTask(BaseModel):
             status = "paused"
         daily_rate = self.hourly_rate * 24 if self.hourly_rate is not None else None
         return {
-            "task_id": self.task_id, "ccy": self.ccy, "status": status,
+            "task_id": self.task_id, "ccy": self.ccy, "status": status, "mode": self.mode,
             "target": str(self.target), "borrowed": str(self.borrowed), "remaining": str(self.remaining),
             "attempts": self.attempts, "elapsed_sec": ((self.ended_ts_ms or now) - self.created_ts_ms) // 1000,
             "next_retry_ts_ms": self.next_ts_ms if status not in (TERMINAL | {"paused"}) else None,

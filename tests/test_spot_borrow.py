@@ -240,7 +240,128 @@ def test_live_borrow_rejects_demo_configuration(monkeypatch):
     assert "Environment conflict" in result.output
 
 
-def test_dashboard_borrow_works_without_dashboard_token(tmp_path):
+class TransferExchange(Exchange):
+    def __init__(self):
+        super().__init__()
+        self.mode = "3"
+        self.http = self
+        self.owned = Decimal("0")
+        self.cash = Decimal("0")
+        self.debt = Decimal("0")
+        self.receipt = {}
+
+    async def get_account_config(self):
+        profile = await super().get_account_config()
+        profile.auto_loan = True
+        profile.is_restricted = False
+        return profile
+
+    async def get(self, path, *, params, auth):
+        assert auth
+        if path == "/api/v5/account/max-withdrawal":
+            return [{"ccy": params["ccy"], "maxWd": str(self.owned), "maxWdEx": str(self.owned + self.quota)}]
+        if path == "/api/v5/account/balance":
+            return [{"details": [{"ccy": params["ccy"], "cashBal": str(self.cash), "liab": str(self.debt)}]}]
+        assert path == "/api/v5/asset/transfer-state"
+        assert params == {"clientId": self.receipt["clientId"], "type": "0"}
+        return [dict(self.receipt)]
+
+    async def post(self, path, *, body):
+        assert path == "/api/v5/asset/transfer"
+        assert (body["type"], body["from"], body["to"], body["loanTrans"]) == ("0", "18", "6", True)
+        self.submitted.append(body)
+        reply = self.replies.pop(0) if self.replies else "success"
+        self.receipt = {**body, "transId": "123", "state": "pending" if isinstance(reply, Exception) else reply}
+        if isinstance(reply, Exception):
+            raise reply
+        if reply == "success":
+            qty = Decimal(body["amt"])
+            self.cash -= qty
+            self.debt += qty
+        return [self.receipt]
+
+
+def transfer_scenario(tmp_path):
+    s = Scenario(tmp_path)
+    s.exchange = TransferExchange()
+    s.queue = SpotBorrowQueue(s.store, s.gateway, s.notices, mode="margin_transfer", clock=lambda: s.now)
+    return s
+
+
+@pytest.mark.asyncio
+async def test_margin_transfer_waits_for_pure_borrow_and_accumulates(tmp_path):
+    s = transfer_scenario(tmp_path)
+    task = await s.queue.add("DOGE", "3")
+    s.exchange.owned = Decimal("1")
+    assert (await s.step(task)).error_code == "own_balance"
+    s.exchange.owned = Decimal("0")
+    s.exchange.cash = Decimal("1")
+    assert (await s.step(task, POLL_MS)).error_code == "own_balance"
+    assert not s.exchange.submitted
+    s.exchange.cash = Decimal("0")
+    s.exchange.quota = Decimal("1.25")
+    assert (await s.step(task, POLL_MS)).borrowed == Decimal("1.25")
+    s.exchange.quota = Decimal("10")
+    final = await s.step(task, WRITE_GAP_MS)
+    assert (final.mode, final.status, final.borrowed) == ("margin_transfer", "completed", Decimal("3"))
+    assert [x["amt"] for x in s.exchange.submitted] == ["1.25", "1.75"]
+
+
+@pytest.mark.asyncio
+async def test_margin_transfer_timeout_requires_matching_receipt_and_new_debt(tmp_path):
+    s = transfer_scenario(tmp_path)
+    task = await s.queue.add("DOGE", "1")
+    s.exchange.replies = [NetworkTransientError("deadline")]
+    row = await s.step(task)
+    client_id = row.pending.transfer_client_id
+    assert row.status == "reconciling" and client_id == s.exchange.submitted[0]["clientId"]
+    s.store = SpotBorrowStore(s.store.path)
+    s.queue = SpotBorrowQueue(s.store, s.gateway, s.notices, mode="margin_transfer", clock=lambda: s.now)
+    s.exchange.receipt["state"] = "success"
+    assert (await s.step(task, RECHECK_MS)).borrowed == 0
+    assert len(s.exchange.submitted) == 1
+    s.exchange.cash, s.exchange.debt = Decimal("-1"), Decimal("1")
+    s.exchange.receipt["to"] = "18"
+    assert (await s.step(task, RECHECK_MS)).borrowed == 0
+    s.exchange.receipt["to"] = "6"
+    assert (await s.step(task, RECHECK_MS)).status == "completed"
+    assert len(s.exchange.submitted) == 1
+
+
+@pytest.mark.asyncio
+async def test_margin_transfer_known_errors_shrink_pause_and_keep_code(tmp_path):
+    s = transfer_scenario(tmp_path)
+    task = await s.queue.add("DOGE", "2")
+    s.exchange.replies = [GatewayError("over available", code="58116"), GatewayError("risk", code="58121")]
+    assert (await s.step(task)).batch_cap == Decimal("1")
+    row = await s.step(task, WRITE_GAP_MS)
+    assert (row.error_code, row.control, row.pending) == ("58121", "pause", None)
+    assert [x["amt"] for x in s.exchange.submitted] == ["2", "1"]
+    assert classify_okx_endpoint_bucket("POST", "/api/v5/asset/transfer") == "asset_transfer"
+
+
+def test_margin_transfer_dashboard_uses_main_account_even_with_spot_config(monkeypatch, tmp_path):
+    config = tmp_path / "spot.env"
+    config.write_text("OKX_SIMULATED=0\n", encoding="utf-8")
+    monkeypatch.setenv("OKX_SPOT_BORROW_ENV_FILE", str(config))
+    monkeypatch.setenv("OKX_BORROW_MODE", "margin_transfer")
+    gateway = TransferExchange()
+    app = create_app(
+        db_path=tmp_path / "okx.sqlite3", server_env=Environment.LIVE, dashboard_token="mock-dashboard",
+        credentials_provider=lambda: gateway.credentials, portfolio_gateway_factory=lambda *args, **kwargs: gateway,
+    )
+    async def connect():
+        pass
+    gateway.connect = connect
+    client = TestClient(app)
+    headers = {"X-Dashboard-Token": "mock-dashboard"}
+    assert client.get("/api/spot-borrow/config", headers=headers).json()["mode"] == "margin_transfer"
+    result = client.post("/api/spot-borrow/tasks", headers=headers, json={"ccy": "DOGE", "amount": "1"})
+    assert result.status_code == 201 and result.json()["mode"] == "margin_transfer"
+    assert not gateway.submitted
+
+
+def test_borrow_without_dashboard_token_is_loopback_same_origin_only(tmp_path):
     gateway = Exchange()
     app = create_app(
         db_path=tmp_path / "okx.sqlite3", server_env=Environment.LIVE, dashboard_token="",
@@ -249,9 +370,18 @@ def test_dashboard_borrow_works_without_dashboard_token(tmp_path):
     async def connect():
         pass
     gateway.connect = connect
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8787", client=("127.0.0.1", 50100))
     route = "/api/spot-borrow/tasks"
-    result = client.post(route, json={"ccy": "ZETA", "amount": "2"})
-    assert result.status_code == 201, result.text
-    assert client.get(route).json()[0]["ccy"] == "ZETA"
-    assert client.post(f"{route}/{result.json()['task_id']}/stop").status_code == 204
+    config = client.get("/api/spot-borrow/config")
+    assert config.status_code == 200 and config.json()["auth_required"] is False
+    assert client.get(route).json() == []
+    payload = {"ccy": "SOL", "amount": "1"}
+    assert client.post(route, json=payload).status_code == 403
+    assert client.post(route, json=payload, headers={"Origin": "https://other.example"}).status_code == 403
+    assert client.get(route, headers={"Host": "other.example"}).status_code == 403
+    assert client.get(route, headers={"X-Forwarded-For": "203.0.113.1"}).status_code == 403
+    remote = TestClient(app, base_url="http://127.0.0.1:8787", client=("203.0.113.1", 50100))
+    assert remote.get(route).status_code == 403
+    result = client.post(route, json=payload, headers={"Origin": "http://127.0.0.1:8787"})
+    assert result.status_code == 201
+    assert not gateway.submitted

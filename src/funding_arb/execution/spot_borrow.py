@@ -9,11 +9,12 @@ from uuid import uuid4
 
 from loguru import logger
 
-from funding_arb.core.exceptions import GatewayError, PermissionDeniedError, PreTradeCheckError
+from funding_arb.core.exceptions import GatewayError, PermissionDeniedError, PreTradeCheckError, RateLimitError
 from funding_arb.core.types import OkxAccountProfile, now_ms
+from funding_arb.gateways.okx.borrow_transfer import OkxBorrowTransfer
 from funding_arb.gateways.okx.gateway import OkxExchangeGateway
 from funding_arb.monitor.notifier import AlertSeverity, BaseNotifier
-from funding_arb.storage.spot_borrow import BorrowAttempt, Control, SpotBorrowStore, SpotBorrowTask
+from funding_arb.storage.spot_borrow import BorrowAttempt, BorrowMode, Control, SpotBorrowStore, SpotBorrowTask
 
 
 POLL_MS = 4_000
@@ -22,6 +23,10 @@ WRITE_GAP_MS = 3_100
 HISTORY_WINDOW_MS = 60_000
 RECHECK_MS = 10_000
 RATE_REFRESH_MS = 60_000
+TRANSFER_REJECTIONS = frozenset({
+    "50014", "51000", "58015", "58101", "58102", "58103", "58110", "58111", "58113",
+    "58114", "58116", "58117", "58119", "58120", "58121",
+})
 
 
 def borrow_inputs(ccy: str, amount: str) -> tuple[str, Decimal]:
@@ -43,18 +48,20 @@ class SpotBorrowQueue:
         gateway: Callable[[], Awaitable[OkxExchangeGateway]],
         notifier: BaseNotifier,
         *,
+        mode: BorrowMode = "spot",
         clock: Callable[[], int] = now_ms,
     ) -> None:
         self.store = store
         self.gateway = gateway
         self.notifier = notifier
+        self.mode = mode
         self.clock = clock
 
     async def _account(self) -> tuple[OkxExchangeGateway, OkxAccountProfile, str]:
         gateway = await self.gateway()
         creds = gateway.credentials
         if not (creds.api_key and creds.api_secret and creds.passphrase):
-            raise PreTradeCheckError("请先配置 OKX 实盘现货账户凭据")
+            raise PreTradeCheckError("请先配置 OKX 实盘账户凭据")
         profile = await gateway.get_account_config()
         account = profile.uid or hashlib.sha256(creds.api_key.encode()).hexdigest()
         return gateway, profile, account
@@ -62,24 +69,33 @@ class SpotBorrowQueue:
     async def add(self, ccy: str, amount: str) -> SpotBorrowTask:
         symbol, target = borrow_inputs(ccy, amount)
         gateway, profile, account = await self._account()
-        if gateway.credentials.simulated or profile.acct_lv != "1":
-            raise PreTradeCheckError("独立借币需要 OKX 实盘现货模式账户")
+        self._check_mode(gateway, profile)
         now = self.clock()
         task = SpotBorrowTask(
             task_id=uuid4().hex, account=account, ccy=symbol, target=target,
-            created_ts_ms=now, next_ts_ms=now,
+            created_ts_ms=now, next_ts_ms=now, mode=self.mode,
         )
         self.store.create(task)
         return task
+
+    def _check_mode(self, gateway: OkxExchangeGateway, profile: OkxAccountProfile) -> None:
+        if self.mode == "margin_transfer":
+            if gateway.credentials.simulated or profile.acct_lv != "3" or not profile.auto_loan:
+                raise PreTradeCheckError("借币划转需要已开启自动借币的 OKX 实盘跨币种全仓账户")
+        elif gateway.credentials.simulated or profile.acct_lv != "1":
+            raise PreTradeCheckError("独立借币需要 OKX 实盘现货模式账户")
 
     async def tasks(self) -> list[SpotBorrowTask]:
         if not self.store.list():
             return []
         _, _, account = await self._account()
-        return sorted(self.store.list(account), key=lambda task: task.created_ts_ms, reverse=True)
+        tasks = (task for task in self.store.list(account) if task.mode == self.mode)
+        return sorted(tasks, key=lambda task: task.created_ts_ms, reverse=True)
 
     async def control(self, task_id: str, action: Control) -> None:
         _, _, account = await self._account()
+        if self.store.get(task_id).mode != self.mode:
+            raise KeyError(task_id)
         self.store.control(task_id, account, action)
 
     async def run(self) -> None:
@@ -98,6 +114,8 @@ class SpotBorrowQueue:
                     await asyncio.sleep(0.5)
 
     def _due(self, task: SpotBorrowTask, now: int) -> bool:
+        if task.mode != self.mode:
+            return False
         if task.pending is not None:
             return task.next_ts_ms <= now
         return task.control == "stop" or (task.control == "run" and task.next_ts_ms <= now)
@@ -140,19 +158,19 @@ class SpotBorrowQueue:
     async def _error(self, task: SpotBorrowTask, exc: GatewayError, attempted: Decimal | None) -> None:
         task.error_code = exc.code or ("network" if exc.retryable else "invalid_response")
         code = task.error_code
-        if code == "59410":
+        if code in {"59410", "58015", "58101", "58103", "58110", "58111", "58113", "58120"}:
             task.disabled = True
             task.error = "币种借币关闭或不支持，继续低频查询"
             self._wait(task, "disabled", CLOSED_MS)
         elif code == "59417":
             task.error = "借贷资金利用率过高"
             self._wait(task, "waiting", POLL_MS)
-        elif code == "59412":
+        elif code in {"59412", "58116"}:
             task.error = "超过可借额度，下一次尝试缩量"
             if attempted is not None:
                 task.batch_cap = max(attempted / 2, task.min_qty or Decimal("0"))
             self._wait(task, "waiting", WRITE_GAP_MS)
-        elif code == "59411":
+        elif code in {"59411", "58117", "58121"}:
             task.error = "保证金不足"
             self._wait(task, "waiting", 0)
             if self.store.pause_if_running(task):
@@ -182,20 +200,26 @@ class SpotBorrowQueue:
     async def _step(
         self, task: SpotBorrowTask, gateway: OkxExchangeGateway, profile: OkxAccountProfile, master: str
     ) -> None:
+        transfer = OkxBorrowTransfer(gateway.http) if task.mode == "margin_transfer" else None
         if task.pending is not None:
-            await self._reconcile(task, gateway)
+            if transfer is None:
+                await self._reconcile(task, gateway)
+            else:
+                await self._reconcile_transfer(task, transfer)
             return
         if task.control == "stop":
             self._finish(task, "stopped")
             return
-        if gateway.credentials.simulated or profile.acct_lv != "1":
-            task.error = "账户不再处于实盘现货模式"
+        try:
+            self._check_mode(gateway, profile)
+        except PreTradeCheckError as exc:
+            task.error = str(exc)
             self._finish(task, "failed")
             return
-        if not profile.spot_manual_borrow_supported:
+        if transfer is None and not profile.spot_manual_borrow_supported:
             await self._error(task, GatewayError("现货借币开关关闭", code="59410"), None)
             return
-        if profile.risk_state_at_risk:
+        if profile.risk_state_at_risk or (transfer is not None and profile.is_restricted):
             await self._error(task, GatewayError("账户处于风险状态", code="59411"), None)
             return
         if task.min_qty is not None and task.remaining < task.min_qty:
@@ -216,7 +240,17 @@ class SpotBorrowQueue:
             # Rate refresh must also be throttled when the remaining quota is zero.
             self.store.save(task)
         try:
-            quota = await gateway.get_spot_manual_max_loan(task.ccy)
+            if transfer is None:
+                quota = await gateway.get_spot_manual_max_loan(task.ccy)
+            else:
+                owned_qty, quota = await transfer.quota(task.ccy)
+                if owned_qty > 0:
+                    task.error_code = "own_balance"
+                    task.error = "交易账户有该币可划转余额，等待纯借币条件"
+                    self._wait(task, "waiting", POLL_MS)
+                    return
+                if task.error_code == "own_balance":
+                    task.error_code = task.error = None
         except GatewayError as exc:
             await self._error(task, exc, None)
             return
@@ -234,12 +268,77 @@ class SpotBorrowQueue:
         if until > self.clock():
             self._wait(task, "waiting", until - self.clock())
             return
+        if transfer is not None:
+            await self._submit_transfer(task, transfer, master, qty)
+            return
         try:
             history = await gateway.get_spot_manual_borrow_history(task.ccy)
         except GatewayError as exc:
             await self._error(task, exc, None)
             return
         await self._submit(task, gateway, master, qty, history)
+
+    async def _submit_transfer(
+        self, task: SpotBorrowTask, transfer: OkxBorrowTransfer, master: str, qty: Decimal,
+    ) -> None:
+        try:
+            cash, debt = await transfer.cash_and_debt(task.ccy)
+        except GatewayError as exc:
+            await self._error(task, exc, None)
+            return
+        if cash > 0:
+            task.error_code = "own_balance"
+            task.error = "交易账户有该币现货余额，等待纯借币条件"
+            self._wait(task, "waiting", POLL_MS)
+            return
+        now = self.clock()
+        client_id = uuid4().hex
+        task.pending = BorrowAttempt(
+            qty=qty, sent_ts_ms=now, transfer_client_id=client_id, cash_before=cash, debt_before=debt,
+        )
+        task.attempts += 1
+        task.status = "reconciling"
+        task.next_ts_ms = now + RECHECK_MS
+        if not self.store.save(task, require_running=True):
+            return
+        self.store.write_until(master, now + HISTORY_WINDOW_MS)
+        try:
+            await transfer.submit(task.ccy, qty, client_id)
+        except GatewayError as exc:
+            if not exc.outcome_unknown and (
+                isinstance(exc, (PermissionDeniedError, RateLimitError)) or exc.code in TRANSFER_REJECTIONS
+            ):
+                task.pending = None
+                if exc.code == "58102":
+                    exc = RateLimitError(str(exc), code=exc.code)
+                await self._error(task, exc, qty)
+                return
+            task.error_code = exc.code or "unknown_outcome"
+        finally:
+            self.store.write_until(master, self.clock() + WRITE_GAP_MS)
+        await self._reconcile_transfer(task, transfer)
+
+    async def _reconcile_transfer(self, task: SpotBorrowTask, transfer: OkxBorrowTransfer) -> None:
+        pending = task.pending
+        assert pending is not None and pending.transfer_client_id is not None
+        assert pending.cash_before is not None and pending.debt_before is not None
+        try:
+            state = await transfer.state(task.ccy, pending.qty, pending.transfer_client_id)
+            if state == "failed":
+                task.pending = None
+                await self._error(task, GatewayError("OKX 已确认划转失败", code="transfer_failed", retryable=True), None)
+                return
+            if state == "success":
+                cash, debt = await transfer.cash_and_debt(task.ccy)
+                with localcontext(prec=80):
+                    if pending.cash_before - cash == pending.qty and debt - pending.debt_before >= pending.qty:
+                        await self._credit(task, pending.qty)
+                        return
+        except GatewayError:
+            pass
+        task.error_code = task.error_code or "unknown_outcome"
+        task.error = f"划转 {pending.transfer_client_id} 尚未核实新增负债，确认前不会重复提交"
+        self._wait(task, "reconciling", RECHECK_MS)
 
     async def _submit(
         self, task: SpotBorrowTask, gateway: OkxExchangeGateway, master: str, qty: Decimal,

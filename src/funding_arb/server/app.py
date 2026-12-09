@@ -57,7 +57,7 @@ from funding_arb.gateways.base import BaseExchangeGateway
 from funding_arb.gateways.okx.gateway import OkxExchangeGateway
 from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
 from funding_arb.monitor.alerts_v2 import ArbitrageAlertDispatcher, build_daily_arbitrage_report
-from funding_arb.monitor.notifier import BaseNotifier, build_notifier_from_env
+from funding_arb.monitor.notifier import BaseNotifier, TelegramNotifier, build_notifier_from_env
 from pydantic import TypeAdapter
 from funding_arb.risk.admission import Simulation, assess
 from funding_arb.risk.advisor import run_capital_efficiency_advisor
@@ -329,6 +329,19 @@ def create_app(
         if dashboard_token is not None
         else os.environ.get("DASHBOARD_TOKEN", "").strip()
     )
+    credentials_dir = os.getenv("CREDENTIALS_DIRECTORY", "").strip()
+    telegram_configured = False
+    # 未配置 DASHBOARD_TOKEN 时无需任何借币口令，但借币接口仅接受本机/SSH 隧道的同源请求。
+    borrow_loopback_only = not auth_token
+    borrow_mode = os.getenv("OKX_BORROW_MODE", "spot").strip()
+    if borrow_mode not in {"spot", "margin_transfer"}:
+        raise ConfigValidationError("OKX_BORROW_MODE must be spot or margin_transfer")
+    borrow_env_file = os.getenv("OKX_SPOT_BORROW_ENV_FILE", "").strip()
+    if credentials_dir:
+        mounted = Path(credentials_dir)
+        env_path = mounted / "spot-borrow-config"
+        if not borrow_env_file and env_path.is_file():
+            borrow_env_file = str(env_path)
 
     effective_notifier = notifier or build_notifier_from_env()
     effective_risk_alert = (
@@ -582,13 +595,12 @@ def create_app(
     available_venue_values = [v.value for v in runtimes.keys()]
     spot_borrow_queue: SpotBorrowQueue | None = None
     dedicated_borrow_gateway: OkxExchangeGateway | None = None
-    borrow_env_file = os.getenv("OKX_SPOT_BORROW_ENV_FILE", "").strip()
     okx_runtime = runtimes.get(VenueId.OKX)
 
     async def get_spot_borrow_gateway() -> OkxExchangeGateway:
         nonlocal dedicated_borrow_gateway
         assert okx_runtime is not None
-        if not borrow_env_file:
+        if borrow_mode == "margin_transfer" or not borrow_env_file:
             return cast(OkxExchangeGateway, await okx_runtime.portfolio._get_gateway())
         if dedicated_borrow_gateway is None:
             try:
@@ -612,9 +624,18 @@ def create_app(
         return dedicated_borrow_gateway
 
     if okx_runtime is not None and not okx_runtime.simulated:
+        borrow_notifier = effective_notifier
+        telegram_configured = all(os.getenv(key, "").strip() for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"))
+        if borrow_env_file and Path(borrow_env_file).is_file():
+            values = dotenv_values(borrow_env_file, interpolate=False)
+            telegram_token = (values.get("TELEGRAM_BOT_TOKEN") or "").strip()
+            telegram_chat = (values.get("TELEGRAM_CHAT_ID") or "").strip()
+            if telegram_token and telegram_chat:
+                borrow_notifier = TelegramNotifier(telegram_token, telegram_chat)
+                telegram_configured = True
         spot_borrow_queue = SpotBorrowQueue(
             SpotBorrowStore(Path(okx_runtime.db_path).with_name("spot_borrow.sqlite3")),
-            get_spot_borrow_gateway, effective_notifier,
+            get_spot_borrow_gateway, borrow_notifier, mode=borrow_mode,
         )
 
     @asynccontextmanager
@@ -739,7 +760,31 @@ def create_app(
             raise HTTPException(403, detail="独立借币需启用 OKX 实盘环境")
         return spot_borrow_queue
 
-    @app.get("/api/spot-borrow/tasks", dependencies=[Depends(require_auth)])
+    async def require_spot_borrow_auth(request: Request) -> None:
+        if borrow_loopback_only:
+            loopback = {"127.0.0.1", "::1"}
+            if (
+                request.client is None or request.client.host not in loopback
+                or request.url.hostname not in loopback | {"localhost"}
+                or any(header in request.headers for header in ("forwarded", "x-forwarded-for", "x-forwarded-host"))
+            ):
+                raise HTTPException(403, detail="借币面板仅支持本地或 SSH 隧道访问")
+            origin = f"{request.url.scheme}://{request.url.netloc}"
+            if request.method != "GET" and request.headers.get("origin") != origin:
+                raise HTTPException(403, detail="请从同源借币面板提交操作")
+            return
+        if not secrets.compare_digest(_extract_http_token(request) or "", auth_token):
+            raise HTTPException(401, detail="Unauthorized: valid DASHBOARD_TOKEN required.")
+
+    @app.get("/api/spot-borrow/config", dependencies=[Depends(require_spot_borrow_auth)])
+    async def spot_borrow_config() -> dict:
+        queue = require_spot_borrow_queue()
+        return {
+            "mode": queue.mode, "telegram_configured": telegram_configured,
+            "auth_required": not borrow_loopback_only,
+        }
+
+    @app.get("/api/spot-borrow/tasks", dependencies=[Depends(require_spot_borrow_auth)])
     async def spot_borrow_tasks() -> list[dict]:
         queue = require_spot_borrow_queue()
         try:
@@ -750,7 +795,7 @@ def create_app(
             raise HTTPException(503, detail="无法读取 OKX 账户配置") from exc
         return [task.snapshot(now_ms()) for task in tasks]
 
-    @app.post("/api/spot-borrow/tasks", status_code=201, dependencies=[Depends(require_auth)])
+    @app.post("/api/spot-borrow/tasks", status_code=201, dependencies=[Depends(require_spot_borrow_auth)])
     async def create_spot_borrow_task(request: SpotBorrowRequest) -> dict:
         queue = require_spot_borrow_queue()
         try:
@@ -762,7 +807,7 @@ def create_app(
         return task.snapshot(now_ms())
 
     @app.post("/api/spot-borrow/tasks/{task_id}/{action}", status_code=204,
-              dependencies=[Depends(require_auth)])
+              dependencies=[Depends(require_spot_borrow_auth)])
     async def control_spot_borrow_task(task_id: str, action: Literal["pause", "resume", "stop"]) -> Response:
         queue = require_spot_borrow_queue()
         try:
