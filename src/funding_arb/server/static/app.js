@@ -2760,6 +2760,7 @@
       t.can_create_close ? "1" : "0",
       t.remaining_close_qty_base || "",
       lc ? `${lc.task_id}:${lc.state}:${lc.last_error || ""}:${lc.is_active ? "1" : "0"}` : "",
+      JSON.stringify(lc?.close_verification || null),
       String(entry.combinedFillCount ?? 0),
       isExpanded ? "1" : "0",
       bookCollapsed ? "1" : "0",
@@ -2795,12 +2796,16 @@
     }
 
     if (entry.mode === "closed" && lc) {
+      const check = lc.close_verification;
+      const closeLabel = check?.status === "flat" ? "账户已核验清空"
+        : check?.status === "residual" ? "任务已平 · 账户有余仓"
+        : "本任务已平 · 账户待核验";
       return `
         <div class="task-title-group">
           <span class="task-id-label">${escapeHtml(p.task_id)}</span>
-          <span class="tag tag-pos">已平仓</span>
+          <span class="tag ${check?.status === "flat" ? "tag-pos" : "tag-danger"}">${closeLabel}</span>
           <span class="tag ${p.direction === "positive" ? "tag-pos" : "tag-neg"}">
-            ${escapeHtml(p.direction.toUpperCase())} · 已平仓
+            ${escapeHtml(p.direction.toUpperCase())} · 本任务已平
           </span>
           <span class="mono">${escapeHtml(p.spot_symbol)} ↔ ${escapeHtml(p.perp_symbol)}</span>
           <span class="task-phase-chip mono">建仓均价 ${escapeHtml(p.maker_avg_price ?? "--")} · 平仓均价 ${escapeHtml(lc.maker_avg_price ?? "--")}</span>
@@ -2951,7 +2956,7 @@
     const showLiveBooks = t.is_active && !bookCollapsed;
     const liveBooksHtml = showLiveBooks ? renderTaskLiveOrderBooks(t) : "";
 
-    const closeCheck = t.close_verification;
+    const closeCheck = entry.latestClose?.close_verification || t.close_verification;
     const closeCheckHtml = closeCheck
       ? `<div class="inline-alert ${closeCheck.status === "flat" ? "alert-info" : "alert-danger"}" style="margin-top:8px">
           <strong>${closeCheck.status === "pending" ? "平仓后待复核：" : "平仓结束时账户复核："}</strong>
@@ -3338,7 +3343,7 @@
           const qty = t.remaining_close_qty_base || t.gross_maker_filled_base;
           const stopNote = t.is_active ? "\n注意：当前建仓任务仍在运行，将先优雅停止再直接平仓。" : "";
           const ok = window.confirm(
-            `[实盘一键平仓] 立即平仓 ${t.spot_symbol} / ${t.perp_symbol} (${dirLabel} · 待平 ${qty} ${t.symbol_base})？${stopNote}\n\n确认后将在当前卡片直接开始平仓。`
+            `[实盘一键平仓] 立即平仓 ${t.spot_symbol} / ${t.perp_symbol} (${dirLabel} · 待平 ${qty} ${t.symbol_base})？${stopNote}\n\n确认后仅平此任务的仓位。同币种其他开仓请在持仓看板按账户总量平仓。`
           );
           if (!ok) return;
         }
