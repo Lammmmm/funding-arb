@@ -459,6 +459,17 @@ class SqliteStateStore(BaseStateStore):
             )
             conn.commit()
 
+    async def correct_incomplete_completion(self, task_id: str, metadata_json: str) -> bool:
+        """Correct legacy terminal labels without changing trade history or task chronology."""
+        async with self._lock:
+            conn = self._require_conn()
+            changed = conn.execute(
+                "UPDATE tasks SET state=?, metadata_json=? WHERE task_id=? AND state=?",
+                (TaskState.HALTED.value, metadata_json, task_id, TaskState.COMPLETED.value),
+            )
+            conn.commit()
+            return changed.rowcount > 0
+
     async def save_task_baseline(
         self,
         task_id: str,

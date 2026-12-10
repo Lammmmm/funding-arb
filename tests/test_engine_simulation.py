@@ -613,7 +613,7 @@ def test_engine_positive_open_20000_usdt_simulation(
                 break
             await asyncio.sleep(0.01)
 
-        # 4. Feed fragmented Maker fills until engine reaches COMPLETED
+        # 4. Feed fragmented fills until settled; a sub-minimum target remainder remains incomplete.
         max_unhedged_seen = Decimal("0")
         steps = 0
         while not engine.fsm.is_terminal and steps < 250:
@@ -633,12 +633,15 @@ def test_engine_positive_open_20000_usdt_simulation(
 
     asyncio.run(_run())
 
-    assert engine.fsm.state == TaskState.COMPLETED
+    assert engine.fsm.state == TaskState.HALTED
+    assert not cfg.task.is_target_filled(engine.accumulator.gross_maker_filled_base,
+                                         engine.accumulator.maker_filled_notional_usdt)
+    assert "最小下单" in engine.last_state_reason
     states_visited = [rec.to_state for rec in engine.fsm.history]
     assert TaskState.PAUSED_BASIS in states_visited
     assert TaskState.HEDGING in states_visited
     assert TaskState.TAIL_SWEEPING in states_visited
-    assert TaskState.COMPLETED in states_visited
+    assert TaskState.COMPLETED not in states_visited
     assert len(gw.amended_orders) >= 1
     assert abs(engine.accumulator.raw_net_delta_base) < okx_btc_perp_meta.contract_val
     assert engine.accumulator.in_flight_hedge_qty_base == Decimal("0")
@@ -693,7 +696,10 @@ def test_engine_negative_open_20000_usdt_simulation(
 
     asyncio.run(_run())
 
-    assert engine.fsm.state == TaskState.COMPLETED
+    assert engine.fsm.state == TaskState.HALTED
+    assert not cfg.task.is_target_filled(engine.accumulator.gross_maker_filled_base,
+                                         engine.accumulator.maker_filled_notional_usdt)
+    assert "最小下单" in engine.last_state_reason
     maker_reqs = [r for r in gw.placed_orders if r.tag == "arbmaker"]
     taker_reqs = [r for r in gw.placed_orders if r.tag == "arbtaker"]
     assert maker_reqs and all(
@@ -1210,7 +1216,7 @@ def test_engine_crash_recovery_prevents_rerun_and_resumes_with_baseline_calibrat
             assert not report.has_unresolved_drift
             assert report.discrepancy_base == Decimal("0")
 
-            # Finish remaining $1100 notional (~0.0184 BTC)
+            # Execute the remaining $1100 target until only an untradeable remainder remains.
             steps = 0
             while not eng.fsm.is_terminal and steps < 40:
                 steps += 1
@@ -1218,11 +1224,12 @@ def test_engine_crash_recovery_prevents_rerun_and_resumes_with_baseline_calibrat
                 await asyncio.sleep(0.015)
 
         await asyncio.wait_for(asyncio.gather(eng.start(), _drive()), timeout=5.0)
-        assert eng.fsm.state == TaskState.COMPLETED
+        assert eng.fsm.state == TaskState.HALTED
+        assert "最小下单" in eng.last_state_reason
         assert abs(eng.accumulator.raw_net_delta_base) < okx_btc_perp_meta.contract_val
         assert await store.load_task_state(cfg.task.task_id) is not None
         loaded = await store.load_task_state(cfg.task.task_id)
-        assert loaded is not None and loaded[0] == TaskState.COMPLETED
+        assert loaded is not None and loaded[0] == TaskState.HALTED
         await store.close()
 
     asyncio.run(_test_resume())

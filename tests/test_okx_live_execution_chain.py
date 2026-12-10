@@ -775,7 +775,13 @@ def test_okx_live_full_open_execution_chain(
             tail_sweep_wait_timeout_sec=1.0,
         )
         await asyncio.wait_for(engine.start(), timeout=5.0)
-        assert engine.fsm.state == TaskState.COMPLETED
+        if direction == ArbDirection.NEGATIVE:
+            assert engine.fsm.state == TaskState.HALTED
+            assert "最小下单" in engine.last_state_reason
+            assert not cfg.task.is_target_filled(engine.accumulator.gross_maker_filled_base,
+                                                 engine.accumulator.maker_filled_notional_usdt)
+        else:
+            assert engine.fsm.state == TaskState.COMPLETED
         assert abs(engine.accumulator.confirmed_net_exposure_base) < Decimal("0.01")
 
         if auto_lev:
@@ -957,7 +963,10 @@ def test_okx_live_negative_resume_partial_and_unhedged_recovery(
             tail_sweep_wait_timeout_sec=1.0,
         )
         await asyncio.wait_for(engine.start(), timeout=5.0)
-        assert engine.fsm.state == TaskState.COMPLETED
+        assert engine.fsm.state == TaskState.HALTED
+        assert "最小下单" in engine.last_state_reason
+        assert not cfg.task.is_target_filled(engine.accumulator.gross_maker_filled_base,
+                                             engine.accumulator.maker_filled_notional_usdt)
         # The last unhedgeable fraction stays unfilled.
         assert Decimal("0.19") <= engine.accumulator.gross_maker_filled_base <= Decimal("0.2")
         assert abs(engine.accumulator.confirmed_net_exposure_base) < Decimal("0.01")

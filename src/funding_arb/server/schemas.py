@@ -402,6 +402,12 @@ class TaskSnapshotResponse(BaseModel):
     maker_leg: str
     state: str
     state_reason: str | None = None
+    state_label: str | None = None
+    stop_reason: str | None = None
+    target_reached: bool = False
+    remaining_notional_usdt: str | None = None
+    remaining_base_qty: str | None = None
+    resume_block_reason: str | None = None
     is_active: bool
     is_terminal: bool
     can_resume: bool

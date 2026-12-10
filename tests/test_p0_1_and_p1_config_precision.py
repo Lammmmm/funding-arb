@@ -868,7 +868,13 @@ def test_p1_3_single_target_modes_match_between_preview_and_execution(
             await asyncio.wait_for(asyncio.gather(engine.start(), _drive(engine, gateway)), timeout=5.0)
 
         asyncio.run(_run())
-        assert eng.fsm.state == TaskState.COMPLETED, label
+        if label == "notional":
+            assert eng.fsm.state == TaskState.HALTED, label
+            assert "最小下单" in eng.last_state_reason
+            assert not cfg.task.is_target_filled(eng.accumulator.gross_maker_filled_base,
+                                                 eng.accumulator.maker_filled_notional_usdt)
+        else:
+            assert eng.fsm.state == TaskState.COMPLETED, label
         assert eng.accumulator.gross_maker_filled_base >= expected_maker_qty - Decimal("0.001"), label
 
 

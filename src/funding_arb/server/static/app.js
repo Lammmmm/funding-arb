@@ -2754,6 +2754,11 @@
       t.state,
       t.state_reason || "",
       t.last_error || "",
+      t.state_label || "",
+      t.stop_reason || "",
+      t.remaining_notional_usdt || "",
+      t.remaining_base_qty || "",
+      t.resume_block_reason || "",
       JSON.stringify(t.close_verification || null),
       t.is_active ? "1" : "0",
       t.can_resume ? "1" : "0",
@@ -2850,7 +2855,7 @@
     return `
       <div class="task-title-group">
         <span class="task-id-label">${escapeHtml(t.task_id)}</span>
-        <span class="tag ${accountNeedsAttention ? "tag-danger" : stateBadgeClass(t.state)}">${escapeHtml(t.state)}</span>
+        <span class="tag ${accountNeedsAttention ? "tag-danger" : stateBadgeClass(t.state)}">${escapeHtml(t.state_label || t.state)}</span>
         ${accountNeedsAttention ? '<span class="tag tag-danger">账户余仓 / 待复核</span>' : ""}
         ${
           showHeaderReason
@@ -2879,7 +2884,7 @@
         }
         ${
           t.can_resume
-            ? `<button type="button" class="btn btn-primary btn-sm btn-resume-task" data-id="${escapeHtml(t.task_id)}">断点续跑</button>`
+            ? `<button type="button" class="btn btn-primary btn-sm btn-resume-task" data-id="${escapeHtml(t.task_id)}">${t.target_reached ? "继续收尾" : "继续执行剩余目标"}</button>`
             : ""
         }
         ${
@@ -2964,12 +2969,13 @@
           ${closeCheck.checked_ts_ms ? escapeHtml(new Date(closeCheck.checked_ts_ms).toLocaleString()) : ""}
           ${escapeHtml(closeCheck.message || "任务成交进度不代表账户已全部清空，请等待交易所余额复核。")}
         </div>` : "";
-    const alertText =
+    const stoppedTask = entry.mode === "close_interrupted" && lc ? lc : t;
+    const alertText = stoppedTask.stop_reason || (
       entry.mode === "close_interrupted" && lc && lc.last_error
         ? lc.last_error
-        : t.last_error;
+        : t.last_error);
     const alertPrefix =
-      entry.mode === "close_interrupted"
+      stoppedTask.stop_reason ? "停止原因：" : entry.mode === "close_interrupted"
         ? "平仓中断原因："
         : t.state === "HALTED"
           ? "任务已熔断/停止："
@@ -2988,6 +2994,10 @@
       </div>
 
       <div class="task-metrics-grid">
+        <div class="metric-cell">
+          <div class="metric-label">剩余待执行${t.target_base_qty != null ? "（币 / U）" : "金额"}</div>
+          <div class="metric-val">${t.remaining_base_qty != null ? `${escapeHtml(t.remaining_base_qty)} ${escapeHtml(t.symbol_base)} / ` : ""}${escapeHtml(fmtUsdFixed(t.remaining_notional_usdt, 2))} U</div>
+        </div>
         <div class="metric-cell exposure-highlight">
           <div class="metric-label">未对冲净敞口 (币 / U)</div>
           <div class="metric-val">${escapeHtml(t.unhedged_net_base)} (${escapeHtml(t.unhedged_net_usdt ?? "--")} U)</div>
@@ -3015,6 +3025,7 @@
       </div>
       ${interruptedSummary}
       ${closeCheckHtml}
+      ${t.resume_block_reason ? `<div class="inline-alert alert-warning" style="margin-top:8px"><strong>暂不能继续：</strong>${escapeHtml(t.resume_block_reason)}</div>` : ""}
       ${
         alertText
           ? `<div class="inline-alert alert-danger" style="margin-top:8px;margin-bottom:0"><strong>${alertPrefix}</strong>${escapeHtml(alertText)}</div>`
@@ -3325,14 +3336,17 @@
       }
 
       if (btn.classList.contains("btn-resume-task")) {
+        btn.disabled = true;
         try {
           await apiFetch(withVenue(`/api/tasks/${encodeURIComponent(id)}/resume`), {
             method: "POST",
           });
-          showToast(`已启动断点续跑: ${id}`);
+          showToast(`已继续执行剩余目标: ${id}`);
           await loadTasks();
         } catch (err) {
           showToast(err.message, "error");
+        } finally {
+          btn.disabled = false;
         }
         return;
       }

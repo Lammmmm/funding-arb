@@ -74,6 +74,13 @@ class TaskTargetConfig(BaseModel):
         assert self.target_base_qty is not None
         return f"{self.target_base_qty} {self.symbol_base}"
 
+    def is_target_filled(self, filled_base: Decimal, filled_notional_usdt: Decimal) -> bool:
+        """A settled exposure or an untradeable remainder does not complete the target."""
+        if self.target_base_qty is not None:
+            return filled_base >= self.target_base_qty
+        assert self.target_notional_usdt is not None
+        return filled_notional_usdt >= self.target_notional_usdt
+
     def compute_required_base_qty(self, ref_price: Decimal) -> Decimal:
         """Compute total target quantity in base currency using consistent target semantics."""
         if self.target_base_qty is not None:

@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 import uuid
+from dataclasses import replace
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from decimal import Decimal
@@ -126,7 +127,7 @@ def _compute_avg_price(notional_usdt: Decimal, qty_base: Decimal) -> Decimal | N
 
 
 def _extract_persisted_error_and_reason(rec: TaskRecord) -> tuple[str | None, str | None]:
-    if rec.state == TaskState.COMPLETED or not rec.metadata_json:
+    if not rec.metadata_json:
         return None, None
     with suppress(Exception):
         meta = json.loads(rec.metadata_json)
@@ -210,6 +211,9 @@ def _compute_progress_pct(
         return Decimal("0")
     if pct > Decimal("100"):
         return Decimal("100")
+    # Two-decimal formatting must not round an unfilled target up to 100.00%.
+    if pct > Decimal("99.99") and not cfg.task.is_target_filled(gross_maker_base, maker_notional_usdt):
+        return Decimal("99.99")
     return pct
 
 
@@ -388,8 +392,9 @@ class TaskSupervisor:
     async def startup(self) -> None:
         """Initialize SQLite WAL store and load persisted task metadata/configs."""
         await self.state_store.initialize()
-        records = await self.state_store.list_task_records(limit=500)
+        records = await self.state_store.list_task_records(limit=-1)
         for rec in records:
+            rec = await self._correct_legacy_completion(rec)
             if rec.config_json:
                 with suppress(Exception):
                     self._history_configs[rec.task_id] = AppConfig.model_validate_json(
@@ -409,6 +414,94 @@ class TaskSupervisor:
             cfg = self._resolve_config_for_record(rec)
             if cfg is not None and cfg.system.env == self.server_env:
                 await self._verify_close_result(cfg, rec.state)
+
+    async def _correct_legacy_completion(self, rec: TaskRecord) -> TaskRecord:
+        if rec.state != TaskState.COMPLETED:
+            return rec
+        cfg = self._resolve_config_for_record(rec)
+        if cfg is None or cfg.exchange.venue != self.venue or cfg.system.env != self.server_env:
+            return rec
+        acc = await self._replay_accumulator(rec.task_id, cfg, rec)
+        if cfg.task.is_target_filled(acc.gross_maker_filled_base, acc.maker_filled_notional_usdt):
+            return rec
+        meta: dict[str, Any] = {}
+        with suppress(ValueError, TypeError):
+            old = json.loads(rec.metadata_json)
+            if isinstance(old, dict):
+                meta = old
+        if not meta.get("stop_reason"):
+            last_recorded = meta.get("blocking_reason") or meta.get("last_error") or meta.get("state_reason")
+            reason = "历史完成状态已纠正：成交未达到目标，原最终停止原因未完整保存"
+            if last_recorded:
+                reason += f"；最后已记录异常：{last_recorded}"
+            meta["stop_reason"] = reason
+        meta.update(
+            state_reason=meta["stop_reason"], legacy_state="completed",
+            legacy_completion_corrected=True,
+        )
+        raw = json.dumps(meta, ensure_ascii=False)
+        if not await self.state_store.correct_incomplete_completion(rec.task_id, raw):
+            return await self.state_store.load_task_record(rec.task_id) or rec
+        logger.warning(f"Corrected incomplete COMPLETED task {rec.task_id}; target remains unfilled")
+        return replace(rec, state=TaskState.HALTED, metadata_json=raw)
+
+    async def _resume_block_reason(self, rec: TaskRecord, cfg: AppConfig) -> str | None:
+        if cfg.system.env != self.server_env or cfg.exchange.venue != self.venue:
+            return "任务所属交易环境与当前环境不一致，不能继续执行。"
+        if (rec.state not in {TaskState.IDLE, TaskState.PRE_CHECKING}
+                and (rec.baseline_spot_base is None or rec.baseline_perp_base is None)):
+            return "缺少原始持仓基线，无法安全恢复此任务，请先核对账户。"
+        with suppress(ValueError, TypeError):
+            meta = json.loads(rec.metadata_json)
+            if isinstance(meta, dict) and meta.get("remainder_below_minimum"):
+                return "剩余目标低于交易所最小下单门槛，无法按原目标继续。"
+        if await self.state_store.has_newer_linked_execution(rec.task_id):
+            return "后续平仓任务已有订单活动，旧平仓目标已过期，请重新生成平仓任务。"
+        if cfg.task.action == ArbAction.OPEN:
+            close_ids = set(await self.state_store.linked_close_task_ids(rec.task_id))
+            close_ids.update(tid for tid, _ in await self.state_store.portfolio_close_allocations(rec.task_id))
+            for close_id in close_ids:
+                orders = await self.state_store.load_task_orders(close_id)
+                if (any(o.order.filled_qty_base > 0 or not o.order.status.is_terminal
+                        or o.submission_unknown for o in orders)
+                        or await self.state_store.load_task_fills(close_id)):
+                    return "此开仓任务已有平仓成交或待确认平仓单，不能沿用旧持仓基线继续；请新建任务。"
+        return None
+
+    @staticmethod
+    def _target_snapshot_fields(
+        cfg: AppConfig | None, acc: ExposureAccumulator, state: TaskState,
+        ref_price: Decimal | None, metadata: dict[str, Any],
+    ) -> dict[str, Any]:
+        if cfg is None:
+            return {"stop_reason": metadata.get("stop_reason")}
+        reached = cfg.task.is_target_filled(acc.gross_maker_filled_base, acc.maker_filled_notional_usdt)
+        remaining_base: Decimal | None = None
+        if cfg.task.target_notional_usdt is not None:
+            remaining_u = max(Decimal("0"), cfg.task.target_notional_usdt - acc.maker_filled_notional_usdt)
+        else:
+            remaining_base = max(Decimal("0"), cfg.task.target_base_qty - acc.gross_maker_filled_base)
+            remaining_u = remaining_base * ref_price if ref_price is not None and ref_price > 0 else None
+        label = state.value.upper()
+        if state == TaskState.HALTED:
+            label = "部分成交已停止" if acc.gross_maker_filled_base > 0 and not reached else "已停止"
+        elif state == TaskState.COMPLETED:
+            label = "目标已完成"
+        stop_reason = metadata.get("stop_reason")
+        if state == TaskState.HALTED and not stop_reason:
+            stop_reason = metadata.get("halt_reason") or metadata.get("state_reason")
+        stop_reason = {
+            "manual_stop": "用户手动停止任务",
+            "server_shutdown": "服务重启时停止任务，可继续执行剩余目标",
+            "cancelled": "执行已取消，可在核验后继续剩余目标",
+        }.get(stop_reason, stop_reason)
+        return {
+            "target_reached": reached,
+            "remaining_notional_usdt": dec_to_str(remaining_u),
+            "remaining_base_qty": dec_to_str(remaining_base),
+            "state_label": label,
+            "stop_reason": stop_reason,
+        }
 
     async def shutdown(self) -> None:
         """Gracefully stop all running engines (cancel Makers & sweep tail) before closing DB."""
@@ -651,6 +744,7 @@ class TaskSupervisor:
             rec = await self.state_store.load_task_record(task_id)
             if rec is None:
                 raise TaskNotFoundError(f"Task {task_id!r} not found.")
+            rec = await self._correct_legacy_completion(rec)
             if rec.state == TaskState.COMPLETED:
                 raise TaskConflictError(
                     f"Task {task_id!r} is already COMPLETED and cannot be resumed."
@@ -666,6 +760,9 @@ class TaskSupervisor:
                 raise TaskConflictError(
                     f"Task {task_id!r} has no persisted configuration available for resume."
                 )
+            resume_block = await self._resume_block_reason(rec, cfg)
+            if resume_block:
+                raise TaskConflictError(resume_block)
 
             if cfg.system.env != self.server_env:
                 raise ConfigValidationError(
@@ -1930,6 +2027,10 @@ class TaskSupervisor:
             maker_leg=cfg.task.maker_leg.value,
             state=state.value.upper(),
             state_reason=engine.last_state_reason or None,
+            **self._target_snapshot_fields(
+                cfg, engine.accumulator, state, ref_price,
+                getattr(engine, "_state_metadata", {}),
+            ),
             is_active=not is_terminal and not managed.done,
             is_terminal=is_terminal,
             can_resume=False,
@@ -1984,6 +2085,7 @@ class TaskSupervisor:
         )
 
     async def _snapshot_from_record(self, rec: TaskRecord) -> TaskSnapshotResponse:
+        rec = await self._correct_legacy_completion(rec)
         cfg = self._resolve_config_for_record(rec)
         fills = await self.state_store.load_task_fills(rec.task_id)
         acc = await self._replay_accumulator(rec.task_id, cfg, rec)
@@ -2047,8 +2149,16 @@ class TaskSupervisor:
             and (has_baseline or not traded_before)
         )
 
-        if can_resume and await self.state_store.has_newer_linked_execution(rec.task_id):
-            can_resume = False
+        resume_block = (
+            await self._resume_block_reason(rec, cfg)
+            if cfg is not None and rec.state != TaskState.COMPLETED else None
+        )
+        can_resume = can_resume and resume_block is None
+        metadata: dict[str, Any] = {}
+        with suppress(ValueError, TypeError):
+            parsed_meta = json.loads(rec.metadata_json)
+            if isinstance(parsed_meta, dict):
+                metadata = parsed_meta
         rem_close_qty = (
             await self._remaining_close_qty(
                 rec.task_id, acc, ArbDirection(direction_val)
@@ -2077,6 +2187,8 @@ class TaskSupervisor:
             maker_leg=maker_leg_val,
             state=rec.state.value.upper(),
             state_reason=persisted_reason,
+            **self._target_snapshot_fields(cfg, acc, rec.state, last_price, metadata),
+            resume_block_reason=resume_block,
             is_active=False,
             is_terminal=rec.state in {TaskState.COMPLETED, TaskState.HALTED},
             can_resume=can_resume,

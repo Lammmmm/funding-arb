@@ -240,6 +240,9 @@ class ArbitrageExecutionEngine:
         self._last_error: str | None = None
         self._last_error_category: str | None = None
         self._last_state_reason: str = ""
+        self._state_metadata: dict[str, Any] = {}
+        self._tail_exit_reason: str | None = None
+        self._last_admission_reason: str | None = None
         self._last_quote_target_price: Decimal | None = None
         self._last_quote_allowed: bool | None = None
         self._last_quote_reason: str = ""
@@ -353,6 +356,12 @@ class ArbitrageExecutionEngine:
                 historical_fills=historical_fills,
                 historical_orders=historical_orders,
             )
+
+        if task_record is not None and task_record.metadata_json:
+            with suppress(ValueError, TypeError):
+                metadata = json.loads(task_record.metadata_json)
+                if isinstance(metadata, dict):
+                    self._state_metadata = metadata
 
         has_baseline = (
             task_record is not None
@@ -588,6 +597,8 @@ class ArbitrageExecutionEngine:
         elif self._is_maker_target_reached():
             await self._transition_to(TaskState.TAIL_SWEEPING, "resumed_at_target")
         else:
+            if has_history and self._risk_ledger is not None:
+                self._risk_ledger.clear_wait(self.config.task.task_id)
             await self._transition_to(TaskState.RUNNING, "pre_check_passed")
             await self._notify(
                 "Arbitrage Task Started",
@@ -1693,7 +1704,7 @@ class ArbitrageExecutionEngine:
         if self._admission_job is None:
             wait = ledger.waiting(owner)
             if wait and now >= wait["deadline"]:
-                self._last_quote_reason = "借币或风控等待超时，结束新增委托"
+                self._last_quote_reason = f"借币或风控等待超时（15分钟）：{wait['reason']}"
                 await self._transition_to(TaskState.TAIL_SWEEPING, self._last_quote_reason)
                 return False
             if wait and now < wait["next_check"]:
@@ -1744,12 +1755,18 @@ class ArbitrageExecutionEngine:
             self._admitted_batch_usdt = admitted_usdt
             self._admitted_filled_baseline_usdt = self.accumulator.maker_filled_notional_usdt
             ledger.clear_wait(owner)
+            if self._last_admission_reason is not None:
+                await self._transition_to(
+                    self.fsm.state, "admission_recovered", metadata={"blocking_reason": None},
+                )
+                self._last_admission_reason = None
             return True
         except (AdmissionDenied, ValueError) as exc:
             reason = str(exc)
             self._last_quote_reason = reason
             self._last_quote_allowed = False
             self._record_event("warning", "risk_admission", reason)
+            await self._persist_admission_reason(reason)
             if ledger.event("admission-"+cfg.task.symbol_base, reason, now):
                 await self._notify("V2 暂停新增 Maker", cfg.task.symbol_base+" "+reason, AlertSeverity.WARNING)
             if "收益不足" in reason or "不支持借币" in reason:
@@ -1763,6 +1780,7 @@ class ArbitrageExecutionEngine:
             self._last_quote_reason = reason
             self._last_quote_allowed = False
             self._record_event("warning", err_cat, reason)
+            await self._persist_admission_reason(reason)
             if ledger.event("admission-"+cfg.task.symbol_base, reason, now):
                 await self._notify("V2 暂停新增 Maker", cfg.task.symbol_base+" "+reason, AlertSeverity.WARNING)
             self._admission_next = ledger.retry(owner, cfg.task.spot_symbol, reason, now)
@@ -1795,7 +1813,10 @@ class ArbitrageExecutionEngine:
             if self._risk_ledger and self._active_maker_order is None and self._admission_next:
                 wait = self._risk_ledger.waiting(self.config.task.task_id)
                 if wait and now_ts >= wait["deadline"]:
-                    await self._transition_to(TaskState.TAIL_SWEEPING, "开仓等待超时，核对剩余敞口")
+                    await self._transition_to(
+                        TaskState.TAIL_SWEEPING,
+                        f"开仓等待超时（15分钟）：{wait['reason']}",
+                    )
                     return
             if self._risk_ledger and self._active_maker_order and (
                     not self.gateway.ws.trading_streams_ready or now_ts >= self._admitted_until or
@@ -2450,6 +2471,21 @@ class ArbitrageExecutionEngine:
             and not self._has_unknown_orders()
             and self.accumulator.in_flight_hedge_qty_base == Decimal("0")
         ):
+            if not self.config.task.is_target_filled(
+                self.accumulator.gross_maker_filled_base,
+                self.accumulator.maker_filled_notional_usdt,
+            ):
+                reason = self._tail_exit_reason or "收尾已结束，但目标尚未完成"
+                await self._transition_to(TaskState.HALTED, reason)
+                await self._notify(
+                    "Arbitrage Task Stopped Before Target",
+                    f"任务 {self.config.task.task_id} 未完成目标：{reason}；"
+                    f"Maker成交={self.accumulator.gross_maker_filled_base}，"
+                    f"成交额={self.accumulator.maker_filled_notional_usdt} USDT",
+                    AlertSeverity.WARNING,
+                )
+                self._done_event.set()
+                return
             await self._transition_to(TaskState.COMPLETED, "tail_sweep_completed")
             await self._notify(
                 "Arbitrage Task Completed",
@@ -3021,6 +3057,29 @@ class ArbitrageExecutionEngine:
         metadata: dict[str, Any] | None = None,
     ) -> None:
         prev = self.fsm.state
+        target_filled = self.config.task.is_target_filled(
+            self.accumulator.gross_maker_filled_base,
+            self.accumulator.maker_filled_notional_usdt,
+        )
+        if target == TaskState.COMPLETED and not target_filled:
+            raise ValueError("Cannot mark an unfilled target COMPLETED")
+        if target == TaskState.TAIL_SWEEPING and not target_filled:
+            self._tail_exit_reason = (
+                "剩余目标低于交易所最小下单门槛，目标尚未完成"
+                if reason in {"maker_target_reached", "resumed_at_target", "risk_recovered_to_tail_sweep"}
+                else reason
+            )
+            self._state_metadata["stop_reason"] = self._tail_exit_reason
+            self._state_metadata["remainder_below_minimum"] = reason in {
+                "maker_target_reached", "resumed_at_target", "risk_recovered_to_tail_sweep"
+            }
+        if target == TaskState.PRE_CHECKING:
+            self._state_metadata.pop("stop_reason", None)
+            self._state_metadata.pop("remainder_below_minimum", None)
+        if target == TaskState.HALTED:
+            self._state_metadata["stop_reason"] = reason
+        if target == TaskState.COMPLETED:
+            self._state_metadata.pop("stop_reason", None)
         self.fsm.transition_to(target, reason=reason)
         self._last_state_reason = reason
         if prev != target:
@@ -3035,15 +3094,20 @@ class ArbitrageExecutionEngine:
                 f"{prev.value.upper()} -> {target.value.upper()} ({reason})",
             )
         if self.state_store is not None:
-            meta_json = (
-                json.dumps(metadata, ensure_ascii=False, sort_keys=True)
-                if metadata is not None
-                else None
-            )
+            self._state_metadata.update({"state_reason": reason, "last_error": self._last_error})
+            if metadata is not None:
+                self._state_metadata.update(metadata)
+            meta_json = json.dumps(self._state_metadata, ensure_ascii=False, sort_keys=True)
             with suppress(Exception):
                 await self.state_store.save_task_state(
                     self.config.task.task_id, target, metadata_json=meta_json
                 )
+
+    async def _persist_admission_reason(self, reason: str) -> None:
+        if reason == self._last_admission_reason:
+            return
+        self._last_admission_reason = reason
+        await self._transition_to(self.fsm.state, reason, metadata={"blocking_reason": reason})
 
     async def _notify(self, title: str, message: str, severity: AlertSeverity) -> None:
         with suppress(Exception):
