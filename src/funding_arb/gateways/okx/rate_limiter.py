@@ -30,6 +30,11 @@ OKX_RATE_LIMIT_RULES: dict[str, RateLimitRule] = {
     "max_avail_size": RateLimitRule(max_requests=20, window_sec=2.0, is_write=False),
     "precheck_delta_neutral": RateLimitRule(max_requests=1, window_sec=2.0, is_write=False),
     "account_read": RateLimitRule(max_requests=10, window_sec=2.0, is_write=False),
+    # OKX documents separate quotas for order details and recent fills (60/2s).
+    # Keep the order quota UID-wide (stricter than UID+instrument) and independent
+    # of account scans and fill audits so hedge confirmation cannot queue behind them.
+    "order_read": RateLimitRule(max_requests=60, window_sec=2.0, is_write=False),
+    "fills_read": RateLimitRule(max_requests=60, window_sec=2.0, is_write=False),
     "public_market": RateLimitRule(max_requests=20, window_sec=2.0, is_write=False),
     "trade_write": RateLimitRule(max_requests=60, window_sec=2.0, is_write=True),
     "account_write": RateLimitRule(max_requests=5, window_sec=2.0, is_write=True),
@@ -53,6 +58,10 @@ def classify_okx_endpoint_bucket(method: str, path: str) -> str:
             return "trade_write"
         return "account_write"
 
+    if m == "GET" and clean_path == "/api/v5/trade/order":
+        return "order_read"
+    if m == "GET" and clean_path == "/api/v5/trade/fills":
+        return "fills_read"
     if clean_path == "/api/v5/account/max-loan":
         return "max_loan"
     if clean_path == "/api/v5/account/spot-borrow-repay-history":

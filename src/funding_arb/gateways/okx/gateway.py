@@ -1503,6 +1503,11 @@ class OkxExchangeGateway(BaseExchangeGateway):
             self.ws.register_exchange_order_role(ex_ord_id, LegRole.TAKER)
         elif ex_ord_id and req.tag in {"arbmaker", "arb_maker"}:
             self.ws.register_exchange_order_role(ex_ord_id, LegRole.MAKER)
+        latest = self._order_cache.get(cl_ord_id) or self._order_cache.get(ex_ord_id)
+        if latest is not None and (latest.status.is_terminal or latest.filled_qty_base > 0):
+            # An acknowledgement is acceptance, not a newer execution snapshot.
+            # A private WS fill may already have arrived while POST was awaiting its response.
+            return latest
         state = OrderState(
             client_order_id=cl_ord_id,
             exchange_order_id=ex_ord_id,

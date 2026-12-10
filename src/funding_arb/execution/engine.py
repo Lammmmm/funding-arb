@@ -595,6 +595,10 @@ class ArbitrageExecutionEngine:
                 AlertSeverity.INFO,
             )
 
+        confirmation_task = asyncio.create_task(
+            self._confirm_pending_takers_loop(),
+            name=f"hedge-confirm-{self.config.task.task_id}",
+        )
         try:
             self._wake_event.clear()
             if not self.fsm.is_terminal and not self._done_event.is_set():
@@ -614,6 +618,9 @@ class ArbitrageExecutionEngine:
             await self._run_shielded(self._shutdown_gracefully_core(reason="cancelled"))
             raise
         finally:
+            confirmation_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await confirmation_task
             try:
                 if self._risk_ledger:
                     await self._run_shielded(self._settle_admission())
@@ -1004,6 +1011,9 @@ class ArbitrageExecutionEngine:
         merged = self._merge_order_state_into_owned(rec, order, submission_unknown=False)
         if merged.status.is_terminal:
             self._terminal_order_ids.add(merged.client_order_id)
+            if rec.purpose == OrderPurpose.TAKER:
+                self.accumulator.release_in_flight_hedge(merged.client_order_id)
+                await self._record_taker_completion(merged)
             if (
                 self._active_maker_order is not None
                 and self._active_maker_order.client_order_id == merged.client_order_id
@@ -1060,17 +1070,7 @@ class ArbitrageExecutionEngine:
         )
 
     async def _on_taker_order_update(self, order: OrderState) -> None:
-        rec = self._lookup_owned_order(order.client_order_id, order.exchange_order_id)
-        if rec is None:
-            return
-        merged = self._merge_order_state_into_owned(rec, order, submission_unknown=False)
-        self.reconciler.mark_order_known(
-            merged.client_order_id, merged.exchange_order_id
-        )
-        if merged.status.is_terminal:
-            self._terminal_order_ids.add(merged.client_order_id)
-            self.reconciler.mark_order_settled(merged.client_order_id)
-        await self._persist_order_record(rec)
+        await self._on_order_state(order)
 
     async def _on_taker_order_rejected(self, req: OrderRequest, exc: Exception) -> None:
         rec = self._owned_orders.get(req.client_order_id)
@@ -1352,26 +1352,7 @@ class ArbitrageExecutionEngine:
             self.reconciler.mark_order_settled(merged.client_order_id)
             if rec.purpose == OrderPurpose.TAKER:
                 self.accumulator.release_in_flight_hedge(merged.client_order_id)
-                submit_meta = self._taker_submit_meta.pop(merged.client_order_id, None)
-                if submit_meta is not None:
-                    m_fill_ts, t_sub_ts, exp_px, unhedged_usdt = submit_meta
-                    done_ts = self._clock_ms()
-                    slip_bps = Decimal("0")
-                    if exp_px > Decimal("0") and merged.avg_fill_price > Decimal("0"):
-                        slip_bps = abs((merged.avg_fill_price - exp_px) / exp_px) * Decimal("10000")
-                    sample = self.hedge_tracker.record_sample(
-                        task_id=self.config.task.task_id,
-                        symbol=merged.symbol,
-                        maker_fill_ts_ms=m_fill_ts,
-                        taker_submit_ts_ms=t_sub_ts,
-                        taker_done_ts_ms=done_ts,
-                        slippage_bps=slip_bps,
-                        unhedged_usdt=unhedged_usdt,
-                        succeeded=merged.filled_qty_base > Decimal("0"),
-                    )
-                    if self.state_store is not None and hasattr(self.state_store, "record_hedge_metric"):
-                        with suppress(Exception):
-                            await self.state_store.record_hedge_metric(sample)
+                await self._record_taker_completion(merged)
             if self._active_maker_order is not None and (
                 self._active_maker_order.client_order_id == merged.client_order_id
                 or (
@@ -1386,6 +1367,60 @@ class ArbitrageExecutionEngine:
             self._active_maker_order = merged
 
         self._wake_event.set()
+
+    async def _record_taker_completion(self, order: OrderState) -> None:
+        submit_meta = self._taker_submit_meta.pop(order.client_order_id, None)
+        if submit_meta is None:
+            return
+        m_fill_ts, t_sub_ts, exp_px, unhedged_usdt = submit_meta
+        done_ts = self._clock_ms()
+        slip_bps = Decimal("0")
+        if exp_px > Decimal("0") and order.avg_fill_price > Decimal("0"):
+            slip_bps = abs((order.avg_fill_price - exp_px) / exp_px) * Decimal("10000")
+        sample = self.hedge_tracker.record_sample(
+            task_id=self.config.task.task_id, symbol=order.symbol,
+            maker_fill_ts_ms=m_fill_ts, taker_submit_ts_ms=t_sub_ts,
+            taker_done_ts_ms=done_ts, slippage_bps=slip_bps,
+            unhedged_usdt=unhedged_usdt, succeeded=order.filled_qty_base > Decimal("0"),
+        )
+        if self.state_store is not None and hasattr(self.state_store, "record_hedge_metric"):
+            with suppress(Exception):
+                await self.state_store.record_hedge_metric(sample)
+        if sample.timed_out:
+            self._record_event(
+                "warning", "hedge_timeout",
+                f"Taker 对冲确认耗时 {sample.total_latency_ms}ms > {self.hedge_timeout_ms}ms"
+                f"；交易所订单更新时间={order.updated_ts_ms}，本地确认时间={done_ts}",
+            )
+
+    async def _confirm_pending_takers_loop(self) -> None:
+        """Verify accepted hedges early without blocking WS consumers or the risk loop.
+
+        WS remains the primary source; only orders still unconfirmed after 500ms
+        use REST. Unknown submissions stay on the existing conservative recovery path.
+        """
+        poll_ms = min(500, max(1, self.hedge_timeout_ms // 3))
+        while not self.fsm.is_terminal and not self._done_event.is_set():
+            await asyncio.sleep(poll_ms / 1000)
+            if self.fsm.is_terminal or self._done_event.is_set():
+                return
+            now = self._clock_ms()
+            due = {
+                cid for cid, rec in self._owned_orders.items()
+                if rec.purpose == OrderPurpose.TAKER
+                and not rec.order.status.is_terminal
+                and not rec.submission_unknown
+                and rec.order.exchange_order_id
+                and now - rec.order.created_ts_ms >= poll_ms
+            }
+            if not due:
+                continue
+            try:
+                await self.reconciler.reconcile_tracked_orders(only_cids=due)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Early hedge confirmation failed for {}", self.config.task.task_id)
 
     async def _on_fill(self, fill: FillEvent) -> None:
         """
@@ -2258,40 +2293,15 @@ class ArbitrageExecutionEngine:
                     qty_base=decision.hedge_qty_base,
                     taker_book=taker_book,
                 )
-                if taker_order.status.is_terminal:
-                    done_ts = self._clock_ms()
-                    slip_bps = Decimal("0")
-                    if exp_taker_px > Decimal("0") and taker_order.avg_fill_price > Decimal("0"):
-                        slip_bps = (
-                            abs((taker_order.avg_fill_price - exp_taker_px) / exp_taker_px)
-                            * Decimal("10000")
-                        )
-                    sample = self.hedge_tracker.record_sample(
-                        task_id=self.config.task.task_id,
-                        symbol=taker_order.symbol,
-                        maker_fill_ts_ms=maker_fill_ts,
-                        taker_submit_ts_ms=submit_ts,
-                        taker_done_ts_ms=done_ts,
-                        slippage_bps=slip_bps,
-                        unhedged_usdt=decision.unhedged_notional_usdt,
-                        succeeded=taker_order.filled_qty_base > Decimal("0"),
-                    )
-                    if self.state_store is not None and hasattr(self.state_store, "record_hedge_metric"):
-                        with suppress(Exception):
-                            await self.state_store.record_hedge_metric(sample)
-                    if sample.timed_out:
-                        self._record_event(
-                            "warning",
-                            "hedge_timeout",
-                            f"Taker 对冲耗时 {sample.total_latency_ms}ms > {self.hedge_timeout_ms}ms",
-                        )
-                else:
-                    self._taker_submit_meta[taker_order.client_order_id] = (
-                        maker_fill_ts,
-                        submit_ts,
-                        exp_taker_px,
-                        decision.unhedged_notional_usdt,
-                    )
+                self._taker_submit_meta[taker_order.client_order_id] = (
+                    maker_fill_ts, submit_ts, exp_taker_px, decision.unhedged_notional_usdt,
+                )
+                # A terminal WS push can beat the HTTP acknowledgement. Use the
+                # merged state so that race cannot strand metrics or revive a hedge.
+                rec = self._lookup_owned_order(taker_order.client_order_id, taker_order.exchange_order_id)
+                latest = rec.order if rec is not None else taker_order
+                if latest.status.is_terminal:
+                    await self._record_taker_completion(latest)
                 self.risk_guard.record_api_success()
                 self._consecutive_api_pause_cycles = 0
                 self._last_error = None

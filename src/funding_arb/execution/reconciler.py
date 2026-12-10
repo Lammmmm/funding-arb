@@ -1,5 +1,6 @@
 """Periodic REST Reconciler preventing WS packet drop / state drift."""
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -95,6 +96,7 @@ class PositionReconciler:
         self._settled_order_ids: set[str] = set()
         self._recorded_fill_qty: dict[str, Decimal] = {}
         self._recorded_fee_base: dict[str, Decimal] = {}
+        self._order_query_lock = asyncio.Lock()
 
     def set_legs(self, spot_leg: LegSpec, perp_leg: LegSpec) -> None:
         self.spot_leg = spot_leg
@@ -221,6 +223,13 @@ class PositionReconciler:
         Actively query tracked unsettled orders (and their per-trade fills when supported).
         Returns `(recovered_fills, updated_orders, snapshot_repairs_count)`.
         """
+        # The early confirmation worker and recovery paths share one query stream.
+        async with self._order_query_lock:
+            return await self._reconcile_tracked_orders(only_cids=only_cids)
+
+    async def _reconcile_tracked_orders(
+        self, *, only_cids: set[str] | None = None,
+    ) -> tuple[list[FillEvent], list[OrderState], int]:
         recovered_fills: list[FillEvent] = []
         updated_orders: list[OrderState] = []
         snapshot_repairs = 0
@@ -253,6 +262,31 @@ class PositionReconciler:
             if order.exchange_order_id:
                 ref.exchange_order_id = order.exchange_order_id
             updated_orders.append(order)
+
+            # Confirm cumulative execution before the slower per-trade audit request.
+            # Persist the snapshot before releasing a hedge lock so a crash can replay it.
+            if self.state_store is not None and self.task_id:
+                await self.state_store.save_order_record(
+                    PersistedOrderRecord(
+                        task_id=self.task_id, order=order,
+                        leg_type=ref.leg_type, leg_role=ref.leg_role, purpose=ref.purpose,
+                        submission_unknown=False, not_found_count=ref.not_found_count,
+                        last_query_ts_ms=now_ms(),
+                    )
+                )
+            if order.filled_qty_base > Decimal("0"):
+                added_qty = self.accumulator.apply_order_snapshot(
+                    order, leg_type=ref.leg_type, leg_role=ref.leg_role, purpose=ref.purpose,
+                )
+                if added_qty > Decimal("0"):
+                    snapshot_repairs += 1
+
+            if self.on_order_recovered is not None:
+                await self.on_order_recovered(ref, order)
+            if self.event_bus is not None:
+                await self.event_bus.publish(order)
+            if order.status.is_terminal and ref.purpose == OrderPurpose.TAKER:
+                self.accumulator.release_in_flight_hedge(cid)
 
             # 1. Prefer true per-trade fills with real exchange trade IDs
             real_fills: list[FillEvent] | None = None
@@ -315,39 +349,6 @@ class PositionReconciler:
                                 with suppress(Exception):
                                     await self.state_store.save_fill(self.task_id, normalized_fill)
                             recovered_fills.append(normalized_fill)
-
-            # 2. Merge provisional cumulative order snapshot when per-trade fills are unavailable or incomplete
-            if order.filled_qty_base > Decimal("0"):
-                added_qty = self.accumulator.apply_order_snapshot(
-                    order,
-                    leg_type=ref.leg_type,
-                    leg_role=ref.leg_role,
-                    purpose=ref.purpose,
-                )
-                if added_qty > Decimal("0"):
-                    snapshot_repairs += 1
-
-            if self.state_store is not None and self.task_id:
-                with suppress(Exception):
-                    await self.state_store.save_order_record(
-                        PersistedOrderRecord(
-                            task_id=self.task_id,
-                            order=order,
-                            leg_type=ref.leg_type,
-                            leg_role=ref.leg_role,
-                            purpose=ref.purpose,
-                            submission_unknown=False,
-                            not_found_count=ref.not_found_count,
-                            last_query_ts_ms=now_ms(),
-                        )
-                    )
-
-            if self.on_order_recovered is not None:
-                with suppress(Exception):
-                    await self.on_order_recovered(ref, order)
-
-            if self.event_bus is not None:
-                await self.event_bus.publish(order)
 
             if order.status.is_terminal:
                 if ref.leg_role == LegRole.TAKER and ref.purpose == OrderPurpose.TAKER:
