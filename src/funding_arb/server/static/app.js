@@ -2798,12 +2798,13 @@
     if (entry.mode === "closed" && lc) {
       const check = lc.close_verification;
       const closeLabel = check?.status === "flat" ? "账户已核验清空"
+        : check?.status === "ignored_tail" ? "本任务已平 · 小额尾差已忽略"
         : check?.status === "residual" ? "任务已平 · 账户有余仓"
         : "本任务已平 · 账户待核验";
       return `
         <div class="task-title-group">
           <span class="task-id-label">${escapeHtml(p.task_id)}</span>
-          <span class="tag ${check?.status === "flat" ? "tag-pos" : "tag-danger"}">${closeLabel}</span>
+          <span class="tag ${["flat", "ignored_tail"].includes(check?.status) ? "tag-pos" : "tag-danger"}">${closeLabel}</span>
           <span class="tag ${p.direction === "positive" ? "tag-pos" : "tag-neg"}">
             ${escapeHtml(p.direction.toUpperCase())} · 本任务已平
           </span>
@@ -2840,7 +2841,7 @@
 
     const t = p;
     const closeStatus = t.close_verification;
-    const accountNeedsAttention = closeStatus && closeStatus.status !== "flat";
+    const accountNeedsAttention = closeStatus && !["flat", "ignored_tail"].includes(closeStatus.status);
     const showHeaderReason = Boolean(t.state_reason && t.state_reason !== t.last_error);
     const shortReason =
       showHeaderReason && t.state_reason.length > 48
@@ -2958,7 +2959,7 @@
 
     const closeCheck = entry.latestClose?.close_verification || t.close_verification;
     const closeCheckHtml = closeCheck
-      ? `<div class="inline-alert ${closeCheck.status === "flat" ? "alert-info" : "alert-danger"}" style="margin-top:8px">
+      ? `<div class="inline-alert ${["flat", "ignored_tail"].includes(closeCheck.status) ? "alert-info" : "alert-danger"}" style="margin-top:8px">
           <strong>${closeCheck.status === "pending" ? "平仓后待复核：" : "平仓结束时账户复核："}</strong>
           ${closeCheck.checked_ts_ms ? escapeHtml(new Date(closeCheck.checked_ts_ms).toLocaleString()) : ""}
           ${escapeHtml(closeCheck.message || "任务成交进度不代表账户已全部清空，请等待交易所余额复核。")}

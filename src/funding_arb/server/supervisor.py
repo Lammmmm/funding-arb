@@ -54,6 +54,7 @@ from funding_arb.gateways.base import BaseExchangeGateway
 from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
 from funding_arb.gateways.registry import create_gateway
 from funding_arb.monitor.notifier import AlertSeverity, BaseNotifier, NoopNotifier
+from funding_arb.risk.exposure import is_ignored_single_leg
 from funding_arb.risk.global_risk import (
     CapitalReservationManager,
     GlobalCapitalRiskGate,
@@ -1497,8 +1498,12 @@ class TaskSupervisor:
                     result["status"] = "interrupted"
                     message += "平仓任务中断，尚未确认完成。"
                 elif residual:
-                    message += ("账户仍有余仓，未全部清空。" if audit["scope"] == "portfolio"
-                                else "本次仅平指定任务，账户仍有其他仓位或尾差。")
+                    if is_ignored_single_leg(spot, perp, price):
+                        result["status"] = "ignored_tail"
+                        message += "剩余单腿不足 10 U，按设置忽略。"
+                    else:
+                        message += ("账户仍有余仓，未全部清空。" if audit["scope"] == "portfolio"
+                                    else "本次仅平指定任务，账户仍有其他仓位或尾差。")
                 result["message"] = message
         except Exception as exc:
             result["message"] = f"{cfg.task.symbol_base} 平仓后账户复核失败，不能确认已清仓：{exc}"
@@ -1509,7 +1514,7 @@ class TaskSupervisor:
             cfg.task.task_id, scope=str(audit["scope"]),
             allocations=audit.get("allocations", {}), result=result,
         )
-        if result["status"] != "flat":
+        if result["status"] not in {"flat", "ignored_tail"}:
             logger.warning(str(result["message"]))
             await self.notifier.send_alert(
                 title=f"{self.venue.value.upper()} 平仓未清空 / 待核验",

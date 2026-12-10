@@ -69,13 +69,11 @@ def test_all_position_shapes_remain_visible(spot, perp, status):
         assert p.delta_warning and p.recommended_close_qty_base == "0"
 
 
-def test_unknown_price_is_warning_and_tiny_tail_is_visible_without_alarm():
+def test_unknown_price_is_warning_and_tiny_tail_is_ignored():
     assert summary(price="0").pairs[0].delta_warning
     assert "价格未知" in summary(price="0").pairs[0].position_warning
     assert summary(spot="50", perp="-40", price="0").pairs[0].delta_warning
-    p = summary(spot="0.000001").pairs[0]
-    assert p.position_status == "single_leg" and not p.delta_warning
-    assert p.position_warning and p.net_apr_pct is None
+    assert summary(spot="0.000001").pairs == []
     assert summary(spot="0").pairs == []
 
 
@@ -203,12 +201,12 @@ def test_portfolio_close_covers_two_sources_and_persists_residual_check(tmp_path
         snap = client.get("/api/tasks").json()
         close = next(r for r in snap if r["task_id"] == tid)
         assert close["state"] == "COMPLETED"
-        assert close["close_verification"]["status"] == "residual"
+        assert close["close_verification"]["status"] == "ignored_tail"
         assert D(close["close_verification"]["spot_base"]) == D("0.152556")
         assert positions["perp"] == 0
         for source_id in ("old-open", "new-open"):
             assert next(r for r in snap if r["task_id"] == source_id)["remaining_close_qty_base"] == "0"
-        assert any("平仓未清空" in title for title, _, _ in spy.alerts)
+        assert not any("平仓未清空" in title for title, _, _ in spy.alerts)
         # Retrying a stale UI close after external/perp close cannot sell the spot blindly.
         before = sum(len(g.placed_orders) for g in gateways)
         assert client.post("/api/portfolio/close-now", json=body).status_code == 400
@@ -216,7 +214,7 @@ def test_portfolio_close_covers_two_sources_and_persists_residual_check(tmp_path
     async def verify_restart():
         store = SqliteStateStore(db)
         await store.initialize()
-        assert (await store.load_close_audit(tid))["status"] == "residual"
+        assert (await store.load_close_audit(tid))["status"] == "ignored_tail"
         sup = TaskSupervisor(state_store=store, state_db_path=db, server_env=Environment.DEMO, simulated=True,
                              credentials_provider=lambda: CREDS)
         await sup.startup()
@@ -283,3 +281,39 @@ async def test_partial_aggregate_close_consumes_only_confirmed_fills(tmp_path):
     assert (await sup.get_task_snapshot("source-a")).remaining_close_qty_base == "25"
     assert (await sup.get_task_snapshot("source-b")).remaining_close_qty_base == "50"
     await store.close()
+
+
+@pytest.mark.parametrize("spot,perp,visible", [
+    ("9.999999", "0", False), ("-9.999999", "0", False),
+    ("0", "9.999999", False), ("0", "-9.999999", False),
+    ("10", "0", True), ("-10", "0", True),
+    ("0", "10", True), ("0", "-10", True),
+    ("10.000001", "0", True), ("0", "-10.000001", True),
+])
+def test_single_leg_ignore_threshold_is_strict_and_direction_independent(spot, perp, visible):
+    s = summary(spot=spot, perp=perp, price="1")
+    assert bool(s.pairs) is visible
+    if visible:
+        assert s.pairs[0].delta_warning
+    # Ignoring the row does not change real account delta accounting.
+    assert D(s.total_net_delta_usdt) == (D(spot) + D(perp)).quantize(D("0.01"))
+
+
+def test_small_paired_positions_are_not_hidden():
+    assert summary(spot="0.1", perp="-0.1", price="1").pairs
+
+
+@pytest.mark.asyncio
+async def test_single_leg_below_ten_does_not_send_alarm():
+    spy = _SpyNotifier()
+    svc = OkxPortfolioService(env=Environment.DEMO, simulated=True,
+                              credentials_provider=lambda: CREDS, notifier=spy)
+    svc.get_portfolio_snapshot = AsyncMock(return_value=summary(spot="9.999999", price="1"))
+    await svc.check_exposure_and_alert_once()
+    await svc.check_exposure_and_alert_once()
+    assert spy.alerts == []
+    svc.get_portfolio_snapshot.return_value = summary(spot="10", price="1")
+    await svc.check_exposure_and_alert_once()
+    await svc.check_exposure_and_alert_once()
+    assert len(spy.alerts) == 1
+    await svc.close()

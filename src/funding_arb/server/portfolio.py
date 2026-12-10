@@ -47,6 +47,7 @@ from funding_arb.gateways.okx.gateway import OkxExchangeGateway
 from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
 from funding_arb.gateways.registry import create_gateway
 from funding_arb.monitor.notifier import AlertSeverity, BaseNotifier, NoopNotifier
+from funding_arb.risk.exposure import SINGLE_LEG_IGNORE_USDT, is_ignored_single_leg
 from funding_arb.storage.state_store import SqliteStateStore
 from funding_arb.risk.capital import (
     AccountCapitalSnapshot,
@@ -430,7 +431,8 @@ def aggregate_arb_portfolio(
         position_warning = None
         if position_status != "paired":
             # A missing price cannot prove the position is immaterial.
-            delta_warning = abs_net_delta_usdt >= Decimal("1") or mark_price <= 0
+            threshold = SINGLE_LEG_IGNORE_USDT if position_status == "single_leg" else Decimal("1")
+            delta_warning = abs_net_delta_usdt >= threshold or mark_price <= 0
             position_warning = (
                 f"{base_ccy} {'单腿余仓，未对冲' if position_status == 'single_leg' else '双腿同向，未对冲'}："
                 f"现货 {spot_base}，永续 {perp_base}，净敞口 {net_delta_base} 币"
@@ -481,6 +483,9 @@ def aggregate_arb_portfolio(
         total_arb_notional += arb_notional
         total_net_delta_usdt += net_delta_usdt
         total_abs_net_delta_usdt += abs_net_delta_usdt
+        # Keep actual account totals, but omit immaterial single-leg rows and patrol alarms.
+        if is_ignored_single_leg(spot_base, perp_base, mark_price):
+            continue
         if net_apr is not None and arb_notional > Decimal("0"):
             weighted_apr_numer += arb_notional * net_apr
             weighted_apr_denom += arb_notional
