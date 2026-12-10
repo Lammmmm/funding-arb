@@ -1005,6 +1005,7 @@ class VenuePortfolioService:
         only_borrowable: bool = False,
         min_borrow_usdt: Decimal | None = None,
         check_borrow_availability: bool = False,
+        positive_collateral: str = "all",
     ) -> list[ScanOpportunityResponse]:
         gw = await self._get_market_gateway()
         want_borrow_check = bool(
@@ -1013,7 +1014,7 @@ class VenuePortfolioService:
             or (min_borrow_usdt is not None and min_borrow_usdt > Decimal("0"))
         )
         auth_gw: VenueGateway | None = None
-        if want_borrow_check and self._has_credentials() and not self.simulated:
+        if (want_borrow_check or self.venue == VenueId.OKX) and not self.simulated and self._has_credentials():
             with suppress(Exception):
                 auth_gw = await self._get_gateway()
 
@@ -1033,6 +1034,7 @@ class VenuePortfolioService:
             min_borrow_usdt=min_borrow_usdt,
             check_borrow_availability=check_borrow_availability,
             auth_gateway=auth_gw,
+            positive_collateral=positive_collateral,
         )
 
         results: list[ScanOpportunityResponse] = []
@@ -1064,6 +1066,9 @@ class VenuePortfolioService:
                         else None
                     ),
                     borrow_quota_source=item.borrow_quota_source,
+                    spot_collateral_eligible=item.spot_collateral_eligible,
+                    spot_collateral_discount_rate=dec_to_str(item.spot_collateral_discount_rate),
+                    spot_collateral_reason=item.spot_collateral_reason,
                     net_apr_pct=quantize_str(item.score.net_apr_pct, 2) or "0.00",
                     breakeven_days=(
                         quantize_str(item.score.breakeven_days, 1)

@@ -349,6 +349,8 @@ def _mock_okx_portfolio_transport(
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if path in {"/api/v5/public/discount-rate-interest-free-quota", "/api/v5/account/collateral-assets"}:
+            return httpx.Response(200, json={"code": "0", "data": []})
         q = request.url.params
         if request_counts is not None:
             request_counts[path] = request_counts.get(path, 0) + 1

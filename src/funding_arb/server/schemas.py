@@ -518,6 +518,9 @@ class ScanOpportunityResponse(BaseModel):
     borrow_available_base: str | None = None
     borrow_available_usdt: str | None = None
     borrow_quota_source: str | None = None
+    spot_collateral_eligible: bool | None = None
+    spot_collateral_discount_rate: str | None = None
+    spot_collateral_reason: str = ""
     net_apr_pct: str
     breakeven_days: str | None = None
     volume_24h_usdt: str

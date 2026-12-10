@@ -401,7 +401,8 @@ body {
   padding: 0;
 }
 
-.inline-filter-bar input:disabled {
+.inline-filter-bar input:disabled,
+.inline-filter-bar select:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }

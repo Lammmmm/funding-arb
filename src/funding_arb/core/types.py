@@ -68,6 +68,15 @@ def extract_base_ccy(symbol: str, quote_ccy: str = "USDT") -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class SpotCollateralInfo:
+    """Account collateral eligibility and the published first-tier discount rate."""
+
+    eligible: bool | None = None
+    discount_rate: Decimal | None = None
+    reason: str = "未核实抵押信息"
+
+
+@dataclass(frozen=True, slots=True)
 class InstrumentMeta:
     """
     Normalized exchange instrument metadata.

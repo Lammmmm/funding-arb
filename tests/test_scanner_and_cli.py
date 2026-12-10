@@ -23,6 +23,8 @@ from funding_arb.strategy.scanner import (
 def _mock_okx_scan_handler(request: httpx.Request) -> httpx.Response:
     path = request.url.path
     q = request.url.params
+    if path in {"/api/v5/public/discount-rate-interest-free-quota", "/api/v5/account/collateral-assets"}:
+        return httpx.Response(200, json={"code": "0", "data": []})
 
     if path == "/api/v5/public/instruments" and q.get("instType") == "SWAP":
         return httpx.Response(

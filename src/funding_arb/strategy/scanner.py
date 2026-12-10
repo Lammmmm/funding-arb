@@ -20,6 +20,7 @@ from funding_arb.core.types import (
     FundingSnapshot,
     OkxAccountProfile,
     PremiumStats,
+    SpotCollateralInfo,
     TickerPriceSnapshot,
     extract_base_ccy,
     format_spot_symbol,
@@ -87,6 +88,9 @@ class MarketOpportunity:
     in_snipe_queue: bool = False
     zone: str = "executable"  # "executable" | "waiting_borrow" | "non_executable"
     risk_level: str = "normal"
+    spot_collateral_eligible: bool | None = None
+    spot_collateral_discount_rate: Decimal | None = None
+    spot_collateral_reason: str = ""
 
 
 def evaluate_funding_opportunity(
@@ -152,8 +156,14 @@ async def scan_funding_opportunities(
     min_borrow_usdt: Decimal | None = None,
     check_borrow_availability: bool = False,
     auth_gateway: "OkxExchangeGateway | BinanceExchangeGateway | None" = None,
+    positive_collateral: str = "all",
 ) -> list[MarketOpportunity]:
     """Scan a single venue's USDT perpetual markets and rank opportunities by net APR."""
+
+    if positive_collateral not in {"all", "eligible", "ineligible"}:
+        raise ValueError("positive_collateral must be all, eligible, or ineligible")
+    if venue != VenueId.OKX and positive_collateral != "all":
+        raise ValueError("正套有效抵押筛选仅支持 OKX")
 
     eff_min_borrow = (
         min_borrow_usdt
@@ -223,6 +233,18 @@ async def scan_funding_opportunities(
     )
 
     dir_norm = direction_filter.lower().strip()
+    collateral: dict[str, SpotCollateralInfo] = {}
+    if venue == VenueId.OKX and dir_norm != "negative":
+        assets = [
+            base for symbol, base, _ in filtered_markets
+            if symbol in funding_map and funding_map[symbol].funding_rate >= 0
+        ]
+        lookup = getattr(auth_gateway or gateway, "get_spot_collateral_info", None)
+        if assets and callable(lookup):
+            try:
+                collateral = await lookup(assets)
+            except GatewayError:
+                pass  # Unknown data is displayed explicitly and cannot match either filter.
     pos_candidates: list[MarketOpportunity] = []
     neg_candidates: list[tuple[FundingSnapshot, str, Decimal, OpportunityScore]] = []
 
@@ -243,6 +265,10 @@ async def scan_funding_opportunities(
             continue
 
         if score.recommended_direction == ArbDirection.POSITIVE:
+            info = collateral.get(base_ccy, SpotCollateralInfo())
+            if (positive_collateral == "eligible" and info.eligible is not True
+                    or positive_collateral == "ineligible" and info.eligible is not False):
+                continue
             pos_candidates.append(
                 MarketOpportunity(
                     symbol=symbol,
@@ -253,6 +279,9 @@ async def scan_funding_opportunities(
                     volume_24h_usdt=vol,
                     score=score,
                     borrow_quota_source="not_needed" if need_borrow_check else "none",
+                    spot_collateral_eligible=info.eligible,
+                    spot_collateral_discount_rate=info.discount_rate,
+                    spot_collateral_reason=info.reason,
                 )
             )
         else:
@@ -536,6 +565,9 @@ async def scan_funding_opportunities(
             borrow_available_base=item.borrow_available_base,
             borrow_available_usdt=item.borrow_available_usdt,
             borrow_quota_source=item.borrow_quota_source,
+            spot_collateral_eligible=item.spot_collateral_eligible,
+            spot_collateral_discount_rate=item.spot_collateral_discount_rate,
+            spot_collateral_reason=item.spot_collateral_reason,
         )
 
     return list(

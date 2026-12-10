@@ -370,6 +370,14 @@
             <option value="negative">仅反向套利</option>
           </select>
         </label>
+        <label id="scan-collateral-wrap" title="仅筛选正套，反套不受影响。计入需公开折算率大于 0 且当前账户已开启该币种抵押；未核实的币种仅在全部中展示。">
+          正套有效抵押
+          <select id="scan-positive-collateral">
+            <option value="all">全部</option>
+            <option value="eligible">计入有效抵押</option>
+            <option value="ineligible">不计入有效抵押</option>
+          </select>
+        </label>
         <label>
           最低 24h 成交额 (U)
           <input id="scan-min-vol" type="text" value="5000000" />
@@ -404,6 +412,7 @@
               <th>#</th>
               <th>永续合约</th>
               <th>推荐方向</th>
+              <th title="当前账户抵押状态；百分比为公开首档折算率，实际折算随持仓档位变化">正套有效抵押</th>
               <th class="num">当期费率</th>
               <th class="num">周期</th>
               <th class="num">合约-现货溢价</th>
@@ -418,7 +427,7 @@
             </tr>
           </thead>
           <tbody id="scan-tbody">
-            <tr><td id="scan-empty-cell" colspan="14" class="empty-cell">点击「扫描机会」获取全市场排行</td></tr>
+            <tr><td id="scan-empty-cell" colspan="15" class="empty-cell">点击「扫描机会」获取全市场排行</td></tr>
           </tbody>
         </table>
       </div>

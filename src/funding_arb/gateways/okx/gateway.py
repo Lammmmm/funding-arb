@@ -33,6 +33,7 @@ from funding_arb.core.precision import base_qty_to_exchange_size, exchange_size_
 from funding_arb.core.types import (
     AccountFeeRates,
     AccountHealth,
+    SpotCollateralInfo,
     AmendOrderRequest,
     BorrowRateSnapshot,
     CandleBar,
@@ -115,6 +116,8 @@ class OkxExchangeGateway(BaseExchangeGateway):
         )
         self.ws = OkxWsManager(credentials=credentials, event_bus=event_bus)
         self._order_cache: dict[str, OrderState] = {}
+        self._collateral_cache: tuple[float, dict[str, SpotCollateralInfo]] | None = None
+        self._collateral_lock = asyncio.Lock()
         self._auto_loan_enabled: bool = False
         self._margin_markets_cache: tuple[float, set[str]] | None = None
         self._spot_markets_cache: tuple[float, dict[str, str]] | None = None
@@ -124,6 +127,66 @@ class OkxExchangeGateway(BaseExchangeGateway):
         self.event_bus.subscribe(OrderState, self._on_ws_order_state)
         self.event_bus.subscribe(OrderBookSnapshot, self._on_ws_orderbook)
         self.ws.set_account_callbacks(on_account=self._on_ws_account_push)
+
+    async def get_spot_collateral_info(self, assets: list[str]) -> dict[str, SpotCollateralInfo]:
+        """Read public tiers and account collateral flags once for the whole scanner.
+
+        An absent/malformed row or failed account lookup is unknown, never proof
+        of eligibility. Explicit empty tiers mean zero collateral value (e.g. VVV).
+        """
+        async with self._collateral_lock:
+            if self._collateral_cache and time.monotonic() - self._collateral_cache[0] < 30:
+                cached = self._collateral_cache[1]
+                return {ccy: cached.get(ccy, SpotCollateralInfo()) for ccy in assets}
+            rows = await self.http.get("/api/v5/public/discount-rate-interest-free-quota")
+            flags: dict[str, bool] = {}
+            flags_ok = False
+            if self.credentials.api_key and not self.credentials.simulated:
+                try:
+                    account_rows = await self.http.get("/api/v5/account/collateral-assets", auth=True)
+                    flags = {
+                        str(r["ccy"]).upper(): r["collateralEnabled"] for r in account_rows
+                        if r.get("ccy") and isinstance(r.get("collateralEnabled"), bool)
+                    }
+                    flags_ok = True
+                except GatewayError:
+                    logger.warning("Scanner could not verify account collateral flags")
+            info: dict[str, SpotCollateralInfo] = {}
+            for row in rows:
+                ccy = str(row.get("ccy") or "").upper()
+                if not ccy:
+                    continue
+                tiers = row.get("details")
+                rate: Decimal | None = None
+                if isinstance(tiers, list):
+                    if not tiers:
+                        rate = Decimal("0")
+                    else:
+                        try:
+                            ordered = sorted(tiers, key=lambda t: int(t["tier"]))
+                            rates = [Decimal(t["discountRate"]) for t in ordered]
+                            if (Decimal(ordered[0]["minAmt"]) == 0
+                                    and all(r.is_finite() and 0 <= r <= 1 for r in rates)):
+                                rate = rates[0]
+                        except (KeyError, TypeError, ValueError, InvalidOperation):
+                            pass
+                if rate == 0:
+                    value = SpotCollateralInfo(False, rate, "该币种抵押折算率为 0，不计入有效抵押")
+                elif flags.get(ccy) is False:
+                    value = SpotCollateralInfo(False, rate, "当前账户未开启该币种抵押")
+                elif rate is not None and flags.get(ccy) is True:
+                    reason = "当前账户已开启抵押；展示公开首档折算率，实际折算随持仓档位变化"
+                    if row.get("colRes") == "2":
+                        reason += "；平台新增抵押受限，可能影响新订单"
+                    value = SpotCollateralInfo(True, rate, reason)
+                else:
+                    reason = "未核实该币种抵押阶梯" if rate is None else "未核实当前账户抵押开关"
+                    value = SpotCollateralInfo(None, rate, reason)
+                info[ccy] = value
+            # Failed account reads are not cached as a verified account snapshot.
+            if flags_ok or not self.credentials.api_key:
+                self._collateral_cache = (time.monotonic(), info)
+            return {ccy: info.get(ccy, SpotCollateralInfo()) for ccy in assets}
 
     async def _on_ws_orderbook(self, snapshot: OrderBookSnapshot) -> None:
         inst = snapshot.inst_type or (

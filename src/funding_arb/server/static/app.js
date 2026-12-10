@@ -329,6 +329,7 @@
     if (scanTitle) {
       scanTitle.textContent = `${label} 实盘公开资金费率`;
     }
+    syncCollateralFilter();
     const pfEmpty = document.getElementById("portfolio-empty-cell");
     if (pfEmpty) {
       pfEmpty.textContent =
@@ -2002,10 +2003,31 @@
     return '<span class="text-muted">--</span>';
   }
 
+  function syncCollateralFilter() {
+    const select = document.getElementById("scan-positive-collateral");
+    if (select) {
+      select.disabled = state.venue !== "okx" || document.getElementById("scan-direction").value === "negative";
+    }
+  }
+
+  function renderSpotCollateralCell(row) {
+    if (row.direction !== "positive" || state.venue !== "okx") return '<span class="text-muted">--</span>';
+    const title = escapeHtml(row.spot_collateral_reason || "未核实抵押信息");
+    if (row.spot_collateral_eligible === true) {
+      const rate = row.spot_collateral_discount_rate;
+      const suffix = rate != null ? ` · ${(Number(rate) * 100).toFixed(2)}%` : "";
+      return `<span class="text-pos" title="${title}">计入${escapeHtml(suffix)}</span>`;
+    }
+    if (row.spot_collateral_eligible === false) {
+      return `<span class="text-warn" title="${title}">不计入</span>`;
+    }
+    return `<span class="text-muted" title="${title}">未核实</span>`;
+  }
+
   function renderScanRows(rows) {
     const tbody = document.getElementById("scan-tbody");
     if (!rows || rows.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="14" class="empty-cell">未找到符合筛选条件的套利机会</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="15" class="empty-cell">未找到符合筛选条件的套利机会（未核实抵押状态的正套仅在“全部”中展示）</td></tr>';
       return;
     }
     tbody.innerHTML = rows
@@ -2025,6 +2047,7 @@
               <td>${escapeHtml(r.rank)}</td>
               <td class="mono"><strong>${escapeHtml(r.perp_symbol)}</strong></td>
               <td>${dirTag}</td>
+              <td>${renderSpotCollateralCell(r)}</td>
               <td class="num">${escapeHtml(r.funding_rate_pct)}%</td>
               <td class="num">${escapeHtml(r.interval_hours)}h</td>
               <td class="num">${renderPremiumCell(r)}</td>
@@ -2073,11 +2096,13 @@
     const feeBps = document.getElementById("scan-fee-bps").value.trim();
     const top = document.getElementById("scan-top").value;
     const onlyBorrowable = Boolean(document.getElementById("scan-only-borrowable")?.checked);
+    const collateralSelect = document.getElementById("scan-positive-collateral");
+    const positiveCollateral = collateralSelect && !collateralSelect.disabled ? collateralSelect.value : "all";
     const minBorrowUsdt = (document.getElementById("scan-min-borrow-usdt")?.value || "").trim();
     const reqVenue = state.venue;
     const reqSeq = state.venueSwitchSeq;
 
-    tbody.innerHTML = `<tr><td colspan="14" class="empty-cell">正在扫描 ${escapeHtml(venueLabel())} 全市场资金费率、溢价与可借币额度...</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="15" class="empty-cell">正在扫描 ${escapeHtml(venueLabel())} 全市场资金费率、有效抵押与可借币额度...</td></tr>`;
     try {
       const params = new URLSearchParams({
         top: String(top),
@@ -2087,6 +2112,7 @@
         holding_days: holdingDays,
         check_borrow: "true",
         only_borrowable: onlyBorrowable ? "true" : "false",
+        positive_collateral: positiveCollateral,
       });
       if (onlyBorrowable && minBorrowUsdt !== "") {
         params.set("min_borrow_usdt", minBorrowUsdt);
@@ -2099,7 +2125,7 @@
       renderScanRows(rows);
     } catch (err) {
       if (reqVenue === state.venue && reqSeq === state.venueSwitchSeq) {
-        tbody.innerHTML = `<tr><td colspan="14" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="15" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
       }
     }
   }
@@ -3148,7 +3174,7 @@
       renderScanRows(cachedScan);
     } else {
       document.getElementById("scan-tbody").innerHTML =
-        `<tr><td id="scan-empty-cell" colspan="14" class="empty-cell">点击「扫描机会」获取 ${escapeHtml(venueLabel())} 全市场排行</td></tr>`;
+        `<tr><td id="scan-empty-cell" colspan="15" class="empty-cell">点击「扫描机会」获取 ${escapeHtml(venueLabel())} 全市场排行</td></tr>`;
     }
 
     state.capital.lastData = null;
@@ -3389,6 +3415,8 @@
       e.preventDefault();
       runScanner();
     });
+    document.getElementById("scan-direction").addEventListener("change", syncCollateralFilter);
+    syncCollateralFilter();
     const borrowCheckEl = document.getElementById("scan-only-borrowable");
     const minBorrowInputEl = document.getElementById("scan-min-borrow-usdt");
     if (borrowCheckEl && minBorrowInputEl) {
