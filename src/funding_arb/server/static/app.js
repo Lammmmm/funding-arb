@@ -1980,7 +1980,8 @@
       if (r.borrow_supported === false) return `<span class="text-muted" title="${tip}">--</span>`;
       if (r.borrow_available_usdt == null) return `<span class="text-muted" title="${tip}">未核实</span>`;
       const amount = Number(r.borrow_available_usdt);
-      return `<span class="${amount > 0 ? "text-pos" : "text-warn"}" title="${tip}">${escapeHtml(r.borrow_available_usdt)} U</span>`;
+      const display = amount > 0 && amount < 0.01 ? "<0.01" : r.borrow_available_usdt;
+      return `<span class="${amount > 0 ? "text-pos" : "text-warn"}" title="${tip}">${escapeHtml(display)} U</span>`;
     }
     const src = r.borrow_quota_source || "";
     if (r.direction === "positive" || src === "not_needed") {

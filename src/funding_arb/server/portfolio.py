@@ -1062,7 +1062,9 @@ class VenuePortfolioService:
                     borrow_cost_apr_pct=quantize_str(item.score.borrow_cost_apr_pct, 2) or "0.00",
                     borrow_available_base=dec_to_str(item.borrow_available_base),
                     borrow_available_usdt=(
-                        quantize_str(item.borrow_available_usdt, 2)
+                        (dec_to_str(item.borrow_available_usdt)
+                         if 0 < item.borrow_available_usdt < Decimal("0.01")
+                         else quantize_str(item.borrow_available_usdt, 2))
                         if item.borrow_available_usdt is not None
                         else None
                     ),

@@ -13,6 +13,7 @@ from funding_arb.core.events import AsyncEventBus
 from funding_arb.core.exceptions import GatewayError
 from funding_arb.core.types import BorrowRateSnapshot, FundingSnapshot, now_ms
 from funding_arb.gateways.okx.gateway import OkxExchangeGateway
+from funding_arb.server.portfolio import VenuePortfolioService
 from funding_arb.strategy.scanner import scan_funding_opportunities
 
 D = Decimal
@@ -141,6 +142,29 @@ async def test_confirmed_zero_needs_no_price_to_display_zero_usdt():
     rows = await _scan(gw, "zero")
     assert {r.base_ccy for r in rows} == {"ZERO", "NEGZERO"}
     assert all(r.borrow_available_usdt == 0 for r in rows)
+
+
+@pytest.mark.asyncio
+async def test_tiny_positive_capacity_is_not_serialized_as_zero(monkeypatch):
+    gw = _BorrowScanGateway()
+    async def tiny_loan(pairs):
+        return {"ZERO-USDT": D("0"), "HAS-USDT": D("0.00000001")}, {}
+    gw.get_max_loan_detailed = tiny_loan
+    items = await _scan(gw)
+    async def scan(*args, **kwargs):
+        return items
+    async def market():
+        return gw
+    monkeypatch.setattr("funding_arb.server.portfolio.scan_funding_opportunities", scan)
+    service = object.__new__(VenuePortfolioService)
+    service.venue = VenueId.OKX
+    service.simulated = True
+    service._get_market_gateway = market
+    result = {r.base_ccy: r for r in await service.scan_opportunities()}
+    assert result["HAS"].borrow_availability_status == "available"
+    assert D(result["HAS"].borrow_available_usdt) == D("0.000001")
+    assert result["ZERO"].borrow_availability_status == "zero"
+    assert result["ZERO"].borrow_available_usdt == "0.00"
 
 
 @pytest.mark.asyncio
