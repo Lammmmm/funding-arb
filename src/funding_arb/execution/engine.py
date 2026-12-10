@@ -1603,7 +1603,7 @@ class ArbitrageExecutionEngine:
             self._admission_job.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await self._admission_job
-        if ledger.snapshot()["owner"] != owner:
+        if not ledger.has_owner(owner):
             ledger.clear_wait(owner)
             return
         try:

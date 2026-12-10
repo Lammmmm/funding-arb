@@ -631,7 +631,14 @@ class Evaluator:
         if limits["single_leg"] == ZERO:
             reasons.append("单腿先成交压力测试未达到减仓安全线")
         if capacity == 0 and not reasons:
-            reasons.append(f"{bottleneck} 约束下可新增规模为零")
+            if bottleneck == "reserved":
+                reasons.append(
+                    f"在途任务预占 {other_reserved_usd:.2f} USD，"
+                    f"{min(valid, key=valid.get)} 约束容量 {min(valid.values()):.2f} USD，"
+                    "扣除预占后不足双腿最小委托数量，等待对账或额度恢复"
+                )
+            else:
+                reasons.append(f"{bottleneck} 约束下可新增规模为零")
 
         origin_map = {
             "MM": ("internal", "系统风控 (核心安全线)"),
