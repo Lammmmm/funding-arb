@@ -2093,7 +2093,6 @@
     const direction = document.getElementById("scan-direction").value;
     const minVol = document.getElementById("scan-min-vol").value.trim();
     const holdingDays = document.getElementById("scan-holding-days").value.trim();
-    const feeBps = document.getElementById("scan-fee-bps").value.trim();
     const top = document.getElementById("scan-top").value;
     const onlyBorrowable = Boolean(document.getElementById("scan-only-borrowable")?.checked);
     const collateralSelect = document.getElementById("scan-positive-collateral");
@@ -2108,7 +2107,6 @@
         top: String(top),
         min_volume: minVol,
         direction,
-        fee_bps: feeBps,
         holding_days: holdingDays,
         check_borrow: "true",
         only_borrowable: onlyBorrowable ? "true" : "false",

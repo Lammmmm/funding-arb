@@ -1077,7 +1077,6 @@ def create_app(
         top: int = Query(default=15, ge=1, le=100),
         min_volume: str = Query(default="5000000"),
         direction: str = Query(default="all"),
-        fee_bps: str = Query(default="12"),
         holding_days: str = Query(default="7"),
         only_borrowable: bool = Query(default=False),
         min_borrow_usdt: str | None = Query(default=None),
@@ -1094,7 +1093,6 @@ def create_app(
             )
         try:
             min_vol_dec = Decimal(min_volume.strip())
-            fee_bps_dec = Decimal(fee_bps.strip())
             hold_days_dec = Decimal(holding_days.strip())
             min_borrow_dec = (
                 Decimal(min_borrow_usdt.strip())
@@ -1107,15 +1105,13 @@ def create_app(
             ) from exc
         if (
             not min_vol_dec.is_finite()
-            or not fee_bps_dec.is_finite()
             or not hold_days_dec.is_finite()
             or min_vol_dec < Decimal("0")
-            or fee_bps_dec < Decimal("0")
             or hold_days_dec <= Decimal("0")
         ):
             raise HTTPException(
                 status_code=400,
-                detail="min_volume and fee_bps must be >= 0, holding_days must be > 0",
+                detail="min_volume must be >= 0, holding_days must be > 0",
             )
         if min_borrow_dec is not None and (
             not min_borrow_dec.is_finite() or min_borrow_dec < Decimal("0")
@@ -1129,7 +1125,6 @@ def create_app(
                 top=top,
                 min_volume=min_vol_dec,
                 direction=dir_norm,
-                fee_bps=fee_bps_dec,
                 holding_days=hold_days_dec,
                 only_borrowable=only_borrowable,
                 min_borrow_usdt=min_borrow_dec,

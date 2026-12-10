@@ -357,7 +357,7 @@
       <div class="panel-header">
         <div>
           <h2 id="scan-title">OKX 实盘公开资金费率</h2>
-          <p class="panel-desc">点击任意行自动填充右侧任务下单表单（已扣除反套借币成本与往返手续费摊销）</p>
+          <p class="panel-desc">点击任意行自动填充右侧任务下单表单（净APR已扣除反套借币成本，未扣交易手续费；交易费用见详情）</p>
         </div>
       </div>
 
@@ -385,10 +385,6 @@
         <label class="hidden">
           持有天数
           <input id="scan-holding-days" type="text" value="7" />
-        </label>
-        <label class="hidden">
-          往返费率 (bps)
-          <input id="scan-fee-bps" type="text" value="12" />
         </label>
         <label class="hidden">
           Top N
@@ -420,8 +416,8 @@
               <th class="num">毛APR%</th>
               <th class="num">借币APR%</th>
               <th class="num">反套可借(U)</th>
-              <th class="num">净APR%</th>
-              <th class="num">回本(天)</th>
+              <th class="num" title="资金费收益扣除反套借币成本，未扣交易手续费">净APR%</th>
+              <th class="num" title="扫描不估算交易费用；往返成本和回本测算请查看详情">回本(天)</th>
               <th class="num">24h成交额(M)</th>
               <th>详情</th>
             </tr>

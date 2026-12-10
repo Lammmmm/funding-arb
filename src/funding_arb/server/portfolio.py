@@ -1000,7 +1000,6 @@ class VenuePortfolioService:
         top: int = 15,
         min_volume: Decimal = Decimal("5000000"),
         direction: str = "all",
-        fee_bps: Decimal = Decimal("12"),
         holding_days: Decimal = Decimal("7"),
         only_borrowable: bool = False,
         min_borrow_usdt: Decimal | None = None,
@@ -1024,7 +1023,7 @@ class VenuePortfolioService:
             min_volume_24h_usdt=min_volume,
             direction_filter=direction,
             top_n=top,
-            round_trip_fee_bps=fee_bps,
+            round_trip_fee_bps=Decimal("0"),
             holding_days_assumption=holding_days,
             include_premium_history=True,
             history_fetcher=lambda spot_sym, perp_sym, spot_px, perp_px: (
@@ -1070,11 +1069,9 @@ class VenuePortfolioService:
                     spot_collateral_discount_rate=dec_to_str(item.spot_collateral_discount_rate),
                     spot_collateral_reason=item.spot_collateral_reason,
                     net_apr_pct=quantize_str(item.score.net_apr_pct, 2) or "0.00",
-                    breakeven_days=(
-                        quantize_str(item.score.breakeven_days, 1)
-                        if item.score.breakeven_days is not None
-                        else None
-                    ),
+                    # Without a transaction-cost estimate, zero days would imply
+                    # a free round trip. Keep payback estimates in opportunity detail.
+                    breakeven_days=None,
                     volume_24h_usdt=quantize_str(item.volume_24h_usdt, 0) or "0",
                     **prem_fields,
                 )

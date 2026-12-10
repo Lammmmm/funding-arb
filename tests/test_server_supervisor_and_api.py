@@ -751,6 +751,18 @@ def test_scan_uses_public_live_market_without_account_credentials(tmp_path: Path
         assert rows[0]["premium_bps"] == "-10.00"
         assert rows[0]["premium_24h_avg_pct"] == "-0.2000"
         assert rows[0]["premium_7d_avg_pct"] == "-0.2000"
+        # Public ranking has no fixed transaction-fee assumption or fee query parameter.
+        for row in rows:
+            assert Decimal(row["net_apr_pct"]) == (
+                Decimal(row["gross_funding_apr_pct"]) - Decimal(row["borrow_cost_apr_pct"])
+            )
+            assert row["breakeven_days"] is None
+        scan_params = app.openapi()["paths"]["/api/scan"]["get"]["parameters"]
+        assert "fee_bps" not in {param["name"] for param in scan_params}
+        # An old bookmarked URL cannot reintroduce the deleted fixed-fee deduction.
+        legacy = client.get("/api/scan?top=5&min_volume=1000000&fee_bps=12")
+        assert legacy.status_code == 200
+        assert [r["net_apr_pct"] for r in legacy.json()] == [r["net_apr_pct"] for r in rows]
 
 
 def test_premium_history_api_and_cache(tmp_path: Path) -> None:
