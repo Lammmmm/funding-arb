@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-10 · OKX 现货 tdMode 修复
+
+- 修正跨币种/组合保证金账户的普通现货下单模式：包括不支持借币的 VVV 在内均使用 `cross`，不再按 MARGIN 市场目录回退 `cash`。现货/合约账户继续使用 `cash`。
+- 保留现货市价单基础币计量、合约张数转换、手续费、幂等与对冲锁。新增账户模式、买卖方向、Maker/市价单组合回归。
+- 东京 VPS 官方 `order-precheck` 实测 VVV `cross` 通过、`cash` 被拒绝；验收只做预检查，不创建实盘订单。部署与回滚记录见 `docs/2026-12-10-okx-tdmode-hotfix.md`。
+
 ## [0.2.1] - 2026-12-07 (V2.1 实盘安全专项审查与修复)
 
 ### Fixed / Security Hardening

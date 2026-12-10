@@ -891,13 +891,14 @@ def test_okx_auto_loan_enable_and_failure_blocking() -> None:
 
 
 
-def test_spot_order_uses_cash_td_mode_in_spot_account_mode():
+@pytest.mark.parametrize("acct_lv", ["1", "2"])
+def test_spot_order_uses_cash_td_mode_in_spot_and_futures_account_modes(acct_lv):
     posted: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path == "/api/v5/account/config":
-            return httpx.Response(200, json={"code": "0", "data": [{"acctLv": "1"}]})
+            return httpx.Response(200, json={"code": "0", "data": [{"acctLv": acct_lv}]})
         if path == "/api/v5/account/risk-state":
             return httpx.Response(200, json={"code": "0", "data": [{}]})
         if path == "/api/v5/public/instruments":
@@ -923,21 +924,21 @@ def test_spot_order_uses_cash_td_mode_in_spot_account_mode():
     assert posted[0]["tdMode"] == "cash"
 
 
-def test_spot_order_td_mode_cross_only_for_margin_markets_in_multi_ccy_mode():
+@pytest.mark.parametrize("acct_lv", ["3", "4"])
+@pytest.mark.parametrize("side", [OrderSide.BUY, OrderSide.SELL])
+@pytest.mark.parametrize("order_type", [OrderType.MARKET, OrderType.POST_ONLY])
+def test_spot_order_uses_cross_without_requiring_a_margin_market(acct_lv, side, order_type):
     posted: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         q = request.url.params
         if path == "/api/v5/account/config":
-            return httpx.Response(200, json={"code": "0", "data": [{"acctLv": "3"}]})
+            return httpx.Response(200, json={"code": "0", "data": [{"acctLv": acct_lv}]})
         if path == "/api/v5/account/risk-state":
             return httpx.Response(200, json={"code": "0", "data": [{}]})
         if path == "/api/v5/public/instruments" and q.get("instType") == "MARGIN":
-            # VVV has no margin market (OKX answers 50049 for it).
-            return httpx.Response(200, json={"code": "0", "data": [
-                {"instId": "BTC-USDT", "quoteCcy": "USDT", "state": "live"}
-            ]})
+            pytest.fail("SPOT trade mode must not depend on the MARGIN market catalog")
         if path == "/api/v5/public/instruments":
             inst_id = q.get("instId")
             base = inst_id.split("-")[0]
@@ -957,11 +958,21 @@ def test_spot_order_td_mode_cross_only_for_margin_markets_in_multi_ccy_mode():
         for sym in ("BTC-USDT", "VVV-USDT"):
             await gw.place_order(OrderRequest(
                 client_order_id="c1", venue=VenueId.OKX, symbol=sym, inst_type=InstrumentType.SPOT,
-                side=OrderSide.BUY, order_type=OrderType.MARKET, qty_base=Decimal("1"),
+                side=side, order_type=order_type, qty_base=Decimal("1"),
+                price=Decimal("25") if order_type == OrderType.POST_ONLY else None,
             ))
 
     asyncio.run(_run())
     assert [(p["instId"], p["tdMode"]) for p in posted] == [
         ("BTC-USDT", "cross"),
-        ("VVV-USDT", "cash"),
+        ("VVV-USDT", "cross"),
     ]
+    for payload in posted:
+        assert "ccy" not in payload
+        assert "reduceOnly" not in payload
+        if order_type == OrderType.MARKET:
+            assert payload["tgtCcy"] == "base_ccy"
+        else:
+            assert payload["ordType"] == "post_only"
+            assert payload["px"] == "25"
+            assert "tgtCcy" not in payload
