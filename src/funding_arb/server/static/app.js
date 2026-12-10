@@ -3589,6 +3589,13 @@
   function displayRiskPolicy(policy) {
     const fields = v2el("fields");
     fields.replaceChildren();
+    const stressGateLabel = document.createElement("label");
+    const stressGateInput = document.createElement("input");
+    stressGateInput.type = "checkbox";
+    stressGateInput.name = "stress_hard_gate";
+    stressGateInput.checked = policy.stress_hard_gate !== false;
+    stressGateLabel.append(stressGateInput, "压力测试限制新增仓位（关闭后只告警；MM、IMR、资金与单腿保护仍生效）");
+    fields.append(stressGateLabel);
     for (const [key, label] of Object.entries(riskFields)) {
       const wrapper = document.createElement("label");
       wrapper.textContent = label;
@@ -3606,7 +3613,7 @@
       const input = document.createElement("input");
       input.type = "checkbox"; input.name = "scenario"; input.value = key;
       input.checked = policy.enforced.includes(key); input.disabled = key === "standard";
-      wrapper.append(input, label + "采用配置压力线（所有场景至少达到减仓线）");
+      wrapper.append(input, label + "采用配置压力线（压力门禁关闭时只告警）");
       fields.append(wrapper);
     }
   }
@@ -3672,6 +3679,18 @@
     status.textContent = "风险等级 " + ({normal:"正常",cautious:"谨慎",warning:"警戒",reduce:"减仓",emergency:"紧急"}[r.level]) +
       " · 首要卡点 " + (limits[r.bottleneck] || r.bottleneck) + originTxt + " · 数据时间 " + new Date(r.ts_ms).toLocaleString();
     out.prepend(title,status);
+    if (r.stress_hard_gate === false) {
+      const mode = document.createElement("p");
+      mode.textContent = "当前按实时及开仓后 MM 等门禁计算额度，组合压力测试仅告警。压测模式下参考容量 " + fmtRisk(r.stress_reference_capacity_usd) + " USD。";
+      out.append(mode);
+      if (Array.isArray(r.stress_alerts) && r.stress_alerts.length) {
+        const warning = document.createElement("p");
+        warning.className = "text-warning";
+        const scenarioNames = {light:"轻度波动",standard:"标准波动",medium:"中度波动",extreme_up:"上涨 100%",tail_up:"上涨 200%",extreme_down:"下跌 80%"};
+        warning.textContent = "压力告警：" + r.stress_alerts.map(a => (scenarioNames[a.scenario] || a.scenario) + "（" + a.scope + "，MM " + fmtRisk(a.mm,100) + "%）").join("；");
+        out.append(warning);
+      }
+    }
     if (Array.isArray(r.actionable_remediation) && r.actionable_remediation.length) {
       const tip = document.createElement("p");
       tip.textContent = "解锁建议：" + r.actionable_remediation.join("；");
@@ -3792,6 +3811,7 @@
       const policy = {enforced: []};
       for (const input of v2el("fields").querySelectorAll("input")) {
         if(input.name === "scenario") { if(input.checked) policy.enforced.push(input.value); }
+        else if (input.name === "stress_hard_gate") policy.stress_hard_gate = input.checked;
         else if (input.value !== "") policy[input.name] = input.value;
         else if (optionalRiskFields.has(input.name)) policy[input.name] = null;
       }

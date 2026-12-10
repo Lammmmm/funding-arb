@@ -33,6 +33,7 @@ class RiskPolicy(BaseModel):
     recovery: Decimal = D("4")
     max_imr_pct: Decimal = Field(default=D("92"), gt=0, le=100)
     reserve_pct: Decimal = Field(default=D("8"), ge=0, lt=100)
+    stress_hard_gate: bool = True
     stress_floor: Decimal = Field(default=D("3"), ge=3)
     extreme_stress_floor: Decimal = Field(default=D("3"), ge=D("1.2"), le=D("10"))
     concentration_pct: Decimal = Field(default=D("35"), gt=0, le=100)
@@ -474,6 +475,9 @@ class Evaluator:
             return D(lo) / 100
 
         limits = {k: bound(k) for k in ("MM", "IMR", "available", "stress", "single_leg")}
+        stress_reference_capacity = limits["stress"]
+        if not p.stress_hard_gate:
+            limits["stress"] = None  # Still evaluated and reported; no portfolio-stress admission cap.
         limits["concentration"] = bound("concentration") if single_coin_cap_active else None
         mm_reduce = bound("MM_reduce")
         avail_raw = bound("available_raw")
@@ -504,7 +508,7 @@ class Evaluator:
             mm_post_open_usdt=limits["MM"],
             mm_stress_standard_usdt=stress_standard,
             mm_stress_extreme_usdt=stress_extreme,
-            mm_stress_usdt=limits["stress"],
+            mm_stress_usdt=stress_reference_capacity,
             avail_raw_exchange_usdt=avail_raw,
             tier_cap_usdt=tier_cap,
             in_bootstrap=in_bootstrap,
@@ -740,6 +744,14 @@ class Evaluator:
             + (min(abs(spot), abs(perp)) * self.target.px if spot * perp < 0 else ZERO)
         )
         forecast_stress = self.stress(amount, SCENARIOS)
+        stress_alerts = []
+        for name, result in forecast_stress.items():
+            floor = p.scenario_floor(name) if name in p.enforced else p.reduce
+            if result["equity"] <= ZERO or (result["mm"] is not None and result["mm"] < floor):
+                stress_alerts.append(dict(
+                    scenario=name, mm=result["mm"], floor=floor, scope=result["scope"],
+                    move=result["move"], equity=result["equity"],
+                ))
         return dict(
             max_open=capacity,
             minimum_open=minimum,
@@ -788,5 +800,8 @@ class Evaluator:
             projected_delta=after.delta,
             projected_gross_leverage=after.gross / after.equity if after.equity > 0 else None,
             stress=forecast_stress,
+            stress_hard_gate=p.stress_hard_gate,
+            stress_reference_capacity_usd=details["mm_stress_usdt"],
+            stress_alerts=stress_alerts,
             ts_ms=f.ts_ms,
         )
