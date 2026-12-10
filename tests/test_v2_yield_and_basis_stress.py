@@ -3,6 +3,7 @@
 from decimal import Decimal
 
 import httpx
+from okx_test_transport import OkxMockTransport
 import pytest
 
 from funding_arb.config.loader import ExchangeCredentials
@@ -297,7 +298,7 @@ async def test_v2_scanner_ranks_by_executable_daily_profit_over_raw_apr() -> Non
             return httpx.Response(200, json={"code": "0", "data": [{"atRisk": "false"}]})
         return httpx.Response(200, json={"code": "0", "data": []})
 
-    transport = httpx.MockTransport(_handler)
+    transport = OkxMockTransport(_handler)
     pub_gw = OkxExchangeGateway(ExchangeConfig(), ExchangeCredentials("", "", simulated=False), AsyncEventBus(), http_transport=transport)
     auth_gw = OkxExchangeGateway(ExchangeConfig(), ExchangeCredentials("k", "s", "p", simulated=False), AsyncEventBus(), http_transport=transport)
     await pub_gw.connect()

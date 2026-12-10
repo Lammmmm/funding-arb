@@ -5,6 +5,7 @@ from decimal import Decimal
 import json
 
 import httpx
+from okx_test_transport import OkxMockTransport
 import pytest
 
 from funding_arb.config.loader import ExchangeCredentials
@@ -234,7 +235,7 @@ async def test_okx_gateway_spot_manual_borrow_blocked_in_cross_margin_and_rate_l
         ExchangeConfig(venue=VenueId.OKX),
         ExchangeCredentials("k", "s", "p", simulated=True),
         AsyncEventBus(),
-        http_transport=httpx.MockTransport(_handler),
+        http_transport=OkxMockTransport(_handler),
         rate_limiter=limiter,
     )
     await gw.connect()

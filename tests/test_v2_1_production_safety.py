@@ -11,6 +11,7 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 import httpx
+from okx_test_transport import OkxMockTransport
 import pytest
 
 from funding_arb.config.loader import ExchangeCredentials
@@ -737,7 +738,7 @@ def test_p0_3_hard_300_pct_margin_gate_blocks_both_v1_and_v2(tmp_path: Path) -> 
             return httpx.Response(200, json={"code": "0", "data": [{"asks": [["100.1", "50", "0", "1"]], "bids": [["100.0", "50", "0", "1"]], "ts": str(now_ms())}]})
         return httpx.Response(200, json={"code": "0", "data": []})
 
-    transport = httpx.MockTransport(_handler)
+    transport = OkxMockTransport(_handler)
     app = create_app(
         db_path=tmp_path / "p0_3.sqlite3",
         dashboard_token="",
@@ -989,7 +990,7 @@ def test_p1_2_p1_3_auto_enqueue_and_real_bills_daily_report(tmp_path: Path) -> N
             return httpx.Response(200, json={"code": "0", "data": [{"ccy": "SOL", "interest": "0.01", "ts": str(cur_ms)}]})
         return httpx.Response(200, json={"code": "0", "data": []})
 
-    transport = httpx.MockTransport(_handler)
+    transport = OkxMockTransport(_handler)
     app = create_app(
         db_path=tmp_path / "p1_api.sqlite3",
         dashboard_token="",

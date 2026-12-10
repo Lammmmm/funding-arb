@@ -4,6 +4,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import httpx
+from okx_test_transport import OkxMockTransport
 import pytest
 
 from funding_arb.config.loader import ExchangeCredentials
@@ -174,7 +175,7 @@ async def test_max_loan_detailed_only_treats_confirmed_valid_zero_as_zero(raw):
         return httpx.Response(200, json={"code": "0", "data": [{"instId": "SOL-USDT", "side": "sell", "maxLoan": raw}]})
     gw = OkxExchangeGateway(
         ExchangeConfig(), ExchangeCredentials("test", "secret", "pass", simulated=False),
-        AsyncEventBus(), http_transport=httpx.MockTransport(handler),
+        AsyncEventBus(), http_transport=OkxMockTransport(handler),
     )
     try:
         loans, errors = await gw.get_max_loan_detailed(["SOL-USDT"])

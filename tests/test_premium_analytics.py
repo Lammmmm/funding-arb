@@ -3,6 +3,7 @@
 import asyncio
 from decimal import Decimal
 import httpx
+from okx_test_transport import OkxMockTransport
 import pytest
 
 from funding_arb.config.loader import ExchangeCredentials
@@ -235,7 +236,7 @@ def test_gateway_tickers_candles_and_fetch_history() -> None:
             ExchangeConfig(venue=VenueId.OKX),
             ExchangeCredentials("", "", simulated=False),
             AsyncEventBus(),
-            http_transport=httpx.MockTransport(handler),
+            http_transport=OkxMockTransport(handler),
         )
         await gw.connect()
         try:

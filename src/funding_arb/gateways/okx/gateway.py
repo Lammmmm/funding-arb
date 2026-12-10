@@ -114,7 +114,10 @@ class OkxExchangeGateway(BaseExchangeGateway):
             transport=http_transport,
             rate_limiter=rate_limiter,
         )
-        self.ws = OkxWsManager(credentials=credentials, event_bus=event_bus)
+        self.ws = OkxWsManager(
+            credentials=credentials, event_bus=event_bus,
+            timestamp_provider=self.http.clock.ws_timestamp, sync_time=self.http.sync_time,
+        )
         self._order_cache: dict[str, OrderState] = {}
         self._collateral_cache: tuple[float, dict[str, SpotCollateralInfo]] | None = None
         self._collateral_lock = asyncio.Lock()

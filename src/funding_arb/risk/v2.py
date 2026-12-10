@@ -594,8 +594,15 @@ class Evaluator:
         f, p = self.f, self.p
         reasons = list(f.issues)
         level = p.level(f.mm) if f.mm is not None else "normal"
-        if not 0 <= now_ms - f.ts_ms <= 20_000:
-            reasons.append("账户快照已过期或时间戳异常")
+        snapshot_age_ms = now_ms - f.ts_ms
+        if snapshot_age_ms > 20_000:
+            reasons.append(
+                f"风控快照已过期（最旧数据距今 {snapshot_age_ms} 毫秒，上限 20000 毫秒），等待重新采样"
+            )
+        elif snapshot_age_ms < 0:
+            reasons.append(
+                f"风控快照时间领先本机 {-snapshot_age_ms} 毫秒，请检查交易所校时"
+            )
         if f.equity <= 0 or f.mm is None and f.mmr > 0:
             reasons.append("有效权益或官方 MM 缺失")
         if f.mm is not None and f.mm < p.post_open:

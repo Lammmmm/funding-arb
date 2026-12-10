@@ -1,15 +1,18 @@
 """Async HTTP client and HMAC-SHA256 signer for OKX V5 REST API."""
 
 import base64
+import asyncio
 from collections.abc import Callable
 from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
+import time
 from typing import Any
 from urllib.parse import urlencode
 
 import httpx
+from loguru import logger
 
 from funding_arb.config.loader import ExchangeCredentials
 from funding_arb.core.exceptions import (
@@ -31,6 +34,7 @@ from funding_arb.gateways.okx.constants import (
     OKX_ERR_TRANSIENT_CODES,
     OKX_REST_URL,
 )
+from funding_arb.gateways.okx.clock import OkxServerClock
 from funding_arb.gateways.okx.rate_limiter import (
     OkxRateLimiter,
     build_identity_key,
@@ -78,6 +82,10 @@ def raise_for_okx_error(code: str, msg: str) -> None:
     raise GatewayError(text, code=code, retryable=False, outcome_unknown=False)
 
 
+class _TimestampRejected(GatewayError):
+    """Top-level authentication rejection: no order or batch item was executed."""
+
+
 class OkxHttpClient:
     """Async httpx wrapper implementing OKX V5 signing, demo-trading headers, and error mapping."""
 
@@ -91,6 +99,7 @@ class OkxHttpClient:
         timestamp_provider: Callable[[], str] | None = None,
         rate_limiter: OkxRateLimiter | None = None,
         uid: str = "",
+        time_sync_interval_ms: int = 60_000,
     ) -> None:
         if not isinstance(credentials.simulated, bool):
             raise ConfigValidationError(
@@ -100,7 +109,12 @@ class OkxHttpClient:
         self.base_url = base_url.rstrip("/")
         self.timeout_sec = timeout_sec
         self._transport = transport
-        self._timestamp_provider = timestamp_provider or utc_iso_timestamp
+        self.clock = OkxServerClock()
+        self._timestamp_provider = timestamp_provider or self.clock.iso_timestamp
+        self._auto_sync_time = timestamp_provider is None
+        self._time_sync_interval_ms = time_sync_interval_ms
+        self._time_sync_lock = asyncio.Lock()
+        self._time_sync_generation = 0
         self.rate_limiter = rate_limiter
         self._uid = uid
         self._main_uid = ""
@@ -142,9 +156,13 @@ class OkxHttpClient:
         *,
         body: Any = None,
         auth: bool = True,
+        before_send: Callable[[], None] | None = None,
     ) -> list[dict[str, Any]]:
         """Execute a POST request against OKX V5."""
-        return await self.request("POST", path, body=body, auth=auth)
+        return await self.request(
+            "POST", path, body=body, auth=auth,
+            **({"before_send": before_send} if before_send else {}),
+        )
 
     async def request(
         self,
@@ -154,6 +172,73 @@ class OkxHttpClient:
         params: dict[str, Any] | None = None,
         body: Any = None,
         auth: bool = False,
+        before_send: Callable[[], None] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Retry only explicit timestamp rejections once, never ambiguous writes."""
+        try:
+            return await self._request_once(
+                method, path, params=params, body=body, auth=auth, before_send=before_send,
+            )
+        except _TimestampRejected as exc:
+            if not auth or exc.code not in {"50102", "50112"} or not self._auto_sync_time:
+                raise
+            # OKX explicitly rejected authentication, so the operation did not execute.
+            logger.warning("OKX timestamp rejected [{}]; resynchronizing server clock", exc.code)
+            await self.sync_time(force=True, observed_generation=self._time_sync_generation)
+            return await self._request_once(
+                method, path, params=params, body=body, auth=auth, before_send=before_send,
+            )
+
+    async def sync_time(
+        self, *, force: bool = False, observed_generation: int | None = None,
+    ) -> None:
+        """Synchronize before authentication and at most once per minute thereafter."""
+        if not self._auto_sync_time:
+            return
+        async with self._time_sync_lock:
+            if observed_generation is not None and observed_generation != self._time_sync_generation:
+                return
+            last_sync = self.clock.last_sync_ms
+            if not force and last_sync is not None and (
+                self.clock.monotonic_ms() - last_sync < self._time_sync_interval_ms
+            ):
+                return
+            timing: list[int] = []
+            try:
+                # Prevent intermediary caches from replaying an old time sample.
+                data = await self.request(
+                    "GET", "/api/v5/public/time", params={"_": time.time_ns() // 1_000_000},
+                    before_send=lambda: timing.append(self.clock.monotonic_ms()),
+                )
+                finished = self.clock.monotonic_ms()
+                started = timing[0]
+                if len(data) != 1 or not str(data[0].get("ts", "")).isdigit():
+                    raise ValueError("invalid server timestamp")
+                server_ms = int(data[0]["ts"])
+                if server_ms <= 0 or not 0 <= finished - started <= 5000:
+                    raise ValueError("invalid timestamp or time synchronization round trip exceeds 5s")
+            except (GatewayError, ValueError, TypeError, KeyError) as exc:
+                # No authenticated operation has been sent at this point.
+                raise NetworkTransientError(
+                    f"OKX server time synchronization failed: {exc}", outcome_unknown=False,
+                ) from exc
+            first_sync = last_sync is None
+            self.clock.update(server_ms, started, finished)
+            self._time_sync_generation += 1
+            log = logger.warning if abs(self.clock.offset_ms) > 1000 else (
+                logger.info if first_sync else logger.debug
+            )
+            log("OKX clock synchronized: offset={}ms rtt={}ms", self.clock.offset_ms, self.clock.rtt_ms)
+
+    async def _request_once(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        body: Any = None,
+        auth: bool = False,
+        before_send: Callable[[], None] | None = None,
     ) -> list[dict[str, Any]]:
         """Send an HTTP request, sign if `auth=True`, validate OKX response envelope, and return `data`."""
         if self._client is None:
@@ -179,6 +264,7 @@ class OkxHttpClient:
             headers["x-simulated-trading"] = "1"
 
         if auth:
+            await self.sync_time()
             ts = self._timestamp_provider()
             headers["OK-ACCESS-KEY"] = self.credentials.api_key
             headers["OK-ACCESS-SIGN"] = sign_okx_request(
@@ -190,6 +276,11 @@ class OkxHttpClient:
             )
             headers["OK-ACCESS-TIMESTAMP"] = ts
             headers["OK-ACCESS-PASSPHRASE"] = self.credentials.passphrase
+
+        # A market-entry task may have paused while this request waited for its
+        # rate-limit slot. Abort locally before any bytes can leave this client.
+        if before_send is not None:
+            before_send()
 
         try:
             response = await self._client.request(
@@ -231,6 +322,14 @@ class OkxHttpClient:
             raise GatewayError(
                 f"Unexpected OKX JSON envelope type: {type(payload).__name__}",
                 outcome_unknown=True,
+            )
+
+        # Only a top-level timestamp rejection is safe to replay. A batch item
+        # error must never replay siblings that may already have succeeded.
+        if str(payload.get("code")) in {"50102", "50112"}:
+            code = str(payload["code"])
+            raise _TimestampRejected(
+                f"OKX API error [{code}]: {payload.get('msg', '')}", code=code,
             )
 
         if response.status_code >= 400:

@@ -9,6 +9,7 @@ import json
 from typing import Any
 
 import httpx
+from okx_test_transport import OkxMockTransport
 import pytest
 
 from funding_arb.config.loader import ExchangeCredentials
@@ -92,7 +93,7 @@ def _make_gateway(
         simulated=simulated,
     )
     bus = AsyncEventBus()
-    transport = httpx.MockTransport(handler)
+    transport = OkxMockTransport(handler)
     return OkxExchangeGateway(cfg, creds, bus, http_transport=transport)
 
 
@@ -109,7 +110,7 @@ def test_okx_hmac_signing_and_simulated_header() -> None:
         )
         client = OkxHttpClient(
             creds_demo,
-            transport=httpx.MockTransport(handler),
+            transport=OkxMockTransport(handler),
             timestamp_provider=lambda: "2026-01-01T00:00:00.123Z",
         )
         await client.get("/api/v5/account/balance", params={"ccy": "BTC"}, auth=True)
@@ -121,7 +122,7 @@ def test_okx_hmac_signing_and_simulated_header() -> None:
         )
         live_client = OkxHttpClient(
             creds_live,
-            transport=httpx.MockTransport(handler),
+            transport=OkxMockTransport(handler),
             timestamp_provider=lambda: "2026-01-01T00:00:00.123Z",
         )
         await live_client.get("/api/v5/public/instruments", params={"instType": "SPOT"}, auth=False)
@@ -777,7 +778,7 @@ def test_okx_margin_meta_queries_margin_and_amend_tick_preserves_fills(
                 )
             raise AssertionError(f"Unexpected path: {path}")
 
-        transport = httpx.MockTransport(async_handler)
+        transport = OkxMockTransport(async_handler)
         gw = OkxExchangeGateway(cfg, creds, bus, http_transport=transport)
         return gw, bus
 

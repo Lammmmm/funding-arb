@@ -3,6 +3,7 @@
 import asyncio
 from decimal import Decimal
 import httpx
+from okx_test_transport import OkxMockTransport
 
 from funding_arb.config.loader import ExchangeCredentials
 from funding_arb.config.schema import ExchangeConfig
@@ -295,7 +296,7 @@ def test_parse_okx_trade_fee_rates_and_paginated_funding_history() -> None:
             ExchangeConfig(venue=VenueId.OKX),
             ExchangeCredentials("k", "s", "p", simulated=True),
             AsyncEventBus(),
-            http_transport=httpx.MockTransport(handler),
+            http_transport=OkxMockTransport(handler),
         )
         await gw.connect()
         try:

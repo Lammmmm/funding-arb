@@ -1,15 +1,16 @@
 """Regression tests for P0-1 (env safety), P1-1 (OKX borrow unit), P1-2 (IOC tick), P1-3 (target XOR)."""
 
 import asyncio
-from decimal import Decimal
 import json
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from click.testing import CliRunner
 import httpx
+from okx_test_transport import OkxMockTransport
 import pytest
 import yaml
+from click.testing import CliRunner
 
 import funding_arb.cli as cli_mod
 from funding_arb.config.loader import (
@@ -463,7 +464,7 @@ def test_p1_1_okx_private_and_public_borrow_rates_match_and_pretrade_uses_correc
             )
         raise AssertionError(f"Unexpected request: {path}")
 
-    transport = httpx.MockTransport(handler)
+    transport = OkxMockTransport(handler)
 
     async def _run() -> None:
         gw_priv = OkxExchangeGateway(

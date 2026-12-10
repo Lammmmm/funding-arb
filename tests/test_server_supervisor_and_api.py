@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from okx_test_transport import OkxMockTransport
 import pytest
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
@@ -738,7 +739,7 @@ def _mock_okx_portfolio_transport(
 
         raise AssertionError(f"Unexpected HTTP request: {request.method} {request.url}")
 
-    return httpx.MockTransport(handler)
+    return OkxMockTransport(handler)
 
 
 def test_scan_uses_public_live_market_without_account_credentials(tmp_path: Path) -> None:

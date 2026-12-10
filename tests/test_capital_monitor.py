@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from okx_test_transport import OkxMockTransport
 import pytest
 from fastapi.testclient import TestClient
 
@@ -532,7 +533,7 @@ def test_fastapi_account_capital_endpoints_okx_and_binance(tmp_path: Path) -> No
             return httpx.Response(200, json={"code": "0", "data": []})
         raise AssertionError(f"Unexpected OKX mock request: {request.method} {path}")
 
-    okx_transport = httpx.MockTransport(_okx_handler)
+    okx_transport = OkxMockTransport(_okx_handler)
 
     def _okx_gw_factory(
         cfg: ExchangeConfig, creds: ExchangeCredentials, bus: AsyncEventBus
@@ -725,7 +726,7 @@ def test_capital_active_open_tasks_deduction_via_api(tmp_path: Path) -> None:
             return httpx.Response(200, json={"code": "0", "data": []})
         raise AssertionError(f"Unexpected request: {request.url.path}")
 
-    transport = httpx.MockTransport(_okx_handler)
+    transport = OkxMockTransport(_okx_handler)
 
     def _gw_factory(
         cfg: ExchangeConfig, creds: ExchangeCredentials, bus: AsyncEventBus

@@ -4,6 +4,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import httpx
+from okx_test_transport import OkxMockTransport
 import pytest
 from fastapi.testclient import TestClient
 
@@ -57,7 +58,7 @@ async def test_bulk_collateral_flags_tiers_and_cache():
 
     gw = OkxExchangeGateway(
         ExchangeConfig(), ExchangeCredentials("test", "secret", "pass", simulated=False),
-        AsyncEventBus(), http_transport=httpx.MockTransport(handler),
+        AsyncEventBus(), http_transport=OkxMockTransport(handler),
     )
     try:
         result = await gw.get_spot_collateral_info([r["ccy"] for r in public] + ["ABSENT"])
@@ -94,7 +95,7 @@ async def test_failed_account_lookup_is_unknown_and_retried():
 
     gw = OkxExchangeGateway(
         ExchangeConfig(), ExchangeCredentials("test", "secret", "pass", simulated=False),
-        AsyncEventBus(), http_transport=httpx.MockTransport(handler),
+        AsyncEventBus(), http_transport=OkxMockTransport(handler),
     )
     try:
         assert (await gw.get_spot_collateral_info(["BTC"]))["BTC"].eligible is None

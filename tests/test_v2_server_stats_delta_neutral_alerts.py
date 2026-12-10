@@ -6,6 +6,7 @@ import time
 
 from fastapi.testclient import TestClient
 import httpx
+from okx_test_transport import OkxMockTransport
 import pytest
 
 from funding_arb.config.loader import ExchangeCredentials
@@ -89,7 +90,7 @@ def _mock_v2_okx_transport() -> httpx.MockTransport:
             return httpx.Response(200, json={"code": "0", "data": []})
         return httpx.Response(200, json={"code": "0", "data": []})
 
-    return httpx.MockTransport(_handler)
+    return OkxMockTransport(_handler)
 
 
 @pytest.mark.asyncio

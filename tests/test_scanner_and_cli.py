@@ -6,6 +6,7 @@ from typing import Any
 
 from click.testing import CliRunner
 import httpx
+from okx_test_transport import OkxMockTransport
 import pytest
 
 from funding_arb.cli import main as cli_main
@@ -174,7 +175,7 @@ def _mock_okx_scan_handler(request: httpx.Request) -> httpx.Response:
 
 
 def test_scan_okx_funding_opportunities_filters_ranks_and_falls_back_to_public_borrow() -> None:
-    transport = httpx.MockTransport(_mock_okx_scan_handler)
+    transport = OkxMockTransport(_mock_okx_scan_handler)
 
     async def _run() -> None:
         # 1. Authenticated scan
@@ -255,7 +256,7 @@ def test_scan_okx_funding_opportunities_filters_ranks_and_falls_back_to_public_b
 def test_cli_scan_command_renders_table(monkeypatch: Any) -> None:
     import funding_arb.cli as cli_mod
 
-    transport = httpx.MockTransport(_mock_okx_scan_handler)
+    transport = OkxMockTransport(_mock_okx_scan_handler)
 
     def _patched_gateway(
         config: ExchangeConfig, creds: ExchangeCredentials, bus: AsyncEventBus
@@ -380,7 +381,7 @@ def test_okx_scan_borrow_quota_filtering_with_max_loan() -> None:
         return httpx.Response(200, json={"code": "0", "data": []})
 
     async def _run() -> None:
-        transport = httpx.MockTransport(_handler)
+        transport = OkxMockTransport(_handler)
         pub_gw = OkxExchangeGateway(
             ExchangeConfig(venue=_VenueId.OKX),
             ExchangeCredentials("", "", "", simulated=False),

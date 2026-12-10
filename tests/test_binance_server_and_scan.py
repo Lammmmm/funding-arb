@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import parse_qs
 
 import httpx
+from okx_test_transport import OkxMockTransport
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
@@ -568,7 +569,7 @@ def _mock_okx_handler(request: httpx.Request) -> httpx.Response:
 def test_unified_multi_venue_app_switches_okx_and_binance_in_isolation(
     tmp_path: Path,
 ) -> None:
-    okx_transport = httpx.MockTransport(_mock_okx_handler)
+    okx_transport = OkxMockTransport(_mock_okx_handler)
     bn_transport = httpx.MockTransport(_mock_binance_handler)
 
     def _dual_gw_factory(

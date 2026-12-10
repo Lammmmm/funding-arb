@@ -1,7 +1,7 @@
 """OKX V5 WebSocket Manager (Public `books5` + Private `orders` channels)."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 import json
 import time
@@ -71,6 +71,8 @@ class OkxWsManager:
         meta_registry: dict[tuple[str, InstrumentType], InstrumentMeta] | None = None,
         on_disconnect: Callable[[bool], Any] | None = None,
         on_reconnect: Callable[[bool], Any] | None = None,
+        timestamp_provider: Callable[[], str] | None = None,
+        sync_time: Callable[..., Awaitable[None]] | None = None,
     ) -> None:
         if not isinstance(credentials.simulated, bool):
             raise ConfigValidationError(
@@ -86,6 +88,8 @@ class OkxWsManager:
         self.reconnect_max_delay_sec = reconnect_max_delay_sec
         self._on_disconnect = on_disconnect
         self._on_reconnect = on_reconnect
+        self._timestamp_provider = timestamp_provider or (lambda: str(time.time_ns() // 1_000_000_000))
+        self._sync_time = sync_time
 
         self._running = False
         self._public_task: asyncio.Task[None] | None = None
@@ -177,7 +181,7 @@ class OkxWsManager:
 
     def build_ws_login_payload(self, timestamp: str | None = None) -> dict[str, Any]:
         """Build OKX V5 Private WS HMAC-SHA256 login frame."""
-        ts = timestamp or str(int(time.time()))
+        ts = timestamp or self._timestamp_provider()
         sign = sign_okx_request(
             timestamp=ts,
             method="GET",
@@ -444,6 +448,8 @@ class OkxWsManager:
                     self._public_ws = None
 
     async def _authenticate_private(self, ws: Any) -> None:
+        if self._sync_time is not None:
+            await self._sync_time(force=True)
         await ws.send(json.dumps(self.build_ws_login_payload()))
         deadline = time.monotonic() + self.pong_timeout_sec
         while self._running:

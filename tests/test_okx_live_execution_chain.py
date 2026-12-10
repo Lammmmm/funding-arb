@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from okx_test_transport import OkxMockTransport
 import pytest
 
 from funding_arb.config.loader import ExchangeCredentials
@@ -762,7 +763,7 @@ def test_okx_live_full_open_execution_chain(
             cfg.exchange,
             creds,
             bus,
-            http_transport=httpx.MockTransport(srv.handler),
+            http_transport=OkxMockTransport(srv.handler),
         )
         _stub_ws_for_gateway(gw)
         store = SqliteStateStore(cfg.system.state_db_path)
@@ -951,7 +952,7 @@ def test_okx_live_negative_resume_partial_and_unhedged_recovery(
             cfg.exchange,
             creds,
             bus,
-            http_transport=httpx.MockTransport(srv.handler),
+            http_transport=OkxMockTransport(srv.handler),
         )
         _stub_ws_for_gateway(gw)
         engine = ArbitrageExecutionEngine(
@@ -1038,7 +1039,7 @@ def test_okx_live_resume_precheck_failure_unwinds_existing_exposure_and_target_r
             cfg.exchange,
             ExchangeCredentials("k", "s", "p", simulated=False),
             bus,
-            http_transport=httpx.MockTransport(srv.handler),
+            http_transport=OkxMockTransport(srv.handler),
         )
         _stub_ws_for_gateway(gw)
         engine = ArbitrageExecutionEngine(
@@ -1109,7 +1110,7 @@ def test_okx_live_resume_precheck_failure_unwinds_existing_exposure_and_target_r
             cfg.exchange,
             ExchangeCredentials("k", "s", "p", simulated=False),
             bus,
-            http_transport=httpx.MockTransport(srv.handler),
+            http_transport=OkxMockTransport(srv.handler),
         )
         _stub_ws_for_gateway(gw)
         engine = ArbitrageExecutionEngine(
@@ -1142,7 +1143,7 @@ def test_okx_auto_leverage_tiers_planned_size_and_fail_closed_gate() -> None:
             ExchangeConfig(),
             ExchangeCredentials("k", "s", "p", simulated=False),
             bus,
-            http_transport=httpx.MockTransport(srv_a.handler),
+            http_transport=OkxMockTransport(srv_a.handler),
         )
         await gw_a.connect()
         res_a = await gw_a.ensure_open_cross_leverage(
@@ -1169,7 +1170,7 @@ def test_okx_auto_leverage_tiers_planned_size_and_fail_closed_gate() -> None:
             ExchangeConfig(),
             ExchangeCredentials("k", "s", "p", simulated=False),
             bus,
-            http_transport=httpx.MockTransport(srv_b.handler),
+            http_transport=OkxMockTransport(srv_b.handler),
         )
         await gw_b.connect()
         res_b = await gw_b.ensure_open_cross_leverage(
@@ -1190,7 +1191,7 @@ def test_okx_auto_leverage_tiers_planned_size_and_fail_closed_gate() -> None:
             ExchangeConfig(),
             ExchangeCredentials("k", "s", "p", simulated=False),
             bus,
-            http_transport=httpx.MockTransport(srv_c.handler),
+            http_transport=OkxMockTransport(srv_c.handler),
         )
         await gw_c.connect()
         with pytest.raises(LeverageSetupError, match="最高风险阶梯上限"):
@@ -1211,7 +1212,7 @@ def test_okx_auto_leverage_tiers_planned_size_and_fail_closed_gate() -> None:
             ExchangeConfig(),
             ExchangeCredentials("k", "s", "p", simulated=False),
             bus,
-            http_transport=httpx.MockTransport(srv_d.handler),
+            http_transport=OkxMockTransport(srv_d.handler),
         )
         await gw_d.connect()
         with pytest.raises(LeverageSetupError, match="缺少 OKX 借币保证金阶梯"):
@@ -1232,7 +1233,7 @@ def test_okx_auto_leverage_tiers_planned_size_and_fail_closed_gate() -> None:
             ExchangeConfig(),
             ExchangeCredentials("k", "s", "p", simulated=False),
             bus,
-            http_transport=httpx.MockTransport(srv_e.handler),
+            http_transport=OkxMockTransport(srv_e.handler),
         )
         await gw_e.connect()
         with pytest.raises(LeverageSetupError, match="未确认"):
@@ -1251,7 +1252,7 @@ def test_okx_auto_leverage_tiers_planned_size_and_fail_closed_gate() -> None:
             ExchangeConfig(leverage=10, margin_leverage=10),
             ExchangeCredentials("k", "s", "p", simulated=False),
             bus,
-            http_transport=httpx.MockTransport(srv_f.handler),
+            http_transport=OkxMockTransport(srv_f.handler),
         )
         await gw_f.connect()
         gate = GlobalCapitalRiskGate(
@@ -1333,7 +1334,7 @@ def test_startup_error_classification_is_granular(
             cfg.exchange,
             ExchangeCredentials("k", "s", "p", simulated=False),
             bus,
-            http_transport=httpx.MockTransport(srv.handler),
+            http_transport=OkxMockTransport(srv.handler),
         )
         _stub_ws_for_gateway(gw)
         store = SqliteStateStore(cfg.system.state_db_path)
@@ -1381,7 +1382,7 @@ def test_supervisor_live_okx_auto_leverage_before_gate_and_partial_admission(
                 credentials_provider=lambda: creds,
                 venue=VenueId.OKX,
                 gateway_factory=lambda ex_cfg, c, bus: OkxExchangeGateway(
-                    ex_cfg, c, bus, http_transport=httpx.MockTransport(srv.handler)
+                    ex_cfg, c, bus, http_transport=OkxMockTransport(srv.handler)
                 ),
             )
 
@@ -1408,7 +1409,7 @@ def test_supervisor_live_okx_auto_leverage_before_gate_and_partial_admission(
             target_notional_usdt="2000",
             single_slice_usdt="500",
         )
-        gw1 = OkxExchangeGateway(cfg1.exchange, creds, AsyncEventBus(), http_transport=httpx.MockTransport(srv1.handler))
+        gw1 = OkxExchangeGateway(cfg1.exchange, creds, AsyncEventBus(), http_transport=OkxMockTransport(srv1.handler))
         await gw1.connect()
         _, planned1 = await sup1._enforce_open_risk_gate_locked(cfg1, creds, task_id=cfg1.task.task_id, gateway=gw1)
         assert planned1 == Decimal("2000")
@@ -1435,7 +1436,7 @@ def test_supervisor_live_okx_auto_leverage_before_gate_and_partial_admission(
             target_notional_usdt="2000",
             single_slice_usdt="500",
         )
-        gw2 = OkxExchangeGateway(cfg2.exchange, creds, AsyncEventBus(), http_transport=httpx.MockTransport(srv2.handler))
+        gw2 = OkxExchangeGateway(cfg2.exchange, creds, AsyncEventBus(), http_transport=OkxMockTransport(srv2.handler))
         await gw2.connect()
         _, planned2 = await sup2._enforce_open_risk_gate_locked(cfg2, creds, task_id=cfg2.task.task_id, gateway=gw2)
         assert srv2.set_leverage_posts == []
@@ -1450,7 +1451,7 @@ def test_supervisor_live_okx_auto_leverage_before_gate_and_partial_admission(
             avail_eq_usd="5",
             total_eq_usd="1500",
         )
-        gw2_low = OkxExchangeGateway(cfg2.exchange, creds, AsyncEventBus(), http_transport=httpx.MockTransport(srv2_low.handler))
+        gw2_low = OkxExchangeGateway(cfg2.exchange, creds, AsyncEventBus(), http_transport=OkxMockTransport(srv2_low.handler))
         await gw2_low.connect()
         _, small = await _make_sup(srv2_low)._enforce_open_risk_gate_locked(cfg2, creds, task_id="sup-low", gateway=gw2_low)
         assert small == Decimal("12.50") and srv2_low.set_leverage_posts == []
@@ -1466,7 +1467,7 @@ def test_supervisor_live_okx_auto_leverage_before_gate_and_partial_admission(
             total_eq_usd="1500",
             unconfirmed_set_leverage=True,
         )
-        gw3 = OkxExchangeGateway(cfg1.exchange, creds, AsyncEventBus(), http_transport=httpx.MockTransport(srv3.handler))
+        gw3 = OkxExchangeGateway(cfg1.exchange, creds, AsyncEventBus(), http_transport=OkxMockTransport(srv3.handler))
         await gw3.connect()
         with pytest.raises(LeverageSetupError, match="未确认"):
             await _make_sup(srv3)._enforce_open_risk_gate_locked(cfg1, creds, task_id="sup-unconf", gateway=gw3)
@@ -1491,7 +1492,7 @@ def test_supervisor_live_okx_auto_leverage_before_gate_and_partial_admission(
             target_notional_usdt="4000",
             single_slice_usdt="500",
         )
-        gw4 = OkxExchangeGateway(cfg4.exchange, creds, AsyncEventBus(), http_transport=httpx.MockTransport(srv4.handler))
+        gw4 = OkxExchangeGateway(cfg4.exchange, creds, AsyncEventBus(), http_transport=OkxMockTransport(srv4.handler))
         await gw4.connect()
         _, planned4 = await _make_sup(srv4)._enforce_open_risk_gate_locked(cfg4, creds, task_id=cfg4.task.task_id, gateway=gw4)
         assert Decimal("25") <= planned4 <= Decimal("3660.30")
