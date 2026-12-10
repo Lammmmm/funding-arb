@@ -142,14 +142,29 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False):
         meta = await gw.get_instrument_meta(swap, InstrumentType.PERP)
         if meta.base_ccy != base or meta.quote_ccy != "USDT" or meta.contract_val <= 0:
             raise ValueError(f"{swap}: 合约面值或币种冲突")
+        # Coins without a live USDT margin market (e.g. VVV) have no borrow tiers or loan
+        # leverage: OKX answers 50049 "doesn't support margin trading". With no liability
+        # they only ever appear as a spot-held leg, so skip those queries instead of failing.
+        no_margin = base not in markets and not (wallet and debt(wallet) > 0)
+
+        async def margin_tiers_rows(base=base, no_margin=no_margin):
+            if no_margin:
+                return []
+            return await get("public/position-tiers", instType="MARGIN", tdMode="cross", ccy=base)
+
+        async def loan_leverage_row(base=base, no_margin=no_margin):
+            if no_margin:
+                return {"lever": "1"}
+            return await one("account/leverage-info", ccy=base, mgnMode="cross")
+
         index, mark, mt, pt, discount, lever, loan_lever = await asyncio.gather(
             one("market/index-tickers", instId=pair),
             one("public/mark-price", instType="SWAP", instId=swap),
-            get("public/position-tiers", instType="MARGIN", tdMode="cross", ccy=base),
+            margin_tiers_rows(),
             get("public/position-tiers", instType="SWAP", tdMode="cross", instFamily=pair),
             one("public/discount-rate-interest-free-quota", ccy=base),
             one("account/leverage-info", instId=swap, mgnMode="cross"),
-            one("account/leverage-info", ccy=base, mgnMode="cross"),
+            loan_leverage_row(),
         )
         stamp = min(stamp, int(number(index, "ts")), int(number(mark, "ts")))
         px, mark_px = number(index, "idxPx") * usd, number(mark, "markPx") * usd
@@ -211,7 +226,8 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False):
             px,
             mark_px,
             tuple(discounts),
-            ladder(mt),
+            # Fully-reserved placeholder: unborrowable coin, zero debt, 1x, never used for sizing.
+            (Tier(D("Infinity"), ONE, ONE, ONE),) if no_margin else ladder(mt),
             ladder(pt, meta),
             number(lever, "lever"),
             number(loan_lever, "lever"),
