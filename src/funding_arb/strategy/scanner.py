@@ -6,7 +6,7 @@ after deducting margin borrow interest and amortized round-trip fee costs.
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
@@ -91,6 +91,93 @@ class MarketOpportunity:
     spot_collateral_eligible: bool | None = None
     spot_collateral_discount_rate: Decimal | None = None
     spot_collateral_reason: str = ""
+    borrow_supported: bool | None = None
+    borrow_availability_status: str = "unknown"
+
+
+async def _filter_scan_borrow(
+    items: list[MarketOpportunity], *, reference_prices: dict[str, Decimal], auth_gateway,
+    margin_pairs: set[str] | None,
+    mode: str, min_borrow_usdt: Decimal | None,
+    legacy_only_borrowable: bool, legacy_min_borrow: Decimal | None,
+) -> list[MarketOpportunity]:
+    """Keep structural borrow support separate from confirmed account availability.
+
+    maxLoan is an account capacity, not a pure pool inventory measurement. Missing
+    rows, API errors and public allowance quotas must never become a confirmed zero.
+    """
+    loans: dict[str, Decimal] = {}
+    errors: dict[str, str] = {}
+    supported_pairs = [format_spot_symbol(VenueId.OKX, item.base_ccy) for item in items
+                       if margin_pairs is not None
+                       and format_spot_symbol(VenueId.OKX, item.base_ccy) in margin_pairs]
+    # Check candidates before Top N so a zero/available filter cannot miss later matches.
+    if mode == "unsupported":
+        supported_pairs = []
+    if auth_gateway is not None and supported_pairs:
+        detailed = getattr(auth_gateway, "get_max_loan_detailed", None)
+        batch = getattr(auth_gateway, "get_max_borrowable_batch", None)
+        try:
+            if callable(detailed):
+                loans, errors = await detailed(list(dict.fromkeys(supported_pairs)))
+            elif callable(batch):
+                loans = await batch(list(dict.fromkeys(supported_pairs)))
+        except GatewayError as exc:
+            errors = {pair: str(exc) for pair in supported_pairs}
+
+    result: list[MarketOpportunity] = []
+    for item in items:
+        pair = format_spot_symbol(VenueId.OKX, item.base_ccy)
+        supported = pair in margin_pairs if margin_pairs is not None else None
+        qty = loans.get(pair) if supported is True and pair not in errors else None
+        if qty is not None and (not qty.is_finite() or qty < 0):
+            qty = None
+        price = reference_prices.get(item.base_ccy)
+        notional = (Decimal("0") if qty == 0 else qty * price
+                    if qty is not None and price is not None and price > 0 else None)
+        if supported is False:
+            status, source = "unsupported", "unsupported"
+            reason = "无有效 USDT 杠杆借币交易对，不支持借币；与库存为 0 不同"
+        elif supported is None:
+            status, source = "unknown", "unavailable"
+            reason = "借币交易对目录未核实，无法判断是否支持借币"
+        elif qty is None:
+            status = "unknown"
+            source = "unavailable" if auth_gateway is not None else "margin_supported_no_key"
+            reason = "支持借币；实时可借额度未核实"
+            if pair in errors:
+                reason += "（查询失败或返回数据缺失）"
+        elif qty == 0:
+            status, source = "zero", "account_max_loan"
+            reason = "支持借币，但账户当前可借额度为 0；可能受库存、保证金或账户限额影响"
+        else:
+            status, source = "available", "account_max_loan"
+            reason = "支持借币，账户当前可借额度大于 0"
+        matches = (
+            mode == "all"
+            or mode == "supported" and supported is True
+            or mode == "unsupported" and supported is False
+            or mode == "available" and status == "available" and notional is not None
+                and (min_borrow_usdt is None or notional >= min_borrow_usdt)
+            or mode == "zero" and status == "zero"
+            or mode == "unknown" and status == "unknown"
+        )
+        if not matches:
+            continue
+        if item.score.recommended_direction == ArbDirection.NEGATIVE and (
+            legacy_only_borrowable or legacy_min_borrow is not None
+        ):
+            if status != "available" or notional is None or (
+                legacy_min_borrow is not None and notional < legacy_min_borrow
+            ):
+                continue
+        result.append(replace(
+            item, borrow_supported=supported, borrow_availability_status=status,
+            borrow_status_reason=reason, borrow_available_base=qty,
+            borrow_available_usdt=notional, borrow_quota_source=source,
+            last_borrow_check_ts_ms=now_ms() if qty is not None else None,
+        ))
+    return result
 
 
 def evaluate_funding_opportunity(
@@ -157,6 +244,7 @@ async def scan_funding_opportunities(
     check_borrow_availability: bool = False,
     auth_gateway: "OkxExchangeGateway | BinanceExchangeGateway | None" = None,
     positive_collateral: str = "all",
+    borrow_filter: str | None = None,
 ) -> list[MarketOpportunity]:
     """Scan a single venue's USDT perpetual markets and rank opportunities by net APR."""
 
@@ -164,6 +252,12 @@ async def scan_funding_opportunities(
         raise ValueError("positive_collateral must be all, eligible, or ineligible")
     if venue != VenueId.OKX and positive_collateral != "all":
         raise ValueError("正套有效抵押筛选仅支持 OKX")
+    if borrow_filter is not None and borrow_filter not in {
+        "all", "supported", "available", "zero", "unsupported", "unknown",
+    }:
+        raise ValueError("Invalid borrow_filter")
+    if venue != VenueId.OKX and borrow_filter not in (None, "all"):
+        raise ValueError("能否借币筛选仅支持 OKX")
 
     eff_min_borrow = (
         min_borrow_usdt
@@ -171,7 +265,8 @@ async def scan_funding_opportunities(
         else None
     )
     filter_borrow = bool(only_borrowable or eff_min_borrow is not None)
-    need_borrow_check = bool(filter_borrow or check_borrow_availability)
+    modern_borrow = venue == VenueId.OKX and borrow_filter is not None
+    need_borrow_check = bool(filter_borrow or check_borrow_availability or modern_borrow)
 
     async def _safe_spot_tickers() -> dict[str, TickerPriceSnapshot]:
         try:
@@ -179,16 +274,17 @@ async def scan_funding_opportunities(
         except GatewayError:
             return {}
 
-    async def _safe_margin_markets() -> set[str]:
+    async def _safe_margin_markets() -> set[str] | None:
         if not need_borrow_check:
             return set()
         list_fn = getattr(gateway, "list_usdt_margin_markets", None)
         if not callable(list_fn):
-            return set()
+            return None if modern_borrow else set()
         try:
-            return await list_fn()
+            pairs = await list_fn()
+            return None if modern_borrow and not pairs else pairs
         except GatewayError:
-            return set()
+            return None if modern_borrow else set()
 
     async def _safe_borrow_rates() -> dict[str, BorrowRateSnapshot]:
         rate_gw = (
@@ -308,7 +404,23 @@ async def scan_funding_opportunities(
             return False
         return True
 
-    if not need_borrow_check:
+    if modern_borrow:
+        opportunities.extend(
+            MarketOpportunity(
+                symbol=f.symbol, base_ccy=base, funding_rate=f.funding_rate,
+                predicted_rate=f.predicted_rate, interval_hours=f.interval_hours,
+                volume_24h_usdt=vol, score=score,
+            ) for f, base, vol, score in neg_candidates
+        )
+        opportunities = await _filter_scan_borrow(
+            opportunities,
+            reference_prices={i.base_ccy: _ref_price_for(i.base_ccy, i.symbol) for i in opportunities},
+            auth_gateway=auth_gateway,
+            margin_pairs=margin_pairs, mode=borrow_filter, min_borrow_usdt=eff_min_borrow,
+            legacy_only_borrowable=only_borrowable,
+            legacy_min_borrow=eff_min_borrow if borrow_filter == "all" else None,
+        )
+    elif not need_borrow_check:
         for funding, base_ccy, vol, score in neg_candidates:
             opportunities.append(
                 MarketOpportunity(
@@ -568,6 +680,10 @@ async def scan_funding_opportunities(
             spot_collateral_eligible=item.spot_collateral_eligible,
             spot_collateral_discount_rate=item.spot_collateral_discount_rate,
             spot_collateral_reason=item.spot_collateral_reason,
+            borrow_supported=item.borrow_supported,
+            borrow_availability_status=item.borrow_availability_status,
+            borrow_status_reason=item.borrow_status_reason,
+            last_borrow_check_ts_ms=item.last_borrow_check_ts_ms,
         )
 
     return list(

@@ -351,6 +351,16 @@ def _mock_okx_portfolio_transport(
         path = request.url.path
         if path in {"/api/v5/public/discount-rate-interest-free-quota", "/api/v5/account/collateral-assets"}:
             return httpx.Response(200, json={"code": "0", "data": []})
+        if path == "/api/v5/public/instruments" and request.url.params.get("instType") == "MARGIN":
+            return httpx.Response(200, json={"code": "0", "data": [
+                {"instId": c+"-USDT", "baseCcy": c, "quoteCcy": "USDT", "state": "live"}
+                for c in ["BTC", "SOL"]
+            ]})
+        if path == "/api/v5/account/max-loan":
+            return httpx.Response(200, json={"code": "0", "data": [
+                {"instId": pair, "side": "sell", "maxLoan": "10"}
+                for pair in request.url.params.get("instId", "").split(",") if pair
+            ]})
         q = request.url.params
         if request_counts is not None:
             request_counts[path] = request_counts.get(path, 0) + 1

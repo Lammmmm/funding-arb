@@ -1005,6 +1005,7 @@ class VenuePortfolioService:
         min_borrow_usdt: Decimal | None = None,
         check_borrow_availability: bool = False,
         positive_collateral: str = "all",
+        borrow_filter: str = "all",
     ) -> list[ScanOpportunityResponse]:
         gw = await self._get_market_gateway()
         want_borrow_check = bool(
@@ -1034,6 +1035,7 @@ class VenuePortfolioService:
             check_borrow_availability=check_borrow_availability,
             auth_gateway=auth_gw,
             positive_collateral=positive_collateral,
+            borrow_filter=borrow_filter,
         )
 
         results: list[ScanOpportunityResponse] = []
@@ -1065,6 +1067,10 @@ class VenuePortfolioService:
                         else None
                     ),
                     borrow_quota_source=item.borrow_quota_source,
+                    borrow_supported=item.borrow_supported,
+                    borrow_availability_status=item.borrow_availability_status,
+                    borrow_status_reason=item.borrow_status_reason,
+                    borrow_checked_ts_ms=item.last_borrow_check_ts_ms,
                     spot_collateral_eligible=item.spot_collateral_eligible,
                     spot_collateral_discount_rate=dec_to_str(item.spot_collateral_discount_rate),
                     spot_collateral_reason=item.spot_collateral_reason,

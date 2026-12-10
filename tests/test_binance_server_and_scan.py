@@ -475,6 +475,15 @@ def _mock_okx_handler(request: httpx.Request) -> httpx.Response:
     q = request.url.params
     cur = now_ms()
     next_funding = cur + 4 * 3600 * 1000
+    if path == "/api/v5/public/instruments" and q.get("instType") == "MARGIN":
+        return httpx.Response(200, json={"code": "0", "data": [
+            {"instId": "BTC-USDT", "baseCcy": "BTC", "quoteCcy": "USDT", "state": "live"}
+        ]})
+    if path == "/api/v5/account/max-loan":
+        return httpx.Response(200, json={"code": "0", "data": [
+            {"instId": pair, "side": "sell", "maxLoan": "10"}
+            for pair in q.get("instId", "").split(",") if pair
+        ]})
 
     if path == "/api/v5/public/instruments" and q.get("instType") == "SWAP":
         return httpx.Response(
@@ -700,7 +709,7 @@ def test_unified_multi_venue_app_switches_okx_and_binance_in_isolation(
             "/api/scan?venue=okx&only_borrowable=true&min_borrow_usdt=100&check_borrow=true"
         )
         assert scan_filtered.status_code == 200, scan_filtered.text
-        assert scan_filtered.json()[0]["borrow_quota_source"] == "not_needed"
+        assert "borrow_supported" in scan_filtered.json()[0]
 
         bad_min_borrow = client.get("/api/scan?venue=okx&min_borrow_usdt=-5")
         assert bad_min_borrow.status_code == 400

@@ -175,3 +175,7 @@ def test_scan_api_passes_and_validates_collateral_filter(tmp_path, monkeypatch):
         assert client.get("/api/scan?positive_collateral=invalid").status_code == 422
         assert client.get("/api/scan").status_code == 200
         assert calls[-1]["positive_collateral"] == "all"
+        for mode in ["all", "supported", "available", "zero", "unsupported", "unknown"]:
+            assert client.get("/api/scan?borrow_filter="+mode).status_code == 200
+            assert calls[-1]["borrow_filter"] == mode
+        assert client.get("/api/scan?borrow_filter=invalid").status_code == 422

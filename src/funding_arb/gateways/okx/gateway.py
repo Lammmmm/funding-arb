@@ -1167,7 +1167,13 @@ class OkxExchangeGateway(BaseExchangeGateway):
                             if raw_loan in (None, ""):
                                 errors[inst_id] = "maxLoan_missing"
                             else:
-                                loans[inst_id] = Decimal(str(raw_loan))
+                                try:
+                                    value = Decimal(str(raw_loan))
+                                    if not value.is_finite() or value < 0:
+                                        raise ValueError("invalid maxLoan")
+                                    loans[inst_id] = value
+                                except (InvalidOperation, ValueError):
+                                    errors[inst_id] = "maxLoan_invalid"
                     for sym in chunk:
                         if sym not in seen_sell and sym not in errors:
                             errors[sym] = "max_loan_sell_row_missing"
@@ -1188,7 +1194,13 @@ class OkxExchangeGateway(BaseExchangeGateway):
                                 if raw_loan in (None, ""):
                                     errors[inst_id] = "maxLoan_missing"
                                 else:
-                                    loans[inst_id] = Decimal(str(raw_loan))
+                                    try:
+                                        value = Decimal(str(raw_loan))
+                                        if not value.is_finite() or value < 0:
+                                            raise ValueError("invalid maxLoan")
+                                        loans[inst_id] = value
+                                    except (InvalidOperation, ValueError):
+                                        errors[inst_id] = "maxLoan_invalid"
                                 matched = True
                             if not matched:
                                 errors[sym] = "max_loan_sell_row_missing"

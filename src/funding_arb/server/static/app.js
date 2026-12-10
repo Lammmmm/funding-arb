@@ -1975,6 +1975,13 @@
   }
 
   function renderBorrowAvailabilityCell(r) {
+    if (r.borrow_status_reason) {
+      const tip = escapeHtml(r.borrow_status_reason);
+      if (r.borrow_supported === false) return `<span class="text-muted" title="${tip}">--</span>`;
+      if (r.borrow_available_usdt == null) return `<span class="text-muted" title="${tip}">未核实</span>`;
+      const amount = Number(r.borrow_available_usdt);
+      return `<span class="${amount > 0 ? "text-pos" : "text-warn"}" title="${tip}">${escapeHtml(r.borrow_available_usdt)} U</span>`;
+    }
     const src = r.borrow_quota_source || "";
     if (r.direction === "positive" || src === "not_needed") {
       return '<span class="text-muted" title="正向套利无需借币">--</span>';
@@ -2003,7 +2010,32 @@
     return '<span class="text-muted">--</span>';
   }
 
+  function renderBorrowSupportCell(row) {
+    const tip = escapeHtml(row.borrow_status_reason || "借币资格与额度尚未核实");
+    if (row.borrow_supported === false || row.borrow_quota_source === "unsupported") {
+      return `<span class="text-neg" title="${tip}">不支持借币</span>`;
+    }
+    if (row.borrow_supported === true) {
+      if (row.borrow_availability_status === "zero") {
+        return `<span class="text-warn" title="${tip}">支持 · 可借为0</span>`;
+      }
+      if (row.borrow_availability_status === "unknown") {
+        return `<span class="text-muted" title="${tip}">支持 · 额度未核实</span>`;
+      }
+      return `<span class="text-pos" title="${tip}">支持借币</span>`;
+    }
+    return `<span class="text-muted" title="${tip}">未核实</span>`;
+  }
+
+  function syncBorrowFilter() {
+    const filter = document.getElementById("scan-borrow-filter");
+    const min = document.getElementById("scan-min-borrow-usdt");
+    if (filter) filter.disabled = state.venue !== "okx";
+    if (min) min.disabled = !filter || filter.disabled || filter.value !== "available";
+  }
+
   function syncCollateralFilter() {
+    syncBorrowFilter();
     const select = document.getElementById("scan-positive-collateral");
     if (select) {
       select.disabled = state.venue !== "okx" || document.getElementById("scan-direction").value === "negative";
@@ -2027,7 +2059,7 @@
   function renderScanRows(rows) {
     const tbody = document.getElementById("scan-tbody");
     if (!rows || rows.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="15" class="empty-cell">未找到符合筛选条件的套利机会（未核实抵押状态的正套仅在“全部”中展示）</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="16" class="empty-cell">未找到符合筛选条件的套利机会；可切换“全部”查看未核实状态</td></tr>';
       return;
     }
     tbody.innerHTML = rows
@@ -2054,6 +2086,7 @@
               <td class="num">${renderHistoricalPremiumCell(r)}</td>
               <td class="num">${escapeHtml(r.gross_funding_apr_pct)}%</td>
               <td class="num">${escapeHtml(r.borrow_cost_apr_pct)}%</td>
+              <td>${renderBorrowSupportCell(r)}</td>
               <td class="num">${renderBorrowAvailabilityCell(r)}</td>
               <td class="num ${netCls}"><strong>${escapeHtml(r.net_apr_pct)}%</strong></td>
               <td class="num">${escapeHtml(r.breakeven_days ?? "--")}</td>
@@ -2094,14 +2127,15 @@
     const minVol = document.getElementById("scan-min-vol").value.trim();
     const holdingDays = document.getElementById("scan-holding-days").value.trim();
     const top = document.getElementById("scan-top").value;
-    const onlyBorrowable = Boolean(document.getElementById("scan-only-borrowable")?.checked);
+    const borrowSelect = document.getElementById("scan-borrow-filter");
+    const borrowFilter = borrowSelect && !borrowSelect.disabled ? borrowSelect.value : "all";
     const collateralSelect = document.getElementById("scan-positive-collateral");
     const positiveCollateral = collateralSelect && !collateralSelect.disabled ? collateralSelect.value : "all";
     const minBorrowUsdt = (document.getElementById("scan-min-borrow-usdt")?.value || "").trim();
     const reqVenue = state.venue;
     const reqSeq = state.venueSwitchSeq;
 
-    tbody.innerHTML = `<tr><td colspan="15" class="empty-cell">正在扫描 ${escapeHtml(venueLabel())} 全市场资金费率、有效抵押与可借币额度...</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="16" class="empty-cell">正在扫描 ${escapeHtml(venueLabel())} 全市场资金费率、有效抵押与可借币额度...</td></tr>`;
     try {
       const params = new URLSearchParams({
         top: String(top),
@@ -2109,10 +2143,10 @@
         direction,
         holding_days: holdingDays,
         check_borrow: "true",
-        only_borrowable: onlyBorrowable ? "true" : "false",
+        borrow_filter: borrowFilter,
         positive_collateral: positiveCollateral,
       });
-      if (onlyBorrowable && minBorrowUsdt !== "") {
+      if (borrowFilter === "available" && minBorrowUsdt !== "") {
         params.set("min_borrow_usdt", minBorrowUsdt);
       }
       const rows = await apiFetch(withVenue(`/api/scan?${params.toString()}`, reqVenue));
@@ -2123,7 +2157,7 @@
       renderScanRows(rows);
     } catch (err) {
       if (reqVenue === state.venue && reqSeq === state.venueSwitchSeq) {
-        tbody.innerHTML = `<tr><td colspan="15" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="16" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
       }
     }
   }
@@ -3172,7 +3206,7 @@
       renderScanRows(cachedScan);
     } else {
       document.getElementById("scan-tbody").innerHTML =
-        `<tr><td id="scan-empty-cell" colspan="15" class="empty-cell">点击「扫描机会」获取 ${escapeHtml(venueLabel())} 全市场排行</td></tr>`;
+        `<tr><td id="scan-empty-cell" colspan="16" class="empty-cell">点击「扫描机会」获取 ${escapeHtml(venueLabel())} 全市场排行</td></tr>`;
     }
 
     state.capital.lastData = null;
@@ -3415,15 +3449,8 @@
     });
     document.getElementById("scan-direction").addEventListener("change", syncCollateralFilter);
     syncCollateralFilter();
-    const borrowCheckEl = document.getElementById("scan-only-borrowable");
-    const minBorrowInputEl = document.getElementById("scan-min-borrow-usdt");
-    if (borrowCheckEl && minBorrowInputEl) {
-      const _syncBorrowInputState = () => {
-        minBorrowInputEl.disabled = !borrowCheckEl.checked;
-      };
-      borrowCheckEl.addEventListener("change", _syncBorrowInputState);
-      _syncBorrowInputState();
-    }
+    document.getElementById("scan-borrow-filter").addEventListener("change", syncBorrowFilter);
+    syncBorrowFilter();
     document.getElementById("btn-view-form-detail").addEventListener("click", () => {
       const spotSym = document.getElementById("f-spot-symbol").value.trim().toUpperCase();
       const perpSym = document.getElementById("f-perp-symbol").value.trim().toUpperCase();

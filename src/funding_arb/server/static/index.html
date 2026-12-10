@@ -390,13 +390,20 @@
           Top N
           <input id="scan-top" type="number" min="1" max="50" value="15" />
         </label>
-        <label class="filter-check" title="开启后自动剔除无杠杆交易对、不可借币种，以及实时可借额度低于阈值的反向套利机会（正向套利不受影响）">
-          <input id="scan-only-borrowable" type="checkbox" checked />
-          <span>仅显示反套可借币</span>
+        <label title="支持借币与当前可借额度独立判断。可借为0不等于不支持；额度也可能受账户保证金或限额限制。查询失败显示未核实。">
+          能否借币
+          <select id="scan-borrow-filter">
+            <option value="all">全部</option>
+            <option value="supported">支持借币（含可借为0）</option>
+            <option value="available">当前可借</option>
+            <option value="zero">支持但可借为0</option>
+            <option value="unsupported">不支持借币</option>
+            <option value="unknown">未核实额度或资格</option>
+          </select>
         </label>
         <label>
           最低可借额度 (U)
-          <input id="scan-min-borrow-usdt" type="text" value="100" />
+          <input id="scan-min-borrow-usdt" type="text" value="100" disabled />
         </label>
         <button id="btn-scan" class="btn btn-primary btn-sm" type="submit">扫描机会</button>
       </form>
@@ -415,7 +422,8 @@
               <th class="num">历史溢价 (24h / 7d)</th>
               <th class="num">毛APR%</th>
               <th class="num">借币APR%</th>
-              <th class="num">反套可借(U)</th>
+              <th>借币状态</th>
+              <th class="num" title="账户当前可借额度，不等同于平台纯库存；不支持与未核实单独显示">当前可借(U)</th>
               <th class="num" title="资金费收益扣除反套借币成本，未扣交易手续费">净APR%</th>
               <th class="num" title="扫描不估算交易费用；往返成本和回本测算请查看详情">回本(天)</th>
               <th class="num">24h成交额(M)</th>
@@ -423,7 +431,7 @@
             </tr>
           </thead>
           <tbody id="scan-tbody">
-            <tr><td id="scan-empty-cell" colspan="15" class="empty-cell">点击「扫描机会」获取全市场排行</td></tr>
+            <tr><td id="scan-empty-cell" colspan="16" class="empty-cell">点击「扫描机会」获取全市场排行</td></tr>
           </tbody>
         </table>
       </div>

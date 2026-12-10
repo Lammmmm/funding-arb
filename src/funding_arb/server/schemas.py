@@ -518,6 +518,10 @@ class ScanOpportunityResponse(BaseModel):
     borrow_available_base: str | None = None
     borrow_available_usdt: str | None = None
     borrow_quota_source: str | None = None
+    borrow_supported: bool | None = None
+    borrow_availability_status: str = "unknown"
+    borrow_status_reason: str = ""
+    borrow_checked_ts_ms: int | None = None
     spot_collateral_eligible: bool | None = None
     spot_collateral_discount_rate: str | None = None
     spot_collateral_reason: str = ""

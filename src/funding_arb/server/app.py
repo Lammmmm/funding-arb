@@ -1082,10 +1082,13 @@ def create_app(
         min_borrow_usdt: str | None = Query(default=None),
         check_borrow: bool = Query(default=False),
         positive_collateral: Literal["all", "eligible", "ineligible"] = Query(default="all"),
+        borrow_filter: Literal["all", "supported", "available", "zero", "unsupported", "unknown"] = Query(default="all"),
     ) -> list[ScanOpportunityResponse]:
         rt = _resolve_runtime(venue)
         if rt.venue != VenueId.OKX and positive_collateral != "all":
             raise HTTPException(400, "正套有效抵押筛选仅支持 OKX")
+        if rt.venue != VenueId.OKX and borrow_filter != "all":
+            raise HTTPException(400, "能否借币筛选仅支持 OKX")
         dir_norm = direction.strip().lower()
         if dir_norm not in {"all", "positive", "negative"}:
             raise HTTPException(
@@ -1130,6 +1133,7 @@ def create_app(
                 min_borrow_usdt=min_borrow_dec,
                 check_borrow_availability=check_borrow,
                 positive_collateral=positive_collateral,
+                borrow_filter=borrow_filter,
             )
         except GatewayError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
