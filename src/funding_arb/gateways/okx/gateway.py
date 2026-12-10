@@ -1475,7 +1475,18 @@ class OkxExchangeGateway(BaseExchangeGateway):
     async def place_order(self, req: OrderRequest) -> OrderState:
         """Submit a new Maker or Taker order."""
         meta = await self.get_instrument_meta(req.symbol, req.inst_type)
-        payload = build_okx_order_payload(req, meta)
+        spot_td_mode = "cash"
+        if req.inst_type == InstrumentType.SPOT and not req.auto_borrow_repay:
+            # Multi-currency / Portfolio margin accounts reject `cash` (51000 tdMode error),
+            # but `cross` needs a margin market: coins without one (e.g. VVV) are rejected
+            # with 50049, so those keep the plain non-borrowing `cash` mode.
+            profile = await self.get_account_config()
+            if (
+                profile.acct_lv in {OKX_ACCT_MULTI_CCY_MARGIN, OKX_ACCT_PORTFOLIO_MARGIN}
+                and req.symbol.upper() in await self.list_usdt_margin_markets()
+            ):
+                spot_td_mode = "cross"
+        payload = build_okx_order_payload(req, meta, spot_td_mode=spot_td_mode)
         _, actual_base_qty = base_qty_to_exchange_size(
             req.qty_base, meta, strict_min_check=True, ref_price=req.price
         )

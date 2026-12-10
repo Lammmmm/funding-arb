@@ -127,17 +127,23 @@ def _opt_dec(raw_val: Any) -> Decimal | None:
     return val if val.is_finite() else None
 
 
-def build_okx_order_payload(req: OrderRequest, meta: InstrumentMeta) -> dict[str, Any]:
+def build_okx_order_payload(
+    req: OrderRequest, meta: InstrumentMeta, *, spot_td_mode: str = "cash"
+) -> dict[str, Any]:
     """
     Build an exact OKX V5 `POST /api/v5/trade/order` JSON payload from `OrderRequest`.
     Ready for live/demo integration in WP-01.
+
+    `spot_td_mode` is the trade mode for non-borrowing SPOT orders: `cash` in Spot/Futures
+    account modes, `cross` in Multi-currency / Portfolio margin modes (OKX rejects `cash`
+    there with 51000 "Parameter tdMode error").
     """
     exch_size, _ = base_qty_to_exchange_size(
         req.qty_base, meta, strict_min_check=True, ref_price=req.price
     )
 
     if req.inst_type == InstrumentType.SPOT and not req.auto_borrow_repay:
-        td_mode = "cash"
+        td_mode = spot_td_mode
     else:
         td_mode = "cross" if req.margin_mode == MarginMode.CROSS else "isolated"
 

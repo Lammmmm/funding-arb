@@ -262,6 +262,9 @@ class _MockOkxLiveServer:
                 },
             )
 
+        if path == "/api/v5/account/risk-state":
+            return httpx.Response(200, json={"code": "0", "data": [{}]})
+
         if path == "/api/v5/account/balance":
             details: list[dict[str, Any]] = [
                 {

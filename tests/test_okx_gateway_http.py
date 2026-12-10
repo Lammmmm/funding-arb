@@ -167,6 +167,13 @@ def test_okx_gateway_instruments_orders_amend_and_cancel() -> None:
         q = request.url.params
 
         if path == "/api/v5/public/instruments":
+            if q.get("instType") == "MARGIN":
+                return httpx.Response(
+                    200,
+                    json={"code": "0", "data": [
+                        {"instId": "BTC-USDT", "quoteCcy": "USDT", "state": "live"}
+                    ]},
+                )
             if q.get("instId") == "BTC-USDT":
                 return httpx.Response(200, json={"code": "0", "data": [_spot_instrument_raw()]})
             if q.get("instId") == "BTC-USDT-SWAP":
@@ -258,6 +265,14 @@ def test_okx_gateway_instruments_orders_amend_and_cancel() -> None:
                 },
             )
 
+        if path == "/api/v5/account/config":
+            return httpx.Response(
+                200, json={"code": "0", "data": [{"acctLv": "3", "posMode": "net_mode", "autoLoan": True}]}
+            )
+
+        if path == "/api/v5/account/risk-state":
+            return httpx.Response(200, json={"code": "0", "data": [{}]})
+
         if path == "/api/v5/trade/cancel-order":
             return httpx.Response(
                 200,
@@ -304,7 +319,8 @@ def test_okx_gateway_instruments_orders_amend_and_cancel() -> None:
         assert spot_state.qty_base == Decimal("0.02")
         spot_post = [b for m, p, b in calls if m == "POST" and p == "/api/v5/trade/order"][0]
         assert spot_post["tgtCcy"] == "base_ccy"
-        assert spot_post["tdMode"] == "cash"
+        # Multi-currency margin accounts (acctLv=3) reject tdMode=cash with 51000.
+        assert spot_post["tdMode"] == "cross"
 
         # Swap order converts 0.03 BTC -> 3 contracts
         perp_state = await gw.place_order(
@@ -360,7 +376,10 @@ def test_okx_gateway_instruments_orders_amend_and_cancel() -> None:
 
     asyncio.run(_run())
 
-    instrument_gets = [c for c in calls if c[0] == "GET" and "/public/instruments" in c[1]]
+    instrument_gets = [
+        c for c in calls
+        if c[0] == "GET" and "/public/instruments" in c[1] and "MARGIN" not in c[1]
+    ]
     assert len(instrument_gets) == 2  # Spot cached on second call
 
 
@@ -870,3 +889,79 @@ def test_okx_auto_loan_enable_and_failure_blocking() -> None:
 
     asyncio.run(_run())
 
+
+
+def test_spot_order_uses_cash_td_mode_in_spot_account_mode():
+    posted: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/v5/account/config":
+            return httpx.Response(200, json={"code": "0", "data": [{"acctLv": "1"}]})
+        if path == "/api/v5/account/risk-state":
+            return httpx.Response(200, json={"code": "0", "data": [{}]})
+        if path == "/api/v5/public/instruments":
+            return httpx.Response(200, json={"code": "0", "data": [{
+                "instId": "BTC-USDT", "instType": "SPOT", "baseCcy": "BTC", "quoteCcy": "USDT",
+                "tickSz": "0.1", "lotSz": "0.00000001", "minSz": "0.00001", "ctVal": "", "ctMult": "",
+                "state": "live",
+            }]})
+        if path == "/api/v5/trade/order":
+            posted.append(json.loads(request.content))
+            return httpx.Response(200, json={"code": "0", "data": [{"ordId": "1", "clOrdId": "c1", "sCode": "0", "sMsg": ""}]})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    async def _run() -> None:
+        gw = _make_gateway(handler)
+        await gw.connect()
+        await gw.place_order(OrderRequest(
+            client_order_id="c1", venue=VenueId.OKX, symbol="BTC-USDT", inst_type=InstrumentType.SPOT,
+            side=OrderSide.BUY, order_type=OrderType.MARKET, qty_base=Decimal("0.02"),
+        ))
+
+    asyncio.run(_run())
+    assert posted[0]["tdMode"] == "cash"
+
+
+def test_spot_order_td_mode_cross_only_for_margin_markets_in_multi_ccy_mode():
+    posted: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        q = request.url.params
+        if path == "/api/v5/account/config":
+            return httpx.Response(200, json={"code": "0", "data": [{"acctLv": "3"}]})
+        if path == "/api/v5/account/risk-state":
+            return httpx.Response(200, json={"code": "0", "data": [{}]})
+        if path == "/api/v5/public/instruments" and q.get("instType") == "MARGIN":
+            # VVV has no margin market (OKX answers 50049 for it).
+            return httpx.Response(200, json={"code": "0", "data": [
+                {"instId": "BTC-USDT", "quoteCcy": "USDT", "state": "live"}
+            ]})
+        if path == "/api/v5/public/instruments":
+            inst_id = q.get("instId")
+            base = inst_id.split("-")[0]
+            return httpx.Response(200, json={"code": "0", "data": [{
+                "instId": inst_id, "instType": "SPOT", "baseCcy": base, "quoteCcy": "USDT",
+                "tickSz": "0.01", "lotSz": "0.0001", "minSz": "0.0001", "ctVal": "", "ctMult": "",
+                "state": "live",
+            }]})
+        if path == "/api/v5/trade/order":
+            posted.append(json.loads(request.content))
+            return httpx.Response(200, json={"code": "0", "data": [{"ordId": "1", "clOrdId": "c1", "sCode": "0", "sMsg": ""}]})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    async def _run() -> None:
+        gw = _make_gateway(handler)
+        await gw.connect()
+        for sym in ("BTC-USDT", "VVV-USDT"):
+            await gw.place_order(OrderRequest(
+                client_order_id="c1", venue=VenueId.OKX, symbol=sym, inst_type=InstrumentType.SPOT,
+                side=OrderSide.BUY, order_type=OrderType.MARKET, qty_base=Decimal("1"),
+            ))
+
+    asyncio.run(_run())
+    assert [(p["instId"], p["tdMode"]) for p in posted] == [
+        ("BTC-USDT", "cross"),
+        ("VVV-USDT", "cash"),
+    ]
