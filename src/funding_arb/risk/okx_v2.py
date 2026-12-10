@@ -184,6 +184,10 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False):
             discounts.append((edge, rate))
         if wallet and wallet.get("collateralEnabled") is False:
             discounts = [(D("Infinity"), ZERO)]
+        elif not discounts and discount.get("ccy") == base and not discount.get("details"):
+            # OKX publishes no discount tiers for coins that are not eligible collateral
+            # (e.g. VVV): they add nothing to adjEq, so value them at a zero discount.
+            discounts = [(D("Infinity"), ZERO)]
         if not discounts or discount["ccy"] != base:
             raise ValueError(f"{base}: 缺少抵押折扣")
         sf, pf = await asyncio.gather(

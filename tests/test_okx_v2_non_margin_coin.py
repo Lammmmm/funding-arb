@@ -17,7 +17,9 @@ from funding_arb.core.types import InstrumentMeta, OrderBookSnapshot, PriceLevel
 from funding_arb.risk.okx_v2 import read_frame
 
 
-def _gateway(margin_markets: list[str], calls: list[tuple[str, dict]]):
+def _gateway(
+    margin_markets: list[str], calls: list[tuple[str, dict]], *, collateral: bool = True
+):
     ts = str(now_ms())
 
     async def get(path, params=None, auth=False):
@@ -63,11 +65,12 @@ def _gateway(margin_markets: list[str], calls: list[tuple[str, dict]]):
                  "imr": "0.1", "maxLever": "10"}
             ]
         if p == "public/discount-rate-interest-free-quota":
-            return [
-                {"ccy": "VVV", "details": [
-                    {"tier": "1", "minAmt": "0", "maxAmt": "", "discountRate": "0.5"}
-                ]}
-            ]
+            details = (
+                [{"tier": "1", "minAmt": "0", "maxAmt": "", "discountRate": "0.5"}]
+                if collateral
+                else []
+            )
+            return [{"ccy": "VVV", "details": details}]
         if p == "account/leverage-info":
             if "ccy" in params:
                 raise GatewayError("OKX API error [50049]: doesn't support margin trading")
@@ -113,7 +116,7 @@ def _gateway(margin_markets: list[str], calls: list[tuple[str, dict]]):
 
 def test_positive_open_skips_margin_queries_for_non_margin_coin():
     calls: list[tuple[str, dict]] = []
-    gw = _gateway(margin_markets=["BTC"], calls=calls)
+    gw = _gateway(margin_markets=["BTC"], calls=calls, collateral=False)
 
     frame, _ = asyncio.run(read_frame(gw, "VVV", ArbDirection.POSITIVE, D(20)))
 
@@ -128,6 +131,8 @@ def test_positive_open_skips_margin_queries_for_non_margin_coin():
     assert coin.debt == 0
     assert coin.spot_lever == 1
     assert coin.margin_tiers[0].max_leverage == 1
+    # No published discount tiers -> not collateral: worth nothing toward adjEq.
+    assert coin.discounted(D("100")) == 0
 
 
 def test_negative_direction_still_rejected_for_non_margin_coin():
