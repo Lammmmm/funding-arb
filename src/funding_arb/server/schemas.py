@@ -440,6 +440,7 @@ class TaskSnapshotResponse(BaseModel):
     source_open_task_id: str | None = None
     parent_snipe_task_id: str | None = None
     remaining_close_qty_base: str | None = None
+    close_verification: dict[str, Any] | None = None
 
 
 class PortfolioCloseNowRequest(BaseModel):
@@ -556,6 +557,8 @@ class PortfolioPairResponse(BaseModel):
     net_delta_usdt: str
     abs_net_delta_usdt: str
     delta_warning: bool
+    position_status: str = "paired"
+    position_warning: str | None = None
     funding_rate: str | None = None
     funding_rate_pct: str | None = None
     predicted_rate: str | None = None
@@ -724,6 +727,8 @@ class PortfolioSummaryResponse(BaseModel):
     total_abs_net_delta_usdt: str
     weighted_net_apr_pct: str | None = None
     risk_monitor_enabled: bool
+    exposure_monitor_enabled: bool = True
+    external_alerts_configured: bool = False
     ts_ms: int
     warning: str | None = None
 

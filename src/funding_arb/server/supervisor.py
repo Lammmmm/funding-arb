@@ -33,6 +33,7 @@ from funding_arb.core.enums import (
     VenueId,
 )
 from funding_arb.core.events import AsyncEventBus
+from funding_arb.core.precision import paired_order_increment, truncate_to_step
 from funding_arb.core.exceptions import ConfigValidationError
 from funding_arb.core.types import (
     FillEvent,
@@ -52,7 +53,7 @@ from funding_arb.execution.hedge_metrics import HedgeLatencyTracker
 from funding_arb.gateways.base import BaseExchangeGateway
 from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
 from funding_arb.gateways.registry import create_gateway
-from funding_arb.monitor.notifier import BaseNotifier, NoopNotifier
+from funding_arb.monitor.notifier import AlertSeverity, BaseNotifier, NoopNotifier
 from funding_arb.risk.global_risk import (
     CapitalReservationManager,
     GlobalCapitalRiskGate,
@@ -374,6 +375,7 @@ class TaskSupervisor:
         )
 
         self._lock = asyncio.Lock()
+        self._close_request_lock = asyncio.Lock()
         self._active_tasks: dict[str, _ManagedTask] = {}
         self._symbol_locks: dict[tuple[str, str], str] = {}
         self._history_configs: dict[str, AppConfig] = {}
@@ -399,6 +401,13 @@ class TaskSupervisor:
             persisted_err, _ = _extract_persisted_error_and_reason(rec)
             if persisted_err:
                 self._last_errors[rec.task_id] = persisted_err
+
+        # An interrupted post-close check must never remain silently pending after restart.
+        for task_id in await self.state_store.pending_close_audit_ids():
+            rec = await self.state_store.load_task_record(task_id)
+            cfg = self._resolve_config_for_record(rec)
+            if cfg is not None and cfg.system.env == self.server_env:
+                await self._verify_close_result(cfg, rec.state)
 
     async def shutdown(self) -> None:
         """Gracefully stop all running engines (cancel Makers & sweep tail) before closing DB."""
@@ -475,7 +484,10 @@ class TaskSupervisor:
                 "Reconcile the existing task before starting another."
             )
 
-    async def start_task(self, req: TaskCreateRequest) -> TaskSnapshotResponse:
+    async def start_task(
+        self, req: TaskCreateRequest, *,
+        portfolio_allocations: dict[str, str] | None = None,
+    ) -> TaskSnapshotResponse:
         """Validate, persist, and launch a new OKX arbitrage task in the background."""
         self._validate_request_env(req.env)
         async with self._lock:
@@ -527,6 +539,38 @@ class TaskSupervisor:
 
             created_bus: AsyncEventBus | None = None
             created_gw: BaseExchangeGateway | None = None
+            if cfg.task.action == ArbAction.CLOSE:
+                created_bus = AsyncEventBus()
+                created_gw = self._create_gateway(cfg.exchange, creds, created_bus)
+                try:
+                    await created_gw.connect()
+                    capacity = await self._live_close_capacity(cfg, created_gw)
+                    if cfg.task.target_base_qty is None:
+                        book = await created_gw.get_orderbook(cfg.task.spot_symbol, InstrumentType.SPOT)
+                        price = book.mid_price
+                        if price is None or price <= 0:
+                            raise ValueError("无法确认平仓参考价格，请刷新后重试。")
+                        spot_inst = (InstrumentType.SPOT if cfg.task.direction == ArbDirection.POSITIVE
+                                     else InstrumentType.MARGIN)
+                        spot_meta, perp_meta = await asyncio.gather(
+                            created_gw.get_instrument_meta(cfg.task.spot_symbol, spot_inst),
+                            created_gw.get_instrument_meta(cfg.task.perp_symbol, InstrumentType.PERP),
+                        )
+                        qty = truncate_to_step(
+                            cfg.task.compute_required_base_qty(price),
+                            paired_order_increment(spot_meta, perp_meta),
+                        )
+                        cfg = cfg.model_copy(update={"task": cfg.task.model_copy(update={
+                            "target_base_qty": qty, "target_notional_usdt": None,
+                        })})
+                    if cfg.task.target_base_qty <= 0 or cfg.task.target_base_qty > capacity:
+                        raise ValueError(
+                            f"平仓目标超过交易所当前可配对仓位 {capacity}；"
+                            "请刷新持仓。单腿余仓请使用减仓拉平清理，禁止盲目继续双腿平仓。"
+                        )
+                except Exception:
+                    await created_gw.close()
+                    raise
             if cfg.task.action == ArbAction.OPEN:
                 created_bus = AsyncEventBus()
                 created_gw = self._create_gateway(cfg.exchange, creds, created_bus)
@@ -569,6 +613,13 @@ class TaskSupervisor:
                 if req.parent_snipe_task_id:
                     self._parent_snipe_task_ids[task_id] = req.parent_snipe_task_id
                 self._last_errors.pop(task_id, None)
+
+                if cfg.task.action == ArbAction.CLOSE:
+                    await self.state_store.save_close_audit(
+                        task_id,
+                        scope="portfolio" if portfolio_allocations is not None else "task",
+                        allocations=portfolio_allocations or {},
+                    )
 
                 managed = self._launch_engine_locked(
                     cfg,
@@ -1088,6 +1139,11 @@ class TaskSupervisor:
             managed.last_error = str(exc)
             self._last_errors[task_id] = str(exc)
         finally:
+            if managed.config.task.action == ArbAction.CLOSE:
+                # Verify actual balances even if the engine halted or raised. Keep the symbol
+                # locked until this read-only verification finishes.
+                with suppress(Exception):
+                    await self._verify_close_result(managed.config, managed.engine.fsm.state)
             async with self._lock:
                 if managed.engine.fsm.state == TaskState.COMPLETED:
                     self._last_errors.pop(task_id, None)
@@ -1282,60 +1338,23 @@ class TaskSupervisor:
     async def close_portfolio_position_now(
         self, payload: PortfolioCloseNowRequest
     ) -> TaskSnapshotResponse:
-        """One-click close from the portfolio table: attach to matching open task or launch standalone close."""
+        """Close the requested account-level paired quantity across all source tasks."""
+        async with self._close_request_lock:
+            return await self._close_portfolio_position_now(payload)
+
+    async def _close_portfolio_position_now(
+        self, payload: PortfolioCloseNowRequest
+    ) -> TaskSnapshotResponse:
         spot_sym = payload.spot_symbol.strip().upper()
         perp_sym = payload.perp_symbol.strip().upper()
         sym_key = _symbol_pair_key(spot_sym, perp_sym)
-
-        candidate_open_ids: list[str] = []
         async with self._lock:
-            for tid, managed in self._active_tasks.items():
-                if (
-                    managed.config.task.action == ArbAction.OPEN
-                    and managed.config.task.direction == payload.direction
-                    and managed.symbol_key == sym_key
-                ):
-                    candidate_open_ids.append(tid)
-
-        records = await self.state_store.list_task_records(limit=200)
-        for rec in records:
-            if rec.task_id in candidate_open_ids:
-                continue
-            cfg = self._resolve_config_for_record(rec)
-            r_action = cfg.task.action if cfg is not None else rec.action
-            r_dir = cfg.task.direction if cfg is not None else rec.direction
-            r_spot = cfg.task.spot_symbol if cfg is not None else rec.spot_symbol
-            r_perp = cfg.task.perp_symbol if cfg is not None else rec.perp_symbol
-            if (
-                r_action == ArbAction.OPEN
-                and r_dir == payload.direction
-                and _symbol_pair_key(r_spot, r_perp) == sym_key
-            ):
-                candidate_open_ids.append(rec.task_id)
-
-        for open_id in candidate_open_ids:
-            async with self._lock:
-                managed_open = self._active_tasks.get(open_id)
-                active_linked = [
-                    m.task_id
-                    for m in self._active_tasks.values()
-                    if m.source_open_task_id == open_id
-                ]
-            if active_linked:
-                raise TaskConflictError(
-                    f"Task {open_id!r} already has an active close task running ({active_linked[0]})."
-                )
-            if managed_open is not None:
-                rem_qty = await self._remaining_close_qty(
-                    open_id, managed_open.engine.accumulator, payload.direction
-                )
-            else:
-                rec_open = await self.state_store.load_task_record(open_id)
-                cfg_open = self._resolve_config_for_record(rec_open)
-                acc_open = await self._replay_accumulator(open_id, cfg_open, rec_open)
-                rem_qty = await self._remaining_close_qty(open_id, acc_open, payload.direction)
-            if rem_qty > Decimal("0"):
-                return await self.close_task_now(open_id)
+            matching = [m for m in self._active_tasks.values() if m.symbol_key == sym_key]
+        if any(m.config.task.action != ArbAction.OPEN
+               or m.config.task.direction != payload.direction for m in matching):
+            raise TaskConflictError("该币种已有执行任务，请等待其结束后再平仓。")
+        for managed in matching:
+            await self.stop_task(managed.task_id, reason="portfolio_one_click_close")
 
         est_notional = (
             payload.notional_usdt
@@ -1372,7 +1391,38 @@ class TaskSupervisor:
             hedging=HedgingCreateParams(hedge_threshold_usdt=hedge_threshold),
             risk=RiskCreateParams(hard_max_unhedged_usdt=hard_max),
         )
-        return await self.start_task(req)
+        cfg = req.to_app_config(
+            resolved_env=self.server_env, state_db_path=self.state_db_path,
+            resolved_task_id="portfolio-close-preview", venue=self.venue,
+            default_account_mode=self.default_account_mode,
+        )
+        gw = self._create_gateway(cfg.exchange, self._credentials_provider(), AsyncEventBus())
+        try:
+            await gw.connect()
+            capacity = await self._live_close_capacity(cfg, gw)
+        finally:
+            await gw.close()
+        if capacity <= 0:
+            raise ValueError("当前没有可配对平仓的双腿仓位；单腿余仓请使用减仓拉平清理。")
+        req.target_base_qty = min(payload.target_base_qty, capacity)
+        allocations: dict[str, str] = {}
+        remaining = req.target_base_qty
+        # No history pagination cutoff: account-level close must cover old tasks as well.
+        for rec in reversed(await self.state_store.list_task_records(limit=-1)):
+            if (rec.action != ArbAction.OPEN or rec.direction != payload.direction
+                    or _symbol_pair_key(rec.spot_symbol, rec.perp_symbol) != sym_key):
+                continue
+            source_cfg = self._resolve_config_for_record(rec)
+            if source_cfg is not None and source_cfg.system.env != self.server_env:
+                continue
+            acc = await self._replay_accumulator(rec.task_id, source_cfg, rec)
+            qty = min(remaining, await self._remaining_close_qty(rec.task_id, acc, payload.direction))
+            if qty > 0:
+                allocations[rec.task_id] = str(qty)
+                remaining -= qty
+            if remaining <= 0:
+                break
+        return await self.start_task(req, portfolio_allocations=allocations)
 
     async def _remaining_close_qty(
         self, task_id: str, acc: ExposureAccumulator, direction: ArbDirection,
@@ -1386,9 +1436,86 @@ class TaskSupervisor:
             spot, perp = close_acc.net_leg_positions()
             closed_spot += spot
             closed_perp += perp
+        for close_id, allocation in await self.state_store.portfolio_close_allocations(task_id):
+            rec = await self.state_store.load_task_record(close_id)
+            cfg = self._resolve_config_for_record(rec)
+            if cfg is None or not cfg.task.target_base_qty:
+                continue
+            close_acc = await self._replay_accumulator(close_id, cfg, rec)
+            spot, perp = close_acc.net_leg_positions()
+            # Allocate only confirmed paired fills; pending/failed orders consume nothing.
+            sign = Decimal("1") if direction == ArbDirection.POSITIVE else Decimal("-1")
+            paired = max(Decimal("0"), min(-sign * spot, sign * perp))
+            used = allocation if paired >= cfg.task.target_base_qty else (
+                allocation * paired / cfg.task.target_base_qty
+            )
+            closed_spot -= sign * used
+            closed_perp += sign * used
         return acc.paired_close_qty_base(
             direction, closed_spot=closed_spot, closed_perp=closed_perp
         )
+
+    async def _live_close_positions(
+        self, cfg: AppConfig, gw: BaseExchangeGateway,
+    ) -> tuple[Decimal, Decimal]:
+        inst = InstrumentType.SPOT if cfg.task.direction == ArbDirection.POSITIVE else InstrumentType.MARGIN
+        spot, perp = await asyncio.gather(
+            gw.get_net_position_base(cfg.task.spot_symbol, inst),
+            gw.get_net_position_base(cfg.task.perp_symbol, InstrumentType.PERP),
+        )
+        return spot, perp
+
+    async def _live_close_capacity(self, cfg: AppConfig, gw: BaseExchangeGateway) -> Decimal:
+        spot, perp = await self._live_close_positions(cfg, gw)
+        sign = Decimal("1") if cfg.task.direction == ArbDirection.POSITIVE else Decimal("-1")
+        return max(Decimal("0"), min(sign * spot, -sign * perp))
+
+    async def _verify_close_result(self, cfg: AppConfig, state: TaskState) -> None:
+        audit = await self.state_store.load_close_audit(cfg.task.task_id)
+        if audit is None:
+            return
+        result: dict[str, object] = {"status": "unknown", "checked_ts_ms": now_ms()}
+        gw = self._create_gateway(cfg.exchange, self._credentials_provider(), AsyncEventBus())
+        try:
+            async with asyncio.timeout(12):
+                await gw.connect()
+                spot, perp = await self._live_close_positions(cfg, gw)
+                book = await gw.get_orderbook(cfg.task.spot_symbol, InstrumentType.SPOT, depth=1)
+                price = book.mid_price
+                net = spot + perp
+                residual = spot != 0 or perp != 0
+                result.update(
+                    status="residual" if residual else "flat",
+                    spot_base=str(spot), perp_base=str(perp), net_delta_base=str(net),
+                    net_delta_usdt=str(net * price) if price and price > 0 else None,
+                )
+                message = (
+                    f"{cfg.task.symbol_base} 平仓复核：现货 {spot}，永续 {perp}，"
+                    f"净敞口 {net} 币（{result['net_delta_usdt'] or '价格未知'} U）。"
+                )
+                if state != TaskState.COMPLETED:
+                    result["status"] = "interrupted"
+                    message += "平仓任务中断，尚未确认完成。"
+                elif residual:
+                    message += ("账户仍有余仓，未全部清空。" if audit["scope"] == "portfolio"
+                                else "本次仅平指定任务，账户仍有其他仓位或尾差。")
+                result["message"] = message
+        except Exception as exc:
+            result["message"] = f"{cfg.task.symbol_base} 平仓后账户复核失败，不能确认已清仓：{exc}"
+        finally:
+            with suppress(Exception):
+                await gw.close()
+        await self.state_store.save_close_audit(
+            cfg.task.task_id, scope=str(audit["scope"]),
+            allocations=audit.get("allocations", {}), result=result,
+        )
+        if result["status"] != "flat":
+            logger.warning(str(result["message"]))
+            await self.notifier.send_alert(
+                title=f"{self.venue.value.upper()} 平仓未清空 / 待核验",
+                message=f"任务 {cfg.task.task_id}\n{result['message']}",
+                severity=AlertSeverity.WARNING,
+            )
 
     async def get_execution_settlement_status(self, task_id: str) -> dict[str, Any]:
         """Inspect real active/persisted child execution progress, double-leg hedged qty, and unknown orders."""
@@ -1848,6 +1975,7 @@ class TaskSupervisor:
             source_open_task_id=src_open_id,
             parent_snipe_task_id=parent_snipe_id,
             remaining_close_qty_base=rem_close_str,
+            close_verification=await self.state_store.load_close_audit(cfg.task.task_id),
         )
 
     async def _snapshot_from_record(self, rec: TaskRecord) -> TaskSnapshotResponse:
@@ -1976,4 +2104,5 @@ class TaskSupervisor:
             source_open_task_id=src_open_id,
             parent_snipe_task_id=parent_snipe_id,
             remaining_close_qty_base=rem_close_str,
+            close_verification=await self.state_store.load_close_audit(rec.task_id),
         )

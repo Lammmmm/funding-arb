@@ -1059,6 +1059,9 @@ def test_supervisor_symbol_mutex_concurrent_tasks_ws_stop_and_create_close(tmp_p
         cfg: ExchangeConfig, creds: ExchangeCredentials, bus: AsyncEventBus
     ) -> _FakeExecutionGateway:
         gw = _FakeExecutionGateway(cfg, creds, bus)
+        async def held_position(symbol: str, kind: InstrumentType) -> Decimal:
+            return Decimal("-0.01") if kind == InstrumentType.PERP else Decimal("0.01")
+        gw.get_net_position_base = held_position
         gateways_by_symbol[f"latest_{len(gateways_by_symbol)}"] = gw
         return gw
 

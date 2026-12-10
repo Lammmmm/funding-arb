@@ -297,6 +297,14 @@ class SqliteStateStore(BaseStateStore):
                     updated_ts_ms INTEGER NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS close_audits (
+                    task_id TEXT PRIMARY KEY,
+                    scope TEXT NOT NULL,
+                    allocations_json TEXT NOT NULL DEFAULT '{}',
+                    result_json TEXT NOT NULL DEFAULT '{"status":"pending"}',
+                    updated_ts_ms INTEGER NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS hedge_metrics (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     task_id TEXT NOT NULL,
@@ -642,6 +650,43 @@ class SqliteStateStore(BaseStateStore):
                 "SELECT task_id FROM tasks WHERE source_open_task_id = ?", (task_id,)
             ).fetchall()
             return [row[0] for row in rows]
+
+    async def save_close_audit(
+        self, task_id: str, *, scope: str, allocations: dict[str, str],
+        result: dict[str, object] | None = None,
+    ) -> None:
+        async with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                "INSERT INTO close_audits VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(task_id) DO UPDATE SET result_json=excluded.result_json, "
+                "updated_ts_ms=excluded.updated_ts_ms",
+                (task_id, scope, json.dumps(allocations),
+                 json.dumps(result or {"status": "pending"}, ensure_ascii=False), now_ms()),
+            )
+            conn.commit()
+
+    async def load_close_audit(self, task_id: str) -> dict[str, object] | None:
+        async with self._lock:
+            row = self._require_conn().execute(
+                "SELECT scope, allocations_json, result_json FROM close_audits WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+            return {"scope": row[0], "allocations": json.loads(row[1]),
+                    **json.loads(row[2])} if row else None
+
+    async def portfolio_close_allocations(self, open_id: str) -> list[tuple[str, Decimal]]:
+        async with self._lock:
+            rows = self._require_conn().execute(
+                "SELECT task_id, allocations_json FROM close_audits WHERE scope='portfolio'"
+            ).fetchall()
+            return [(tid, Decimal(a[open_id])) for tid, raw in rows
+                    if open_id in (a := json.loads(raw))]
+
+    async def pending_close_audit_ids(self) -> list[str]:
+        async with self._lock:
+            rows = self._require_conn().execute("SELECT task_id, result_json FROM close_audits").fetchall()
+            return [tid for tid, raw in rows if json.loads(raw).get("status") == "pending"]
 
     async def has_newer_linked_execution(self, task_id: str) -> bool:
         """Older close targets can be stale after a sibling starts trading."""

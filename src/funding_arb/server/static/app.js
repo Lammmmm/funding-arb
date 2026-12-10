@@ -1758,11 +1758,28 @@
     document.getElementById("detail-modal").classList.add("hidden");
   }
 
+  const portfolioRequests = new Set();
+  function updateExposureBanner(message) {
+    let banner = document.getElementById("global-exposure-alert");
+    if (!banner) {
+      banner = document.createElement("div");
+      banner.id = "global-exposure-alert";
+      banner.className = "inline-alert alert-danger";
+      banner.style.cssText = "position:sticky;top:0;z-index:100;margin:0;padding:12px 20px";
+      banner.setAttribute("role", "alert");
+      document.body.prepend(banner);
+    }
+    banner.textContent = message;
+    banner.classList.toggle("hidden", !message);
+  }
+
   async function loadPortfolio(refresh = true) {
     const tbody = document.getElementById("portfolio-tbody");
     const warnEl = document.getElementById("portfolio-warning");
     const reqVenue = state.venue;
     const reqSeq = state.venueSwitchSeq;
+    if (portfolioRequests.has(reqVenue)) return;
+    portfolioRequests.add(reqVenue);
     try {
       const data = await apiFetch(
         withVenue(`/api/portfolio?refresh=${refresh ? "true" : "false"}`, reqVenue)
@@ -1778,8 +1795,16 @@
       document.getElementById("pf-weighted-apr").textContent =
         data.weighted_net_apr_pct != null ? `${data.weighted_net_apr_pct}%` : "--";
 
-      if (data.warning) {
-        warnEl.textContent = data.warning;
+      const exposureWarnings = (data.pairs || []).filter((p) => p.delta_warning);
+      const warnings = [data.warning, ...exposureWarnings.map((p) => p.position_warning)].filter(Boolean);
+      if (exposureWarnings.length) {
+        warnings.push("敞口巡检常开；持续异常会重复告警。" +
+          (data.external_alerts_configured ? "已接入外部通知渠道。" : "外部通知未配置，请关注本页红色警报与服务日志。"));
+      }
+      warnEl.classList.toggle("alert-danger", exposureWarnings.length > 0);
+      updateExposureBanner(exposureWarnings.length ? warnings.join(" · ") : "");
+      if (warnings.length) {
+        warnEl.textContent = warnings.join(" · ");
         warnEl.classList.remove("hidden");
       } else {
         warnEl.classList.add("hidden");
@@ -1796,7 +1821,9 @@
             p.direction === "positive"
               ? '<span class="tag tag-pos">正套</span>'
               : '<span class="tag tag-neg">反套</span>';
-          const deltaCls = p.delta_warning ? "text-warn" : "";
+          const positionBadge = p.position_status && p.position_status !== "paired"
+            ? ' <span class="tag tag-danger">单腿/未对冲余仓</span>' : "";
+          const deltaCls = p.delta_warning ? "text-neg" : "";
           const aprCls = p.is_rate_inverted ? "text-neg" : "text-pos";
           const invertedBadge = p.is_rate_inverted
             ? ' <span class="tag tag-danger">费率倒挂</span>'
@@ -1814,7 +1841,7 @@
                 <strong>${escapeHtml(p.base_ccy)}</strong>
                 <div class="kpi-label mono">${escapeHtml(p.spot_symbol)} / ${escapeHtml(p.perp_symbol)}</div>
               </td>
-              <td>${dirTag}</td>
+              <td>${dirTag}${positionBadge}</td>
               <td class="num">${escapeHtml(p.spot_base)}</td>
               <td class="num">${escapeHtml(p.spot_liability_base)}</td>
               <td class="num">${escapeHtml(p.perp_base)}</td>
@@ -1858,7 +1885,7 @@
                     data-mode="reduce"
                     title="${rebalTitle}"
                     ${canRebalance ? "" : "disabled"}
-                  >减仓拉平</button>
+                  >${p.position_status === "single_leg" ? "清理单腿余仓" : "减仓拉平"}</button>
                   <button
                     type="button"
                     class="btn btn-warn btn-sm btn-portfolio-close-now"
@@ -1867,6 +1894,8 @@
                     data-dir="${escapeHtml(p.direction)}"
                     data-qty="${escapeHtml(p.recommended_close_qty_base)}"
                     data-notional="${escapeHtml(p.arb_notional_usdt || "1000")}"
+                    ${Number(p.recommended_close_qty_base) > 0 ? "" : "disabled"}
+                    title="按账户总配对仓位平仓，结束后复核余仓；单腿余仓请使用清理按钮"
                   >一键平仓</button>
                 </div>
               </td>
@@ -1887,7 +1916,7 @@
           const dirLabel = direction === "positive" ? "正套" : "反套";
           if (!state.simulated) {
             const ok = window.confirm(
-              `[实盘一键平仓] 立即平仓 ${spotSymbol} / ${perpSymbol} (${dirLabel} · 数量 ${qty})？\n\n无需填写参数，确认后将直接挂单平仓。`
+              `[实盘一键平仓] 立即平仓 ${spotSymbol} / ${perpSymbol} (${dirLabel} · 数量 ${qty})？\n\n无需填写参数，确认后按账户总配对数量挂单平仓（覆盖多笔开仓任务）；结束后复核余仓。尾差或单腿仓位将保留显示并提醒。`
             );
             if (!ok) return;
           }
@@ -1970,7 +1999,12 @@
         });
       });
     } catch (err) {
-      tbody.innerHTML = `<tr><td colspan="13" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
+      if (reqVenue === state.venue && reqSeq === state.venueSwitchSeq) {
+        updateExposureBanner(`持仓读取失败，无法确认已清仓或已对冲：${err.message}`);
+        tbody.innerHTML = `<tr><td colspan="13" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
+      }
+    } finally {
+      portfolioRequests.delete(reqVenue);
     }
   }
 
@@ -2720,6 +2754,7 @@
       t.state,
       t.state_reason || "",
       t.last_error || "",
+      JSON.stringify(t.close_verification || null),
       t.is_active ? "1" : "0",
       t.can_resume ? "1" : "0",
       t.can_create_close ? "1" : "0",
@@ -2799,6 +2834,8 @@
     }
 
     const t = p;
+    const closeStatus = t.close_verification;
+    const accountNeedsAttention = closeStatus && closeStatus.status !== "flat";
     const showHeaderReason = Boolean(t.state_reason && t.state_reason !== t.last_error);
     const shortReason =
       showHeaderReason && t.state_reason.length > 48
@@ -2807,7 +2844,8 @@
     return `
       <div class="task-title-group">
         <span class="task-id-label">${escapeHtml(t.task_id)}</span>
-        <span class="tag ${stateBadgeClass(t.state)}">${escapeHtml(t.state)}</span>
+        <span class="tag ${accountNeedsAttention ? "tag-danger" : stateBadgeClass(t.state)}">${escapeHtml(t.state)}</span>
+        ${accountNeedsAttention ? '<span class="tag tag-danger">账户余仓 / 待复核</span>' : ""}
         ${
           showHeaderReason
             ? `<span class="kpi-label mono" title="${escapeHtml(t.state_reason)}">${escapeHtml(shortReason)}</span>`
@@ -2913,6 +2951,13 @@
     const showLiveBooks = t.is_active && !bookCollapsed;
     const liveBooksHtml = showLiveBooks ? renderTaskLiveOrderBooks(t) : "";
 
+    const closeCheck = t.close_verification;
+    const closeCheckHtml = closeCheck
+      ? `<div class="inline-alert ${closeCheck.status === "flat" ? "alert-info" : "alert-danger"}" style="margin-top:8px">
+          <strong>${closeCheck.status === "pending" ? "平仓后待复核：" : "平仓结束时账户复核："}</strong>
+          ${closeCheck.checked_ts_ms ? escapeHtml(new Date(closeCheck.checked_ts_ms).toLocaleString()) : ""}
+          ${escapeHtml(closeCheck.message || "任务成交进度不代表账户已全部清空，请等待交易所余额复核。")}
+        </div>` : "";
     const alertText =
       entry.mode === "close_interrupted" && lc && lc.last_error
         ? lc.last_error
@@ -2963,6 +3008,7 @@
         </div>
       </div>
       ${interruptedSummary}
+      ${closeCheckHtml}
       ${
         alertText
           ? `<div class="inline-alert alert-danger" style="margin-top:8px;margin-bottom:0"><strong>${alertPrefix}</strong>${escapeHtml(alertText)}</div>`
@@ -4540,5 +4586,6 @@
     setInterval(refreshCountdowns, 1000);
     setInterval(() => { if (!document.hidden) loadSpotBorrowTasks(); }, 5000);
     setInterval(() => { loadStatus(); refreshRiskStatus(); }, 15000);
+    setInterval(() => { if (!document.hidden) loadPortfolio(false); }, 15000);
   });
 })();

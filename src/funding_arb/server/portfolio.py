@@ -372,7 +372,7 @@ def aggregate_arb_portfolio(
         up_ccy = ccy.upper()
         if up_ccy in _STABLECOINS:
             continue
-        if bal.liability_base > Decimal("0"):
+        if bal.liability_base > Decimal("0") or bal.equity_base != Decimal("0"):
             target_bases.add(up_ccy)
 
     pairs: list[PortfolioPairResponse] = []
@@ -422,7 +422,23 @@ def aggregate_arb_portfolio(
         net_delta_base = spot_base + perp_base
         net_delta_usdt = net_delta_base * mark_price
         abs_net_delta_usdt = abs(net_delta_usdt)
-        delta_warning = abs_net_delta_usdt > delta_warning_usdt
+        delta_warning = abs_net_delta_usdt > delta_warning_usdt or (mark_price <= 0 and net_delta_base != 0)
+        position_status = (
+            "single_leg" if (spot_base == 0) != (perp_base == 0)
+            else "same_direction" if spot_base * perp_base > 0 else "paired"
+        )
+        position_warning = None
+        if position_status != "paired":
+            # A missing price cannot prove the position is immaterial.
+            delta_warning = abs_net_delta_usdt >= Decimal("1") or mark_price <= 0
+            position_warning = (
+                f"{base_ccy} {'单腿余仓，未对冲' if position_status == 'single_leg' else '双腿同向，未对冲'}："
+                f"现货 {spot_base}，永续 {perp_base}，净敞口 {net_delta_base} 币"
+                + (f"（{abs_net_delta_usdt:.2f} U）" if mark_price > 0 else "（价格未知，待核验）")
+            )
+        elif delta_warning:
+            valuation = f"{abs_net_delta_usdt:.2f} U" if mark_price > 0 else "价格未知，待核验"
+            position_warning = f"{base_ccy} 双腿数量不匹配，净敞口 {net_delta_base} 币（{valuation}）"
 
         if perp_base < Decimal("0") or (perp_base == Decimal("0") and spot_base >= Decimal("0")):
             direction = "positive"
@@ -436,7 +452,7 @@ def aggregate_arb_portfolio(
             else None
         )
 
-        if funding is not None:
+        if funding is not None and perp_base != 0:
             funding_apr = (
                 funding.annualized_apr_pct
                 if direction == "positive"
@@ -460,7 +476,7 @@ def aggregate_arb_portfolio(
         if spot_base * perp_base < Decimal("0"):
             close_qty = min(abs(spot_base), abs(perp_base))
         else:
-            close_qty = max_leg_base
+            close_qty = Decimal("0")
 
         total_arb_notional += arb_notional
         total_net_delta_usdt += net_delta_usdt
@@ -490,6 +506,8 @@ def aggregate_arb_portfolio(
                 net_delta_usdt=quantize_str(net_delta_usdt, 2) or "0.00",
                 abs_net_delta_usdt=quantize_str(abs_net_delta_usdt, 2) or "0.00",
                 delta_warning=delta_warning,
+                position_status=position_status,
+                position_warning=position_warning,
                 funding_rate=dec_to_str(funding.funding_rate) if funding is not None else None,
                 funding_rate_pct=quantize_str(funding_rate_pct, 4),
                 predicted_rate=(
@@ -617,6 +635,7 @@ class VenuePortfolioService:
         self._gateway_lock = asyncio.Lock()
         self._market_gateway_lock = asyncio.Lock()
         self._monitor_task: asyncio.Task[None] | None = None
+        self._exposure_monitor_task: asyncio.Task[None] | None = None
 
         self._cached_portfolio: PortfolioSummaryResponse | None = None
         self._cached_portfolio_mono: float = 0.0
@@ -642,6 +661,7 @@ class VenuePortfolioService:
 
         self._inverted_streaks: dict[str, int] = {}
         self._last_alert_mono: dict[str, float] = {}
+        self._exposure_streaks: dict[str, int] = {}
 
     def _has_credentials(self) -> bool:
         creds = self._credentials_provider()
@@ -719,6 +739,10 @@ class VenuePortfolioService:
         )
 
     async def start(self) -> None:
+        if self._exposure_monitor_task is None or self._exposure_monitor_task.done():
+            self._exposure_monitor_task = asyncio.create_task(
+                self._exposure_monitor_loop(), name=f"{self.venue.value}-exposure-monitor",
+            )
         if self.risk_alert_enabled and (self._monitor_task is None or self._monitor_task.done()):
             self._monitor_task = asyncio.create_task(
                 self._risk_monitor_loop(),
@@ -726,6 +750,11 @@ class VenuePortfolioService:
             )
 
     async def close(self) -> None:
+        if self._exposure_monitor_task is not None:
+            self._exposure_monitor_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._exposure_monitor_task
+            self._exposure_monitor_task = None
         if self._monitor_task is not None and not self._monitor_task.done():
             self._monitor_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -899,7 +928,7 @@ class VenuePortfolioService:
             target_bases: set[str] = {p.base_ccy.upper() for p in swap_positions}
             for ccy, bal in balances.items():
                 up_ccy = ccy.upper()
-                if up_ccy not in _STABLECOINS and bal.liability_base > Decimal("0"):
+                if up_ccy not in _STABLECOINS and (bal.liability_base > 0 or bal.equity_base != 0):
                     target_bases.add(up_ccy)
 
             perp_symbols = sorted(
@@ -989,6 +1018,7 @@ class VenuePortfolioService:
                 active_open_tasks_remaining_usdt=active_open_tasks_remaining_usdt,
             )
             self._cached_portfolio = summary
+            summary.external_alerts_configured = not isinstance(self.notifier, NoopNotifier)
             self._cached_portfolio_mono = time.monotonic()
             self._cached_health = summary.account_health
             self._cached_health_mono = self._cached_portfolio_mono
@@ -2657,6 +2687,52 @@ class VenuePortfolioService:
             for r in reports
         ]
 
+    async def check_exposure_and_alert_once(self) -> None:
+        """Always-on, read-only safety patrol, independent of optional APR/margin alerts."""
+        if not self._has_credentials():
+            return
+        summary = await self.get_portfolio_snapshot(force_refresh=True)
+        affected: set[str] = set()
+        for pair in summary.pairs:
+            if not pair.delta_warning:
+                continue
+            affected.add(pair.base_ccy)
+            streak = self._exposure_streaks.get(pair.base_ccy, 0) + 1
+            self._exposure_streaks[pair.base_ccy] = streak
+            # Two fresh snapshots prevent asynchronous balance/position updates from
+            # turning a normal sub-second hedge into a persistent single-leg alarm.
+            if streak < 2 or not self._can_alert(
+                f"exposure:{pair.base_ccy}", time.monotonic(), cooldown_sec=60,
+            ):
+                continue
+            message = pair.position_warning or f"{pair.base_ccy} 净敞口 {pair.net_delta_usdt} U"
+            logger.error(f"{self.venue.value.upper()} 未对冲仓位警报: {message}")
+            await self.notifier.send_alert(
+                title=f"{self.venue.value.upper()} 未对冲仓位警报",
+                message=f"{message}\n环境 {self.env.value}；请检查减仓清理。未自动追加交易。",
+                severity=AlertSeverity.CRITICAL,
+            )
+        for base in set(self._exposure_streaks) - affected:
+            self._exposure_streaks.pop(base, None)
+            self._last_alert_mono.pop(f"exposure:{base}", None)
+
+    async def _exposure_monitor_loop(self) -> None:
+        while True:
+            await asyncio.sleep(15)
+            try:
+                await self.check_exposure_and_alert_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.error(f"{self.venue.value.upper()} 敞口巡检失败，无法确认仓位安全: {exc}")
+                if self._can_alert("exposure_check_failed", time.monotonic(), cooldown_sec=60):
+                    with suppress(Exception):
+                        await self.notifier.send_alert(
+                            title=f"{self.venue.value.upper()} 敞口巡检失败",
+                            message=f"无法读取账户仓位，不能确认已清仓或已对冲：{exc}",
+                            severity=AlertSeverity.CRITICAL,
+                        )
+
     async def check_risk_and_alert_once(self) -> None:
         """Inspect account margin ratio & funding inversion and emit alerts when needed."""
         if not self._has_credentials():
@@ -2717,9 +2793,10 @@ class VenuePortfolioService:
             if sym not in active_symbols:
                 self._inverted_streaks.pop(sym, None)
 
-    def _can_alert(self, key: str, now_mono: float) -> bool:
+    def _can_alert(self, key: str, now_mono: float, *, cooldown_sec: float | None = None) -> bool:
         prev = self._last_alert_mono.get(key)
-        if prev is not None and (now_mono - prev) < self.alert_cooldown_sec:
+        cooldown = self.alert_cooldown_sec if cooldown_sec is None else cooldown_sec
+        if prev is not None and (now_mono - prev) < cooldown:
             return False
         self._last_alert_mono[key] = now_mono
         return True

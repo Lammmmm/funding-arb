@@ -320,7 +320,9 @@ class _FakeCloseTestGateway(BaseExchangeGateway):
         return None
 
     async def get_net_position_base(self, symbol: str, inst_type: InstrumentType) -> Decimal:
-        return Decimal("0")
+        if symbol.startswith("ETH"):
+            return Decimal("-0.5") if inst_type == InstrumentType.PERP else Decimal("0.5")
+        return Decimal("5000") if inst_type == InstrumentType.PERP else Decimal("-5000")
 
     async def get_orderbook(
         self, symbol: str, inst_type: InstrumentType, depth: int = 5
