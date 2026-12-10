@@ -312,7 +312,7 @@
       <div class="panel-header">
         <div>
           <h2 id="portfolio-title">当前 OKX 套利持仓对冲看板</h2>
-          <p id="portfolio-desc" class="panel-desc">自动配对 Spot/Margin 净持仓（含借币负债）与 USDT-SWAP 合约仓位（折合基础币），实时检查双腿净敞口偏差</p>
+          <p id="portfolio-desc" class="panel-desc">自动配对 Spot/Margin 净持仓（含借币负债）与 USDT-SWAP 合约仓位，统一按参考价折算为 U，悬停金额查看币数量</p>
         </div>
         <div class="panel-actions">
           <div class="portfolio-summary-pills">
@@ -332,10 +332,10 @@
             <tr>
               <th>币种 / 配对</th>
               <th>方向</th>
-              <th class="num">现货净持仓 (币)</th>
-              <th class="num">借币负债 (币)</th>
-              <th class="num">永续持仓 (币)</th>
-              <th class="num">双腿净偏差 (币 / U)</th>
+              <th class="num">现货净持仓 (U)</th>
+              <th class="num">借币负债 (U)</th>
+              <th class="num">永续持仓 (U)</th>
+              <th class="num">双腿净偏差 (U)</th>
               <th class="num">合约-现货溢价</th>
               <th class="num">历史溢价 (24h / 7d)</th>
               <th class="num">当期 / 预测费率</th>
@@ -1415,6 +1415,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=20261210-position-usdt"></script>
 </body>
 </html>

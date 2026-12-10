@@ -322,8 +322,8 @@
     if (pfDesc) {
       pfDesc.textContent =
         v === "binance"
-          ? "自动配对 Spot/Margin 净持仓（含借币负债）与 USDT 永续合约仓位（基础币），实时检查双腿净敞口偏差"
-          : "自动配对 Spot/Margin 净持仓（含借币负债）与 USDT-SWAP 合约仓位（折合基础币），实时检查双腿净敞口偏差";
+          ? "自动配对 Spot/Margin 净持仓（含借币负债）与 USDT 永续合约仓位，统一按参考价折算为 U，悬停金额查看币数量"
+          : "自动配对 Spot/Margin 净持仓（含借币负债）与 USDT-SWAP 合约仓位，统一按参考价折算为 U，悬停金额查看币数量";
     }
     const scanTitle = document.getElementById("scan-title");
     if (scanTitle) {
@@ -1842,11 +1842,11 @@
                 <div class="kpi-label mono">${escapeHtml(p.spot_symbol)} / ${escapeHtml(p.perp_symbol)}</div>
               </td>
               <td>${dirTag}${positionBadge}</td>
-              <td class="num">${escapeHtml(p.spot_base)}</td>
-              <td class="num">${escapeHtml(p.spot_liability_base)}</td>
-              <td class="num">${escapeHtml(p.perp_base)}</td>
-              <td class="num ${deltaCls}">
-                ${escapeHtml(p.net_delta_base)} (${escapeHtml(p.net_delta_usdt)} U)
+              <td class="num" title="${escapeHtml(p.spot_base)} ${escapeHtml(p.base_ccy)} · 参考价 ${escapeHtml(p.mark_price)} USDT">${escapeHtml(p.spot_notional_usdt ?? "--")} U</td>
+              <td class="num" title="${escapeHtml(p.spot_liability_base)} ${escapeHtml(p.base_ccy)} · 参考价 ${escapeHtml(p.mark_price)} USDT">${escapeHtml(p.spot_liability_usdt ?? "--")} U</td>
+              <td class="num" title="${escapeHtml(p.perp_base)} ${escapeHtml(p.base_ccy)} · 参考价 ${escapeHtml(p.mark_price)} USDT">${escapeHtml(p.perp_notional_usdt ?? "--")} U</td>
+              <td class="num ${deltaCls}" title="${escapeHtml(p.net_delta_base)} ${escapeHtml(p.base_ccy)}">
+                ${escapeHtml(p.net_delta_usdt)} U
               </td>
               <td class="num">${renderPremiumCell(p)}</td>
               <td class="num">${renderHistoricalPremiumCell(p)}</td>

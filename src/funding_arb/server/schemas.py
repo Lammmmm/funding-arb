@@ -549,6 +549,9 @@ class PortfolioPairResponse(BaseModel):
     spot_cash_base: str
     spot_liability_base: str
     spot_equity_usd: str
+    spot_notional_usdt: str | None = None
+    spot_liability_usdt: str | None = None
+    perp_notional_usdt: str | None = None
     perp_base: str
     perp_avg_price: str
     mark_price: str

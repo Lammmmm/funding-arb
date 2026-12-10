@@ -317,3 +317,16 @@ async def test_single_leg_below_ten_does_not_send_alarm():
     await svc.check_exposure_and_alert_once()
     assert len(spy.alerts) == 1
     await svc.close()
+
+
+def test_portfolio_position_amounts_are_exact_signed_usdt_values():
+    p = summary(spot="-828950590.6289238", perp="828000000", price="0.0000036").pairs[0]
+    assert p.spot_notional_usdt == "-2984.22"
+    assert p.spot_liability_usdt == "2984.22"
+    assert p.perp_notional_usdt == "2980.80"
+    assert p.net_delta_usdt == "-3.42"
+    # Execution still receives base quantities, not display amounts.
+    assert p.recommended_close_qty_base == "828000000"
+    unknown = summary(spot="50", perp="-40", price="0").pairs[0]
+    assert unknown.spot_notional_usdt is None and unknown.perp_notional_usdt is None
+    assert unknown.spot_liability_usdt == "0.00"

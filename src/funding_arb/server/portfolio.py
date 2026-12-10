@@ -503,6 +503,12 @@ def aggregate_arb_portfolio(
                 spot_cash_base=dec_to_str(spot_cash_base) or "0",
                 spot_liability_base=dec_to_str(spot_liability_base) or "0",
                 spot_equity_usd=quantize_str(spot_equity_usd, 2) or "0.00",
+                spot_notional_usdt=(quantize_str(spot_base * mark_price, 2)
+                                    if mark_price > 0 else "0.00" if spot_base == 0 else None),
+                spot_liability_usdt=(quantize_str(spot_liability_base * mark_price, 2)
+                                     if mark_price > 0 else "0.00" if spot_liability_base == 0 else None),
+                perp_notional_usdt=(quantize_str(perp_base * mark_price, 2)
+                                    if mark_price > 0 else "0.00" if perp_base == 0 else None),
                 perp_base=dec_to_str(perp_base) or "0",
                 perp_avg_price=dec_to_str(perp_avg_price) or "0",
                 mark_price=dec_to_str(mark_price) or "0",
