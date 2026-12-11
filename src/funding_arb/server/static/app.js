@@ -501,6 +501,24 @@
 
     const tsStr = data.ts_ms ? new Date(Number(data.ts_ms)).toLocaleTimeString() : "--";
     document.getElementById("cap-sync-meta").textContent = `最近同步 ${tsStr}`;
+    const policy = data.execution_policy;
+    const capitalPresets = document.querySelector(".capital-presets");
+    if (capitalPresets) capitalPresets.classList.toggle("hidden", Boolean(policy));
+    for (const [id, key] of [["cap-target-mmr", "post_open"], ["cap-reserve-pct", "reserve_pct"]]) {
+      const input = document.getElementById(id);
+      if (input) {
+        input.disabled = Boolean(policy);
+        if (policy) input.value = policy[key];
+        input.title = policy ? "与 V2 实际执行阈值同步，请在账户风控配置中修改" : "";
+      }
+    }
+    const executionNote = document.getElementById("cap-execution-note");
+    if (executionNote) {
+      executionNote.hidden = !policy;
+      executionNote.textContent = policy
+        ? `与实际风控同步：开仓后维持率 ≥ ${policy.post_open}x，基础预留 ${policy.reserve_pct}%；所有者去重后的预占名义本金 ${fmtRisk(policy.reserved_notional_usd)} USD。下方为通用杠杆估算；循环抢币请点击任务的“实际风控”查看同一执行模型、实际杠杆与完整目标的批准结果。`
+        : "";
+    }
 
     if (data.error || !data.credentials_configured) {
       alertEl.textContent = data.error || "API 密钥未配置，无法获取账户保证金监控";
@@ -1649,7 +1667,11 @@
           ? "实时追踪"
           : d.open_slippage_source === "taker_fills_sweep"
             ? "扫盘成交明细"
-            : "未知";
+            : d.open_slippage_source === "order_reference"
+              ? "双腿成交与下单参考价"
+              : d.open_slippage_source === "mixed"
+                ? "多策略成交记录"
+                : "未知";
       document.getElementById("dm-pos-slippage").textContent =
         d.open_slippage_usdt != null
           ? `${fmtUsdFixed(d.open_slippage_usdt, 4)} U (${d.open_slippage_bps || "0.00"} bps · ${slipSrcLabel})`
@@ -3036,6 +3058,93 @@
     `;
   }
 
+  // Compare non-negative Decimal strings without rounding financial quantities.
+  function compareTaskAmounts(left, right) {
+    const parts = (value) => {
+      const raw = String(value ?? "").trim();
+      if (!/^\+?(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw)) return null;
+      const [whole, fraction = ""] = raw.replace(/^\+/, "").split(".");
+      return [(whole || "0").replace(/^0+(?=\d)/, ""), fraction.replace(/0+$/, "")];
+    };
+    const a = parts(left);
+    const b = parts(right);
+    if (!a || !b) return null;
+    if (a[0].length !== b[0].length) return a[0].length > b[0].length ? 1 : -1;
+    if (a[0] !== b[0]) return a[0] > b[0] ? 1 : -1;
+    const scale = Math.max(a[1].length, b[1].length);
+    const af = a[1].padEnd(scale, "0");
+    const bf = b[1].padEnd(scale, "0");
+    return af === bf ? 0 : af > bf ? 1 : -1;
+  }
+
+  function taskHistoryCategory(entry) {
+    if (entry.cardIsActive) return "active";
+    const hasFills = [entry.primary, ...entry.linkedCloses].some((t) =>
+      Number(t.fill_count || 0) > 0 ||
+      (t.recent_fills || []).length > 0 ||
+      [t.gross_maker_filled_base, t.gross_taker_filled_base,
+        t.maker_filled_notional_usdt, t.taker_filled_notional_usdt]
+        .some((value) => compareTaskAmounts(value, "0") === 1)
+    );
+    if (!hasFills) return "unfilled";
+    // An interrupted close still needs attention even if its opening target was met.
+    if (entry.mode === "close_interrupted") return "partial";
+    const t = entry.primary;
+    if (typeof t.target_reached === "boolean") return t.target_reached ? "completed" : "partial";
+    const byBase = compareTaskAmounts(t.target_base_qty, "0") === 1;
+    const target = byBase ? t.target_base_qty : t.target_notional_usdt;
+    const filled = byBase ? t.gross_maker_filled_base : t.maker_filled_notional_usdt;
+    const reached = compareTaskAmounts(filled, target);
+    if (compareTaskAmounts(target, "0") === 1 && reached !== null) {
+      return reached >= 0 ? "completed" : "partial";
+    }
+    const progress = compareTaskAmounts(t.progress_pct, "100");
+    return progress !== null && progress >= 0 ? "completed" : "partial";
+  }
+
+  const TASK_HISTORY_GROUPS = [
+    { key: "completed", label: "已完成成交", hint: "已达到原任务目标", open: false },
+    { key: "partial", label: "部分成交", hint: "已有成交但未达到目标，或平仓中断", open: true },
+    { key: "unfilled", label: "完全未成交", hint: "没有任何成交记录", open: false },
+  ];
+
+  function ensureTaskGroups(container) {
+    if (container.dataset.taskGroupsVenue === state.venue &&
+        container.querySelector(".task-active-group")) return;
+    container.dataset.taskGroupsVenue = state.venue;
+    container.innerHTML = `
+      <section class="task-active-group">
+        <div class="task-group-heading">运行中 <span class="tag tag-info" data-task-count="active">0</span></div>
+        <div class="task-group-cards" data-task-group="active"></div>
+      </section>
+      ${TASK_HISTORY_GROUPS.map((group) => `
+        <details class="task-history-group" data-history-group="${group.key}">
+          <summary>
+            <span class="task-group-heading">${group.label} <span class="tag" data-task-count="${group.key}">0</span></span>
+            <span class="task-group-hint">${group.hint}</span>
+          </summary>
+          <div class="task-group-cards" data-task-group="${group.key}"></div>
+        </details>
+      `).join("")}
+    `;
+    for (const group of TASK_HISTORY_GROUPS) {
+      const details = container.querySelector(`[data-history-group="${group.key}"]`);
+      const storageKey = `funding_arb_task_history_${state.venue}_${group.key}`;
+      let open = group.open;
+      try {
+        const saved = localStorage.getItem(storageKey);
+        if (saved !== null) open = saved === "open";
+      } catch { /* Keep defaults if browser storage is unavailable. */ }
+      details.open = open;
+      details.addEventListener("toggle", () => {
+        if (!details.isConnected) return;
+        try {
+          localStorage.setItem(storageKey, details.open ? "open" : "closed");
+        } catch { /* Folding still works without browser storage. */ }
+      });
+    }
+  }
+
   function renderTasks(tasks) {
     state.tasks = tasks || [];
     const activeCount = state.tasks.filter((t) => t.is_active).length;
@@ -3048,6 +3157,14 @@
       renderLiveFillsTape([]);
       return;
     }
+    ensureTaskGroups(container);
+    const groups = { active: [], completed: [], partial: [], unfilled: [] };
+    for (const entry of entries) groups[taskHistoryCategory(entry)].push(entry);
+    container.querySelector(".task-active-group").hidden = groups.active.length === 0;
+    for (const [key, items] of Object.entries(groups)) {
+      container.querySelector(`[data-task-count="${key}"]`).textContent = String(items.length);
+      renderTaskGroupCards(container.querySelector(`[data-task-group="${key}"]`), items);
+    }
 
     const allRecentFills = [];
     for (const t of state.tasks) {
@@ -3056,6 +3173,14 @@
       }
     }
 
+    renderLiveFillsTape(allRecentFills);
+  }
+
+  function renderTaskGroupCards(container, entries) {
+    if (entries.length === 0) {
+      container.innerHTML = '<div class="empty-cell">暂无此类记录</div>';
+      return;
+    }
     const existingCards = Array.from(container.children).filter(
       (el) => el.classList && el.classList.contains("task-card") && el.dataset.taskId
     );
@@ -3107,8 +3232,6 @@
         })
         .join("");
     }
-
-    renderLiveFillsTape(allRecentFills);
   }
 
   function renderLiveFillsTape(fills) {
@@ -4013,7 +4136,65 @@
   // =========================================================================
 
   let v2ScanData = { executable: [], waiting_borrow: [], non_executable: [] };
-  let v2CurrentZone = "executable";
+  let v2CurrentZone = "waiting_borrow";
+  let v2ScanLoading = false;
+  let v2ScanTimer = null;
+  let v2GlobalRisk = null;
+  let v2SnipeCoins = new Set();
+  let v2LockBatchId = localStorage.getItem("funding_arb_locked_batch_id") || null;
+  const v2Locked = new Map();
+  try {
+    const saved = JSON.parse(localStorage.getItem("funding_arb_locked_opportunities_v1") || "[]");
+    if (Array.isArray(saved)) for (const row of saved.slice(0, 20)) {
+      if (row && /^[A-Z0-9]+-USDT-SWAP$/.test(row.perp_symbol)) v2Locked.set(row.perp_symbol, row);
+    }
+  } catch { /* A saved draft is optional. */ }
+
+  function saveV2Locked() {
+    try {
+      localStorage.setItem("funding_arb_locked_opportunities_v1", JSON.stringify([...v2Locked.values()]));
+      if (v2LockBatchId) localStorage.setItem("funding_arb_locked_batch_id", v2LockBatchId);
+      else localStorage.removeItem("funding_arb_locked_batch_id");
+    }
+    catch { /* Keep the in-memory draft available. */ }
+  }
+
+  function renderV2Locked() {
+    const rows = document.getElementById("v2-lock-rows");
+    if (!rows) return;
+    rows.innerHTML = [...v2Locked.values()].map((r) => `<tr>
+      <td><strong>${escapeHtml(r.base_ccy)}</strong><div class="kpi-label">锁定时净 APR: ${escapeHtml(r.apr ?? "未知")}%</div></td>
+      ${["target", "trigger", "single", "apr_floor"].map((key) => `<td><input class="v2-lock-input" aria-label="${escapeHtml(r.base_ccy)} ${key}" data-perp="${escapeHtml(r.perp_symbol)}" data-field="${key}" type="text" inputmode="decimal" value="${escapeHtml(r[key])}" /></td>`).join("")}
+      <td><button type="button" class="btn btn-ghost btn-xs v2-lock-remove" data-perp="${escapeHtml(r.perp_symbol)}">移除</button></td>
+    </tr>`).join("") || '<tr><td colspan="6" class="empty-cell">在机会榜点击「锁定机会」，再填写每币目标。</td></tr>';
+    document.getElementById("v2-lock-start").disabled = v2Locked.size === 0;
+    const status = document.getElementById("v2-lock-execution-status");
+    if (v2GlobalRisk) status.textContent = `全局自动实盘：${v2GlobalRisk.auto_live_execution_enabled ? "已开启" : "关闭，当前仅观察"}；最多同时建仓 ${v2GlobalRisk.max_active_open_tasks} 个币，单批全局上限 ${v2GlobalRisk.single_exec_max_usdt} U。`;
+  }
+
+  function lockV2Opportunity(r) {
+    if (v2Locked.size >= 20 && !v2Locked.has(r.perp_symbol)) {
+      showToast("最多锁定 20 个币种", "warning"); return;
+    }
+    const cap = v2GlobalRisk?.single_exec_max_usdt || "500";
+    if (!v2Locked.has(r.perp_symbol)) v2Locked.set(r.perp_symbol, {
+      base_ccy: r.base_ccy, perp_symbol: r.perp_symbol, spot_symbol: r.spot_symbol,
+      target: document.getElementById("v2-scan-target").value.trim() || "2000",
+      single: cap, trigger: "0", apr_floor: document.getElementById("v2-scan-minapr").value.trim() || "30",
+      apr: r.conservative_net_apr_pct,
+    });
+    v2LockBatchId = null;
+    saveV2Locked(); renderV2Locked(); renderV2ScanZone();
+    document.getElementById("v2-lock-panel").scrollIntoView({behavior: "smooth", block: "nearest"});
+  }
+
+  function scheduleV2Scan() {
+    clearTimeout(v2ScanTimer);
+    if (document.getElementById("v2-scan-auto")?.checked) v2ScanTimer = setTimeout(() => {
+      if (state.venue === "okx" && !document.hidden) void loadV2Scan();
+      else scheduleV2Scan();
+    }, 60000);
+  }
 
   function borrowStatusBadge(status) {
     const s = String(status || "").toLowerCase();
@@ -4027,7 +4208,12 @@
   function renderV2ScanZone() {
     const tbody = document.getElementById("v2-scan-tbody");
     if (!tbody) return;
-    const rows = v2ScanData[v2CurrentZone] || [];
+    const search = (document.getElementById("v2-scan-search")?.value || "").trim().toUpperCase();
+    const floor = Number(document.getElementById("v2-scan-minapr")?.value || 0);
+    const rows = (v2ScanData[v2CurrentZone] || []).filter((r) =>
+      (!search || r.base_ccy.toUpperCase().includes(search)) &&
+      (v2CurrentZone === "non_executable" || (r.conservative_net_apr_pct != null && Number(r.conservative_net_apr_pct) >= floor))
+    );
     if (rows.length === 0) {
       tbody.innerHTML = '<tr><td colspan="13" class="empty-cell">当前分区暂无记录</td></tr>';
       return;
@@ -4056,6 +4242,8 @@
           <td>${r.in_snipe_queue ? '<span class="tag tag-info">队列中</span>' : '--'}</td>
           <td>
             <div style="display:flex;gap:4px;flex-wrap:wrap">
+              ${r.direction === "negative" && r.supports_borrow && r.borrow_rate_confirmed && ["waiting", "partial", "available"].includes(r.borrow_status)
+                ? `<button type="button" class="btn btn-primary btn-xs v2-btn-lock" data-perp="${escapeHtml(r.perp_symbol)}" ${v2SnipeCoins.has(r.base_ccy) || v2Locked.has(r.perp_symbol) ? "disabled" : ""}>${v2SnipeCoins.has(r.base_ccy) ? "队列中" : v2Locked.has(r.perp_symbol) ? "已锁定" : "锁定机会"}</button>` : ""}
               <button type="button" class="btn btn-primary btn-xs v2-btn-create" data-perp="${escapeHtml(r.perp_symbol)}" data-spot="${escapeHtml(r.spot_symbol)}" data-dir="${escapeHtml(r.direction)}">创建任务</button>
               <button type="button" class="btn btn-secondary btn-xs v2-btn-snipe" data-perp="${escapeHtml(r.perp_symbol)}" data-spot="${escapeHtml(r.spot_symbol)}" data-dir="${escapeHtml(r.direction)}">加入抢币</button>
             </div>
@@ -4064,6 +4252,10 @@
       `;
     }).join("");
 
+    tbody.querySelectorAll(".v2-btn-lock").forEach((btn) => btn.addEventListener("click", () => {
+      const row = rows.find((r) => r.perp_symbol === btn.dataset.perp);
+      if (row) lockV2Opportunity(row);
+    }));
     tbody.querySelectorAll(".v2-btn-create").forEach((btn) => {
       btn.addEventListener("click", () => {
         document.getElementById("f-perp-symbol").value = btn.dataset.perp;
@@ -4097,6 +4289,13 @@
   }
 
   async function loadV2Scan() {
+    if (v2ScanLoading || state.venue !== "okx") return;
+    v2ScanLoading = true;
+    const reqSeq = state.venueSwitchSeq;
+    const button = document.getElementById("btn-v2-scan");
+    const status = document.getElementById("v2-scan-status");
+    button.disabled = true;
+    status.textContent = "正在扫描实时借币、费率与历史收益…";
     const dir = document.getElementById("v2-scan-dir")?.value || "all";
     const target = document.getElementById("v2-scan-target")?.value.trim() || "2000";
     const minVol = document.getElementById("v2-scan-minvol")?.value.trim() || "5000000";
@@ -4105,7 +4304,9 @@
       const data = await apiFetch(
         `/api/v2/scan?direction=${encodeURIComponent(dir)}&target_notional_usdt=${encodeURIComponent(target)}&min_volume=${encodeURIComponent(minVol)}&top=${encodeURIComponent(top)}`
       );
+      if (state.venue !== "okx" || state.venueSwitchSeq !== reqSeq) return;
       v2ScanData = data;
+      status.textContent = `最近扫描：${new Date(data.checked_ts_ms).toLocaleTimeString()}；无库存的币进入「等待借币机会」，锁定后按各自目标持续轮询。`;
       document.getElementById("v2-cnt-exec").textContent = (data.executable || []).length;
       document.getElementById("v2-cnt-wait").textContent = (data.waiting_borrow || []).length;
       document.getElementById("v2-cnt-non").textContent = (data.non_executable || []).length;
@@ -4115,7 +4316,10 @@
       }
       renderV2ScanZone();
     } catch (err) {
+      status.textContent = `扫描失败：${err.message}；保留上次结果，可重新扫描。`;
       showToast(`V2 扫描失败: ${err.message}`, "error");
+    } finally {
+      v2ScanLoading = false; button.disabled = false; scheduleV2Scan();
     }
   }
 
@@ -4124,6 +4328,8 @@
     if (!tbody) return;
     try {
       const items = await apiFetch("/api/v2/snipe/tasks");
+      v2SnipeCoins = new Set(items.filter((t) => !["CLOSED", "ACTIVE"].includes(String(t.state).toUpperCase())).map((t) => t.ccy));
+      renderV2ScanZone();
       if (!items.length) {
         tbody.innerHTML = '<tr><td colspan="9" class="empty-cell">暂无抢币队列任务</td></tr>';
         return;
@@ -4152,7 +4358,9 @@
           </td>
           <td class="num mono">${escapeHtml(t.last_borrow_avail_usdt ?? "--")}</td>
           <td>
-            <span class="tag tag-info">${escapeHtml(t.state)}</span>
+            <span class="tag tag-info">${String(t.state).toUpperCase() === "ACTIVE" && Number(t.remaining_notional_usdt) === 0 ? "目标已完成 · 已对冲持仓" : escapeHtml(t.state)}</span>
+            <div class="kpi-label">触发批次 ${escapeHtml(t.min_batch_usdt ?? "0")} U / 上限 ${escapeHtml(t.single_exec_max_usdt)} U</div>
+            ${t.wait_for_recovery ? '<div class="kpi-label">收益恢复后继续</div>' : ""}
             ${t.auto_execute_authorized ? '<div class="kpi-label text-pos">已授权实盘</div>' : '<div class="kpi-label">仅观察(DryRun)</div>'}
             ${recParts.length ? `<div class="kpi-label mono">${escapeHtml(recParts.join(" · "))}</div>` : ""}
           </td>
@@ -4162,6 +4370,7 @@
           <td class="num mono">${escapeHtml(t.last_conservative_apr_pct ?? "--")}%</td>
           <td>
             <div style="display:flex;gap:4px">
+              ${!["CLOSED", "ACTIVE"].includes(String(t.state).toUpperCase()) ? `<button type="button" class="btn ${t.auto_execute_authorized ? "btn-secondary" : "btn-primary"} btn-xs snipe-authorize" data-id="${escapeHtml(t.task_id)}" data-enabled="${t.auto_execute_authorized ? "false" : "true"}">${t.auto_execute_authorized ? "撤销下批授权" : "授权实盘"}</button>` : ""}
               <button type="button" class="btn btn-secondary btn-xs snipe-act" data-act="pause" data-id="${escapeHtml(t.task_id)}">暂停</button>
               <button type="button" class="btn btn-primary btn-xs snipe-act" data-act="resume" data-id="${escapeHtml(t.task_id)}">恢复</button>
               <button type="button" class="btn btn-danger btn-xs snipe-act" data-act="cancel" data-id="${escapeHtml(t.task_id)}">取消</button>
@@ -4171,7 +4380,18 @@
       `;
       }).join("");
 
-      tbody.querySelectorAll(".snipe-act").forEach((btn) => {
+      tbody.querySelectorAll(".snipe-authorize").forEach((button) => button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        await apiFetch(`/api/v2/snipe/tasks/${encodeURIComponent(button.dataset.id)}/authorize`, {
+          method: "POST", body: JSON.stringify({enabled: button.dataset.enabled === "true"}),
+        });
+        showToast(button.dataset.enabled === "true" ? "已授权该任务实盘；仍需全局开关开启，暂停的任务需另行恢复" : "已撤销后续批次授权，在途对冲会继续完成");
+        await loadV2SnipeTasks();
+      } catch (err) { showToast(err.message, "error"); }
+      finally { button.disabled = false; }
+    }));
+    tbody.querySelectorAll(".snipe-act").forEach((btn) => {
         btn.addEventListener("click", async () => {
           try {
             await apiFetch(`/api/v2/snipe/tasks/${encodeURIComponent(btn.dataset.id)}/${btn.dataset.act}`, {
@@ -4224,6 +4444,8 @@
   async function loadV2RiskConfig() {
     try {
       const cfg = await apiFetch("/api/v2/risk/config");
+      v2GlobalRisk = cfg;
+      renderV2Locked();
       const setVal = (id, v) => { const el = document.getElementById(id); if (el && v != null) el.value = String(v); };
       const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = Boolean(v); };
       setChk("gr-single-coin-cap-enabled", Boolean(cfg.single_coin_cap_enabled));
@@ -4377,6 +4599,210 @@
     }
   }
 
+  let loadingMarketSnipe = false;
+  let marketSnipeDraftId = null;
+  const MARKET_SNIPE_GROUPS = [
+    { key: "active", label: "运行中", open: true },
+    { key: "attention", label: "已暂停 / 需处理", open: false },
+    { key: "draft", label: "待启动", open: false },
+    { key: "completed", label: "已完成", open: false },
+    { key: "stopped", label: "已停止", open: false },
+  ];
+
+  function marketSnipeTaskCategory(task) {
+    if (["completed", "stopped", "draft"].includes(task.status)) return task.status;
+    if (["preparing", "running", "waiting_inventory", "waiting_depth", "waiting_hedge",
+      "pausing", "stopping"].includes(task.status)) return "active";
+    return "attention";
+  }
+
+  function renderMarketSnipeGroups(root, tasks, cards) {
+    if (!tasks.length) {
+      root.innerHTML = '<p class="empty-cell">暂无循环市价抢币任务</p>';
+      return;
+    }
+    if (!root.querySelector("[data-market-group]")) {
+      root.innerHTML = MARKET_SNIPE_GROUPS.map((group) => `
+        <details class="task-history-group" data-market-group="${group.key}">
+          <summary>
+            <span class="task-group-heading">${group.label} <span class="tag tag-info" data-market-count>0</span></span>
+            <span class="task-group-hint" data-market-coins></span>
+          </summary>
+          <div class="task-group-cards"></div>
+        </details>
+      `).join("");
+      for (const group of MARKET_SNIPE_GROUPS) {
+        const details = root.querySelector(`[data-market-group="${group.key}"]`);
+        const storageKey = `funding_arb_market_snipe_${state.venue}_${group.key}`;
+        let open = group.open;
+        try {
+          const saved = localStorage.getItem(storageKey);
+          if (saved !== null) open = saved === "open";
+        } catch { /* Folding works even when browser storage is unavailable. */ }
+        details.open = open;
+        details.addEventListener("toggle", () => {
+          if (!details.isConnected) return;
+          try {
+            localStorage.setItem(storageKey, details.open ? "open" : "closed");
+          } catch { /* Keep the current state for this page session. */ }
+        });
+      }
+    }
+    for (const group of MARKET_SNIPE_GROUPS) {
+      const indices = tasks.flatMap((task, index) =>
+        marketSnipeTaskCategory(task) === group.key ? [index] : []);
+      const details = root.querySelector(`[data-market-group="${group.key}"]`);
+      details.hidden = indices.length === 0;
+      details.querySelector("[data-market-count]").textContent = String(indices.length);
+      details.querySelector("[data-market-coins]").textContent =
+        [...new Set(indices.map((index) => tasks[index].ccy))].join("、");
+      const container = details.querySelector(".task-group-cards");
+      const html = indices.map((index) => cards[index]).join("");
+      if (container.innerHTML !== html) container.innerHTML = html;
+    }
+  }
+
+  async function loadMarketSnipeTasks() {
+    const panel = document.getElementById("market-snipe-panel");
+    const root = document.getElementById("market-snipe-rows");
+    panel?.classList.toggle("hidden", state.venue !== "okx");
+    if (!root || state.venue !== "okx" || loadingMarketSnipe) return;
+    loadingMarketSnipe = true;
+    const labels = {draft:"待启动", preparing:"准备与对账", running:"正在抢币", waiting_inventory:"库存不足，循环重试", waiting_depth:"盘口不足，等待恢复后自动继续",
+      waiting_hedge:"等待永续对冲释放敞口", paused:"已暂停", pausing:"暂停中，完成当前对冲", stopping:"停止中，完成当前对冲",
+      stopped:"已停止，保留仓位", completed:"目标已完成", error:"异常暂停", reconciling:"需核对订单或仓位"};
+    const value = (x) => escapeHtml(x == null ? "—" : String(x));
+    try {
+      const tasks = await apiFetch("/api/v2/market-snipe/tasks");
+      const cards = tasks.map((t) => {
+        const done = ["completed", "stopped"].includes(t.status);
+        const idle = ["draft", "paused", "error", "reconciling"].includes(t.status);
+        const metric = (label, text) => `<div class="market-snipe-metric"><span>${label}</span><strong class="mono">${value(text)}</strong></div>`;
+        const rates = t.rates || {};
+        const fees = Object.entries(t.fees_by_ccy || {}).map(([ccy, amount]) => `${amount} ${ccy}`).join(", ") || "0";
+        return `<article class="market-snipe-card">
+          <div class="panel-header"><div><strong>${value(t.ccy)}</strong> <span class="tag tag-info">${value(t.status === "completed" && t.completed_with_dust ? "已完成（微小尾差）" : labels[t.status] || t.status)}</span><span class="text-muted mono"> ${value(t.task_id)}</span></div>
+            <div class="row-actions"><button class="btn btn-secondary btn-sm" data-market-risk="${value(t.task_id)}">实际风控</button>${!done && idle ? `<button class="btn btn-primary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="${t.status === "draft" ? "start" : "resume"}">${t.status === "draft" ? "启动实盘" : "核对并继续"}</button>` : ""}
+              ${!done && !idle ? `<button class="btn btn-secondary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="pause">暂停</button>` : ""}
+              ${!done ? `<button class="btn btn-secondary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="stop">停止</button>` : ""}</div></div>
+          <div class="market-snipe-grid">
+            ${metric("当前 / 下一批 (USDT)", `${t.current_batch_usdt} / ${t.next_batch_usdt}`)}
+            ${metric("实际配对 / 目标 (USDT)", `${t.completed_notional_usdt} / ${t.target_notional_usdt}`)}
+            ${metric("剩余配对目标 (USDT)", t.remaining_notional_usdt)}
+            ${metric("现货已成交 / 永续已对冲 (币)", `${t.spot_filled_base} / ${t.perp_filled_base}`)}
+            ${metric(t.unhedged_limit_enabled === false ? "未对冲敞口 (币 / USDT，独立上限已禁用)" : "未对冲敞口 (币 / USDT)", `${t.unhedged_base} / ${t.unhedged_usdt}`)}
+            ${metric("在途永续 (币)", t.in_flight_hedge_base)}
+            ${t.reconciled_interest_base && t.reconciled_interest_base !== "0" ? metric("收尾已核实的入账借币利息 (币)", t.reconciled_interest_base) : ""}
+            ${rates.account_check_mode === "startup_only" ? metric("启动预占额度 (USDT，循环不重复采样账户)", rates.startup_reserved_usdt) : ""}
+            ${metric("抢币次数 / 成功数 / 成功率", `${t.attempts} / ${t.successes} / ${t.success_rate_pct}%`)}
+            ${t.depth_wait_count ? metric("盘口等待次数 / 重试间隔 (ms)", `${t.depth_wait_count} / ${t.retry_interval_ms}`) : ""}
+            ${metric("最近抢币 / 对冲耗时 (ms)", `${t.last_capture_ms ?? "—"} / ${t.last_hedge_ms ?? "—"}`)}
+            ${metric("现货 / 永续成交均价", `${t.spot_avg_price ?? "—"} / ${t.perp_avg_price ?? "—"}`)}
+            ${metric("累计交易手续费", fees)}
+            ${metric(`启动资金费率 % / ${rates.funding_interval_hours ?? "—"} 小时`, rates.funding_rate_pct)}
+            ${metric("启动借币小时利率 % / APR %", `${rates.borrow_hourly_pct ?? "—"} / ${rates.borrow_apr_pct ?? "—"}`)}
+            ${metric("预估净 APR %（摊销交易费）", rates.net_apr_pct)}
+            ${metric("已配对仓位预计日净收益 (USDT)", rates.estimated_daily_net_usdt)}
+          </div>
+          ${t.completed_with_dust ? `<p class="text-muted">${value(t.completion_note)}</p>` : ""}
+          <p class="market-snipe-reason" role="status">${value(t.failure_reason || (t.status === "preparing" ? `${t.preparation_stage || "正在准备账户与风控"}；本阶段耗时 ${t.stage_elapsed_ms ?? 0} ms，尚未下单` : "正常；仅双腿真实成交计入已完成金额"))}</p>
+        </article>`;
+      });
+      renderMarketSnipeGroups(root, tasks, cards);
+    } catch (err) {
+      root.innerHTML = `<p class="empty-cell">${value(err.message)}</p>`;
+    } finally { loadingMarketSnipe = false; }
+  }
+
+  function renderMarketSnipeRisk(r, out) {
+    out.replaceChildren();
+    const title = document.createElement("h3");
+    title.textContent = `${r.symbol || "任务"} 实际执行风控评估`;
+    out.append(title);
+    const status = document.createElement("p");
+    if (!r.valid) {
+      status.textContent = (r.reasons || []).join("；") || "评估失败，请刷新";
+      out.append(status);
+      return;
+    }
+    status.textContent = `${r.allowed ? "通过资金与仓位准入" : "尚未通过准入"} · 本次剩余目标 ${fmtRisk(r.requested_usdt)} USDT / 模型批准上限 ${fmtRisk(r.max_open_usdt)} USDT · ${(r.reasons || []).join("；")} · 评估时间 ${new Date(r.ts_ms).toLocaleString()}`;
+    out.append(status);
+    const p = r.policy || {};
+    const b = r.opening_margin_budget || {};
+    out.append(riskTable(["任务执行口径", "实际值"], [
+      ["原始累计目标 / 剩余待抢 (USDT)", `${fmtRisk(r.target_usdt)} / ${fmtRisk(r.requested_usdt)}`],
+      ["实际永续 / 借币杠杆", `${fmtRisk(r.perp_leverage)}x / ${fmtRisk(r.borrow_leverage)}x`],
+      ["开仓后维持率下限 / IMR 上限", `${fmtRisk(p.post_open)}x / ${fmtRisk(p.max_imr_pct)}%`],
+      ["基础预留比例 / 本任务滑点", `${fmtRisk(p.reserve_pct)}% / ${fmtRisk(r.max_slippage_bps)} bps`],
+      ["双腿新增保证金 USD", fmtRisk(b.paired_initial_usd)],
+      ["预估双腿手续费 USD", fmtRisk(b.fees_usd)],
+      ["已计入双腿的永续保证金 USD", fmtRisk(b.hedge_initial_already_included_usd)],
+      ["永续对冲 150% 总保障 USD", fmtRisk(b.hedge_total_buffer_usd)],
+      ["其中额外对冲缓冲 USD（扣除已计入部分）", fmtRisk(b.additional_hedge_buffer_usd)],
+      ["基础预留 / 最终预留 USD（取较大值）", `${fmtRisk(b.base_reserve_usd)} / ${fmtRisk(b.effective_reserve_usd)}`],
+      ["本任务总资金需求 / 账户可用保证金 USD", `${fmtRisk(b.required_usd)} / ${fmtRisk(b.available_usd)}`],
+      ["其他任务预占名义本金 USD（已去重，另参与容量检查）", fmtRisk(r.other_reserved_usd)],
+    ]));
+    if (r.reservations?.length) {
+      out.append(riskTable(["预占所有者", "币种", "名义本金 USD"], r.reservations.map(x => [
+        x.owner === r.task_id ? `${x.owner}（本任务，评估时排除自身）` : x.owner,
+        x.symbol, fmtRisk(x.reserved_usd),
+      ])));
+    }
+    const note = document.createElement("p");
+    note.textContent = "此处与任务启动共用风控模型、阈值和预占账本；评估不会下单或修改配置。启动/继续时仍核对当时的行情与账户，循环主流程不因页面查询重复检测账户。";
+    out.append(note);
+  }
+
+  function bindMarketSnipeEvents() {
+    document.getElementById("market-snipe-form")?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const button = event.currentTarget.querySelector("button");
+      const fields = new FormData(event.currentTarget);
+      marketSnipeDraftId ||= "ms" + crypto.randomUUID().replaceAll("-", "").slice(0, 24);
+      button.disabled = true;
+      try {
+        await apiFetch("/api/v2/market-snipe/tasks", {method:"POST", body:JSON.stringify({
+          task_id:marketSnipeDraftId, ccy:String(fields.get("ccy")).trim().toUpperCase(),
+          target_notional_usdt:String(fields.get("target_notional_usdt")).trim(),
+          retry_interval_ms:Number(fields.get("retry_interval_ms")),
+          max_slippage_bps:String(fields.get("max_slippage_bps")),
+          max_unhedged_usdt:null,
+        })});
+        marketSnipeDraftId = null;
+        showToast("任务已创建，点击启动后执行实盘双腿市价套利");
+        await loadMarketSnipeTasks();
+      } catch (err) { showToast(err.message, "error"); }
+      finally { button.disabled = false; }
+    });
+    document.getElementById("market-snipe-rows")?.addEventListener("click", async (event) => {
+      const riskButton = event.target.closest("button[data-market-risk]");
+      if (riskButton) {
+        const out = document.getElementById("market-snipe-risk-result");
+        out.hidden = false;
+        out.textContent = "正在按该任务的完整剩余目标、实际杠杆及 V2 阈值只读评估…";
+        riskButton.disabled = true;
+        try {
+          const r = await apiFetch(`/api/v2/market-snipe/tasks/${encodeURIComponent(riskButton.dataset.marketRisk)}/risk`);
+          renderMarketSnipeRisk(r, out);
+        } catch (err) { out.textContent = err.message; }
+        finally { riskButton.disabled = false; }
+        return;
+      }
+      const button = event.target.closest("button[data-market-id]");
+      if (!button) return;
+      button.disabled = true;
+      try {
+        await apiFetch(`/api/v2/market-snipe/tasks/${encodeURIComponent(button.dataset.marketId)}/${button.dataset.marketAction}`, {method:"POST"});
+        await loadMarketSnipeTasks();
+      } catch (err) { showToast(err.message, "error"); }
+      finally { button.disabled = false; }
+    });
+    document.getElementById("market-snipe-refresh")?.addEventListener("click", loadMarketSnipeTasks);
+    loadMarketSnipeTasks();
+    setInterval(() => { if (!document.hidden) loadMarketSnipeTasks(); }, 1000);
+  }
+
   let loadingSpotBorrow = false;
   let spotBorrowConfig = null;
 
@@ -4388,8 +4814,8 @@
     if (!body || state.venue !== "okx" || loadingSpotBorrow) return;
     loadingSpotBorrow = true;
     const labels = {
-      waiting: "等待额度", disabled: "借币暂未开放", paused: "已暂停",
-      reconciling: "核对借币回执", completed: "已达目标", stopped: "已终止", failed: "已停止",
+      waiting: "循环等待额度", disabled: "等待借币开放（自动重试）", paused: "已暂停循环",
+      reconciling: "核对上一笔，确认后继续循环", completed: "已借满目标", stopped: "已终止", failed: "需处理后继续",
     };
     try {
       spotBorrowConfig ||= await apiFetch("/api/spot-borrow/config");
@@ -4401,22 +4827,28 @@
       document.querySelector("#spot-borrow-form button").disabled = false;
       body.innerHTML = tasks.map((task) => {
         const next = task.next_retry_ts_ms ? new Date(task.next_retry_ts_ms).toLocaleTimeString("zh-CN") : "—";
-        const control = task.control === "pause" ? "resume" : "pause";
         const active = !["completed", "stopped", "failed"].includes(task.status) && task.control !== "stop";
+        const canResume = task.can_resume === true || (active && task.control === "pause");
+        const resumeButton = canResume
+          ? `<button class="btn btn-primary btn-sm" data-borrow-id="${escapeHtml(task.task_id)}" data-borrow-action="resume">继续循环</button>` : "";
         const id = escapeHtml(task.task_id);
         const reason = [task.error_code, task.error].filter(Boolean).join(" · ");
         const rate = task.hourly_rate_pct === null ? "—" : `${task.hourly_rate_pct}%`;
         const cost = task.estimated_daily_cost === null ? "—" :
           `${task.estimated_daily_cost} / ${task.estimated_daily_target_cost} ${task.ccy}`;
         const status = task.control === "stop" && task.status === "reconciling"
-          ? "已请求终止，等待对账" : (labels[task.status] || task.status);
+          ? "已请求终止，核对最后一笔（可继续循环）"
+          : task.control === "pause" && task.status === "reconciling"
+            ? "已暂停循环，核对最后一笔" : (labels[task.status] || task.status);
+        const available = task.available_qty == null ? ""
+          : `<div class="text-muted">最近可借：${escapeHtml(task.available_qty)} ${escapeHtml(task.ccy)}</div>`;
         return `<tr><td>${escapeHtml(task.ccy)}</td>
           <td>${escapeHtml([task.target, task.borrowed, task.remaining].join(" / "))}</td>
-          <td>${escapeHtml(status)}<br>${escapeHtml(reason)}</td>
-          <td>${task.attempts} 次 / ${task.elapsed_sec}s / ${escapeHtml(next)}</td>
+          <td>${escapeHtml(status)}${reason ? `<br>${escapeHtml(reason)}` : ""}${available}</td>
+          <td>${escapeHtml(task.poll_count ?? "—")} 次查询 / ${escapeHtml(task.attempts)} 次提交<br>${escapeHtml(task.elapsed_sec)}s / ${escapeHtml(next)}</td>
           <td>${escapeHtml(rate)} / ${escapeHtml(cost)}</td>
-          <td>${active ? `<button class="btn btn-secondary btn-sm" data-borrow-id="${id}" data-borrow-action="${control}">${control === "pause" ? "暂停" : "恢复"}</button>
-            <button class="btn btn-secondary btn-sm" data-borrow-id="${id}" data-borrow-action="stop">终止</button>` : "—"}</td></tr>`;
+          <td>${resumeButton}${active ? `${task.control === "run" ? `<button class="btn btn-secondary btn-sm" data-borrow-id="${id}" data-borrow-action="pause">暂停</button>` : ""}
+            <button class="btn btn-secondary btn-sm" data-borrow-id="${id}" data-borrow-action="stop">终止</button>` : resumeButton ? "" : "—"}</td></tr>`;
       }).join("") || '<tr><td colspan="6" class="empty-cell">暂无独立借币任务</td></tr>';
     } catch (err) {
       mode.classList.add("hidden");
@@ -4436,6 +4868,7 @@
           method: "POST",
           body: JSON.stringify({ccy: fields.get("ccy").trim(), amount: fields.get("amount").trim()}),
         });
+        showToast("循环借币已创建：无额度自动等待，借满目标后停止");
         await loadSpotBorrowTasks();
       } catch (err) {
         showToast(err.message, "error");
@@ -4448,6 +4881,7 @@
       try {
         const id = encodeURIComponent(button.dataset.borrowId);
         await apiFetch(`/api/spot-borrow/tasks/${id}/${button.dataset.borrowAction}`, {method: "POST"});
+        if (button.dataset.borrowAction === "resume") showToast("已继续循环，将保留已借数量并补足剩余目标");
         await loadSpotBorrowTasks();
       } catch (err) {
         showToast(err.message, "error");
@@ -4458,7 +4892,52 @@
   }
 
   function bindV2Events() {
+    renderV2Locked();
     document.getElementById("btn-v2-scan")?.addEventListener("click", loadV2Scan);
+    document.getElementById("v2-scan-auto")?.addEventListener("change", scheduleV2Scan);
+    document.getElementById("v2-scan-form")?.addEventListener("submit", (event) => { event.preventDefault(); void loadV2Scan(); });
+    for (const id of ["v2-scan-minapr", "v2-scan-search"]) document.getElementById(id)?.addEventListener("input", renderV2ScanZone);
+    document.getElementById("v2-lock-risk-link")?.addEventListener("click", () => {
+      document.getElementById("v2-risk-panel").scrollIntoView({behavior: "smooth"});
+      document.getElementById("gr-auto-live").focus({preventScroll: true});
+    });
+    document.getElementById("v2-lock-rows")?.addEventListener("input", (event) => {
+      const input = event.target.closest("input[data-field]");
+      const row = input && v2Locked.get(input.dataset.perp);
+      if (!row) return;
+      row[input.dataset.field] = input.value; v2LockBatchId = null; saveV2Locked();
+    });
+    document.getElementById("v2-lock-rows")?.addEventListener("click", (event) => {
+      const button = event.target.closest(".v2-lock-remove");
+      if (!button) return;
+      v2Locked.delete(button.dataset.perp); v2LockBatchId = null;
+      saveV2Locked(); renderV2Locked(); renderV2ScanZone();
+    });
+    document.getElementById("v2-lock-form")?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (!v2Locked.size || state.venue !== "okx") return;
+      const button = document.getElementById("v2-lock-start");
+      if (button.disabled) return;
+      const result = document.getElementById("v2-lock-result");
+      const live = document.getElementById("v2-lock-live").checked;
+      const items = [...v2Locked.values()].map((r) => ({
+        perp_symbol: r.perp_symbol, spot_symbol: r.spot_symbol, direction: "negative",
+        target_notional_usdt: r.target.trim(), single_exec_max_usdt: r.single.trim(),
+        min_batch_usdt: r.trigger.trim(), min_conservative_apr_pct: r.apr_floor.trim(),
+        auto_execute_authorized: live, wait_for_recovery: true, is_high_priority: true,
+      }));
+      button.disabled = true;
+      try {
+        v2LockBatchId ||= crypto.randomUUID();
+        saveV2Locked();
+        const data = await apiFetch("/api/v2/snipe/tasks/batch", {method: "POST", body: JSON.stringify({batch_id: v2LockBatchId, items})});
+        for (const task of data.created) v2Locked.delete(task.perp_symbol);
+        result.textContent = `已加入 ${data.created.length} 个币种；${data.errors.length ? data.errors.map((r) => r.perp_symbol + ": " + r.reason).join("；") : data.global_execution_enabled && live ? "等待额度并自动对冲" : "当前为观察模式，请核对全局开关和任务授权"}`;
+        v2LockBatchId = null; saveV2Locked(); renderV2Locked();
+        await loadV2SnipeTasks();
+      } catch (err) { result.textContent = `提交失败：${err.message}。目标已保留，可重试。`; }
+      finally { button.disabled = v2Locked.size === 0; }
+    });
     document.querySelectorAll(".v2-zone-tab").forEach((btn) => {
       btn.addEventListener("click", () => {
         document.querySelectorAll(".v2-zone-tab").forEach((b) => b.classList.remove("active"));
@@ -4478,6 +4957,8 @@
             direction: "negative",
             target_notional_usdt: document.getElementById("snipe-target-usdt").value.trim() || "2000",
             single_exec_max_usdt: document.getElementById("snipe-single-max").value.trim() || "500",
+            min_batch_usdt: document.getElementById("snipe-min-batch").value.trim() || "0",
+            wait_for_recovery: document.getElementById("snipe-wait-recovery").checked,
             min_conservative_apr_pct: document.getElementById("snipe-min-apr").value.trim() || "30",
             is_high_priority: document.getElementById("snipe-high-prio").checked,
             auto_execute_authorized: document.getElementById("snipe-auth-exec").checked,
@@ -4599,6 +5080,7 @@
     bindEvents();
     bindV2Events();
     bindSpotBorrowEvents();
+    bindMarketSnipeEvents();
     bindRiskPanel();
     syncSmartAdvancedDefaults({ force: true });
     updateTaskBorrowWarning();

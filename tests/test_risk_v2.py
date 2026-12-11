@@ -67,6 +67,39 @@ def frame():
     )
 
 
+def test_market_pair_does_not_reserve_hedge_initial_margin_twice():
+    c = replace(coin('APE'), spot_lever=D('5'))
+    f = replace(frame(), equity=D('10000'), available=D('5200'), imr=D('4800'),
+                mmr=D('1000'), mm=D('10'), coins=(c,), borrow_cap=D('50000'),
+                book_cap=D('50000'), exchange_cap=D('50000'), free_cash=D('5200'))
+    policy = RiskPolicy(concentration_pct=100, reserve_pct=8)
+    ev = Evaluator(f, 'APE', ArbDirection.NEGATIVE, policy)
+    old = ev.report(ZERO, now_ms(), slice_usd=D('5105'), other_reserved_usd=D('1800'),
+                    symbol_reserved_usd=ZERO)
+    new = ev.report(ZERO, now_ms(), slice_usd=D('5105'), other_reserved_usd=D('1800'),
+                    symbol_reserved_usd=ZERO, paired_hedge_buffer=True)
+    assert old['max_open'] < D('5000') < new['max_open']
+    budget = ev.opening_margin_budget(D('5000'), slice_usd=D('5105'), paired_hedge_buffer=True)
+    included = budget['hedge_initial_already_included_usd']
+    assert included > ZERO
+    assert included + budget['additional_hedge_buffer_usd'] == included * D('1.5')
+    assert budget['effective_reserve_usd'] >= D('800')  # 8% stays in force.
+    assert budget['required_usd'] < f.available
+    for key in ['MM', 'IMR', 'single_leg']:
+        assert old['constraints'][key] == new['constraints'][key]
+    assert ev.opening_margin_budget(D('5000'), slice_usd=D('5105'))['required_usd'] > budget['required_usd']
+
+
+def test_market_hedge_buffer_includes_margin_tier_repricing():
+    c = replace(coin('APE'), perp_tiers=(Tier(D('10'), D('.01'), D('.1'), D('10')),
+                                        Tier(D('100000'), D('.1'), D('.5'), D('2'))))
+    ev = Evaluator(replace(frame(), coins=(c,)), 'APE', ArbDirection.NEGATIVE, RiskPolicy())
+    b = ev.opening_margin_budget(D('1000'), slice_usd=D('1000'), paired_hedge_buffer=True)
+    expected = D('15')*D('100')*D('.5') - D('5')*D('100')/D('3')
+    assert abs(b['hedge_initial_already_included_usd'] - expected) < D('1e-20')
+    assert abs(b['additional_hedge_buffer_usd'] - expected * D('.5')) < D('1e-20')
+
+
 def evaluate(f=None, p=None):
     return Evaluator(
         f or frame(), "BTC", ArbDirection.NEGATIVE, p or RiskPolicy(concentration_pct=100)

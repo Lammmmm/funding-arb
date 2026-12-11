@@ -138,6 +138,7 @@ async def assess(
     slippage,
     *,
     owner=None,
+    preview_owner=None,
     compare=False,
     min_apr=None,
     max_borrow_apr=None,
@@ -145,11 +146,13 @@ async def assess(
     slice_base=None,
     allow_partial=False,
     parent_snipe_task_id=None,
+    frame_snapshot=None,
+    market_snipe=False,
 ):
     state = ledger.snapshot()
-    if owner:
+    if owner or preview_owner:
         conflict = ledger.symbol_conflict(
-            request.symbol, owner=owner, parent_snipe_task_id=parent_snipe_task_id
+            request.symbol, owner=owner or preview_owner, parent_snipe_task_id=parent_snipe_task_id
         )
         if conflict:
             raise AdmissionDenied(conflict)
@@ -158,11 +161,15 @@ async def assess(
         and request.symbol + "-USDT" not in await gateway.list_usdt_margin_markets()
     ):
         raise AdmissionDenied(f"{request.symbol} 不支持借币")
-    f, usd = await read_frame(gateway, request.symbol, request.direction, slippage)
+    if frame_snapshot is None:
+        f, usd = await read_frame(gateway, request.symbol, request.direction, slippage,
+                                  **({"market_snipe": True} if market_snipe else {}))
+    else:
+        f, usd = frame_snapshot
     reasons = list(f.issues)
     reducing = bool(state["reducing"])
     if f.mm is not None:
-        if owner:
+        if owner and frame_snapshot is None:
             reducing = ledger.observe(f.mm, f.balance_ts or f.ts_ms, now_ms())
         else:
             reducing = f.mm < state["policy"].reduce or reducing and f.mm < state["policy"].recovery
@@ -195,7 +202,7 @@ async def assess(
     if remaining_base is not None:
         amount = max(amount, remaining_base * max(target.mark, target.px))
     other_reserved = ledger.other_reserved_usd(
-        owner=owner, parent_snipe_task_id=parent_snipe_task_id
+        owner=owner or preview_owner, parent_snipe_task_id=parent_snipe_task_id
     )
     slice_usd = slice_base * target.px if slice_base is not None else None
     r = await asyncio.to_thread(
@@ -204,6 +211,9 @@ async def assess(
         now_ms(),
         other_reserved_usd=other_reserved,
         slice_usd=slice_usd,
+        # symbol_conflict above and claim below enforce one owner per coin.
+        # All other owners still consume shared account risk/margin capacity.
+        **({"symbol_reserved_usd": ZERO, "paired_hedge_buffer": True} if market_snipe else {}),
     )
     policy = state["policy"]
     r.update(
@@ -229,7 +239,10 @@ async def assess(
     r["complete_pairs"] = int(r["max_open_usdt"] / 1000)
     if owner:
         if r["reasons"] or amount <= 0 or r["max_open"] <= 0:
-            raise AdmissionDenied("；".join(r["reasons"]) or f"{r['bottleneck']}：开仓额度不足")
+            raise AdmissionDenied("；".join(r["reasons"]) or (
+                f"{r['bottleneck']}：开仓额度不足；本次需 {request.amount_usdt} USDT，"
+                f"同口径可批 {r['max_open_usdt']} USDT，其他任务预占 {other_reserved} USD"
+            ))
         if amount <= r["max_open"]:
             if amount < r["minimum_open"]:
                 raise AdmissionDenied("；".join(r["reasons"]) or f"{r['bottleneck']}：低于最小委托数量")
@@ -239,7 +252,10 @@ async def assess(
             admitted_usd = r["max_open"]
             partial_admitted = True
         else:
-            raise AdmissionDenied("；".join(r["reasons"]) or f"{r['bottleneck']}：开仓额度不足")
+            raise AdmissionDenied("；".join(r["reasons"]) or (
+                f"{r['bottleneck']}：开仓额度不足；本次需 {request.amount_usdt} USDT，"
+                f"同口径可批 {r['max_open_usdt']} USDT，其他任务预占 {other_reserved} USD"
+            ))
         if slice_base is not None:
             price = max(target.px, target.mark)
             if remaining_base and remaining_base > ZERO:
@@ -251,6 +267,11 @@ async def assess(
             if qty <= ZERO or qty * target.px < f.minimum_usd:
                 raise AdmissionDenied("单批双腿数量无法满足最小下单量")
             admitted_usd = qty * price
+            if market_snipe:
+                # The slice describes the worst simultaneous single-leg shock;
+                # this pipeline's durable budget must cover all its entries
+                # since the cached account frame, including paired fills.
+                admitted_usd = amount
             r.update(approved_base=qty, step_base=step, minimum_base=f.minimum_usd/target.px)
         ledger.lock_executor(owner)
         try:

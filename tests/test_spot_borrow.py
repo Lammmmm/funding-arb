@@ -124,10 +124,12 @@ async def test_quota_shrink_utilization_pause_resume_and_stop(tmp_path):
     row = await s.step(task, POLL_MS)
     assert row.error_code == "59412" and row.batch_cap == Decimal("5")
     row = await s.step(task, WRITE_GAP_MS)
-    assert row.control == "pause" and s.exchange.submitted[-1][1] == Decimal("5")
+    assert row.control == "run" and row.next_ts_ms - s.now == CLOSED_MS
+    assert s.exchange.submitted[-1][1] == Decimal("5")
+    await s.queue.control(task.task_id, "pause")
     s.now += 30_000
     assert not await s.queue.tick()
-    assert s.notices.titles == ["OKX 借币保证金不足，已暂停"]
+    assert s.notices.titles == []
     await s.queue.control(task.task_id, "run")
     row = await s.step(task)
     assert row.borrowed == Decimal("5")
@@ -335,7 +337,8 @@ async def test_margin_transfer_known_errors_shrink_pause_and_keep_code(tmp_path)
     s.exchange.replies = [GatewayError("over available", code="58116"), GatewayError("risk", code="58121")]
     assert (await s.step(task)).batch_cap == Decimal("1")
     row = await s.step(task, WRITE_GAP_MS)
-    assert (row.error_code, row.control, row.pending) == ("58121", "pause", None)
+    assert (row.error_code, row.control, row.pending) == ("58121", "run", None)
+    assert row.next_ts_ms - s.now == CLOSED_MS
     assert [x["amt"] for x in s.exchange.submitted] == ["2", "1"]
     assert classify_okx_endpoint_bucket("POST", "/api/v5/asset/transfer") == "asset_transfer"
 
@@ -384,4 +387,195 @@ def test_borrow_without_dashboard_token_is_loopback_same_origin_only(tmp_path):
     assert remote.get(route).status_code == 403
     result = client.post(route, json=payload, headers={"Origin": "http://127.0.0.1:8787"})
     assert result.status_code == 201
+    assert not gateway.submitted
+
+
+@pytest.mark.asyncio
+async def test_loop_has_no_expiry_and_borrows_only_remaining_target(tmp_path):
+    s = Scenario(tmp_path)
+    task = await s.queue.add("ZETA", "10")
+    s.exchange.quota = Decimal("0")
+    for _ in range(100):
+        row = await s.step(task, POLL_MS)
+        assert row.status == "waiting" and row.control == "run"
+    assert row.poll_count == 100 and row.attempts == 0
+    s.exchange.quota = Decimal("3")
+    for _ in range(4):
+        row = await s.step(task, max(POLL_MS, WRITE_GAP_MS))
+    assert row.status == "completed" and row.borrowed == Decimal("10")
+    assert [qty for _, qty in s.exchange.submitted] == [Decimal("3"), Decimal("3"), Decimal("3"), Decimal("1")]
+    assert row.poll_count == 104 and row.last_success_ts_ms == s.now
+    assert row.error_code is None and row.error is None
+    assert row.snapshot(s.now)["loop_active"] is False
+    assert not await s.queue.tick()
+
+
+@pytest.mark.asyncio
+async def test_transfer_insufficient_balance_retries_smaller_until_target(tmp_path):
+    s = transfer_scenario(tmp_path)
+    task = await s.queue.add("ZETA", "2")
+    s.exchange.replies = [GatewayError("Insufficient balance", code="58350")]
+    row = await s.step(task)
+    assert row.status == "waiting" and row.control == "run" and row.pending is None
+    assert row.error_code == "58350" and row.batch_cap == Decimal("1")
+    row = await s.step(task, WRITE_GAP_MS)
+    assert row.borrowed == Decimal("1") and row.error_code is None
+    row = await s.step(task, WRITE_GAP_MS)
+    assert row.status == "completed" and row.borrowed == Decimal("2")
+    assert [r["amt"] for r in s.exchange.submitted] == ["2", "1", "1"]
+
+
+@pytest.mark.asyncio
+async def test_resume_stopped_task_keeps_checkpoint_after_restart(tmp_path):
+    s = Scenario(tmp_path)
+    task = await s.queue.add("ZETA", "3")
+    s.exchange.quota = Decimal("1")
+    assert (await s.step(task)).borrowed == Decimal("1")
+    await s.queue.control(task.task_id, "stop")
+    row = await s.step(task)
+    assert row.status == "stopped" and row.snapshot(s.now)["can_resume"] is True
+    s.store = SpotBorrowStore(s.store.path)
+    s.queue = SpotBorrowQueue(s.store, s.gateway, s.notices, clock=lambda: s.now)
+    assert not await s.queue.tick()
+    await s.queue.control(task.task_id, "run")
+    s.exchange.quota = Decimal("10")
+    row = await s.step(task, WRITE_GAP_MS)
+    assert row.status == "completed" and row.borrowed == Decimal("3")
+    assert s.exchange.submitted[-1][1] == Decimal("2")
+    assert row.snapshot(s.now)["can_resume"] is False
+    with pytest.raises(KeyError):
+        await s.queue.control(task.task_id, "run")
+
+
+@pytest.mark.asyncio
+async def test_resume_pending_stopped_task_does_not_resubmit_unknown_transfer(tmp_path):
+    s = transfer_scenario(tmp_path)
+    task = await s.queue.add("ZETA", "3")
+    s.exchange.quota = Decimal("1")
+    s.exchange.replies = [NetworkTransientError("timeout")]
+    row = await s.step(task)
+    pending_id = row.pending.transfer_client_id
+    await s.queue.control(task.task_id, "stop")
+    await s.queue.control(task.task_id, "run")
+    row = await s.step(task)
+    assert row.pending.transfer_client_id == pending_id and row.attempts == 1
+    assert len(s.exchange.submitted) == 1
+    s.exchange.receipt["state"] = "success"
+    s.exchange.cash = Decimal("-1")
+    s.exchange.debt = Decimal("1")
+    row = await s.step(task, RECHECK_MS)
+    assert row.borrowed == Decimal("1") and row.pending is None
+    s.exchange.quota = Decimal("10")
+    row = await s.step(task, WRITE_GAP_MS)
+    assert row.status == "completed" and row.borrowed == Decimal("3")
+    assert [r["amt"] for r in s.exchange.submitted] == ["1", "2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("control", ["run", "stop"])
+async def test_legacy_58350_pending_recovers_only_with_rejection_and_unchanged_balance(tmp_path, control):
+    s = transfer_scenario(tmp_path)
+    task = await s.queue.add("ZETA", "2")
+    s.exchange.replies = [NetworkTransientError("timeout")]
+    row = await s.step(task)
+    row.pending.outcome_unknown = None  # Legacy checkpoint has no certainty flag.
+    row.error_code = "58350"
+    s.store.save(row)
+    if control == "stop":
+        await s.queue.control(task.task_id, "stop")
+    original_get = s.exchange.get
+    async def get(path, *, params, auth):
+        if path == "/api/v5/asset/transfer-state":
+            raise GatewayError("clientId is incorrect", code="58129")
+        return await original_get(path, params=params, auth=auth)
+    s.exchange.get = get
+    s.exchange.debt = Decimal("1")  # Contradicting account evidence cannot be discarded.
+    assert (await s.step(task, RECHECK_MS)).pending is not None
+    s.exchange.debt = Decimal("0")
+    row = await s.step(task, RECHECK_MS)
+    assert row.pending is None and row.borrowed == 0 and row.attempts == 1
+    assert row.status == ("waiting" if control == "run" else "stopped")
+    assert len(s.exchange.submitted) == 1
+
+
+@pytest.mark.asyncio
+async def test_timeout_with_58350_and_missing_receipt_remains_pending(tmp_path):
+    s = transfer_scenario(tmp_path)
+    task = await s.queue.add("ZETA", "2")
+    s.exchange.replies = [NetworkTransientError("ambiguous", code="58350", outcome_unknown=True)]
+    row = await s.step(task)
+    assert row.pending.outcome_unknown is True
+    original_get = s.exchange.get
+    async def get(path, *, params, auth):
+        if path == "/api/v5/asset/transfer-state":
+            raise GatewayError("clientId is incorrect", code="58129")
+        return await original_get(path, params=params, auth=auth)
+    s.exchange.get = get
+    for _ in range(3):
+        row = await s.step(task, RECHECK_MS)
+        assert row.pending is not None and row.status == "reconciling"
+    assert len(s.exchange.submitted) == 1
+
+
+@pytest.mark.asyncio
+async def test_resume_cannot_duplicate_another_active_currency_task(tmp_path):
+    s = Scenario(tmp_path)
+    first = await s.queue.add("ZETA", "2")
+    await s.queue.control(first.task_id, "stop")
+    assert (await s.step(first)).status == "stopped"
+    await s.queue.add("ZETA", "3")
+    with pytest.raises(ValueError, match="其他借币任务"):
+        await s.queue.control(first.task_id, "run")
+    assert s.store.get(first.task_id).status == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_transfer_confirmation_allows_accrued_interest_and_clears_errors(tmp_path):
+    s = transfer_scenario(tmp_path)
+    task = await s.queue.add("ZETA", "2")
+    s.exchange.replies = [NetworkTransientError("timeout")]
+    s.exchange.quota = Decimal("1")
+    await s.step(task)
+    s.exchange.receipt["state"] = "success"
+    s.exchange.cash = Decimal("-1.00001")
+    s.exchange.debt = Decimal("1.00001")
+    row = await s.step(task, RECHECK_MS)
+    assert row.borrowed == Decimal("1") and row.pending is None
+    assert row.error is None and row.error_code is None
+
+
+def test_dashboard_resume_retains_target_and_rejects_duplicate_currency(tmp_path):
+    gateway = Exchange()
+    app = create_app(
+        db_path=tmp_path / "okx.sqlite3", server_env=Environment.LIVE, dashboard_token="mock-dashboard",
+        credentials_provider=lambda: gateway.credentials, portfolio_gateway_factory=lambda *args, **kwargs: gateway,
+    )
+    async def connect():
+        pass
+    gateway.connect = connect
+    client = TestClient(app)
+    headers = {"X-Dashboard-Token": "mock-dashboard"}
+    route = "/api/spot-borrow/tasks"
+    first = client.post(route, json={"ccy": "ZETA", "amount": "50000"}, headers=headers).json()
+    store = SpotBorrowStore(tmp_path / "spot_borrow.sqlite3")
+    task = store.get(first["task_id"])
+    task.borrowed = Decimal("10000")
+    task.status = "stopped"
+    store.save(task)
+    store.control(task.task_id, task.account, "run")
+    row = client.get(route, headers=headers).json()[0]
+    assert row["loop_active"] is True and row["remaining"] == "40000"
+    assert client.post(f"{route}/{task.task_id}/stop", headers=headers).status_code == 204
+    task = store.get(task.task_id)
+    task.status = "stopped"
+    store.save(task)
+    assert client.post(f"{route}/{task.task_id}/resume", headers=headers).status_code == 204
+    row = client.get(route, headers=headers).json()[0]
+    assert row["target"] == "50000" and row["borrowed"] == "10000" and row["remaining"] == "40000"
+    assert client.post(f"{route}/{task.task_id}/stop", headers=headers).status_code == 204
+    task = store.get(task.task_id)
+    task.status = "stopped"
+    store.save(task)
+    assert client.post(route, json={"ccy": "ZETA", "amount": "1"}, headers=headers).status_code == 201
+    assert client.post(f"{route}/{task.task_id}/resume", headers=headers).status_code == 409
     assert not gateway.submitted

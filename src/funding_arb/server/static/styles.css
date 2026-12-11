@@ -653,6 +653,58 @@ body {
   gap: 10px;
 }
 
+.task-group-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.task-active-group:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.task-group-heading {
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.task-history-group {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.task-history-group > summary {
+  cursor: pointer;
+  padding: 12px 14px;
+  color: var(--text);
+}
+
+.task-history-group > summary::marker {
+  color: var(--text-muted);
+}
+
+.task-history-group > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+
+.task-group-hint {
+  display: inline-block;
+  margin-left: 12px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.task-history-group > .task-group-cards {
+  padding: 0 12px 12px;
+}
+
 .task-card {
   background: var(--surface-alt);
   border: 1px solid var(--border);
@@ -1759,3 +1811,18 @@ body {
     grid-template-columns: 1fr;
   }
 }
+
+.v2-lock-input { width: 140px; min-width: 100px; }
+#v2-lock-result { overflow-wrap: anywhere; }
+.market-snipe-list { display: grid; gap: 16px; }
+.market-snipe-list > .task-history-group { min-width: 0; }
+.market-snipe-list .task-group-hint { overflow-wrap: anywhere; }
+#market-snipe-panel { min-width: 0; width: 100%; max-width: calc(100vw - 36px); }
+#market-snipe-panel .panel-header { flex-wrap: wrap; }
+#market-snipe-panel .row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.market-snipe-card { padding: 18px; border: 1px solid var(--border, #26364a); border-radius: 12px; background: #172331; }
+.market-snipe-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; }
+.market-snipe-metric { padding: 12px; border: 1px solid #26364a; border-radius: 8px; background: #0a1119; overflow-wrap: anywhere; }
+.market-snipe-metric span { display: block; color: #8da7c8; margin-bottom: 6px; }
+.market-snipe-metric strong { font-size: 14px; }
+.market-snipe-reason { margin-bottom: 0; color: #e5b85a; overflow-wrap: anywhere; }

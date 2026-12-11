@@ -230,11 +230,14 @@ class CapitalReservationManager:
             if owner is not None and owner != task_id:
                 return False, Decimal("0"), f"币种 {ccy_u} 已被任务 {owner} 锁定，禁止重复抢币"
 
-            if task_id not in self._reserved_usdt_by_task and active_open_count >= risk_cfg.max_active_open_tasks:
+            # Parallel coins may all observe the same pre-launch active count. Count
+            # reservations under this lock as well, so they cannot overbook slots.
+            effective_active = max(active_open_count, len(self._reserved_usdt_by_task))
+            if task_id not in self._reserved_usdt_by_task and effective_active >= risk_cfg.max_active_open_tasks:
                 return (
                     False,
                     Decimal("0"),
-                    f"同时活跃建仓任务已达上限 ({active_open_count}/{risk_cfg.max_active_open_tasks})",
+                    f"同时活跃建仓任务已达上限 ({effective_active}/{risk_cfg.max_active_open_tasks})",
                 )
 
             if account_equity_usd <= Decimal("0"):

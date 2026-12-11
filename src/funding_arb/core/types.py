@@ -349,6 +349,10 @@ class OrderRequest:
     reduce_only: bool = False
     auto_borrow_repay: bool = False
     tag: str = ""
+    # Optional quote proceeds cap for the market-sniping entry only. Quantities
+    # elsewhere remain base-denominated; the OKX mapper owns quote-side sizing.
+    market_quote_notional_usdt: Decimal | None = None
+    market_slippage_bps: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -48,7 +48,7 @@ def ladder(rows, meta=None):
     return tuple(result)
 
 
-async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False):
+async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, market_snipe=False):
     """Read the account and target limits in USD using the USDT/USD index."""
 
     async def get(path, **params):
@@ -71,13 +71,28 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False):
     config = await one("account/config")
     if config.get("acctLv") != "3" or config.get("posMode") != "net_mode":
         raise ValueError("V2 OKX 模型仅适用 acctLv=3、net_mode 全仓账户")
+    discount_rows = None
+    base_fees = target_fees = None
+    if market_snipe:
+        # Both endpoints return the complete catalog in one GET. Fetch slow
+        # rule data before starting the time-sensitive account/price sample.
+        margin_catalog, discount_rows, sf_base, pf_base, sf_target, pf_target = await asyncio.gather(
+            get("public/instruments", instType="MARGIN"),
+            get("public/discount-rate-interest-free-quota"),
+            one("account/trade-fee", instType="SPOT"),
+            one("account/trade-fee", instType="SWAP"),
+            one("account/trade-fee", instType="SPOT", instId=symbol+"-USDT"),
+            one("account/trade-fee", instType="SWAP", instFamily=symbol+"-USDT"),
+        )
+        base_fees, target_fees = (sf_base, pf_base), (sf_target, pf_target)
     balance, positions, pending, fx = await asyncio.gather(
         one("account/balance"),
         get("account/positions"),
         get("trade/orders-pending"),
         one("market/index-tickers", instId="USDT-USD"),
     )
-    margin_catalog = await get("public/instruments", instType="MARGIN")
+    if not market_snipe:
+        margin_catalog = await get("public/instruments", instType="MARGIN")
     markets = {
         r["baseCcy"]: r
         for r in margin_catalog
@@ -127,14 +142,21 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False):
             ),
         }
     )
-    # Sequence currencies to respect per-endpoint exchange rate limits.
+    # Existing paths stay sequential. Market sniping shares the gateway limiter
+    # while collecting independent currencies concurrently to keep the coherent
+    # account/price frame inside the unchanged 20-second freshness window.
     coins = []
     cap = borrow = depth = ZERO
     target_surplus_usd = None
     order_size_cap = None
     spot_max_size_usd = None
     swap_max_size_usd = None
-    for base in symbols:
+    step_usd = minimum_usd = ZERO
+    neg = (direction == ArbDirection.NEGATIVE) != closing
+
+    async def read_coin(base):
+        nonlocal stamp, cap, borrow, depth, target_surplus_usd
+        nonlocal order_size_cap, spot_max_size_usd, swap_max_size_usd, step_usd, minimum_usd
         pair = f"{base}-USDT"
         swap = pair + "-SWAP"
         pos = active.get(base)
@@ -157,12 +179,20 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False):
                 return {"lever": "1"}
             return await one("account/leverage-info", ccy=base, mgnMode="cross")
 
+        async def discount_row():
+            if discount_rows is None:
+                return await one("public/discount-rate-interest-free-quota", ccy=base)
+            matches = [r for r in discount_rows if r.get("ccy") == base]
+            if len(matches) != 1:
+                raise ValueError(f"{base}: 全量抵押折扣记录缺失或重复")
+            return matches[0]
+
         index, mark, mt, pt, discount, lever, loan_lever = await asyncio.gather(
             one("market/index-tickers", instId=pair),
             one("public/mark-price", instType="SWAP", instId=swap),
             margin_tiers_rows(),
             get("public/position-tiers", instType="SWAP", tdMode="cross", instFamily=pair),
-            one("public/discount-rate-interest-free-quota", ccy=base),
+            discount_row(),
             one("account/leverage-info", instId=swap, mgnMode="cross"),
             loan_leverage_row(),
         )
@@ -190,10 +220,16 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False):
             discounts = [(D("Infinity"), ZERO)]
         if not discounts or discount["ccy"] != base:
             raise ValueError(f"{base}: 缺少抵押折扣")
-        sf, pf = await asyncio.gather(
-            one("account/trade-fee", instType="SPOT", instId=pair),
-            one("account/trade-fee", instType="SWAP", instFamily=pair),
-        )
+        if market_snipe:
+            # Exact target fees are unchanged. Existing non-target holdings use
+            # the conservative maximum of the account's organic fee groups,
+            # rather than issuing two repeated fee queries per held currency.
+            sf, pf = target_fees if base == symbol else base_fees
+        else:
+            sf, pf = await asyncio.gather(
+                one("account/trade-fee", instType="SPOT", instId=pair),
+                one("account/trade-fee", instType="SWAP", instFamily=pair),
+            )
 
         def taker_fee(row):
             groups = row.get("feeGroup") or []
@@ -222,6 +258,15 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False):
             apr = number(rate, "rate") * 365 * 100
             if base == symbol and rate.get("surplusLmt") not in (None, ""):
                 target_surplus_usd = number(rate, "surplusLmt") * px
+                if market_snipe:
+                    # Inventory is acquired by the market sell, not a max-loan
+                    # pre-query. Still enforce the published account loan limit.
+                    if rate.get("loanQuota") in (None, "") or rate.get("usedLmt") in (None, ""):
+                        raise ValueError(f"{base}: 缺少账户借币限额，禁止抢币")
+                    target_surplus_usd = min(
+                        number(rate, "surplusLmt"),
+                        max(ZERO, number(rate, "loanQuota") - number(rate, "usedLmt")),
+                    ) * px
         coin = Coin(
             base,
             number(wallet, "eq", signed=True) if wallet else ZERO,
@@ -243,7 +288,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False):
         )
         coins.append(coin)
         if base != symbol:
-            continue
+            return
         spot_meta = await gw.get_instrument_meta(pair, InstrumentType.SPOT)
         step_usd = paired_order_increment(spot_meta, meta) * px
         minimum_usd = max(
@@ -252,7 +297,6 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False):
             meta.min_notional * usd,
             spot_meta.min_notional * usd,
         )
-        neg = (direction == ArbDirection.NEGATIVE) != closing
         spot_book, perp_book, swap_size, spot_size, raw_inst, raw_spot = await asyncio.gather(
             gw.get_orderbook(pair, InstrumentType.SPOT, depth=20),
             gw.get_orderbook(swap, InstrumentType.PERP, depth=20),
@@ -309,11 +353,32 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False):
                 if inst.get(key) not in (None, "", "0"):
                     order_size_cap = min(order_size_cap, number(inst, key))
         cap = min(spot_max_size_usd, swap_max_size_usd, order_size_cap)
-        if neg and not closing:
+        if neg and not closing and not market_snipe:
             loans = await gw.get_max_borrowable_batch([pair])
             if pair not in loans:
                 raise ValueError(f"{base}: 未取得账户实际可借额度")
             borrow = loans[pair] * px
+        elif neg and not closing and market_snipe:
+            if target_surplus_usd is None:
+                raise ValueError(f"{base}: 缺少账户借币限额，禁止抢币")
+            borrow = target_surplus_usd
+            # maxSell may include momentary pool liquidity. Do not turn a zero
+            # pool into a risk rejection: only an explicit order rejection is
+            # classified as inventory exhaustion by the market-snipe runner.
+            cap = min(swap_max_size_usd, order_size_cap)
+    if market_snipe:
+        jobs=[asyncio.create_task(read_coin(base)) for base in symbols]
+        try:
+            await asyncio.gather(*jobs)
+        except BaseException:
+            for job in jobs:
+                job.cancel()
+            await asyncio.gather(*jobs,return_exceptions=True)
+            raise
+    else:
+        for base in symbols:
+            await read_coin(base)
+    coins.sort(key=lambda c:c.symbol)
     # Holdings must have remained stable across the tier/book collection window.
     end_balance, end_positions, end_orders = await asyncio.gather(
         one("account/balance"), get("account/positions"), get("trade/orders-pending")

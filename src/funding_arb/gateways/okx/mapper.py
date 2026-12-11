@@ -166,6 +166,23 @@ def build_okx_order_payload(
     if req.inst_type == InstrumentType.MARGIN:
         payload["ccy"] = meta.quote_ccy
 
+    if req.market_quote_notional_usdt is not None:
+        if (req.inst_type not in {InstrumentType.SPOT, InstrumentType.MARGIN}
+                or req.order_type != OrderType.MARKET or req.side != OrderSide.SELL
+                or req.market_quote_notional_usdt <= 0):
+            raise ValueError("Quote notional sizing requires a positive spot market sell budget")
+        # Received-currency market sells cap single-side proceeds, including the
+        # final target remainder. Cross multi-currency does not require `ccy`;
+        # `ccy` and `tgtCcy` must never be sent together.
+        payload.pop("ccy", None)
+        payload["tgtCcy"] = "quote_ccy"
+        payload["sz"] = decimal_to_str(req.market_quote_notional_usdt)
+        payload["banAmend"] = True
+        if req.market_slippage_bps is not None:
+            if not Decimal("0") < req.market_slippage_bps <= Decimal("500"):
+                raise ValueError("Market slippage must be between 0 and 500 bps")
+            payload["slippagePct"] = decimal_to_str(req.market_slippage_bps / Decimal("10000"))
+
     # OKX Multi-Currency / Portfolio Margin (acctLv=3/4) settles cross-margin spot trades
     # directly against currency liabilities without a separate MARGIN position object;
     # sending `reduceOnly=True` on cross MARGIN orders raises OKX 51205 ("Reduce Only is not available").
@@ -696,6 +713,11 @@ def parse_okx_order_state(raw: dict[str, Any], meta: InstrumentMeta) -> OrderSta
     qty_base = exchange_size_to_base_qty(_dec(raw.get("sz")), meta)
     filled_qty_base = exchange_size_to_base_qty(_dec(raw.get("accFillSz")), meta)
     avg_fill_price = _dec(raw.get("avgPx"))
+    if (raw.get("ordType") == "market" and raw.get("side") == "sell"
+            and raw.get("tgtCcy") == "quote_ccy" and not meta.is_contract):
+        # sz is quote proceeds for this optional market order variant; executions
+        # (accFillSz/fillSz) are still base. Never expose USDT as a base quantity.
+        qty_base = _dec(raw.get("sz")) / avg_fill_price if avg_fill_price > 0 else filled_qty_base
 
     # OKX uses negative `fee` for fee cost and positive for rebate; invert to our convention
     raw_fee = _dec(raw.get("fee"))

@@ -575,6 +575,8 @@ class BorrowSnipeEngine:
         min_conservative_apr_pct: Decimal | None = None,
         is_high_priority: bool = False,
         auto_execute_authorized: bool = False,
+        min_batch_usdt: Decimal = _ZERO,
+        wait_for_recovery: bool = False,
         task_id: str | None = None,
     ) -> SnipeTaskRecord:
         if self.risk_config.pause_new_tasks:
@@ -584,13 +586,35 @@ class BorrowSnipeEngine:
         if callable(self._emergency_closing_provider) and self._emergency_closing_provider():
             raise ValueError("系统正在执行紧急平仓，禁止新增抢币任务")
 
+        if not target_notional_usdt.is_finite() or target_notional_usdt <= _ZERO:
+            raise ValueError("目标金额必须为正数")
+        if not min_batch_usdt.is_finite() or min_batch_usdt < _ZERO:
+            raise ValueError("触发批次金额必须为非负数")
+        effective_cap = min(single_exec_max_usdt or self.risk_config.single_exec_max_usdt,
+                            self.risk_config.single_exec_max_usdt)
+        if effective_cap <= _ZERO or min_batch_usdt > effective_cap:
+            raise ValueError(f"触发批次金额不能超过当前有效单批上限 {effective_cap} U")
         perp_u = perp_symbol.strip().upper()
         ccy = extract_base_ccy(perp_u)
         spot_u = spot_symbol.strip().upper() if spot_symbol else format_spot_symbol(VenueId.OKX, ccy)
 
         async with self._lock:
+            if task_id and task_id in self._tasks:
+                existing = self._tasks[task_id]
+                options = json.loads(existing.metadata_json or "{}")
+                if (existing.perp_symbol == perp_u and existing.direction == direction
+                    and existing.target_notional_usdt == target_notional_usdt
+                    and existing.single_exec_max_usdt == effective_cap
+                    and existing.min_conservative_apr_pct == (
+                        min_conservative_apr_pct if min_conservative_apr_pct is not None
+                        else self.risk_config.min_conservative_net_apr_pct)
+                    and existing.auto_execute_authorized == auto_execute_authorized
+                    and Decimal(str(options.get("min_batch_usdt", "0"))) == min_batch_usdt
+                    and options.get("wait_for_recovery", False) == wait_for_recovery):
+                    return existing
+                raise ValueError("相同批次标识已用于不同目标，请刷新后重新提交")
             for existing in self._tasks.values():
-                if existing.ccy.upper() == ccy and existing.state in {
+                if existing.ccy.upper() == ccy and (existing.state in {
                     SnipeTaskState.DISCOVERED,
                     SnipeTaskState.VALIDATING,
                     SnipeTaskState.WAITING_BORROW,
@@ -598,7 +622,9 @@ class BorrowSnipeEngine:
                     SnipeTaskState.HEDGING,
                     SnipeTaskState.PARTIALLY_FILLED,
                     SnipeTaskState.RECONCILING,
-                }:
+                } or (existing.state == SnipeTaskState.PAUSED
+                      and json.loads(existing.metadata_json or "{}").get("wait_for_recovery") is True)):
+
                     raise ValueError(
                         f"币种 {ccy} 已存在活跃或对账中的抢币任务 {existing.task_id}，禁止重复抢币"
                     )
@@ -638,6 +664,8 @@ class BorrowSnipeEngine:
                 poll_interval_sec=poll_sec,
                 is_high_priority=is_high_priority,
                 auto_execute_authorized=auto_execute_authorized,
+                metadata_json=json.dumps({"min_batch_usdt": str(min_batch_usdt),
+                                          "wait_for_recovery": wait_for_recovery}),
             )
             fsm = SnipeStateMachine(rec.state)
             fsm.transition_to(SnipeTaskState.VALIDATING, "queued")
@@ -647,6 +675,20 @@ class BorrowSnipeEngine:
 
         self._emit_change()
         return rec
+
+    async def set_task_authorization(self, task_id: str, enabled: bool) -> SnipeTaskRecord:
+        async with self._get_task_lock(task_id):
+            async with self._lock:
+                rec = self._tasks.get(task_id)
+            if rec is None:
+                raise KeyError(f"Snipe task not found: {task_id}")
+            if enabled and (rec.state == SnipeTaskState.CLOSED or rec.remaining_notional_usdt <= _ZERO):
+                raise ValueError("任务已结束或目标已达成")
+            # Revocation prevents the next batch; in-flight hedging must still finish.
+            return await self._save_task_cas(
+                replace(rec, auto_execute_authorized=enabled, updated_ts_ms=self._clock_ms()),
+                expected_version=rec.state_version,
+            )
 
     async def auto_enqueue_from_scan(self, opportunities: list[Any]) -> list[SnipeTaskRecord]:
         """Auto-enqueue qualified WAITING/PARTIAL scan candidates when `auto_enqueue_candidates=True`."""
@@ -1897,6 +1939,9 @@ class BorrowSnipeEngine:
                               spot_meta.min_notional/spot_px, perp_meta.min_notional/perp_px, common_step)
                 min_qty = (min_qty/common_step).to_integral_value(rounding=ROUND_CEILING)*common_step
                 minimum_batch = min_qty * max(spot_px, perp_px)
+            options = json.loads(rec.metadata_json or "{}")
+            trigger_batch = Decimal(str(options.get("min_batch_usdt", "0")))
+            minimum_batch = max(minimum_batch, min(trigger_batch, rec.remaining_notional_usdt))
             if requested_batch <= _ZERO or requested_batch < minimum_batch:
                 next_sec = self._compute_next_poll_interval(rec, BorrowStatus.WAITING)
                 updated = replace(
@@ -2196,14 +2241,20 @@ class BorrowSnipeEngine:
     ) -> SnipeTaskRecord:
         """Stop new borrowing while preserving existing hedged positions as ACTIVE."""
         now = self._clock_ms()
-        target_state = (
-            SnipeTaskState.ACTIVE if rec.completed_notional_usdt > _ZERO else SnipeTaskState.PAUSED
-        )
+        options = json.loads(rec.metadata_json or "{}")
+        recoverable = options.get("wait_for_recovery") is True and notify_event in {
+            "funding_flipped", "borrow_spike", "unprofitable",
+        }
+        target_state = (SnipeTaskState.WAITING_BORROW if recoverable else
+                        SnipeTaskState.ACTIVE if rec.completed_notional_usdt > _ZERO else SnipeTaskState.PAUSED)
+        interval = max(self.risk_config.normal_candidate_poll_sec, 5.0)
         updated = replace(
             rec,
             state=target_state,
             last_failure_reason=reason,
             reserved_margin_usdt=_ZERO,
+            next_poll_ts_ms=now + int(interval * 1000) if recoverable else rec.next_poll_ts_ms,
+            poll_interval_sec=interval if recoverable else rec.poll_interval_sec,
             updated_ts_ms=now,
         )
         exp_v = rec.state_version if expected_version is None else expected_version
@@ -2211,7 +2262,7 @@ class BorrowSnipeEngine:
         await self.reservations.release(rec.task_id, rec.ccy)
         if self._alert_callback is not None:
             with suppress(Exception):
-                await self._alert_callback(notify_event, f"{rec.ccy} 停止新增借币", reason)
+                await self._alert_callback(notify_event, f"{rec.ccy} {'等待收益恢复' if recoverable else '停止新增借币'}", reason)
         return saved
 
     async def _emit_milestones(

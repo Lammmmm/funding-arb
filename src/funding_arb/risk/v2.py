@@ -340,7 +340,43 @@ class Evaluator:
     def account_capacity_bound(self):
         return None
 
-    def _compute_limits_with_details(self, *, slice_usd: Decimal | None = None):
+    def opening_margin_budget(self, amount, *, slice_usd=None, paired_hedge_buffer=False):
+        f, c, p = self.f, self.target, self.p
+        projected = self.project(amount)
+        initial = max(ZERO, projected.initial - f.imr)
+        cash = amount if self.sign > ZERO else ZERO
+        base_reserve = max(ZERO, f.equity * p.reserve_pct / HUNDRED)
+        included = hedge_total = extra = ZERO
+        if slice_usd is not None and slice_usd > ZERO and amount > ZERO:
+            part = min(amount, slice_usd)
+            if paired_hedge_buffer:
+                before = tier_at(c.perp_tiers, abs(c.perp))
+                next_perp = c.perp - self.sign * part / c.px
+                after = tier_at(c.perp_tiers, abs(next_perp))
+                old_im = abs(c.perp) * c.mark * max(before.im, ONE / c.perp_lever)
+                new_im = abs(next_perp) * c.mark * max(after.im, ONE / c.perp_lever)
+                included = max(ZERO, new_im - old_im)
+                hedge_total = included * D("1.5")
+                extra = hedge_total - included
+            else:
+                tier = tier_at(c.perp_tiers, abs(c.perp) + part / c.px)
+                extra = hedge_total = part * max(tier.im, ONE / c.perp_lever) * D("1.5")
+        reserve = max(base_reserve, extra)
+        return dict(
+            paired_initial_usd=initial,
+            fees_usd=projected.fees,
+            cash_usd=cash,
+            hedge_initial_already_included_usd=included,
+            hedge_total_buffer_usd=hedge_total,
+            additional_hedge_buffer_usd=extra,
+            base_reserve_usd=base_reserve,
+            effective_reserve_usd=reserve,
+            required_usd=initial + cash + projected.fees + reserve,
+            available_usd=f.available,
+        )
+
+    def _compute_limits_with_details(self, *, slice_usd: Decimal | None = None,
+                                     paired_hedge_buffer: bool = False):
         f, p, c = self.f, self.p, self.target
         sign = self.sign
         levels = self.paired_values()
@@ -399,8 +435,6 @@ class Evaluator:
             or opposite_side_block
         )
 
-        reserve_usd = max(ZERO, f.equity * p.reserve_pct / HUNDRED)
-
         def allowed(x, kind):
             v = self.project(x)
             if kind == "MM":
@@ -414,15 +448,10 @@ class Evaluator:
                 needed = max(ZERO, v.initial - f.imr) + cash_cost + v.fees
                 return needed <= f.available and cash_cost <= f.free_cash
             if kind == "available":
-                cash_cost = x if sign > 0 else ZERO
-                needed = max(ZERO, v.initial - f.imr) + cash_cost + v.fees
-                eff_reserve = reserve_usd
-                if slice_usd is not None and slice_usd > ZERO and x > ZERO:
-                    slice_part = min(x, slice_usd)
-                    p_tier = tier_at(c.perp_tiers, abs(c.perp) + slice_part / c.px)
-                    taker_buf = slice_part * max(p_tier.im, ONE / c.perp_lever) * D("1.5")
-                    eff_reserve = max(eff_reserve, taker_buf)
-                return needed <= f.available - eff_reserve and cash_cost <= f.free_cash
+                budget = self.opening_margin_budget(
+                    x, slice_usd=slice_usd, paired_hedge_buffer=paired_hedge_buffer
+                )
+                return budget['required_usd'] <= f.available and budget['cash_usd'] <= f.free_cash
             if kind == "concentration":
                 if x > room:
                     return False
@@ -590,6 +619,8 @@ class Evaluator:
         *,
         other_reserved_usd: Decimal = ZERO,
         slice_usd: Decimal | None = None,
+        symbol_reserved_usd: Decimal | None = None,
+        paired_hedge_buffer: bool = False,
     ):
         f, p = self.f, self.p
         reasons = list(f.issues)
@@ -611,11 +642,25 @@ class Evaluator:
             reasons.append("IMR 达到占用上限")
         if f.equity <= 0:
             raise ValueError("账户有效权益必须为正")
-        limits, details = self._compute_limits_with_details(slice_usd=slice_usd)
+        limits, details = self._compute_limits_with_details(
+            slice_usd=slice_usd, paired_hedge_buffer=paired_hedge_buffer
+        )
         valid = {k: v for k, v in limits.items() if v is not None}
         sorted_limits = sorted(valid.items(), key=lambda kv: (kv[1], kv[0]))
-        bottleneck = min(reversed(valid), key=valid.get)
-        capacity = max(ZERO, valid[bottleneck] - max(ZERO, other_reserved_usd))
+        # Margin and portfolio risk share an account. An unrelated symbol does
+        # not consume this symbol's order-size limit, depth or loan quota.
+        # None retains the historical conservative deduction for every limit.
+        local_limits = {"borrow", "depth", "exchange", "concentration"}
+        reserved = {
+            k: max(ZERO, symbol_reserved_usd)
+            if symbol_reserved_usd is not None and k in local_limits
+            else max(ZERO, other_reserved_usd)
+            for k in valid
+        }
+        remaining_limits = {k: v - reserved[k] for k, v in valid.items()}
+        bottleneck = min(reversed(valid), key=remaining_limits.get)
+        limiting_constraint = bottleneck
+        capacity = max(ZERO, remaining_limits[bottleneck])
         if level == "cautious":
             capacity *= p.cautious_pct / HUNDRED
         capacity = ZERO if reasons else capacity.quantize(CENT, rounding=ROUND_DOWN)
@@ -625,7 +670,7 @@ class Evaluator:
         if capacity < minimum:
             if 0 < capacity < minimum:
                 reasons.append("剩余额度不足以满足双腿最小委托数量")
-            if valid[bottleneck] >= minimum and other_reserved_usd > ZERO:
+            if valid[bottleneck] >= minimum and reserved[bottleneck] > ZERO:
                 bottleneck = "reserved"
             elif ZERO < capacity < minimum:
                 bottleneck = "exchange"
@@ -644,8 +689,8 @@ class Evaluator:
         if capacity == 0 and not reasons:
             if bottleneck == "reserved":
                 reasons.append(
-                    f"在途任务预占 {other_reserved_usd:.2f} USD，"
-                    f"{min(valid, key=valid.get)} 约束容量 {min(valid.values()):.2f} USD，"
+                    f"在途任务预占 {reserved[limiting_constraint]:.2f} USD，"
+                    f"{limiting_constraint} 约束容量 {valid[limiting_constraint]:.2f} USD，"
                     "扣除预占后不足双腿最小委托数量，等待对账或额度恢复"
                 )
             else:
@@ -802,6 +847,9 @@ class Evaluator:
             imr_pct=f.imr * HUNDRED / f.equity,
             current_initial=f.imr,
             reserve=f.equity * p.reserve_pct / HUNDRED,
+            opening_margin_budget=self.opening_margin_budget(
+                amount, slice_usd=slice_usd, paired_hedge_buffer=paired_hedge_buffer
+            ),
             projected_mm=after.mm,
             projected_imr_pct=after.initial * HUNDRED / after.equity if after.equity > 0 else None,
             projected_delta=after.delta,

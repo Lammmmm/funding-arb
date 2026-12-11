@@ -21,6 +21,9 @@ from funding_arb.core.enums import (
     LegRole,
     LegType,
     OrderSide,
+    OrderPurpose,
+    OrderStatus,
+    OrderType,
     TaskState,
     VenueId,
 )
@@ -31,6 +34,10 @@ from funding_arb.core.types import (
     BorrowRateSnapshot,
     FundingHistoryPoint,
     FundingSnapshot,
+    FillEvent,
+    OrderState,
+    PersistedOrderRecord,
+    TaskRecord,
     OrderBookSnapshot,
     PerpPositionSnapshot,
     PremiumHistorySeries,
@@ -49,6 +56,7 @@ from funding_arb.gateways.registry import create_gateway
 from funding_arb.monitor.notifier import AlertSeverity, BaseNotifier, NoopNotifier
 from funding_arb.risk.exposure import SINGLE_LEG_IGNORE_USDT, is_ignored_single_leg
 from funding_arb.storage.state_store import SqliteStateStore
+from funding_arb.storage.market_snipe import MarketSnipeStore
 from funding_arb.risk.capital import (
     AccountCapitalSnapshot,
     CapitalSizingParams,
@@ -113,6 +121,106 @@ from funding_arb.strategy.scanner import (
 _STABLECOINS = frozenset({"USDT", "USDC", "USD", "FDUSD", "TUSD", "DAI"})
 _PCT_MULTIPLIER = Decimal("100")
 _BPS_MULTIPLIER = Decimal("10000")
+
+
+def _market_open_records(history):
+    """Adapt the dedicated capture audit into the shared position-cycle accounting model."""
+    tasks, orders, fills_by_order, references = [], [], {}, {}
+    seen = set()
+    for row in history["fills"]:
+        raw = row["fill"]
+        fill = FillEvent(
+            **{
+                k: v
+                for k, v in raw.items()
+                if k
+                not in {
+                    "venue",
+                    "inst_type",
+                    "leg_type",
+                    "leg_role",
+                    "side",
+                    "fill_price",
+                    "fill_qty_base",
+                    "fee",
+                }
+            },
+            venue=VenueId(raw["venue"]),
+            inst_type=InstrumentType(raw["inst_type"]),
+            leg_type=LegType(raw["leg_type"]),
+            leg_role=LegRole(raw["leg_role"]),
+            side=OrderSide(raw["side"]),
+            fill_price=Decimal(raw["fill_price"]),
+            fill_qty_base=Decimal(raw["fill_qty_base"]),
+            fee=Decimal(raw["fee"]),
+        )
+        if fill.dedup_key not in seen:
+            seen.add(fill.dedup_key)
+            fills_by_order.setdefault(fill.client_order_id, []).append(fill)
+    for raw in history["tasks"]:
+        ccy = raw["request"]["ccy"]
+        tasks.append(
+            TaskRecord(
+                task_id=raw["task_id"],
+                state=TaskState.COMPLETED if raw["status"] == "completed" else TaskState.IDLE,
+                metadata_json="{}",
+                updated_ts_ms=raw["created_ts_ms"],
+                venue=VenueId.OKX,
+                spot_symbol=f"{ccy}-USDT",
+                perp_symbol=f"{ccy}-USDT-SWAP",
+                direction=ArbDirection.NEGATIVE,
+                action=ArbAction.OPEN,
+                maker_leg=LegType.SPOT,
+            )
+        )
+    incomplete = set()
+    for row in history["orders"]:
+        raw = row["state"]
+        qty = Decimal(raw["filled_qty_base"])
+        if qty <= 0:
+            continue
+        cid = raw["client_order_id"]
+        fills = fills_by_order.get(cid, [])
+        fill_qty = sum((f.fill_qty_base for f in fills), Decimal("0"))
+        if fill_qty != qty or not fills:
+            incomplete.add(cid)
+        avg = (
+            sum((f.fill_qty_base * f.fill_price for f in fills), Decimal("0")) / fill_qty
+            if fill_qty == qty
+            else Decimal(raw["avg_fill_price"])
+        )
+        inst_type = InstrumentType(raw["inst_type"])
+        leg = LegType.PERP if inst_type == InstrumentType.PERP else LegType.SPOT
+        role = LegRole.TAKER if leg == LegType.PERP else LegRole.MAKER
+        order = OrderState(
+            client_order_id=cid,
+            exchange_order_id=raw["exchange_order_id"],
+            venue=VenueId(raw["venue"]),
+            symbol=raw["symbol"],
+            inst_type=inst_type,
+            side=OrderSide(raw["side"]),
+            order_type=OrderType(raw["order_type"]),
+            price=Decimal(raw["price"]) if raw["price"] else None,
+            qty_base=Decimal(raw["qty_base"]),
+            filled_qty_base=qty,
+            avg_fill_price=avg,
+            fee_paid=Decimal(raw["fee_paid"]),
+            fee_ccy=raw["fee_ccy"],
+            status=OrderStatus(raw["status"]),
+            created_ts_ms=min((f.ts_ms for f in fills), default=raw["created_ts_ms"]),
+            updated_ts_ms=raw["updated_ts_ms"],
+        )
+        orders.append(
+            PersistedOrderRecord(
+                row["task_id"],
+                order,
+                leg,
+                role,
+                OrderPurpose.TAKER if leg == LegType.PERP else OrderPurpose.MAKER,
+            )
+        )
+        references[cid] = Decimal(row["reference_price"]) if row.get("reference_price") else None
+    return tasks, orders, fills_by_order, references, incomplete
 
 
 def _serialize_premium_fields(stats: PremiumStats | None) -> dict[str, str | None]:
@@ -2111,6 +2219,7 @@ class VenuePortfolioService:
         spot_symbol: str | None = None,
         direction: ArbDirection | None = None,
         state_store: SqliteStateStore | None = None,
+        market_snipe_store: MarketSnipeStore | None = None,
         force_refresh: bool = False,
     ) -> PortfolioPairDetailResponse:
         """Build realized borrow interest, open fee/slippage, and funding detail for a held pair."""
@@ -2208,24 +2317,35 @@ class VenuePortfolioService:
         open_slippage_usdt: Decimal | None = None
         open_slippage_bps: Decimal | None = None
         open_slippage_source = "unavailable"
+        measured_slippage_notional = Decimal("0")
         spot_open_vwap: Decimal | None = None
         perp_open_vwap: Decimal | None = None
         entry_basis_pnl_usdt: Decimal | None = None
         entry_basis_bps: Decimal | None = None
 
-        if eff_store is not None:
+        if eff_store is not None or market_snipe_store is not None:
             try:
-                all_tasks = await eff_store.list_task_records(limit=500)
-                pair_tasks = [
-                    t
-                    for t in all_tasks
-                    if t.perp_symbol.upper() == perp_clean
-                    or t.spot_symbol.upper() == spot_clean
-                ]
-                task_by_id = {t.task_id: t for t in pair_tasks}
+                all_tasks = await eff_store.list_task_records(limit=500) if eff_store else []
                 all_orders = await eff_store.load_all_managed_orders(
                     symbols={spot_clean, perp_clean}, limit=5000
-                )
+                ) if eff_store else []
+                market_fills, market_refs, incomplete_market = {}, {}, set()
+                if market_snipe_store is not None:
+                    mt, mo, market_fills, market_refs, incomplete_market = _market_open_records(
+                        await market_snipe_store.load_pair_history(base_ccy)
+                    )
+                    all_tasks.extend(mt)
+                    # The same native order must never be charged twice across stores.
+                    merged_orders = {r.order.client_order_id: r for r in all_orders}
+                    merged_orders.update({r.order.client_order_id: r for r in mo})
+                    all_orders = list(merged_orders.values())
+                pair_tasks = [
+                    t
+                    for t in {t.task_id: t for t in all_tasks}.values()
+                    if (t.perp_symbol.upper() == perp_clean or t.spot_symbol.upper() == spot_clean)
+                    and (t.direction is None or t.direction == eff_dir)
+                ]
+                task_by_id = {t.task_id: t for t in pair_tasks}
                 filled_orders_by_task: dict[str, list[Any]] = {}
                 for rec in all_orders:
                     if rec.task_id in task_by_id and rec.order.filled_qty_base > Decimal("0"):
@@ -2288,6 +2408,7 @@ class VenuePortfolioService:
                     opened_since_ts_ms = min(r.order.created_ts_ms for r in open_orders)
                     spot_fee_acc = Decimal("0")
                     perp_fee_acc = Decimal("0")
+                    fees_known = True
                     for rec in open_orders:
                         ord_obj = rec.order
                         qty = ord_obj.filled_qty_base
@@ -2301,7 +2422,21 @@ class VenuePortfolioService:
                             fee_usd = fee_abs * (avg_px if avg_px > Decimal("0") else ref_price)
                         else:
                             fee_usd = Decimal("0")
+                            fees_known = False
                             warnings.append(f"存在非 USDT/基础币手续费币种 {fee_ccy}，未折算计入")
+
+                        cid = ord_obj.client_order_id
+                        if cid in market_fills and cid not in incomplete_market:
+                            # Individual fills preserve exact fees, rebates and fee currency.
+                            fee_usd = sum((
+                                f.fee if f.fee_ccy.upper() in {"USDT", "USDC", "USD", ""}
+                                else f.fee * f.fill_price if f.fee_ccy.upper() == base_ccy
+                                else Decimal("0")
+                                for f in market_fills[cid]
+                            ), Decimal("0"))
+                            if any(f.fee_ccy.upper() not in {"USDT", "USDC", "USD", "", base_ccy}
+                                   for f in market_fills[cid]):
+                                fees_known = False
 
                         if ord_obj.inst_type == InstrumentType.PERP:
                             open_perp_order_count += 1
@@ -2314,9 +2449,9 @@ class VenuePortfolioService:
                             open_spot_notional_usdt += notional
                             spot_fee_acc += fee_usd
 
-                    open_spot_fee_usdt = spot_fee_acc
-                    open_perp_fee_usdt = perp_fee_acc
-                    open_total_fee_usdt = spot_fee_acc + perp_fee_acc
+                    open_spot_fee_usdt = spot_fee_acc if fees_known else None
+                    open_perp_fee_usdt = perp_fee_acc if fees_known else None
+                    open_total_fee_usdt = spot_fee_acc + perp_fee_acc if fees_known else None
                     if ref_price <= Decimal("0") and open_perp_qty_base > Decimal("0"):
                         ref_price = open_perp_notional_usdt / open_perp_qty_base
                     if open_spot_qty_base > Decimal("0"):
@@ -2336,7 +2471,7 @@ class VenuePortfolioService:
                     # Slippage: prefer persisted hedge_metrics if present, otherwise taker fills sweep slippage.
                     hm_samples = [
                         s
-                        for s in await eff_store.query_hedge_metrics(limit=2000)
+                        for s in (await eff_store.query_hedge_metrics(limit=2000) if eff_store else [])
                         if s.task_id in open_task_set and s.succeeded
                     ]
                     if hm_samples:
@@ -2345,6 +2480,7 @@ class VenuePortfolioService:
                             Decimal("0"),
                         )
                         denom = sum((s.unhedged_usdt for s in hm_samples), Decimal("0"))
+                        measured_slippage_notional = denom
                         open_slippage_usdt = slip_acc
                         open_slippage_bps = (
                             (slip_acc / denom * _BPS_MULTIPLIER) if denom > Decimal("0") else Decimal("0")
@@ -2353,8 +2489,10 @@ class VenuePortfolioService:
                     else:
                         fills_by_order: dict[str, list[Any]] = {}
                         for tid in active_open_task_ids:
-                            for f in await eff_store.load_task_fills(tid):
-                                if f.leg_role == LegRole.TAKER or f.inst_type == InstrumentType.PERP:
+                            for f in (await eff_store.load_task_fills(tid) if eff_store else []):
+                                if f.client_order_id not in market_refs and (
+                                    f.leg_role == LegRole.TAKER or f.inst_type == InstrumentType.PERP
+                                ):
                                     fills_by_order.setdefault(f.client_order_id, []).append(f)
                         if fills_by_order:
                             sweep_cost = Decimal("0")
@@ -2370,6 +2508,7 @@ class VenuePortfolioService:
                                     diff = (f.fill_price - best_px) if is_buy else (best_px - f.fill_price)
                                     sweep_cost += diff * f.fill_qty_base
                             open_slippage_usdt = sweep_cost
+                            measured_slippage_notional = sweep_notional
                             open_slippage_bps = (
                                 (sweep_cost / sweep_notional * _BPS_MULTIPLIER)
                                 if sweep_notional > Decimal("0")
@@ -2378,24 +2517,57 @@ class VenuePortfolioService:
                             open_slippage_source = "taker_fills_sweep"
                         elif open_perp_order_count > 0:
                             warnings.append("本地成交明细缺失，无法精确计算吃单滑点")
+
+                    market_orders = [r for r in open_orders if r.order.client_order_id in market_refs]
+                    if market_orders:
+                        market_slip = Decimal("0")
+                        market_notional = Decimal("0")
+                        market_slip_known = (len(market_orders) == len(open_orders)
+                                             or open_slippage_usdt is not None)
+                        for rec in market_orders:
+                            cid = rec.order.client_order_id
+                            reference = market_refs[cid]
+                            if cid in incomplete_market or reference is None or reference <= 0:
+                                market_slip_known = False
+                                continue
+                            for f in market_fills[cid]:
+                                diff = f.fill_price - reference if f.side == OrderSide.BUY else reference - f.fill_price
+                                market_slip += diff * f.fill_qty_base
+                                market_notional += reference * f.fill_qty_base
+                        if market_slip_known:
+                            # Add both market legs to the legacy strategy's measured slippage.
+                            legacy_cost = open_slippage_usdt or Decimal("0")
+                            open_slippage_usdt = legacy_cost + market_slip
+                            denom = measured_slippage_notional + market_notional
+                            open_slippage_bps = open_slippage_usdt / denom * _BPS_MULTIPLIER if denom else None
+                            open_slippage_source = "order_reference" if len(market_orders) == len(open_orders) else "mixed"
+                        else:
+                            open_slippage_usdt = open_slippage_bps = None
+                            warnings.append("成交明细或下单参考价尚未完整，开仓总成本暂不计算")
+                        if any(r.order.client_order_id in incomplete_market for r in market_orders):
+                            open_spot_fee_usdt = open_perp_fee_usdt = open_total_fee_usdt = None
+                        if len(market_orders) == len(open_orders):
+                            warnings = [w for w in warnings if w != "本地成交明细缺失，无法精确计算吃单滑点"]
                 else:
                     warnings.append("本地任务数据库未找到该品种的开仓成交记录")
             except Exception as exc:
+                open_spot_fee_usdt = open_perp_fee_usdt = open_total_fee_usdt = None
+                open_slippage_usdt = open_slippage_bps = None
                 warnings.append(f"本地开仓成交读取失败: {exc}")
         else:
             warnings.append("未连接本地状态库，无法读取开仓手续费与滑点")
 
         open_total_cost_usdt: Decimal | None = None
         open_total_cost_bps: Decimal | None = None
-        if open_total_fee_usdt is not None:
-            open_total_cost_usdt = open_total_fee_usdt + (open_slippage_usdt or Decimal("0"))
+        if open_total_fee_usdt is not None and open_slippage_usdt is not None:
+            open_total_cost_usdt = open_total_fee_usdt + open_slippage_usdt
             denom_notional = max(open_spot_notional_usdt, open_perp_notional_usdt)
             if denom_notional > Decimal("0"):
                 open_total_cost_bps = open_total_cost_usdt / denom_notional * _BPS_MULTIPLIER
 
         # 3. Realized interest bills & funding bills from exchange
         bill_since_ts_ms = (
-            max(0, opened_since_ts_ms - 60_000)
+            max(0, opened_since_ts_ms)
             if opened_since_ts_ms is not None
             else max(0, now_ts - 7 * 86_400_000)
         )
@@ -2547,11 +2719,12 @@ class VenuePortfolioService:
             eff_interest_for_net = Decimal("0")
 
         net_realized_carry_usdt: Decimal | None = None
-        if realized_funding_usdt is not None and eff_interest_for_net is not None:
+        if (realized_funding_usdt is not None and eff_interest_for_net is not None
+                and open_total_cost_usdt is not None):
             net_realized_carry_usdt = (
                 realized_funding_usdt
                 - eff_interest_for_net
-                - (open_total_cost_usdt or Decimal("0"))
+                - open_total_cost_usdt
             )
 
         return PortfolioPairDetailResponse(

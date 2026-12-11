@@ -49,10 +49,15 @@ class OkxBorrowTransfer:
             "from": "18", "to": "6", "loanTrans": True, "clientId": client_id,
         })
 
-    async def state(self, ccy: str, qty: Decimal, client_id: str) -> Literal["success", "failed", "pending"]:
-        rows = await self.http.get(
-            "/api/v5/asset/transfer-state", params={"clientId": client_id, "type": "0"}, auth=True,
-        )
+    async def state(self, ccy: str, qty: Decimal, client_id: str) -> Literal["success", "failed", "pending", "not_found"]:
+        try:
+            rows = await self.http.get(
+                "/api/v5/asset/transfer-state", params={"clientId": client_id, "type": "0"}, auth=True,
+            )
+        except GatewayError as exc:
+            if exc.code == "58129":
+                return "not_found"
+            raise
         if len(rows) != 1:
             return "pending"
         row = rows[0]

@@ -25,7 +25,7 @@ RECHECK_MS = 10_000
 RATE_REFRESH_MS = 60_000
 TRANSFER_REJECTIONS = frozenset({
     "50014", "51000", "58015", "58101", "58102", "58103", "58110", "58111", "58113",
-    "58114", "58116", "58117", "58119", "58120", "58121",
+    "58114", "58116", "58117", "58119", "58120", "58121", "58350",
 })
 
 
@@ -96,7 +96,7 @@ class SpotBorrowQueue:
         _, _, account = await self._account()
         if self.store.get(task_id).mode != self.mode:
             raise KeyError(task_id)
-        self.store.control(task_id, account, action)
+        self.store.control(task_id, account, action, now=self.clock())
 
     async def run(self) -> None:
         failures = 0
@@ -165,16 +165,15 @@ class SpotBorrowQueue:
         elif code == "59417":
             task.error = "借贷资金利用率过高"
             self._wait(task, "waiting", POLL_MS)
-        elif code in {"59412", "58116"}:
-            task.error = "超过可借额度，下一次尝试缩量"
+        elif code in {"59412", "58116", "58350"}:
+            task.error = "当前余额或可借额度不足，缩量后继续循环重试"
             if attempted is not None:
-                task.batch_cap = max(attempted / 2, task.min_qty or Decimal("0"))
+                with localcontext(prec=80):
+                    task.batch_cap = max(attempted / 2, task.min_qty or Decimal("0"))
             self._wait(task, "waiting", WRITE_GAP_MS)
         elif code in {"59411", "58117", "58121"}:
-            task.error = "保证金不足"
-            self._wait(task, "waiting", 0)
-            if self.store.pause_if_running(task):
-                await self._notify(task, "OKX 借币保证金不足，已暂停", warning=True)
+            task.error = "保证金或账户可用额度不足，等待恢复后继续循环"
+            self._wait(task, "waiting", CLOSED_MS)
         elif code == "59414":
             message = str(exc)
             if "]:" in message:
@@ -200,6 +199,9 @@ class SpotBorrowQueue:
     async def _step(
         self, task: SpotBorrowTask, gateway: OkxExchangeGateway, profile: OkxAccountProfile, master: str
     ) -> None:
+        task.poll_count += 1
+        task.last_checked_ts_ms = self.clock()
+        self.store.save(task)
         transfer = OkxBorrowTransfer(gateway.http) if task.mode == "margin_transfer" else None
         if task.pending is not None:
             if transfer is None:
@@ -209,6 +211,9 @@ class SpotBorrowQueue:
             return
         if task.control == "stop":
             self._finish(task, "stopped")
+            return
+        if task.remaining <= 0:
+            self._finish(task, "completed")
             return
         try:
             self._check_mode(gateway, profile)
@@ -254,6 +259,7 @@ class SpotBorrowQueue:
         except GatewayError as exc:
             await self._error(task, exc, None)
             return
+        task.available_qty = quota
         if quota is None:
             await self._error(task, GatewayError("额度回执不完整"), None)
             return
@@ -295,6 +301,7 @@ class SpotBorrowQueue:
         client_id = uuid4().hex
         task.pending = BorrowAttempt(
             qty=qty, sent_ts_ms=now, transfer_client_id=client_id, cash_before=cash, debt_before=debt,
+            outcome_unknown=True,
         )
         task.attempts += 1
         task.status = "reconciling"
@@ -324,14 +331,30 @@ class SpotBorrowQueue:
         assert pending.cash_before is not None and pending.debt_before is not None
         try:
             state = await transfer.state(task.ccy, pending.qty, pending.transfer_client_id)
+            if state == "not_found" and task.error_code == "58350" and pending.outcome_unknown is None:
+                # Recover legacy requests wrongly left pending after an explicit rejection.
+                # A missing receipt alone NEVER proves that a timed-out POST did not execute.
+                cash, debt = await transfer.cash_and_debt(task.ccy)
+                if cash == pending.cash_before and debt == pending.debt_before:
+                    code = task.error_code
+                    task.pending = None
+                    task.error = "上一笔因余额不足未借入，已解除等待对账"
+                    if self.store.get(task.task_id).control == "stop":
+                        self._finish(task, "stopped")
+                    else:
+                        await self._error(task, GatewayError("已核实旧划转被拒绝", code=code), pending.qty)
+                    return
             if state == "failed":
                 task.pending = None
+                if self.store.get(task.task_id).control == "stop":
+                    self._finish(task, "stopped")
+                    return
                 await self._error(task, GatewayError("OKX 已确认划转失败", code="transfer_failed", retryable=True), None)
                 return
             if state == "success":
                 cash, debt = await transfer.cash_and_debt(task.ccy)
                 with localcontext(prec=80):
-                    if pending.cash_before - cash == pending.qty and debt - pending.debt_before >= pending.qty:
+                    if pending.cash_before - cash >= pending.qty and debt - pending.debt_before >= pending.qty:
                         await self._credit(task, pending.qty)
                         return
         except GatewayError:
@@ -416,8 +439,13 @@ class SpotBorrowQueue:
         with localcontext(prec=80):
             task.borrowed += actual
         task.batch_cap = None
+        task.error_code = task.error = None
+        task.network_failures = 0
+        task.last_success_ts_ms = self.clock()
         if task.remaining == 0:
             self._finish(task, "completed")
+        elif self.store.get(task.task_id).control == "stop":
+            self._finish(task, "stopped")
         else:
             self._wait(task, "waiting", WRITE_GAP_MS)
         if reopened:

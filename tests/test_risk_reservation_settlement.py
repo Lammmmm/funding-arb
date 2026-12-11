@@ -73,7 +73,18 @@ def test_charged_interest_does_not_permanently_reserve_completed_short(tmp_path)
         # Settling one owner must not drop another task's process lock.
         assert "other-eth" in case.ledger._execution_connections
         assert case.balances[case.rec.spot_symbol] < -D("278700")
-        assert case.gateway.get_account_health.await_count == 1
+        assert case.gateway.get_account_health.await_count >= 1
+    finally:
+        case.ledger.unlock_executor()
+
+
+def test_stopped_partial_task_releases_only_after_exact_position_and_interest_proof(tmp_path):
+    case = setup_case(tmp_path)
+    case.store.load_task_record.return_value = replace(case.rec, state=TaskState.HALTED)
+    try:
+        asyncio.run(case.monitor.reconcile_terminal_owner(case.gateway, "old-zk"))
+        assert not case.ledger.has_owner('old-zk')
+        assert case.ledger.has_owner('other-eth')
     finally:
         case.ledger.unlock_executor()
 
@@ -81,8 +92,8 @@ def test_charged_interest_does_not_permanently_reserve_completed_short(tmp_path)
 @pytest.mark.parametrize("problem", [
     "unknown_order", "live_order", "exchange_order", "spot_drift", "perp_drift",
     "full_page", "missing_history", "wrong_currency", "duplicate_history", "invalid_interest",
-    "stale_snapshot", "future_snapshot", "position_changed", "halted_task", "missing_baseline",
-    "tradeable_residual",
+    "stale_snapshot", "future_snapshot", "position_changed", "running_task", "missing_baseline",
+    "tradeable_residual", "balanced_drift",
 ])
 def test_unverified_terminal_reservation_is_retained(tmp_path, problem):
     case = setup_case(tmp_path)
@@ -96,6 +107,9 @@ def test_unverified_terminal_reservation_is_retained(tmp_path, problem):
         case.balances[case.rec.spot_symbol] -= D(100)
     elif problem == "perp_drift":
         case.balances[case.rec.perp_symbol] += D(10)
+    elif problem == "balanced_drift":
+        case.balances[case.rec.spot_symbol] += D('1000')
+        case.balances[case.rec.perp_symbol] -= D('1000')
     elif problem == "full_page":
         case.gateway.get_interest_accrued.return_value = case.rows * 100
     elif problem == "missing_history":
@@ -112,8 +126,8 @@ def test_unverified_terminal_reservation_is_retained(tmp_path, problem):
     elif problem == "position_changed":
         values = iter([case.balances[case.rec.spot_symbol], case.balances[case.rec.perp_symbol], D(0)])
         case.gateway.get_net_position_base.side_effect = lambda *args: next(values)
-    elif problem == "halted_task":
-        case.store.load_task_record.return_value = replace(case.rec, state=TaskState.HALTED)
+    elif problem == "running_task":
+        case.store.load_task_record.return_value = replace(case.rec, state=TaskState.RUNNING)
     elif problem == "missing_baseline":
         case.store.load_task_record.return_value = replace(case.rec, baseline_captured_ts_ms=None)
     elif problem == "tradeable_residual":

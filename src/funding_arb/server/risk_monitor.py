@@ -212,7 +212,7 @@ class AccountRiskMonitor:
         baseline_ts = rec.baseline_captured_ts_ms
         now = now_ms()
         if (
-            rec.state != TaskState.COMPLETED
+            rec.state not in {TaskState.COMPLETED, TaskState.HALTED}
             or rec.direction != ArbDirection.NEGATIVE
             or rec.action != ArbAction.OPEN
             or not baseline_ts
@@ -303,16 +303,41 @@ class AccountRiskMonitor:
                 balances.append(await gw.get_net_position_base(symbol, kind))
             delta = sum(balances) - rec.baseline_spot_base - rec.baseline_perp_base
             meta = await gw.get_instrument_meta(rec.perp_symbol, InstrumentType.PERP)
-            _, residual = base_qty_to_exchange_size(abs(delta), meta, strict_min_check=False)
-            if residual and delta < ZERO:
+            expected = [rec.baseline_spot_base, rec.baseline_perp_base]
+            for record in orders:
+                order = record.order
+                if order.symbol == rec.spot_symbol and order.inst_type in {InstrumentType.SPOT, InstrumentType.MARGIN}:
+                    leg = 0
+                elif order.symbol == rec.perp_symbol and order.inst_type == InstrumentType.PERP:
+                    leg = 1
+                else:
+                    return
+                expected[leg] += order.filled_qty_base * (1 if order.side == OrderSide.BUY else -1)
+                if order.fee_ccy == meta.base_ccy:
+                    expected[0] -= order.fee_paid
+            spot_meta = await gw.get_instrument_meta(rec.spot_symbol, InstrumentType.SPOT)
+            tolerance = exchange_size_to_base_qty(spot_meta.lot_size, spot_meta)
+            if balances[1] != expected[1]:
+                return
+            if abs(balances[0] - expected[0]) > tolerance:
                 interest = await self._verified_interest_adjustment(gw, rec, orders, balances, meta)
-                if interest is not None:
-                    _, residual = base_qty_to_exchange_size(
-                        abs(delta + interest), meta, strict_min_check=False
-                    )
+                if interest is None:
+                    return
+                delta += interest
+            _, residual = base_qty_to_exchange_size(abs(delta), meta, strict_min_check=False)
             if not residual:
+                health = await gw.get_account_health()
+                last_order_ts = max((r.order.updated_ts_ms for r in orders), default=rec.updated_ts_ms)
+                if not (0 <= now_ms() - health.ts_ms <= 20000 and health.ts_ms >= max(rec.updated_ts_ms, last_order_ts)):
+                    return
+                for value, (symbol, kind) in zip(balances, parts, strict=True):
+                    if await gw.get_net_position_base(symbol, kind) != value or await gw.get_open_orders(symbol, kind):
+                        return
                 self.ledger.release(owner, now_ms())
                 self.ledger.clear_wait(owner)
+                reservations = getattr(rt, 'reservation_manager', None)
+                if reservations is not None:
+                    await reservations.release(owner)
         finally:
             self.ledger.unlock_executor(owner)
 

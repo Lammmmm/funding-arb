@@ -670,6 +670,7 @@ class CapitalSizingParamsResponse(BaseModel):
 
 
 class AccountCapitalMonitorResponse(BaseModel):
+    execution_policy: dict[str, Any] | None = None
     venue: str = "okx"
     env: str
     simulated: bool
@@ -945,6 +946,29 @@ class SnipeTaskCreateRequest(BaseModel):
     min_conservative_apr_pct: SafeDecimal | None = None
     is_high_priority: bool = False
     auto_execute_authorized: bool = False
+    min_batch_usdt: SafeDecimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    wait_for_recovery: bool = False
+
+    @model_validator(mode="after")
+    def validate_batch_target(self):
+        if self.single_exec_max_usdt is not None and self.min_batch_usdt > self.single_exec_max_usdt:
+            raise ValueError("触发批次金额不能超过单批上限")
+        return self
+
+
+class SnipeBatchCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    batch_id: str = Field(pattern=r"^[a-zA-Z0-9-]{8,64}$")
+    items: list[SnipeTaskCreateRequest] = Field(min_length=1, max_length=20)
+
+    @model_validator(mode="after")
+    def unique_coins(self):
+        coins = [extract_base_ccy(item.perp_symbol.strip().upper()) for item in self.items]
+        if len(coins) != len(set(coins)):
+            raise ValueError("同一批次不能重复添加币种")
+        if any(item.direction != ArbDirection.NEGATIVE for item in self.items):
+            raise ValueError("等待借币批次仅支持反套方向")
+        return self
 
 
 class SnipeTaskResponse(BaseModel):
@@ -973,6 +997,8 @@ class SnipeTaskResponse(BaseModel):
     next_poll_ts_ms: int
     is_high_priority: bool
     auto_execute_authorized: bool
+    min_batch_usdt: str = "0"
+    wait_for_recovery: bool = False
     reserved_margin_usdt: str
     active_execution_task_id: str | None = None
     last_execution_task_id: str | None = None

@@ -7,6 +7,8 @@ from pathlib import Path
 import sqlite3
 from typing import Literal
 
+from funding_arb.core.types import now_ms
+
 from pydantic import BaseModel, Field
 
 
@@ -22,6 +24,7 @@ class BorrowAttempt(BaseModel):
     transfer_client_id: str | None = None
     cash_before: Decimal | None = None
     debt_before: Decimal | None = None
+    outcome_unknown: bool | None = None
 
 
 class SpotBorrowTask(BaseModel):
@@ -36,6 +39,10 @@ class SpotBorrowTask(BaseModel):
     status: str = "waiting"
     borrowed: Decimal = Decimal("0")
     attempts: int = 0
+    poll_count: int = 0
+    last_checked_ts_ms: int = 0
+    last_success_ts_ms: int = 0
+    available_qty: Decimal | None = None
     error_code: str | None = None
     error: str | None = None
     hourly_rate: Decimal | None = None
@@ -60,12 +67,20 @@ class SpotBorrowTask(BaseModel):
         return {
             "task_id": self.task_id, "ccy": self.ccy, "status": status, "mode": self.mode,
             "target": str(self.target), "borrowed": str(self.borrowed), "remaining": str(self.remaining),
+            "poll_count": self.poll_count, "last_checked_ts_ms": self.last_checked_ts_ms or None,
+            "last_success_ts_ms": self.last_success_ts_ms or None,
+            "available_qty": format(self.available_qty, "f") if self.available_qty is not None else None,
+            "can_resume": self.remaining > 0 and status != "completed" and (
+                self.control != "run" or status in TERMINAL
+            ),
+            "loop_active": self.control == "run" and status not in TERMINAL,
+            "pending_confirmation": self.pending is not None,
             "attempts": self.attempts, "elapsed_sec": ((self.ended_ts_ms or now) - self.created_ts_ms) // 1000,
             "next_retry_ts_ms": self.next_ts_ms if status not in (TERMINAL | {"paused"}) else None,
             "error_code": self.error_code, "error": self.error, "control": self.control,
             "hourly_rate_pct": str(self.hourly_rate * 100) if self.hourly_rate is not None else None,
-            "estimated_daily_cost": str(self.borrowed * daily_rate) if daily_rate is not None else None,
-            "estimated_daily_target_cost": str(self.target * daily_rate) if daily_rate is not None else None,
+            "estimated_daily_cost": format(self.borrowed * daily_rate, "f") if daily_rate is not None else None,
+            "estimated_daily_target_cost": format(self.target * daily_rate, "f") if daily_rate is not None else None,
             "rate_ts_ms": self.rate_ts_ms or None,
         }
 
@@ -119,15 +134,38 @@ class SpotBorrowStore:
         with closing(sqlite3.connect(self.path)) as db, db:
             return db.execute(sql, (task.status, task.model_dump_json(), task.task_id)).rowcount == 1
 
-    def control(self, task_id: str, account: str, action: Control) -> None:
+    def control(self, task_id: str, account: str, action: Control, *, now: int | None = None) -> None:
         with closing(sqlite3.connect(self.path)) as db, db:
-            changed = db.execute("""
-                UPDATE borrow_tasks SET control = ?
-                WHERE id = ? AND account = ? AND control != 'stop'
-                AND status NOT IN ('completed', 'stopped', 'failed')
-            """, (action, task_id, account)).rowcount
-            if not changed:
-                raise KeyError("借币任务不存在或已结束")
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT payload, control FROM borrow_tasks WHERE id = ? AND account = ?",
+                (task_id, account),
+            ).fetchone()
+            if row is None:
+                raise KeyError("借币任务不存在")
+            task = SpotBorrowTask.model_validate_json(row[0])
+            task.control = row[1]
+            if action == "run":
+                if task.status == "completed" or task.remaining <= 0:
+                    raise KeyError("借币目标已达成")
+                # Resume the same target/checkpoint; unresolved submissions must survive.
+                task.ended_ts_ms = None
+                task.next_ts_ms = now if now is not None else now_ms()
+                if task.pending is None:
+                    task.status = "waiting"
+                    task.error_code = task.error = None
+                else:
+                    task.status = "reconciling"
+            elif task.status in TERMINAL or task.control == "stop":
+                raise KeyError("借币任务已结束")
+            task.control = action
+            try:
+                db.execute(
+                    "UPDATE borrow_tasks SET control = ?, status = ?, payload = ? WHERE id = ?",
+                    (action, task.status, task.model_dump_json(), task_id),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(f"{task.ccy} 已有其他借币任务或待确认请求，不能重复启动") from exc
 
     def pause_if_running(self, task: SpotBorrowTask) -> bool:
         with closing(sqlite3.connect(self.path)) as db, db:

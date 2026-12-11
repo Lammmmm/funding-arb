@@ -1,6 +1,7 @@
 """Tests for held-position pair detail (`GET /api/portfolio/pair-detail`) & UI modal."""
 
 from decimal import Decimal
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,7 @@ from funding_arb.gateways.base import BaseExchangeGateway, GatewayCapabilities
 from funding_arb.server.app import create_app
 from funding_arb.server.portfolio import OkxPortfolioService
 from funding_arb.storage.state_store import PersistedOrderRecord, SqliteStateStore
+from funding_arb.storage.market_snipe import MarketSnipeStore
 
 
 class _DetailMockGateway(BaseExchangeGateway):
@@ -613,6 +615,17 @@ def test_api_pair_detail_endpoint_and_frontend_position_mode(tmp_path: Path) -> 
         assert body["direction"] == "negative"
         assert body["realized_funding_usdt"] is None
 
+        # The HTTP route must include the separate capture store, not only the legacy audit.
+        market_store = app.state.runtimes[VenueId.OKX].market_snipe.store
+        client.portal.call(lambda: _capture_history(market_store, opened=now_ms() - 10000))
+        captured = client.get(
+            "/api/portfolio/pair-detail?perp_symbol=ALGO-USDT-SWAP&direction=negative",
+            headers={"X-Dashboard-Token": "tok"},
+        )
+        assert captured.status_code == 200
+        assert captured.json()["open_orders_found"]
+        assert Decimal(captured.json()["open_total_cost_usdt"]) == Decimal("8.15")
+
         html = client.get("/").text
         js = client.get("/static/app.js").text
         assert 'id="dm-position-section"' in html
@@ -632,3 +645,231 @@ def OrderPurpose_TAKER():
     from funding_arb.core.enums import OrderPurpose
 
     return OrderPurpose.TAKER
+
+
+async def _capture_history(store, *, opened, tid="capture", reference=True, complete=True):
+    await store.put(
+        "tasks",
+        tid,
+        dict(
+            task_id=tid,
+            request=dict(ccy="ALGO"),
+            status="completed",
+            created_ts_ms=opened - 3600000,
+        ),
+    )
+    for leg, price, ref, side, fee in [
+        ("spot", "0.10", "0.101", OrderSide.SELL, "0.4"),
+        ("perp", "0.101", "0.1005", OrderSide.BUY, "0.25"),
+    ]:
+        cid = f"{tid}-{leg}"
+        order = OrderState(
+            client_order_id=cid,
+            exchange_order_id=f"ex-{cid}",
+            venue=VenueId.OKX,
+            symbol="ALGO-USDT-SWAP" if leg == "perp" else "ALGO-USDT",
+            inst_type=InstrumentType.PERP if leg == "perp" else InstrumentType.MARGIN,
+            side=side,
+            order_type=OrderType.MARKET,
+            price=None,
+            qty_base=Decimal("5000"),
+            filled_qty_base=Decimal("5000"),
+            avg_fill_price=Decimal(price),
+            fee_paid=Decimal("99"),
+            fee_ccy="USDT",
+            status=OrderStatus.FILLED,
+            created_ts_ms=opened - 20,
+            updated_ts_ms=opened + 20,
+        )
+        await store.put(
+            "orders",
+            tid,
+            dict(
+                task_id=tid,
+                state=asdict(order),
+                reference_price=ref if reference else None,
+            ),
+            cid,
+        )
+        fill = FillEvent(
+            fill_id=cid,
+            client_order_id=cid,
+            exchange_order_id=order.exchange_order_id,
+            venue=VenueId.OKX,
+            symbol=order.symbol,
+            inst_type=order.inst_type,
+            leg_type=LegType.PERP if leg == "perp" else LegType.SPOT,
+            leg_role=LegRole.TAKER if leg == "perp" else LegRole.MAKER,
+            side=side,
+            fill_price=Decimal(price),
+            fill_qty_base=Decimal("5000" if complete else "2500"),
+            fee=Decimal(fee),
+            fee_ccy="USDT",
+            is_maker=False,
+            ts_ms=opened + (10 if leg == "perp" else 0),
+        )
+        await store.put("fills", tid, dict(task_id=tid, fill=asdict(fill)), cid)
+        # Repeated delivery cannot inflate the cost or quantity.
+        await store.put("fills", tid, dict(task_id=tid, fill=asdict(fill)), cid)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reference,complete", [(True, True), (False, True), (True, False)])
+async def test_capture_pair_cost_uses_real_fills_and_actual_opening_window(
+    tmp_path, reference, complete
+):
+    opened = now_ms() - 3600000
+    market = MarketSnipeStore(tmp_path / "capture.sqlite3")
+    await market.initialize()
+    await _capture_history(market, opened=opened, reference=reference, complete=complete)
+    # A task with no fills must not change the opening timestamp.
+    await market.put(
+        "tasks",
+        "empty",
+        dict(
+            task_id="empty",
+            request=dict(ccy="ALGO"),
+            status="stopped",
+            created_ts_ms=opened - 10000,
+        ),
+    )
+    gw = _DetailMockGateway(
+        ExchangeConfig(),
+        ExchangeCredentials("k", "s", "p", simulated=False),
+        AsyncEventBus(),
+        balances={
+            "ALGO": SpotBalanceSnapshot(
+                VenueId.OKX, "ALGO", Decimal("-5001"), Decimal("-5001"), Decimal("5001")
+            )
+        },
+        positions=[
+            PerpPositionSnapshot(
+                VenueId.OKX,
+                "ALGO-USDT-SWAP",
+                "ALGO",
+                "USDT",
+                Decimal("5000"),
+                mark_price=Decimal("0.1"),
+            )
+        ],
+        funding=FundingSnapshot(
+            VenueId.OKX,
+            "ALGO-USDT-SWAP",
+            Decimal("-0.001"),
+            None,
+            next_funding_ts_ms=now_ms() + 10000,
+            mark_price=Decimal("0.1"),
+        ),
+        borrow=BorrowRateSnapshot(
+            VenueId.OKX, "ALGO", Decimal("0.0001"), max_borrowable=Decimal("10000")
+        ),
+        interest_bills=[
+            dict(billId="old", ts=str(opened - 1), ccy="ALGO", interest="99"),
+            dict(billId="new", ts=str(opened + 1000), ccy="ALGO", interest="1"),
+        ],
+        funding_bills=[
+            dict(
+                billId="fund", ts=str(opened + 2000), instId="ALGO-USDT-SWAP", ccy="USDT", pnl="10"
+            )
+        ],
+    )
+    svc = OkxPortfolioService(
+        env=Environment.LIVE,
+        simulated=False,
+        credentials_provider=lambda: ExchangeCredentials("k", "s", "p", simulated=False),
+        gateway_factory=lambda *_: gw,
+    )
+    d = await svc.get_portfolio_pair_detail(perp_symbol="ALGO-USDT-SWAP", market_snipe_store=market)
+    assert d.open_orders_found and d.open_spot_order_count == d.open_perp_order_count == 1
+    assert d.opened_since_ts_ms == opened
+    assert d.bill_scope_label == "本次持仓周期（自开仓时间起）"
+    assert Decimal(d.paid_interest_base) == 1 and d.interest_bill_count == 1
+    assert Decimal(d.spot_open_vwap) == Decimal("0.10")
+    if reference and complete:
+        assert Decimal(d.open_total_fee_usdt) == Decimal("0.65")  # Not snapshot's 198.
+        assert Decimal(d.open_slippage_usdt) == Decimal("7.5")  # Both market legs.
+        assert Decimal(d.open_total_cost_usdt) == Decimal("8.15")
+        assert Decimal(d.net_realized_carry_usdt) == Decimal("1.75")
+        assert d.open_slippage_source == "order_reference"
+        assert not d.warnings
+    else:
+        assert d.open_total_cost_usdt is None and d.net_realized_carry_usdt is None
+        if complete:
+            assert Decimal(d.open_total_fee_usdt) == Decimal("0.65")
+        else:
+            assert d.open_total_fee_usdt is None
+        assert any("总成本暂不计算" in w for w in d.warnings)
+
+
+@pytest.mark.asyncio
+async def test_capture_history_resets_after_legacy_close_and_deduplicates_orders(tmp_path):
+    opened = now_ms() - 3600000
+    market = MarketSnipeStore(tmp_path / "capture.sqlite3")
+    await market.initialize()
+    await _capture_history(market, opened=opened, tid="old")
+    await _capture_history(market, opened=opened + 2000, tid="new")
+    legacy = SqliteStateStore(tmp_path / "legacy.sqlite3")
+    await legacy.initialize()
+    try:
+        await legacy.save_task_config(
+            "close",
+            "{}",
+            state=TaskState.COMPLETED,
+            venue=VenueId.OKX,
+            spot_symbol="ALGO-USDT",
+            perp_symbol="ALGO-USDT-SWAP",
+            direction=ArbDirection.NEGATIVE,
+            action=ArbAction.CLOSE,
+            maker_leg=LegType.SPOT,
+        )
+        close = OrderState(
+            "closed",
+            "ex-closed",
+            VenueId.OKX,
+            "ALGO-USDT-SWAP",
+            InstrumentType.PERP,
+            OrderSide.SELL,
+            OrderType.MARKET,
+            None,
+            Decimal("5000"),
+            filled_qty_base=Decimal("5000"),
+            avg_fill_price=Decimal("0.1"),
+            created_ts_ms=opened + 1000,
+            updated_ts_ms=opened + 1000,
+        )
+        await legacy.save_order_record(
+            PersistedOrderRecord(
+                "close",
+                close,
+                LegType.PERP,
+                LegRole.TAKER,
+                OrderPurpose_TAKER(),
+            )
+        )
+        # Simulate the same captured order also present in the old audit store.
+        from funding_arb.server.portfolio import _market_open_records
+
+        _, orders, _, _, _ = _market_open_records(await market.load_pair_history("ALGO"))
+        for rec in orders:
+            await legacy.save_order_record(rec)
+        svc = OkxPortfolioService(
+            env=Environment.LIVE,
+            simulated=False,
+            credentials_provider=lambda: ExchangeCredentials("", "", "", simulated=False),
+            state_store=legacy,
+        )
+        d = await svc.get_portfolio_pair_detail(
+            perp_symbol="ALGO-USDT-SWAP", market_snipe_store=market
+        )
+        assert d.opened_since_ts_ms == opened + 2000
+        assert d.open_spot_order_count == d.open_perp_order_count == 1
+        assert Decimal(d.open_total_fee_usdt) == Decimal("0.65")
+        assert Decimal(d.open_total_cost_usdt) == Decimal("8.15")
+        opposite = await svc.get_portfolio_pair_detail(
+            perp_symbol="ALGO-USDT-SWAP",
+            direction=ArbDirection.POSITIVE,
+            market_snipe_store=market,
+        )
+        assert not opposite.open_orders_found and opposite.open_total_cost_usdt is None
+    finally:
+        await legacy.close()

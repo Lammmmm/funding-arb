@@ -1,0 +1,1402 @@
+"""Spot-market inventory capture with an independent, fill-driven perpetual hedger.
+
+No transfer, manual borrow, maker, repricing or automatic position unwind is used.
+Every order intent is durable before submission; an unknown outcome is reconciled
+by its original client ID and is never resubmitted under a new ID.
+"""
+
+import asyncio
+import hashlib
+import re
+from contextlib import suppress
+from dataclasses import asdict, dataclass, field, replace
+from decimal import Decimal
+from typing import Any
+from uuid import uuid4
+
+from loguru import logger
+from pydantic import BaseModel, ConfigDict, Field
+
+from funding_arb.config.schema import HedgingConfig
+from funding_arb.core.enums import (
+    InstrumentType,
+    LegRole,
+    LegType,
+    MarginMode,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    VenueId,
+)
+from funding_arb.core.exceptions import GatewayError, StaleMarketDataError
+from funding_arb.core.precision import base_qty_to_exchange_size
+from funding_arb.core.types import FillEvent, OrderRequest, OrderState, now_ms
+from funding_arb.execution.accumulator import ExposureAccumulator
+from funding_arb.storage.market_snipe import MarketSnipeStore
+
+D = Decimal
+ZERO = D("0")
+INITIAL_BATCH = D("500")
+PROGRESS_ALERT_USDT = D("500")
+
+
+class InsufficientDepth(ValueError):
+    pass
+
+
+class MinimumSizeRemainder(ValueError):
+    pass
+
+
+class MarketSnipeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    task_id: str | None = Field(default=None, pattern=r"^ms[a-zA-Z0-9]{6,28}$")
+    ccy: str = Field(pattern=r"^[A-Z0-9]{1,24}$")
+    target_notional_usdt: Decimal = Field(gt=0, le=D("100000000"))
+    retry_interval_ms: int = Field(default=1000, ge=100, le=60000)
+    max_slippage_bps: Decimal = Field(default=D("20"), ge=1, le=200, multiple_of=1)
+    # None disables this task's independent cap. Shared V2 risk and hedge-failure
+    # interlocks still apply; existing explicit numeric requests remain valid.
+    max_unhedged_usdt: Decimal | None = Field(default=None, ge=1, le=D("1000000"))
+
+
+def inventory_exhausted(exc: Exception) -> bool:
+    """51008 has many meanings: only explicit *pool* exhaustion is retryable."""
+    if not isinstance(exc, GatewayError) or exc.outcome_unknown or exc.code != "51008":
+        return False
+    text = str(exc).lower()
+    return bool(
+        re.search(r"insufficient .*(?:available in (?:the )?loan pool|loan pool liquidity)", text)
+        or re.search(r"\bplatform(?:['’]s)?\s+loan\s+quota\s+is\s+insufficient\b", text)
+        or re.search(r"(?:借币池|借贷池|出借池).*(?:不足|无库存|耗尽)", text)
+        or re.search(r"平台.*(?:可借币|借币库存|借贷额度|借币额度).*不足", text)
+    )
+
+
+def _decode(cls, raw):
+    data = dict(raw)
+    enums = {
+        "venue": VenueId,
+        "inst_type": InstrumentType,
+        "side": OrderSide,
+        "order_type": OrderType,
+        "margin_mode": MarginMode,
+        "status": OrderStatus,
+        "leg_type": LegType,
+        "leg_role": LegRole,
+    }
+    decimals = {
+        "qty_base",
+        "price",
+        "filled_qty_base",
+        "avg_fill_price",
+        "fee_paid",
+        "fill_price",
+        "fill_qty_base",
+        "fee",
+        "market_quote_notional_usdt",
+        "market_slippage_bps",
+    }
+    for key, val in data.items():
+        if key in enums:
+            data[key] = enums[key](val)
+        elif key in decimals and val is not None:
+            data[key] = D(val)
+    return cls(**data)
+
+
+@dataclass
+class MarketOrder:
+    task_id: str
+    request: OrderRequest
+    budget: Decimal
+    sent_ts_ms: int = field(default_factory=now_ms)
+    state: OrderState | None = None
+    unknown: bool = True
+    rejected: bool = False
+    error: str = ""
+    audited: bool = False
+    reference_price: Decimal = ZERO
+    audit_queued: bool = False
+    real_fills: dict = field(default_factory=dict)
+    error_code: str = ""
+
+    @property
+    def pending(self):
+        return not self.rejected and (
+            self.unknown or self.state is None or not self.state.status.is_terminal
+        )
+
+    def payload(self):
+        return dict(
+            task_id=self.task_id,
+            request=asdict(self.request),
+            budget=str(self.budget),
+            sent_ts_ms=self.sent_ts_ms,
+            state=asdict(self.state) if self.state else None,
+            unknown=self.unknown,
+            rejected=self.rejected,
+            error=self.error,
+            error_code=self.error_code,
+            audited=self.audited,
+            reference_price=str(self.reference_price),
+        )
+
+
+class MarketTask:
+    def __init__(self, request: MarketSnipeRequest):
+        self.request = request
+        self.task_id = request.task_id or "ms" + uuid4().hex[:24]
+        self.ccy = request.ccy
+        self.spot_symbol = self.ccy + "-USDT"
+        self.perp_symbol = self.spot_symbol + "-SWAP"
+        self.status = "draft"
+        self.control = "pause"
+        self.error = ""
+        self.preparation_stage = ""
+        self.stage_started_ts_ms = now_ms()
+        self.created_ts_ms = now_ms()
+        self.next_batch = INITIAL_BATCH
+        self.current_batch = ZERO
+        self.attempts = 0
+        self.successes = 0
+        self.last_capture_ms: int | None = None
+        self.last_hedge_ms: int | None = None
+        self.baseline_spot: Decimal | None = None
+        self.baseline_perp: Decimal | None = None
+        self.baseline_ts_ms: int | None = None
+        self.reconciled_interest_base = ZERO
+        self.ref_price = ZERO
+        self.entry_fee_rate = ZERO
+        self.deep_books: dict = {}
+        self.rates: dict = {}
+        self.orders: dict[str, MarketOrder] = {}
+        self.acc = ExposureAccumulator(self.ccy, OrderSide.BUY, HedgingConfig())
+        self.changed = asyncio.Event()
+        self.hedge_ready = asyncio.Event()
+        self.runner: asyncio.Task | None = None
+        self.gw: Any = None
+        self.spot_meta: Any = None
+        self.perp_meta: Any = None
+        self.hedge_failed = False
+        self.sequence = 0
+        self.activity_version = 0
+        self.progress_alert_milestone = 0
+        self.completed_with_dust = False
+        self.completion_note = ""
+        self.control_version = 0
+        self.depth_wait_count = 0
+        self.last_depth_wait_ts_ms: int | None = None
+        self.next_retry_ts_ms: int | None = None
+
+    def set_phase(self, message):
+        if self.preparation_stage != message:
+            self.preparation_stage = message
+            self.stage_started_ts_ms = now_ms()
+            self.changed.set()
+
+    @property
+    def spot_notional(self):
+        return self.acc.maker_filled_notional_usdt
+
+    @property
+    def spot_net(self):
+        return abs(self.acc._maker_signed_base)
+
+    @property
+    def hedged_notional(self):
+        if self.spot_net <= ZERO:
+            return ZERO
+        ratio = min(D("1"), max(ZERO, self.acc._taker_signed_base) / self.spot_net)
+        return self.spot_notional * ratio
+
+    @property
+    def pending(self):
+        return [o for o in self.orders.values() if o.pending]
+
+    def payload(self):
+        return dict(
+            request=self.request.model_dump(mode="json"),
+            task_id=self.task_id,
+            status=self.status,
+            control=self.control,
+            error=self.error,
+            next_batch=str(self.next_batch),
+            current_batch=str(self.current_batch),
+            attempts=self.attempts,
+            successes=self.successes,
+            last_capture_ms=self.last_capture_ms,
+            last_hedge_ms=self.last_hedge_ms,
+            baseline_spot=str(self.baseline_spot) if self.baseline_spot is not None else None,
+            baseline_perp=str(self.baseline_perp) if self.baseline_perp is not None else None,
+            baseline_ts_ms=self.baseline_ts_ms,
+            reconciled_interest_base=str(self.reconciled_interest_base),
+            completed_with_dust=self.completed_with_dust,
+            completion_note=self.completion_note,
+            depth_wait_count=self.depth_wait_count,
+            last_depth_wait_ts_ms=self.last_depth_wait_ts_ms,
+            created_ts_ms=self.created_ts_ms,
+            sequence=self.sequence,
+        )
+
+    def snapshot(self):
+        def avg(notional, qty):
+            return str(notional / qty) if qty > ZERO else None
+
+        # A pending entry reserves its whole budget until terminal confirmation.
+        outstanding = sum(
+            (o.budget for o in self.pending if o.request.side == OrderSide.SELL), ZERO
+        )
+        available = max(ZERO, self.request.target_notional_usdt - self.spot_notional - outstanding)
+        if self.status == "completed":
+            available = ZERO
+        return dict(
+            task_id=self.task_id,
+            ccy=self.ccy,
+            status=self.status,
+            completed_with_dust=self.completed_with_dust,
+            completion_note=self.completion_note,
+            depth_wait_count=self.depth_wait_count,
+            last_depth_wait_ts_ms=self.last_depth_wait_ts_ms,
+            next_retry_ts_ms=self.next_retry_ts_ms,
+            control=self.control,
+            target_notional_usdt=str(self.request.target_notional_usdt),
+            current_batch_usdt=str(self.current_batch),
+            next_batch_usdt=str(min(self.next_batch, available)),
+            completed_notional_usdt=str(self.hedged_notional),
+            remaining_notional_usdt=str(
+                max(ZERO, self.request.target_notional_usdt - self.hedged_notional)
+            ),
+            spot_notional_usdt=str(self.spot_notional),
+            spot_filled_base=str(self.acc.gross_maker_filled_base),
+            spot_net_base=str(self.spot_net),
+            perp_filled_base=str(self.acc.gross_taker_filled_base),
+            unhedged_base=str(self.acc.confirmed_net_exposure_base),
+            reconciled_interest_base=str(self.reconciled_interest_base),
+            unhedged_usdt=str(abs(self.acc.confirmed_net_exposure_base) * self.ref_price),
+            in_flight_hedge_base=str(self.acc.in_flight_hedge_qty_base),
+            max_unhedged_usdt=str(self.request.max_unhedged_usdt)
+            if self.request.max_unhedged_usdt is not None
+            else None,
+            unhedged_limit_enabled=self.request.max_unhedged_usdt is not None,
+            retry_interval_ms=self.request.retry_interval_ms,
+            progress_alert_interval_usdt=str(PROGRESS_ALERT_USDT),
+            max_slippage_bps=str(self.request.max_slippage_bps),
+            attempts=self.attempts,
+            successes=self.successes,
+            success_rate_pct=str(D(self.successes) * 100 / self.attempts) if self.attempts else "0",
+            last_capture_ms=self.last_capture_ms,
+            last_hedge_ms=self.last_hedge_ms,
+            spot_avg_price=avg(self.spot_notional, self.acc.gross_maker_filled_base),
+            perp_avg_price=avg(
+                self.acc.taker_filled_notional_usdt, self.acc.gross_taker_filled_base
+            ),
+            fees_by_ccy={k: str(v) for k, v in self.acc.total_fees_by_ccy.items()},
+            failure_reason=self.error,
+            preparation_stage=self.preparation_stage if self.status == "preparing" else None,
+            stage_elapsed_ms=max(0, now_ms() - self.stage_started_ts_ms)
+            if self.status == "preparing"
+            else None,
+            has_unknown_orders=any(o.unknown for o in self.pending),
+            rates={
+                **self.rates,
+                "estimated_daily_net_usdt": str(
+                    self.hedged_notional * D(self.rates["net_apr_pct"]) / D("36500")
+                )
+                if "net_apr_pct" in self.rates
+                else None,
+            },
+            created_ts_ms=self.created_ts_ms,
+        )
+
+
+class MarketSnipeEngine:
+    def __init__(
+        self,
+        *,
+        store: MarketSnipeStore,
+        gateway_provider,
+        risk,
+        alert=None,
+        on_change=None,
+        confirmation_timeout_ms=10000,
+    ):
+        self.store, self.gateway_provider, self.risk = store, gateway_provider, risk
+        self.alert, self.on_change = alert, on_change
+        self.confirmation_timeout_ms = confirmation_timeout_ms
+        self.tasks: dict[str, MarketTask] = {}
+        self._control_lock = asyncio.Lock()
+        self._audit: asyncio.Queue = asyncio.Queue(maxsize=10000)
+        self._writer: asyncio.Task | None = None
+        self._progress_worker: asyncio.Task | None = None
+        self._progress_wakeup = asyncio.Event()
+        self._progress_idle = asyncio.Event()
+        self._progress_idle.set()
+        self._subscribed: set[int] = set()
+        self._initialized = False
+        self._init_lock = asyncio.Lock()
+
+    @property
+    def reconcile_blocked(self):
+        return any(
+            t.status != "draft"
+            and (
+                t.pending
+                or (
+                    t.status == "reconciling"
+                    and (
+                        any(not o.rejected for o in t.orders.values())
+                        or t.acc.gross_maker_filled_base > ZERO
+                        or t.acc.gross_taker_filled_base > ZERO
+                    )
+                )
+                or (
+                    t.perp_meta is not None
+                    and base_qty_to_exchange_size(
+                        abs(t.acc.confirmed_net_exposure_base),
+                        t.perp_meta,
+                        strict_min_check=False,
+                        ref_price=t.ref_price if t.ref_price > ZERO else None,
+                    )[1]
+                    > ZERO
+                )
+            )
+            for t in self.tasks.values()
+            if t.runner is None or t.runner.done()
+        )
+
+    async def initialize(self):
+        async with self._init_lock:
+            await self._initialize()
+
+    async def _initialize(self):
+        if self._initialized:
+            return
+        await self.store.initialize()
+        rows = await self.store.load()
+        for row in rows["tasks"]:
+            task = MarketTask(MarketSnipeRequest.model_validate(row["request"]))
+            task.task_id = row["task_id"]
+            for name in (
+                "status",
+                "error",
+                "attempts",
+                "successes",
+                "last_capture_ms",
+                "last_hedge_ms",
+                "sequence",
+                "created_ts_ms",
+            ):
+                setattr(task, name, row[name])
+            for name in ("baseline_spot", "baseline_perp", "next_batch", "current_batch"):
+                setattr(task, name, D(row[name]) if row[name] is not None else None)
+            task.baseline_ts_ms = row.get("baseline_ts_ms") or task.created_ts_ms
+            task.reconciled_interest_base = D(row.get("reconciled_interest_base", "0"))
+            task.completed_with_dust = bool(row.get("completed_with_dust", False))
+            task.completion_note = row.get("completion_note", "")
+            task.depth_wait_count = row.get("depth_wait_count", 0)
+            task.last_depth_wait_ts_ms = row.get("last_depth_wait_ts_ms")
+            task.control = "stop" if task.status in {"stopped", "completed"} else "pause"
+            if task.status not in {"draft", "stopped", "completed"}:
+                task.status, task.error = (
+                    "reconciling",
+                    "重启后已暂停；继续前核对原订单，不重复提交",
+                )
+            self.tasks[task.task_id] = task
+        for row in rows["orders"]:
+            t = self.tasks[row["task_id"]]
+            order = MarketOrder(
+                t.task_id,
+                _decode(OrderRequest, row["request"]),
+                D(row["budget"]),
+                row["sent_ts_ms"],
+                _decode(OrderState, row["state"]) if row["state"] else None,
+                row["unknown"],
+                row["rejected"],
+                row["error"],
+                row.get("audited", False),
+                D(row.get("reference_price", "0")),
+                error_code=row.get("error_code", ""),
+            )
+            t.orders[order.request.client_order_id] = order
+            # Background snapshots can lag a durable order intent. Recover the
+            # sequence from every order ID as well, so a restart never reuses it.
+            t.sequence = max(t.sequence, int(order.request.client_order_id[21:], 16))
+            if order.state:
+                self._account_order(t, order, order.state)
+            if order.pending and order.request.side == OrderSide.BUY:
+                t.acc.lock_in_flight_hedge(
+                    order.request.client_order_id, order.request.qty_base, unknown_outcome=True
+                )
+        for row in rows["fills"]:
+            self._account_fill(
+                self.tasks[row["task_id"]], _decode(FillEvent, row["fill"]), persist=False
+            )
+        alert_tasks = set()
+        for row in rows["alerts"]:
+            t = self.tasks[row["task_id"]]
+            alert_tasks.add(t.task_id)
+            if row["sent"]:
+                t.progress_alert_milestone = max(t.progress_alert_milestone, row["milestone"])
+        for t in self.tasks.values():
+            # Enabling this feature must not replay old, already ended tasks.
+            # A persisted unsent alert is still recovered after a restart.
+            if t.status in {"completed", "stopped"} and t.task_id not in alert_tasks:
+                t.progress_alert_milestone = int(t.spot_notional // PROGRESS_ALERT_USDT)
+        for t in self.tasks.values():
+            entries = sorted(
+                (o for o in t.orders.values() if o.request.side == OrderSide.SELL),
+                key=lambda o: (o.sent_ts_ms, int(o.request.client_order_id.rsplit("s", 1)[-1], 16)),
+            )
+            t.attempts = len(entries)
+            t.successes = sum(
+                o.state is not None and o.state.status == OrderStatus.FILLED for o in entries
+            )
+            if entries:
+                # Known-unsent depth checks do not reset an already doubled
+                # batch, including after a process restart.
+                last = next(
+                    (
+                        o
+                        for o in reversed(entries)
+                        if not (o.rejected and o.error_code == "LOCAL_DEPTH_WAIT")
+                    ),
+                    None,
+                )
+                if last is not None:
+                    t.next_batch = (
+                        last.budget * 2
+                        if last.state and last.state.status == OrderStatus.FILLED
+                        else INITIAL_BATCH
+                    )
+        self._writer = asyncio.create_task(self._write_audit(), name="market-snipe-audit")
+        self._initialized = True
+        self._progress_worker = asyncio.create_task(
+            self._write_progress_alerts(), name="market-snipe-progress-alerts"
+        )
+        for t in self.tasks.values():
+            self._schedule_progress_alert(t)
+
+    async def create(self, req: MarketSnipeRequest):
+        async with self._control_lock:
+            if req.task_id and req.task_id in self.tasks:
+                old = self.tasks[req.task_id]
+                if old.request != req:
+                    raise ValueError("任务 ID 已存在且参数不同")
+                return old.snapshot()
+            if any(
+                t.ccy == req.ccy and t.status not in {"stopped", "completed"}
+                for t in self.tasks.values()
+            ):
+                raise ValueError("该币种已有循环抢币任务")
+            t = MarketTask(req)
+            await self.store.put("tasks", t.task_id, t.payload())
+            self.tasks[t.task_id] = t
+            return t.snapshot()
+
+    async def control(self, task_id, action):
+        async with self._control_lock:
+            t = self.tasks[task_id]
+            if action in {"start", "resume"}:
+                if t.status in {"completed", "stopped"}:
+                    raise ValueError("已结束任务不能再次启动")
+                if t.runner and not t.runner.done():
+                    raise ValueError("上一轮仍在完成成交确认或对冲，请等待")
+                t.control, t.hedge_failed = "run", False
+                t.status, t.error = "preparing", ""
+                t.completed_with_dust, t.completion_note = False, ""
+                t.set_phase("连接账户并核对原订单")
+                await self.store.put("tasks", t.task_id, t.payload())
+                t.runner = asyncio.create_task(self._run(t), name="market-snipe-" + t.task_id)
+            elif action in {"pause", "stop"}:
+                t.control_version += 1
+                t.control = action
+                if not t.runner or t.runner.done():
+                    if t.pending or t.acc.confirmed_net_exposure_base != ZERO:
+                        t.status = "reconciling"
+                    else:
+                        t.status = "stopped" if action == "stop" else "paused"
+                else:
+                    t.status = "stopping" if action == "stop" else "pausing"
+                t.changed.set()
+                await self.store.put("tasks", t.task_id, t.payload())
+            else:
+                raise ValueError("不支持的任务操作")
+            return t.snapshot()
+
+    def list_tasks(self):
+        return [
+            t.snapshot()
+            for t in sorted(self.tasks.values(), key=lambda t: t.created_ts_ms, reverse=True)
+        ]
+
+    async def stop_entries(self, *, action="pause", ccy=None, settle=False):
+        selected = [
+            t
+            for t in self.tasks.values()
+            if (ccy is None or t.ccy == ccy) and t.status not in {"completed", "stopped", "draft"}
+        ]
+        for t in selected:
+            await self.control(t.task_id, action)
+        if settle:
+            jobs = [t.runner for t in selected if t.runner and not t.runner.done()]
+            if jobs:
+                _, pending = await asyncio.wait(jobs, timeout=15)
+                if pending:
+                    raise ValueError("循环抢币仍在确认成交或对冲，暂不允许并发平仓")
+            if any(t.pending or t.hedge_failed or t.status == "reconciling" for t in selected):
+                raise ValueError("循环抢币尚有订单或敞口待对账，暂不允许自动平仓")
+        return [t.task_id for t in selected]
+
+    def _notify(self, t):
+        t.changed.set()
+        if self.on_change:
+            self.on_change()
+
+    def _schedule_progress_alert(self, t):
+        if (
+            self._initialized
+            and self.alert
+            and t.spot_notional >= (t.progress_alert_milestone + 1) * PROGRESS_ALERT_USDT
+        ):
+            self._progress_idle.clear()
+            self._progress_wakeup.set()
+
+    async def _write_progress_alerts(self):
+        # One independent sender keeps Telegram/network/storage off both order
+        # paths. Each pass serves at most one milestone per coin for fairness.
+        while True:
+            await self._progress_wakeup.wait()
+            self._progress_wakeup.clear()
+            failed = False
+            for t in list(self.tasks.values()):
+                milestone = t.progress_alert_milestone + 1
+                threshold = milestone * PROGRESS_ALERT_USDT
+                if not self.alert or t.spot_notional < threshold:
+                    continue
+                payload = dict(
+                    event="market_snipe_progress",
+                    title=f"抢币成交 {t.ccy} · {threshold} USDT · {t.task_id}",
+                    detail=(
+                        f"现货实际成交累计达到 {threshold} USDT\n"
+                        f"当前现货成交金额 {t.spot_notional} / {t.request.target_notional_usdt} USDT\n"
+                        f"现货成交数量 {t.acc.gross_maker_filled_base} {t.ccy}\n"
+                        f"永续已对冲数量 {t.acc.gross_taker_filled_base} {t.ccy}\n"
+                        f"双腿已配对金额 {t.hedged_notional} USDT\n"
+                        f"未对冲敞口 {t.acc.confirmed_net_exposure_base} {t.ccy}\n"
+                        "成交金额为单边本金；抢币成交不代表永续已全部对冲"
+                    ),
+                )
+                try:
+                    payload, sent = await self.store.queue_progress_alert(
+                        t.task_id, milestone, payload
+                    )
+                    if not sent:
+                        await self.alert(payload["event"], payload["title"], payload["detail"])
+                        await self.store.mark_progress_alert_sent(t.task_id, milestone)
+                    t.progress_alert_milestone = milestone
+                except Exception as exc:
+                    failed = True
+                    logger.warning("Market snipe {} progress alert failed: {}", t.task_id, exc)
+            pending = self.alert and any(
+                t.spot_notional >= (t.progress_alert_milestone + 1) * PROGRESS_ALERT_USDT
+                for t in self.tasks.values()
+            )
+            if pending:
+                if failed:
+                    await asyncio.sleep(1)
+                self._progress_wakeup.set()
+            else:
+                self._progress_idle.set()
+
+    def _queue(self, table, t, payload, key=None):
+        if table == "fetch_fills":
+            o = t.orders[key]
+            if o.audited or o.audit_queued:
+                return
+            o.audit_queued = True
+        try:
+            self._audit.put_nowait((table, t.task_id, payload, key))
+        except asyncio.QueueFull:
+            t.control, t.status, t.error = (
+                "pause",
+                "error",
+                "成交审计队列已满，停止新增抢币，保留对冲",
+            )
+            self._notify(t)
+
+    async def _write_audit(self):
+        while True:
+            table, tid, payload, key = await self._audit.get()
+            try:
+                if table == "fetch_fills":
+                    t = self.tasks[tid]
+                    o = t.orders[key]
+                    for _ in range(3):
+                        if (
+                            sum((f.fill_qty_base for f in o.real_fills.values()), ZERO)
+                            >= o.state.filled_qty_base
+                        ):
+                            break
+                        fills = await t.gw.get_order_fills(
+                            o.request.symbol,
+                            o.request.inst_type,
+                            client_order_id=key,
+                            exchange_order_id=o.state.exchange_order_id,
+                            leg_type=LegType.SPOT
+                            if o.request.side == OrderSide.SELL
+                            else LegType.PERP,
+                            leg_role=LegRole.MAKER
+                            if o.request.side == OrderSide.SELL
+                            else LegRole.TAKER,
+                        )
+                        for fill in fills or []:
+                            self._account_fill(t, fill, persist=False)
+                        if (
+                            sum((f.fill_qty_base for f in o.real_fills.values()), ZERO)
+                            >= o.state.filled_qty_base
+                        ):
+                            break
+                        await asyncio.sleep(0.1)
+                    confirmed_fills = list(o.real_fills.values())
+                    for fill in confirmed_fills:
+                        await self.store.put(
+                            "fills",
+                            tid,
+                            dict(task_id=tid, fill=asdict(fill)),
+                            "|".join(map(str, fill.dedup_key)),
+                        )
+                    if (
+                        sum((f.fill_qty_base for f in confirmed_fills), ZERO)
+                        < o.state.filled_qty_base
+                    ):
+                        raise RuntimeError("已成交订单暂未取得真实成交明细，保留订单等待对账")
+                    o.audited = True
+                    await self.store.put("orders", tid, o.payload(), key)
+                else:
+                    await self.store.put(table, tid, payload, key)
+            except Exception as exc:
+                t = self.tasks[tid]
+                t.control, t.status, t.error = "pause", "error", f"审计落盘失败：{exc}"
+                self._notify(t)
+            finally:
+                if table == "fetch_fills":
+                    self.tasks[tid].orders[key].audit_queued = False
+                self._audit.task_done()
+
+    def _execution_guard(self, t, o, price):
+        if not self._initialized:
+            return
+        # Checks stop new entries; the independent hedger continues to reduce
+        # already confirmed exposure even while the task is paused.
+        reason = ""
+        if (
+            t.request.max_unhedged_usdt is not None
+            and abs(t.acc.confirmed_net_exposure_base) * max(t.ref_price, price or ZERO)
+            > t.request.max_unhedged_usdt
+        ):
+            reason = "实际未对冲敞口超过任务上限，停止新增抢币并继续对冲"
+        if o.reference_price and price:
+            adverse = (
+                (
+                    (o.reference_price - price)
+                    if o.request.side == OrderSide.SELL
+                    else (price - o.reference_price)
+                )
+                / o.reference_price
+                * D("10000")
+            )
+            if adverse > t.request.max_slippage_bps:
+                reason = "实际成交滑点超过任务上限，停止新增抢币并核对成交"
+        if reason:
+            t.control, t.status, t.error = "pause", "error", reason
+
+    def _fail_hedge(self, t, reason):
+        first = not t.hedge_failed
+        t.control, t.status, t.hedge_failed = "pause", "error", True
+        if first:
+            t.error = f"永续对冲异常：{reason}"
+        self._notify(t)
+        if first and self.alert:
+            asyncio.create_task(self._send_alert(t, "hedge_error", t.error))
+
+    @staticmethod
+    def _require_entry_enabled(t):
+        if t.control != "run" or t.hedge_failed:
+            raise GatewayError(
+                t.error or "提交前已暂停，未发送至交易所", code="LOCAL_SUBMISSION_ABORT"
+            )
+
+    def _account_order(self, t, o, state):
+        if o.state and state.filled_qty_base < o.state.filled_qty_base:
+            return
+        if o.state and o.state.status.is_terminal and not state.status.is_terminal:
+            return
+        o.state = replace(state, inst_type=o.request.inst_type)
+        o.unknown = False
+        role = LegRole.MAKER if o.request.side == OrderSide.SELL else LegRole.TAKER
+        leg = LegType.SPOT if role == LegRole.MAKER else LegType.PERP
+        t.acc.apply_order_snapshot(o.state, leg_type=leg, leg_role=role)
+        self._schedule_progress_alert(t)
+        self._execution_guard(t, o, state.avg_fill_price)
+        if role == LegRole.TAKER and state.status.is_terminal:
+            t.acc.release_in_flight_hedge(o.request.client_order_id)
+            if self._initialized and (
+                state.status != OrderStatus.FILLED or state.filled_qty_base < o.request.qty_base
+            ):
+                # The private stream can beat the HTTP acknowledgement. Block
+                # entries synchronously on that first explicit failure event.
+                self._fail_hedge(t, "永续市价单未完整成交，停止后续抢币")
+        t.activity_version += 1
+        t.hedge_ready.set()
+        self._notify(t)
+
+    def _account_fill(self, t, fill, persist=True):
+        o = t.orders.get(fill.client_order_id)
+        if o is None:
+            return
+        role = LegRole.MAKER if o.request.side == OrderSide.SELL else LegRole.TAKER
+        fill = replace(
+            fill,
+            inst_type=o.request.inst_type,
+            leg_role=role,
+            leg_type=LegType.SPOT if role == LegRole.MAKER else LegType.PERP,
+        )
+        is_new = t.acc.record_fill(fill)
+        if is_new:
+            o.real_fills[fill.dedup_key] = fill
+            self._execution_guard(t, o, fill.fill_price)
+            t.activity_version += 1
+            self._schedule_progress_alert(t)
+            if persist:
+                self._queue(
+                    "fills",
+                    t,
+                    dict(task_id=t.task_id, fill=asdict(fill)),
+                    "|".join(map(str, fill.dedup_key)),
+                )
+            t.hedge_ready.set()
+            self._notify(t)
+
+    def _on_order(self, state):
+        for t in self.tasks.values():
+            o = t.orders.get(state.client_order_id)
+            if o is not None:
+                self._account_order(t, o, state)
+                self._queue("orders", t, o.payload(), state.client_order_id)
+                return
+
+    def _on_fill(self, fill):
+        for t in self.tasks.values():
+            if fill.client_order_id in t.orders:
+                self._account_fill(t, fill)
+                return
+
+    async def _prepare(self, t):
+        t.gw = await self.gateway_provider()
+        profile = await t.gw.get_account_config(force_refresh=True)
+        if profile.acct_lv != "3" or profile.pos_mode != "net_mode" or not profile.auto_loan:
+            raise ValueError("仅支持已开启自动借币的 OKX 跨币种全仓 net_mode；不会自动修改账户设置")
+        if t.spot_symbol not in await t.gw.list_usdt_margin_markets():
+            raise ValueError("该币种不支持现货杠杆借币")
+        t.spot_meta, t.perp_meta = await asyncio.gather(
+            t.gw.get_instrument_meta(t.spot_symbol, InstrumentType.MARGIN),
+            t.gw.get_instrument_meta(t.perp_symbol, InstrumentType.PERP),
+        )
+        if id(t.gw) not in self._subscribed:
+            t.gw.event_bus.subscribe(OrderState, self._on_order)
+            t.gw.event_bus.subscribe(FillEvent, self._on_fill)
+            self._subscribed.add(id(t.gw))
+        instruments = [(t.spot_symbol, InstrumentType.MARGIN), (t.perp_symbol, InstrumentType.PERP)]
+        await t.gw.subscribe_market_data(instruments)
+        await t.gw.subscribe_private_streams(instruments)
+        if t.baseline_spot is None:
+            t.baseline_spot, t.baseline_perp = await asyncio.gather(
+                t.gw.get_net_position_base(t.spot_symbol, InstrumentType.MARGIN),
+                t.gw.get_net_position_base(t.perp_symbol, InstrumentType.PERP),
+            )
+            t.baseline_ts_ms = now_ms()
+        # Resume reconciles every original ID before permitting another sell.
+        for o in list(t.pending):
+            await self._confirm(t, o)
+        for o in t.orders.values():
+            if not o.pending and not o.rejected and o.state and not o.audited:
+                self._queue("fetch_fills", t, {}, o.request.client_order_id)
+        if any(not o.rejected and o.state and not o.audited for o in t.orders.values()):
+            t.set_phase("核对原订单真实成交明细")
+            await self._audit.join()
+            if any(not o.rejected and not o.audited for o in t.orders.values()):
+                raise ValueError("原订单真实成交明细尚未核对完整，未发送新增订单")
+        await self.store.put("tasks", t.task_id, t.payload())
+
+    def _cached_book(self, t, symbol, kind, fallback=None):
+        candidates = [
+            t.gw.get_cached_orderbook(symbol, kind, max_age_ms=1000),
+            t.deep_books.get((symbol, kind)),
+            fallback,
+        ]
+        valid = [b for b in candidates if b is not None and 0 <= now_ms() - b.ts_ms <= 1000]
+        # A fresh full snapshot remains usable for its normal freshness window
+        # even if a newer five-level WS update has replaced the gateway cache.
+        return max(valid, key=lambda b: (len(b.bids) + len(b.asks), b.ts_ms)) if valid else None
+
+    async def _books(self, t, *, depth=None):
+        async def book(symbol, kind):
+            cached = None if depth else self._cached_book(t, symbol, kind)
+            if cached is not None:
+                return cached
+            result = await t.gw.get_orderbook(symbol, kind, depth=depth or 20)
+            if depth:
+                t.deep_books[(symbol, kind)] = result
+            return result
+
+        spot, perp = await asyncio.gather(
+            book(t.spot_symbol, InstrumentType.MARGIN), book(t.perp_symbol, InstrumentType.PERP)
+        )
+        if any(not 0 <= now_ms() - b.ts_ms <= 1500 for b in (spot, perp)):
+            # A stale public snapshot is a known pre-send wait, not an account
+            # or execution failure. The hedge path still treats it as a failure
+            # and immediately interlocks new entries if exposure already exists.
+            raise InsufficientDepth("双腿盘口过期，等待新鲜行情后自动继续")
+        if not spot.best_bid or not perp.best_ask:
+            raise ValueError("双腿盘口缺失")
+        t.ref_price = max(spot.best_bid.price, perp.best_ask.price)
+        return spot, perp
+
+    @staticmethod
+    def check_depth(levels, qty, slippage_bps, buy):
+        if not levels or qty <= ZERO:
+            raise ValueError("盘口深度或数量无效")
+        first = levels[0].price
+        limit = first * (1 + slippage_bps / D("10000") if buy else 1 - slippage_bps / D("10000"))
+        left, total = qty, ZERO
+        for level in levels:
+            if (buy and level.price > limit) or (not buy and level.price < limit):
+                break
+            take = min(left, level.qty_base)
+            total += take * level.price
+            left -= take
+            if left <= ZERO:
+                return total / qty
+        raise InsufficientDepth("允许滑点内盘口深度不足；不缩小批次")
+
+    @staticmethod
+    def quote_sell_depth(levels, budget, slippage_bps):
+        """Estimate base actually sold to receive this fixed quote budget."""
+        if not levels or budget <= ZERO:
+            raise InsufficientDepth("现货买盘缺失或批次金额无效")
+        floor = levels[0].price * (1 - slippage_bps / D("10000"))
+        left, base = budget, ZERO
+        for lv in levels:
+            if lv.price < floor:
+                break
+            received = min(left, lv.price * lv.qty_base)
+            base += received / lv.price
+            left -= received
+            if left <= ZERO:
+                return base, budget / base
+        raise InsufficientDepth(
+            f"现货卖出 {budget} U：允许滑点内可见买盘仅 {budget - left} U，深度不足；不缩小批次"
+        )
+
+    def _entry_depth(self, t, budget, spot, perp):
+        base, avg = self.quote_sell_depth(spot.bids, budget, t.request.max_slippage_bps)
+        hedge = base * (1 + t.entry_fee_rate) + abs(t.acc.confirmed_net_exposure_base)
+        try:
+            self.check_depth(perp.asks, hedge, t.request.max_slippage_bps, True)
+        except InsufficientDepth as exc:
+            raise InsufficientDepth(
+                f"永续买入预计 {hedge} {t.ccy}：允许滑点内可见卖盘深度不足；不缩小批次"
+            ) from exc
+        validator = getattr(self.risk, "validate_execution_basis", None)
+        if validator:
+            validator(t, avg, perp.best_ask.price)
+        return avg
+
+    async def _liquid_books(self, t, *, budget=None, hedge_qty=None):
+        def validate(spot, perp):
+            if budget is not None:
+                return self._entry_depth(t, budget, spot, perp)
+            return self.check_depth(perp.asks, hedge_qty, t.request.max_slippage_bps, True)
+
+        spot, perp = await self._books(t)
+        try:
+            avg = validate(spot, perp)
+        except InsufficientDepth:
+            # A five-level update cannot establish that the wider permitted
+            # price interval is empty. Only fetch deep books when needed.
+            spot, perp = await self._books(t, depth=400)
+            avg = validate(spot, perp)
+        return spot, perp, avg
+
+    async def _confirm(self, t, o):
+        deadline = now_ms() + self.confirmation_timeout_ms
+        while o.pending and now_ms() < deadline:
+            t.changed.clear()
+            try:
+                await asyncio.wait_for(t.changed.wait(), timeout=0.1)
+            except TimeoutError:
+                try:
+                    state = await t.gw.get_order(
+                        o.request.symbol,
+                        o.request.inst_type,
+                        client_order_id=o.request.client_order_id,
+                    )
+                    self._account_order(t, o, state)
+                except GatewayError as exc:
+                    o.error = str(exc)
+        if o.pending:
+            o.unknown = True
+            self._queue("orders", t, o.payload(), o.request.client_order_id)
+            raise RuntimeError("订单结果未确认；冻结原订单 ID，禁止重复下单或对冲")
+        # Real fill IDs refine cumulative snapshots, fees and restart dedup. This
+        # audit is off the entry producer's critical path.
+        self._queue("orders", t, o.payload(), o.request.client_order_id)
+        if not o.audited:
+            self._queue("fetch_fills", t, {}, o.request.client_order_id)
+        return o.state
+
+    async def _submit(self, t, *, spot, qty, budget=ZERO, reference_price=ZERO):
+        t.sequence += 1
+        prefix = "ms" + hashlib.sha256(t.task_id.encode()).hexdigest()[:18]
+        cid = f"{prefix}{'s' if spot else 'h'}{t.sequence:x}"
+        req = OrderRequest(
+            cid,
+            VenueId.OKX,
+            t.spot_symbol if spot else t.perp_symbol,
+            InstrumentType.MARGIN if spot else InstrumentType.PERP,
+            OrderSide.SELL if spot else OrderSide.BUY,
+            OrderType.MARKET,
+            qty,
+            margin_mode=MarginMode.CROSS,
+            auto_borrow_repay=spot,
+            tag="arbmaker" if spot else "arbtaker",
+            market_quote_notional_usdt=budget if spot else None,
+            market_slippage_bps=t.request.max_slippage_bps if spot else None,
+        )
+        o = MarketOrder(t.task_id, req, budget)
+        o.reference_price = reference_price
+        t.orders[cid] = o
+        if not spot:
+            t.acc.lock_in_flight_hedge(cid, qty)
+        # Intent/sequence must survive a crash BEFORE any order is sent.
+        await self.store.save_intent(t.task_id, t.payload(), o.payload(), cid)
+        send_check = None
+        if spot:
+            try:
+                self._require_entry_enabled(t)
+                sbook, pbook, _ = await self._liquid_books(t, budget=budget)
+
+                def send_check():
+                    try:
+                        self._require_entry_enabled(t)
+                        # No REST or await here: this check also runs after the
+                        # HTTP limiter, immediately before the network request.
+                        sb = (
+                            self._cached_book(t, t.spot_symbol, InstrumentType.MARGIN, sbook)
+                            or sbook
+                        )
+                        pb = (
+                            self._cached_book(t, t.perp_symbol, InstrumentType.PERP, pbook) or pbook
+                        )
+                        if (
+                            any(not 0 <= now_ms() - b.ts_ms <= 1500 for b in (sb, pb))
+                            or not sb.best_bid
+                            or not pb.best_ask
+                        ):
+                            raise InsufficientDepth("发送前双腿盘口过期或缺失，未发送订单，等待新鲜行情")
+                        worst_qty = (
+                            budget
+                            / (sb.best_bid.price * (1 - t.request.max_slippage_bps / D("10000")))
+                            * (1 + t.entry_fee_rate)
+                        )
+                        ref = max(sb.best_bid.price, pb.best_ask.price)
+                        if worst_qty > qty or (
+                            t.request.max_unhedged_usdt is not None
+                            and (worst_qty + abs(t.acc.confirmed_net_exposure_base)) * ref
+                            > t.request.max_unhedged_usdt
+                        ):
+                            raise ValueError("发送前盘口变化超出已批准数量或敞口，未发送订单")
+                        self._entry_depth(t, budget, sb, pb)
+                        validator = getattr(self.risk, "validate_entry", None)
+                        if validator:
+                            validator(t, sb, pb)
+                        t.ref_price, o.reference_price = ref, sb.best_bid.price
+                    except (InsufficientDepth, StaleMarketDataError) as exc:
+                        raise GatewayError(str(exc), code="LOCAL_DEPTH_WAIT") from exc
+                    except GatewayError:
+                        raise
+                    except Exception as exc:
+                        raise GatewayError(str(exc), code="LOCAL_SUBMISSION_ABORT") from exc
+
+                send_check()
+            except Exception as exc:
+                o.unknown, o.rejected, o.error = False, True, str(exc)
+                o.error_code = (
+                    "LOCAL_DEPTH_WAIT"
+                    if isinstance(exc, (InsufficientDepth, StaleMarketDataError))
+                    else getattr(exc, "code", "") or ""
+                )
+                self._queue("orders", t, o.payload(), cid)
+                raise
+        try:
+            state = await t.gw.place_order(
+                req, **({"pre_submit_check": send_check} if send_check else {})
+            )
+            self._account_order(t, o, state)
+        except GatewayError as exc:
+            o.error = str(exc)
+            o.error_code = exc.code or ""
+            if not spot:
+                self._fail_hedge(t, str(exc))
+            accounting = t.acc._orders.get((cid, req.inst_type, req.symbol))
+            has_fills = bool(o.state and o.state.filled_qty_base) or bool(
+                accounting and accounting.applied_qty_base
+            )
+            if not exc.outcome_unknown and not has_fills:
+                o.unknown, o.rejected = False, True
+                if not spot:
+                    t.acc.release_in_flight_hedge(cid)
+                self._queue("orders", t, o.payload(), cid)
+                raise
+            # A timeout is never a rejection. Query the same ID; do not retry POST.
+        self._queue("orders", t, o.payload(), cid)
+        return await self._confirm(t, o)
+
+    async def _hedger(self, t):
+        while not asyncio.current_task().cancelling():
+            await t.hedge_ready.wait()
+            t.hedge_ready.clear()
+            if t.hedge_failed:
+                continue
+            need = max(ZERO, -t.acc.projected_unhedged_signed_base)
+            _, qty = base_qty_to_exchange_size(
+                need, t.perp_meta, strict_min_check=False, ref_price=t.ref_price
+            )
+            if qty <= ZERO:
+                continue
+            started = now_ms()
+            try:
+                _, book, _ = await self._liquid_books(t, hedge_qty=qty)
+                started = now_ms()
+                state = await self._submit(
+                    t, spot=False, qty=qty, reference_price=book.best_ask.price
+                )
+                t.last_hedge_ms = now_ms() - started
+                if state.status != OrderStatus.FILLED or state.filled_qty_base < qty:
+                    raise RuntimeError("永续市价单未完整成交，停止后续抢币")
+                t.hedge_ready.set()
+            except Exception as exc:
+                t.last_hedge_ms = now_ms() - started
+                self._fail_hedge(t, str(exc))
+            self._queue("tasks", t, t.payload())
+
+    async def _wait(self, t, milliseconds):
+        deadline = now_ms() + milliseconds
+        while t.control == "run" and now_ms() < deadline:
+            t.changed.clear()
+            with suppress(TimeoutError):
+                await asyncio.wait_for(
+                    t.changed.wait(), timeout=min(0.1, max(0.001, (deadline - now_ms()) / 1000))
+                )
+
+    async def _wait_depth(self, t, exc):
+        if t.control != "run" or t.hedge_failed:
+            return
+        changed = t.status != "waiting_depth"
+        t.status, t.error = "waiting_depth", str(exc)
+        t.depth_wait_count += 1
+        t.last_depth_wait_ts_ms = now_ms()
+        t.next_retry_ts_ms = now_ms() + t.request.retry_interval_ms
+        self._notify(t)
+        if changed:
+            self._queue("tasks", t, t.payload())
+        try:
+            await self._wait(t, t.request.retry_interval_ms)
+        finally:
+            t.next_retry_ts_ms = None
+
+    async def _admit_batch(self, t, budget):
+        preparer = getattr(self.risk, "prepare", None)
+        try:
+            if preparer:
+                async with asyncio.timeout(30):
+                    await preparer(t)
+        except TimeoutError as exc:
+            raise ValueError("V2 账户资料采集超时，本批尚未发送") from exc
+        self._require_entry_enabled(t)
+        for _ in range(3):
+            t.set_phase("读取双腿盘口并检查深度")
+            spot, perp = await self._books(t)
+            # Reserve startup account capacity even while liquidity is thin.
+            # Physical depth is mandatory below before any order can be sent.
+            # The shared risk adapter admits the whole target only once.
+            spot_avg = spot.best_bid.price
+            try:
+                _, spot_avg = self.quote_sell_depth(spot.bids, budget, t.request.max_slippage_bps)
+            except InsufficientDepth:
+                pass
+            slip = 1 - t.request.max_slippage_bps / D("10000")
+            needed = budget / (spot.best_bid.price * slip) * (1 + t.entry_fee_rate)
+            # Reserve one additional configured slippage interval for movement
+            # during admission. This is a conservative risk/quantity buffer;
+            # native market slippage and actual quote budget are unchanged.
+            qty = needed / slip
+            for meta in (t.spot_meta, t.perp_meta):
+                _, minimum = base_qty_to_exchange_size(
+                    needed, meta, strict_min_check=False, ref_price=t.ref_price
+                )
+                if minimum <= ZERO:
+                    raise MinimumSizeRemainder("剩余目标低于双腿最小下单粒度，保留真实剩余金额")
+            required = (abs(t.acc.confirmed_net_exposure_base) + qty) * t.ref_price
+            if needed * t.ref_price < max(t.spot_meta.min_notional, t.perp_meta.min_notional):
+                raise MinimumSizeRemainder("剩余目标低于双腿最小委托额，保留真实剩余金额")
+            if t.request.max_unhedged_usdt is not None and required > t.request.max_unhedged_usdt:
+                if qty * t.ref_price > t.request.max_unhedged_usdt:
+                    raise ValueError("下一加码批次超过未对冲敞口上限；不缩量，请调整任务上限或目标")
+                t.status = "waiting_hedge"
+                await self._wait(t, 100)
+                return None
+            t.set_phase("检查 V2 风控准入")
+            try:
+                async with asyncio.timeout(20):
+                    await self.risk.authorize(t, budget, required, spot_avg, perp.best_ask.price)
+            except TimeoutError as exc:
+                raise ValueError("V2 风控计算超时，本批尚未发送") from exc
+            self._require_entry_enabled(t)
+            # Every admission await may outlive a book, including a re-admission.
+            # Never hand an older book to the final synchronous freshness guard.
+            t.set_phase("风控通过，刷新下单盘口")
+            spot, perp, _ = await self._liquid_books(t, budget=budget)
+            fresh_qty = budget / (spot.best_bid.price * slip) * (1 + t.entry_fee_rate)
+            fresh_required = (abs(t.acc.confirmed_net_exposure_base) + fresh_qty) * t.ref_price
+            if fresh_qty > qty or fresh_required > required:
+                continue
+            validator = getattr(self.risk, "validate_entry", None)
+            if validator:
+                validator(t, spot, perp)
+            self._require_entry_enabled(t)
+            return qty, spot.best_bid.price
+        raise ValueError("连续盘口变化超出本批已批准数量，尚未发送订单，请核对后继续")
+
+    async def _dust_remainder(self, t):
+        if (
+            t.spot_notional <= ZERO
+            or t.pending
+            or t.hedge_failed
+            or t.acc.in_flight_hedge_qty_base
+            or any(
+                not o.rejected
+                and (not o.audited or not o.state or o.state.status != OrderStatus.FILLED)
+                for o in t.orders.values()
+            )
+        ):
+            return False
+        spot, _ = await self._books(t)
+        remaining = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
+        if remaining > ZERO:
+            needed = (
+                remaining
+                / (spot.best_bid.price * (1 - t.request.max_slippage_bps / D("10000")))
+                * (1 + t.entry_fee_rate)
+            )
+            minimum = max(t.spot_meta.min_notional, t.perp_meta.min_notional)
+            executable_entry = needed * t.ref_price >= minimum and all(
+                base_qty_to_exchange_size(
+                    needed, meta, strict_min_check=False, ref_price=t.ref_price
+                )[1]
+                > ZERO
+                for meta in (t.spot_meta, t.perp_meta)
+            )
+            if executable_entry:
+                return False
+        _, executable_hedge = base_qty_to_exchange_size(
+            abs(t.acc.confirmed_net_exposure_base),
+            t.perp_meta,
+            strict_min_check=False,
+            ref_price=t.ref_price,
+        )
+        return executable_hedge <= ZERO
+
+    async def _run(self, t):
+        hedger = None
+        dust_candidate, tail_batch = False, False
+        control_version = t.control_version
+        try:
+            acquire = getattr(self.risk, "acquire_task", None)
+            if acquire:
+                acquire(t)
+            await self._prepare(t)
+            hedger = asyncio.create_task(self._hedger(t), name="market-hedge-" + t.task_id)
+            t.hedge_ready.set()
+            while t.control == "run":
+                remaining = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
+                if remaining <= ZERO:
+                    break
+                budget = min(t.next_batch, remaining)
+                tail_batch = budget == remaining
+                t.current_batch = budget
+                try:
+                    admission = await self._admit_batch(t, budget)
+                except (InsufficientDepth, StaleMarketDataError) as exc:
+                    await self._wait_depth(t, exc)
+                    continue
+                if admission is None:
+                    continue
+                qty, reference_price = admission
+                t.status, t.error = "running", ""
+                t.attempts += 1
+                started = now_ms()
+                try:
+                    result = await self._submit(
+                        t, spot=True, qty=qty, budget=budget, reference_price=reference_price
+                    )
+                except (InsufficientDepth, StaleMarketDataError) as exc:
+                    t.last_capture_ms = now_ms() - started
+                    await self._wait_depth(t, exc)
+                    continue
+                except GatewayError as exc:
+                    t.last_capture_ms = now_ms() - started
+                    if exc.code == "LOCAL_DEPTH_WAIT" and not exc.outcome_unknown:
+                        await self._wait_depth(t, exc)
+                        continue
+                    if inventory_exhausted(exc):
+                        t.next_batch = INITIAL_BATCH
+                        if t.control != "run" or t.hedge_failed:
+                            break
+                        t.status, t.error = "waiting_inventory", str(exc)
+                        self._queue("tasks", t, t.payload())
+                        await self._wait(t, t.request.retry_interval_ms)
+                        continue
+                    raise
+                t.last_capture_ms = now_ms() - started
+                if (
+                    result.status != OrderStatus.FILLED
+                    or result.filled_qty_base <= ZERO
+                    or not result.avg_fill_price
+                ):
+                    raise RuntimeError("现货市价单未完整成交；已成交部分继续对冲，不自动重下")
+                if t.spot_notional > t.request.target_notional_usdt + D("0.00000001"):
+                    raise RuntimeError("实际成交名义本金超出目标，停止新增订单并保留成交证据")
+                t.successes += 1
+                t.next_batch *= 2
+                self._queue("tasks", t, t.payload())
+                self._notify(t)
+            await self._audit.join()
+            await self._drain(t)
+            await self._audit.join()
+            await self._drain(t)
+            if t.control == "stop":
+                t.status = "stopped"
+            elif t.control == "pause":
+                if t.status not in {"error", "reconciling"}:
+                    t.status = "paused"
+            elif t.hedged_notional >= t.request.target_notional_usdt:
+                t.status = "completed"
+            else:
+                t.status, t.error = "paused", "目标已下满，但尾差未完全配对，未计入已完成金额"
+                dust_candidate = t.spot_notional >= t.request.target_notional_usdt
+        except Exception as exc:
+            dust_candidate = (
+                isinstance(exc, MinimumSizeRemainder) and tail_batch and t.control == "run"
+            )
+            logger.warning(
+                "Market snipe {} paused at {}: {}", t.task_id, t.preparation_stage, str(exc)
+            )
+            if t.control != "stop":
+                t.control = "pause"
+            if t.status != "error":
+                t.status = (
+                    "reconciling" if t.pending else ("stopped" if t.control == "stop" else "paused")
+                )
+                t.error = str(exc)
+            if hedger:
+                await self._audit.join()
+                await self._drain(t)
+            if t.status == "reconciling" and not t.pending and not t.hedge_failed:
+                t.status = "paused"
+        finally:
+            if hedger:
+                hedger.cancel()
+                await asyncio.gather(hedger, return_exceptions=True)
+            await self._audit.join()
+            try:
+                dust_ok = (
+                    dust_candidate
+                    and t.status == "paused"
+                    and t.control_version == control_version
+                    and await self._dust_remainder(t)
+                )
+                await self.risk.finish(t)
+                if dust_ok and t.status == "paused" and t.control_version == control_version:
+                    t.status, t.control, t.error = "completed", "stop", ""
+                    t.completed_with_dust = True
+                    remaining = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
+                    t.completion_note = (
+                        f"已按最小交易粒度正常完成；真实剩余目标 {remaining} USDT，"
+                        f"交易尾差 {t.acc.confirmed_net_exposure_base} {t.ccy}，保留原数值"
+                    )
+            except Exception as exc:
+                t.status, t.error = "reconciling", f"订单或仓位对账未通过，保留预占：{exc}"
+            await self._audit.join()
+            await self.store.put("tasks", t.task_id, t.payload())
+            self._notify(t)
+            if self.alert and t.status in {"completed", "error", "reconciling"}:
+                await self._send_alert(
+                    t,
+                    t.status,
+                    f"{t.ccy}: {t.status}\n配对金额 {t.hedged_notional} / {t.request.target_notional_usdt} USDT"
+                    f"\n现货成交 {t.acc.gross_maker_filled_base}，永续对冲 {t.acc.gross_taker_filled_base}"
+                    f"\n未对冲 {t.acc.confirmed_net_exposure_base} {t.ccy}"
+                    f"\n已核实入账借币利息 {t.reconciled_interest_base} {t.ccy}"
+                    f"\n{t.completion_note or t.error}",
+                )
+
+    async def _send_alert(self, t, event, detail):
+        try:
+            await self.alert(
+                "market_snipe_" + event, f"循环抢币 {t.ccy} · {t.task_id} · {event}", detail
+            )
+        except Exception as exc:
+            t.error += f"；Telegram 通知失败：{exc}"
+            await self.store.put("tasks", t.task_id, t.payload())
+            self._notify(t)
+
+    async def _drain(self, t):
+        t.hedge_ready.set()
+        deadline = now_ms() + self.confirmation_timeout_ms
+        while not t.hedge_failed and now_ms() < deadline:
+            need = max(ZERO, -t.acc.confirmed_net_exposure_base)
+            _, qty = base_qty_to_exchange_size(
+                need, t.perp_meta, strict_min_check=False, ref_price=t.ref_price
+            )
+            if qty <= ZERO and not t.pending:
+                break
+            t.changed.clear()
+            with suppress(TimeoutError):
+                await asyncio.wait_for(t.changed.wait(), timeout=0.1)
+
+    async def shutdown(self):
+        for t in self.tasks.values():
+            if t.runner and not t.runner.done():
+                t.control = "pause"
+                t.changed.set()
+        jobs = [t.runner for t in self.tasks.values() if t.runner and not t.runner.done()]
+        if jobs:
+            _, pending = await asyncio.wait(jobs, timeout=15)
+            for job in pending:
+                job.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        await self._audit.join()
+        if self._progress_worker:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self._progress_idle.wait(), timeout=5)
+            self._progress_worker.cancel()
+            await asyncio.gather(self._progress_worker, return_exceptions=True)
+        if self._writer:
+            self._writer.cancel()
+            await asyncio.gather(self._writer, return_exceptions=True)
+        for gw in {id(t.gw): t.gw for t in self.tasks.values() if t.gw is not None}.values():
+            gw.event_bus.unsubscribe(OrderState, self._on_order)
+            gw.event_bus.unsubscribe(FillEvent, self._on_fill)
+        self._subscribed.clear()

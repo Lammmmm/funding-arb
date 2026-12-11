@@ -388,6 +388,13 @@ class TaskSupervisor:
         self._parent_snipe_task_ids: dict[str, str] = {}
         self._self_reserved_open_tasks: set[str] = set()
         self._last_errors: dict[str, str] = {}
+        self._external_open_sources = None
+        self._external_stop_open = None
+
+    def configure_external_open_positions(self, *, sources, stop_open):
+        """Let the market-entry module share existing close ownership accounting."""
+        self._external_open_sources = sources
+        self._external_stop_open = stop_open
 
     async def startup(self) -> None:
         """Initialize SQLite WAL store and load persisted task metadata/configs."""
@@ -584,6 +591,8 @@ class TaskSupervisor:
     ) -> TaskSnapshotResponse:
         """Validate, persist, and launch a new OKX arbitrage task in the background."""
         self._validate_request_env(req.env)
+        if req.action == ArbAction.CLOSE and self._external_stop_open:
+            await self._external_stop_open(ccy=extract_base_ccy(req.spot_symbol), settle=True)
         async with self._lock:
             task_id = req.task_id.strip() if req.task_id else self._generate_task_id(req)
             cfg = req.to_app_config(
@@ -1446,6 +1455,8 @@ class TaskSupervisor:
         spot_sym = payload.spot_symbol.strip().upper()
         perp_sym = payload.perp_symbol.strip().upper()
         sym_key = _symbol_pair_key(spot_sym, perp_sym)
+        if self._external_stop_open:
+            await self._external_stop_open(ccy=extract_base_ccy(spot_sym), settle=True)
         async with self._lock:
             matching = [m for m in self._active_tasks.values() if m.symbol_key == sym_key]
         if any(m.config.task.action != ArbAction.OPEN
@@ -1520,6 +1531,15 @@ class TaskSupervisor:
                 remaining -= qty
             if remaining <= 0:
                 break
+        if remaining > 0 and payload.direction == ArbDirection.NEGATIVE and self._external_open_sources:
+            sources = await self._external_open_sources(extract_base_ccy(spot_sym))
+            for source_id, available in sources.items():
+                qty = min(remaining, available)
+                if qty > 0:
+                    allocations[source_id] = str(qty)
+                    remaining -= qty
+                if remaining <= 0:
+                    break
         return await self.start_task(req, portfolio_allocations=allocations)
 
     async def _remaining_close_qty(

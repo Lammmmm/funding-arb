@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Funding-Arb · OKX 低敞口套利控制台</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261211-market-groups" />
 </head>
 <body>
   <header class="topbar">
@@ -82,6 +82,7 @@
       </div>
 
       <div id="cap-alert" class="inline-alert hidden"></div>
+      <p id="cap-execution-note" class="panel-desc" hidden></p>
 
       <div class="capital-top-grid">
         <div class="capital-gauges-card">
@@ -300,7 +301,7 @@
             <div id="cap-ord-froz" class="metric-val">--</div>
           </div>
           <div class="metric-cell">
-            <div class="metric-label">进行中开仓待成交</div>
+            <div class="metric-label">开仓任务预占与待执行目标（去重）</div>
             <div id="cap-active-rem" class="metric-val">--</div>
           </div>
         </div>
@@ -605,7 +606,7 @@
       <div class="panel-header">
         <div>
           <h2>运行中与历史任务实时监控</h2>
-          <p class="panel-desc">通过 WebSocket 实时推送双腿五档盘口、状态机、基差、Maker 挂单/目标价、运行动态与逐笔成交流水</p>
+          <p class="panel-desc">运行中任务置顶；历史记录按实际成交进度分类，不足目标的尾量归入部分成交。点击分类标题展开或收起，自动记住折叠状态。</p>
         </div>
         <button id="btn-refresh-tasks" class="btn btn-secondary btn-sm" type="button">同步任务列表</button>
       </div>
@@ -679,11 +680,15 @@
           Top N
           <input id="v2-scan-top" type="number" min="1" max="100" value="30" />
         </label>
+        <label>最低保守净 APR (%)<input id="v2-scan-minapr" type="text" value="30" /></label>
+        <label>搜索币种<input id="v2-scan-search" type="search" placeholder="如 ZETA" /></label>
+        <label class="filter-check"><input id="v2-scan-auto" type="checkbox" /><span>每 60 秒刷新机会</span></label>
       </form>
+      <p id="v2-scan-status" class="panel-desc" role="status">先筛选支持借币的反套机会，再锁定币种并填写目标金额。</p>
 
       <div class="v2-zone-tabs">
-        <button type="button" class="tab-btn active v2-zone-tab" data-zone="executable">1. 可执行套利机会 (<span id="v2-cnt-exec">0</span>)</button>
-        <button type="button" class="tab-btn v2-zone-tab" data-zone="waiting_borrow">2. 等待借币机会 (<span id="v2-cnt-wait">0</span>)</button>
+        <button type="button" class="tab-btn v2-zone-tab" data-zone="executable">1. 可执行套利机会 (<span id="v2-cnt-exec">0</span>)</button>
+        <button type="button" class="tab-btn active v2-zone-tab" data-zone="waiting_borrow">2. 等待借币机会 (<span id="v2-cnt-wait">0</span>)</button>
         <button type="button" class="tab-btn v2-zone-tab" data-zone="non_executable">3. 不可执行机会 (<span id="v2-cnt-non">0</span>)</button>
       </div>
 
@@ -713,19 +718,53 @@
       </div>
     </section>
 
+    <section class="panel panel-v2-full" id="v2-lock-panel">
+      <div class="panel-header"><div><h2>已锁定机会 · 多币种循环套利</h2>
+        <p class="panel-desc">锁定币种 → 设置目标和触发批次 → 等待可借额度 → 借币卖出现货并买入永续对冲 → 双腿确认后累计进度，循环至目标金额。</p></div></div>
+      <p id="v2-lock-execution-status" class="panel-desc" role="status">正在读取自动执行开关…</p>
+      <button id="v2-lock-risk-link" type="button" class="btn btn-ghost btn-sm">前往全局实盘开关</button>
+      <div class="table-wrap"><table class="data-table">
+        <thead><tr><th>币种 / 最近扫描净 APR</th><th>目标金额(U)</th><th>最低触发金额(U)</th><th>单批上限(U)</th><th>最低净 APR(%)</th><th>操作</th></tr></thead>
+        <tbody id="v2-lock-rows"><tr><td colspan="6" class="empty-cell">在上方机会榜点击「锁定机会」。可锁定多个币种，各自填写目标。</td></tr></tbody>
+      </table></div>
+      <form id="v2-lock-form" class="inline-filter-bar">
+        <label class="filter-check"><input id="v2-lock-live" type="checkbox" /><span>授权以上币种按目标分批实盘套利</span></label>
+        <button id="v2-lock-start" type="submit" class="btn btn-primary btn-sm">启动已锁定币种</button>
+        <span id="v2-lock-result" class="panel-desc" role="status"></span>
+      </form>
+      <p class="panel-desc">触发金额填 0 表示有可执行额度即分批套利；不足自设触发金额时继续等待，最后一批按剩余目标执行。收益恢复后继续，双腿确认后累计配对金额；达标后保留仓位并推送 Telegram。</p>
+    </section>
+
+    <section class="panel panel-v2-full" id="market-snipe-panel">
+      <div class="panel-header"><h2>OKX 循环市价抢币套利</h2><button id="market-snipe-refresh" class="btn btn-secondary btn-sm" type="button">刷新任务</button></div>
+      <p class="panel-desc">现货杠杆市价卖出自动借币，按实际成交币数立即永续市价做多。500 → 1,000 → 2,000 → 4,000…；仅借币池库存不足重置为 500 重试。临时盘口深度不足时保留当前批次自动等待，恢复后继续，末笔按剩余目标执行。金额均为单边配对本金。</p>
+      <form id="market-snipe-form" class="inline-filter-bar">
+        <label>币种<input name="ccy" placeholder="如 ZETA" maxlength="24" required /></label>
+        <label>累计目标金额（USDT）<input name="target_notional_usdt" inputmode="decimal" required /></label>
+        <label>库存不足重试间隔（毫秒）<input name="retry_interval_ms" type="number" min="100" max="60000" value="1000" required /></label>
+        <label>最大预估滑点（bps）<input name="max_slippage_bps" type="number" min="1" max="200" value="20" required /></label>
+        <label>未对冲敞口上限<input value="已禁用" disabled aria-label="本模块独立敞口上限已禁用" /></label>
+        <button class="btn btn-primary" type="submit">创建任务</button>
+      </form>
+      <p class="panel-desc">启动时一次性检查账户并预占全部剩余目标金额，循环期间不重复采样账户；继续或重启时重新校验。每个币累计现货实际成交每满 500 USDT 推送 Telegram，目标完成及对冲异常另行通知。尾部低于最小可执行量且对账通过时，标记已完成并保留真实尾差。独立敞口上限已禁用；每批仍检查盘口、滑点和交易限额，对冲失败立即暂停新增抢币。暂停／停止会先确认已受理订单并完成可执行对冲，保留已建仓位。费率和收益估算使用启动快照。</p>
+      <div id="market-snipe-risk-result" class="inline-alert" hidden aria-live="polite"></div>
+      <div id="market-snipe-rows" class="market-snipe-list" aria-live="polite"><p class="empty-cell">暂无循环市价抢币任务</p></div>
+    </section>
+
     <section class="panel panel-v2-full" id="spot-borrow-panel">
       <div class="panel-header"><h2>OKX 独立循环借币</h2></div>
       <p id="spot-borrow-mode" class="panel-desc hidden"></p>
+      <p class="panel-desc">按本任务累计借入数量达标：无额度持续等待，有额度分批累加，借满自动停止。关闭网页不影响后台循环；暂停或终止后可继续补足剩余目标。</p>
       <form id="spot-borrow-form" class="inline-filter-bar">
         <label>币种 <input name="ccy" type="text" placeholder="如 ZETA" maxlength="32" required /></label>
         <label>目标数量（按币） <input name="amount" type="text" inputmode="decimal" maxlength="28" required /></label>
-        <button class="btn btn-primary btn-sm" type="submit">开始实盘借币</button>
+        <button class="btn btn-primary btn-sm" type="submit">开始循环借币</button>
       </form>
       <div class="table-wrap">
         <table class="data-table">
           <thead><tr>
             <th>币种</th><th>目标 / 已借 / 剩余</th><th>状态 / 最近失败</th>
-            <th>尝试 / 已运行 / 下次</th><th>小时利率 / 预计 24h 利息（已借 / 目标）</th><th>操作</th>
+            <th>查询 / 提交次数 / 已运行 / 下次</th><th>小时利率 / 预计 24h 利息（已借 / 目标）</th><th>操作</th>
           </tr></thead>
           <tbody id="spot-borrow-rows"><tr><td colspan="6" class="empty-cell">暂无独立借币任务</td></tr></tbody>
         </table>
@@ -769,6 +808,8 @@
           <input id="snipe-auth-exec" type="checkbox" />
           <span>授权该任务实盘分批执行</span>
         </label>
+        <label>凑够此金额执行(U)<input id="snipe-min-batch" type="text" value="0" /></label>
+        <label class="filter-check"><input id="snipe-wait-recovery" type="checkbox" checked /><span>收益恢复后继续补足目标</span></label>
         <button class="btn btn-primary btn-sm" type="submit">加入抢币队列</button>
       </form>
 
@@ -1415,6 +1456,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261210-partial-resume"></script>
+  <script src="/static/app.js?v=20261211-risk-budget"></script>
 </body>
 </html>

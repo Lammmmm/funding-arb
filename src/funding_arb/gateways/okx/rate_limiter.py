@@ -1,11 +1,11 @@
 """Shared, endpoint-aware OKX V5 API rate limiter with jitter and exponential backoff."""
 
 import asyncio
-from collections import deque
-from dataclasses import dataclass
 import hashlib
 import random
 import time
+from collections import deque
+from dataclasses import dataclass
 from typing import Any
 
 
@@ -30,6 +30,13 @@ OKX_RATE_LIMIT_RULES: dict[str, RateLimitRule] = {
     "max_avail_size": RateLimitRule(max_requests=20, window_sec=2.0, is_write=False),
     "precheck_delta_neutral": RateLimitRule(max_requests=1, window_sec=2.0, is_write=False),
     "account_read": RateLimitRule(max_requests=10, window_sec=2.0, is_write=False),
+    # Rule-data endpoints have independent, sometimes lower quotas than balance
+    # reads. Separate them so a multi-currency preflight neither hits their
+    # limits nor backs off every account read after one fee/tier rejection.
+    "trade_fee": RateLimitRule(max_requests=4, window_sec=2.0, is_write=False),
+    "leverage_info": RateLimitRule(max_requests=10, window_sec=2.0, is_write=False),
+    "position_tiers": RateLimitRule(max_requests=5, window_sec=2.0, is_write=False),
+    "discount_rate": RateLimitRule(max_requests=1, window_sec=2.0, is_write=False),
     # OKX documents separate quotas for order details and recent fills (60/2s).
     # Keep the order quota UID-wide (stricter than UID+instrument) and independent
     # of account scans and fill audits so hedge confirmation cannot queue behind them.
@@ -62,6 +69,15 @@ def classify_okx_endpoint_bucket(method: str, path: str) -> str:
         return "order_read"
     if m == "GET" and clean_path == "/api/v5/trade/fills":
         return "fills_read"
+    if m == "GET":
+        dedicated = {
+            "/api/v5/account/trade-fee": "trade_fee",
+            "/api/v5/account/leverage-info": "leverage_info",
+            "/api/v5/public/position-tiers": "position_tiers",
+            "/api/v5/public/discount-rate-interest-free-quota": "discount_rate",
+        }
+        if clean_path in dedicated:
+            return dedicated[clean_path]
     if clean_path == "/api/v5/account/max-loan":
         return "max_loan"
     if clean_path == "/api/v5/account/spot-borrow-repay-history":

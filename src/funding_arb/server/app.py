@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 import json
 import os
@@ -53,6 +53,7 @@ from funding_arb.execution.engine import ArbitrageExecutionEngine
 from funding_arb.execution.hedge_metrics import HedgeLatencyTracker, SnipeLatencyTracker
 from funding_arb.execution.snipe_engine import BorrowSnipeEngine
 from funding_arb.execution.spot_borrow import SpotBorrowQueue
+from funding_arb.execution.market_snipe import MarketSnipeEngine, MarketSnipeRequest
 from funding_arb.gateways.base import BaseExchangeGateway
 from funding_arb.gateways.okx.gateway import OkxExchangeGateway
 from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
@@ -62,6 +63,8 @@ from pydantic import TypeAdapter
 from funding_arb.risk.admission import Simulation, assess
 from funding_arb.risk.advisor import run_capital_efficiency_advisor
 from funding_arb.risk.ledger import RiskLedger
+from funding_arb.risk.market_snipe import MarketSnipeRisk
+from funding_arb.storage.market_snipe import MarketSnipeStore
 from funding_arb.risk.v2 import PRESETS, RiskPolicy
 from funding_arb.risk.capital import CapitalSizingParams
 from funding_arb.risk.global_risk import (
@@ -91,6 +94,7 @@ from funding_arb.server.schemas import (
     ScanOpportunityResponse,
     ServiceStatusResponse,
     SnipeTaskCreateRequest,
+    SnipeBatchCreateRequest,
     SnipeTaskResponse,
     TaskCreateRequest,
     TaskPreviewResponse,
@@ -284,6 +288,7 @@ class _VenueRuntime:
     snipe_tracker: SnipeLatencyTracker
     risk_gate: GlobalCapitalRiskGate
     snipe_engine: BorrowSnipeEngine
+    market_snipe: MarketSnipeEngine | None = None
     emergency_closing: bool = False
 
 
@@ -413,7 +418,8 @@ def create_app(
             if not _holder:
                 return False
             rt_i = _holder[0]
-            return rt_i.snipe_engine.reconcile_blocked or rt_i.position_manager.has_unresolved_exposures()
+            return (rt_i.snipe_engine.reconcile_blocked or rt_i.position_manager.has_unresolved_exposures()
+                    or bool(rt_i.market_snipe and rt_i.market_snipe.reconcile_blocked))
 
         def _is_emergency_closing(_holder: list[_VenueRuntime] = rt_holder) -> bool:
             return bool(_holder and _holder[0].emergency_closing)
@@ -553,13 +559,34 @@ def create_app(
                 return None
             return await _pf._get_gateway()
 
+        async def _managed_ccys(_sup=v_supervisor, _holder=rt_holder):
+            ccys = set(await _sup.list_managed_ccys())
+            if _holder and _holder[0].market_snipe:
+                ccys.update(t.ccy for t in _holder[0].market_snipe.tasks.values() if t.spot_notional > 0)
+            return list(ccys)
+
+
+        async def _managed_cap(ccy, _sup=v_supervisor, _holder=rt_holder):
+            cap = await _sup.compute_managed_position_cap(ccy)
+            if _holder and _holder[0].market_snipe:
+                for t in _holder[0].market_snipe.tasks.values():
+                    if t.ccy == ccy:
+                        if t.runner and not t.runner.done() or t.pending or t.hedge_failed:
+                            raise ValueError("循环抢币尚未收尾，暂不允许巡检并发平仓")
+                        cap += await _sup._remaining_close_qty(t.task_id, t.acc, ArbDirection.NEGATIVE)
+            return cap
+
+
+        async def _stop_coin(ccy, reason, _sup=v_supervisor, _holder=rt_holder):
+            if _holder and _holder[0].market_snipe:
+                await _holder[0].market_snipe.stop_entries(ccy=ccy, settle=True)
+            return await _sup.stop_open_tasks_for_ccy(ccy, reason=reason)
+
         v_pos_mgr.configure_runtime(
             gateway_provider=_patrol_gateway_provider,
-            managed_ccys_provider=v_supervisor.list_managed_ccys,
-            managed_cap_provider=v_supervisor.compute_managed_position_cap,
-            stop_open_tasks_fn=lambda ccy, reason, _sup=v_supervisor: _sup.stop_open_tasks_for_ccy(
-                ccy, reason=reason
-            ),
+            managed_ccys_provider=_managed_ccys,
+            managed_cap_provider=_managed_cap,
+            stop_open_tasks_fn=_stop_coin,
             realized_pnl_provider=lambda ccys, _pf=v_portfolio, _st=v_store: _pf.fetch_realized_pnl_data(
                 state_store=_st, managed_ccys=ccys
             ),
@@ -589,6 +616,45 @@ def create_app(
             snipe_engine=v_snipe_engine,
         )
         rt_holder.append(rt_obj)
+        if v == VenueId.OKX:
+            ms_path = Path(v_db_path).with_name(Path(v_db_path).stem + ".market-snipe.sqlite3")
+
+            def _market_entry_blocked(
+                _tid, _sup=v_supervisor, _check=_is_reconcile_blocked, _emergency=_is_emergency_closing
+            ):
+                return (
+                    _check()
+                    or _emergency()
+                    or any(
+                        not m.done and m.config.task.action == ArbAction.CLOSE
+                        for m in _sup._active_tasks.values()
+                    )
+                )
+
+            rt_obj.market_snipe = MarketSnipeEngine(
+                store=MarketSnipeStore(ms_path),
+                gateway_provider=v_portfolio._get_gateway,
+                risk=MarketSnipeRisk(
+                    gate=v_risk_gate,
+                    reservations=v_res_mgr,
+                    risk_config_provider=_live_risk_cfg,
+                    blocked_provider=_market_entry_blocked,
+                ),
+                alert=_snipe_alert_cb,
+                on_change=v_ws_hub.notify_change,
+            )
+
+            async def _market_sources(ccy, _engine=rt_obj.market_snipe, _sup=v_supervisor):
+                return {
+                    t.task_id: await _sup._remaining_close_qty(t.task_id, t.acc, ArbDirection.NEGATIVE)
+                    for t in _engine.tasks.values()
+                    if t.ccy == ccy
+                }
+
+            v_supervisor.configure_external_open_positions(
+                sources=_market_sources, stop_open=rt_obj.market_snipe.stop_entries
+            )
+
         runtimes[v] = rt_obj
 
     default_rt = runtimes[default_venue]
@@ -633,6 +699,8 @@ def create_app(
             if telegram_token and telegram_chat:
                 borrow_notifier = TelegramNotifier(telegram_token, telegram_chat)
                 telegram_configured = True
+                # Share the configured completion channel with the hedged sniping lifecycle.
+                okx_runtime.alert_dispatcher.notifier = borrow_notifier
         spot_borrow_queue = SpotBorrowQueue(
             SpotBorrowStore(Path(okx_runtime.db_path).with_name("spot_borrow.sqlite3")),
             get_spot_borrow_gateway, borrow_notifier, mode=borrow_mode,
@@ -643,6 +711,8 @@ def create_app(
         monitors = []
         for rt in runtimes.values():
             await rt.supervisor.startup()
+            if rt.market_snipe:
+                await rt.market_snipe.initialize()
             await rt.portfolio.start()
             with suppress(Exception):
                 rec_res = await rt.snipe_engine.recover_on_startup()
@@ -676,6 +746,8 @@ def create_app(
             if dedicated_borrow_gateway is not None:
                 await dedicated_borrow_gateway.close()
             for rt in reversed(list(runtimes.values())):
+                if rt.market_snipe:
+                    await rt.market_snipe.shutdown()
                 with suppress(Exception):
                     await rt.position_manager.stop()
                 with suppress(Exception):
@@ -812,6 +884,8 @@ def create_app(
         queue = require_spot_borrow_queue()
         try:
             await queue.control(task_id, "run" if action == "resume" else action)
+        except ValueError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(404, detail="借币任务不存在或已结束") from exc
         except (ConfigValidationError, PreTradeCheckError) as exc:
@@ -819,6 +893,64 @@ def create_app(
         except GatewayError as exc:
             raise HTTPException(503, detail="无法读取 OKX 账户配置") from exc
         return Response(status_code=204)
+
+    async def require_market_snipe() -> MarketSnipeEngine:
+        rt = runtimes.get(VenueId.OKX)
+        if rt is None or rt.market_snipe is None:
+            raise HTTPException(403, detail="循环市价抢币仅支持 OKX")
+        await rt.market_snipe.initialize()
+        return rt.market_snipe
+
+
+    @app.get("/api/v2/market-snipe/tasks", dependencies=[Depends(require_auth)])
+    async def list_market_snipes():
+        return (await require_market_snipe()).list_tasks()
+
+    @app.get("/api/v2/market-snipe/tasks/{task_id}/risk", dependencies=[Depends(require_auth)])
+    async def market_snipe_risk_preview(task_id: str):
+        engine = await require_market_snipe()
+        if task_id not in engine.tasks:
+            raise HTTPException(404, detail="循环抢币任务不存在")
+        try:
+            gw = await runtimes[VenueId.OKX].portfolio._get_gateway()
+            result = await engine.risk.preview(engine.tasks[task_id], gw)
+            return TypeAdapter(dict).dump_python(result, mode="json")
+        except (ValueError, GatewayError) as exc:
+            return dict(valid=False, reasons=[str(exc)])
+
+    @app.post("/api/risk/v2/reconcile-reservations", dependencies=[Depends(require_auth)])
+    async def reconcile_risk_reservations():
+        rt = runtimes.get(VenueId.OKX)
+        if rt is None or rt.simulated:
+            raise HTTPException(409, detail="仅支持 OKX 实盘账户预占对账")
+        monitor = AccountRiskMonitor(rt)
+        before = monitor.ledger.snapshot()['reservations']
+        gw = await rt.portfolio._get_gateway()
+        for row in before:
+            await monitor.reconcile_terminal_owner(gw, row['owner'])
+        after = monitor.ledger.snapshot()['reservations']
+        retained = {r['owner'] for r in after}
+        return dict(released=[r for r in before if r['owner'] not in retained], retained=after)
+
+
+    @app.post("/api/v2/market-snipe/tasks", status_code=201, dependencies=[Depends(require_auth)])
+    async def create_market_snipe(request: MarketSnipeRequest):
+        engine = await require_market_snipe()
+        try:
+            return await engine.create(request)
+        except ValueError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
+
+
+    @app.post("/api/v2/market-snipe/tasks/{task_id}/{action}", dependencies=[Depends(require_auth)])
+    async def control_market_snipe(task_id: str, action: Literal["start", "pause", "resume", "stop"]):
+        engine = await require_market_snipe()
+        try:
+            return await engine.control(task_id, action)
+        except KeyError as exc:
+            raise HTTPException(404, detail="循环抢币任务不存在") from exc
+        except ValueError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
 
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     async def index(request: Request, response: Response) -> HTMLResponse:
@@ -870,11 +1002,19 @@ def create_app(
         rt = _resolve_runtime(venue)
         try:
             tasks = await rt.supervisor.list_tasks()
-            active_rem = _compute_active_open_tasks_remaining_usdt(tasks)
-            return await rt.portfolio.get_portfolio_snapshot(
+            active_rem, execution_policy = await capital_execution_context(rt, tasks)
+            summary = await rt.portfolio.get_portfolio_snapshot(
                 force_refresh=refresh,
                 active_open_tasks_remaining_usdt=active_rem,
             )
+            if execution_policy:
+                summary.capital_monitor = await rt.portfolio.get_account_capital_snapshot(
+                    params=CapitalSizingParams(target_margin_ratio=Decimal(execution_policy['post_open']),
+                                               reserve_margin_pct=Decimal(execution_policy['reserve_pct'])),
+                    active_open_tasks_remaining_usdt=active_rem, force_refresh=False,
+                )
+                summary.capital_monitor.execution_policy = execution_policy
+            return summary
         except GatewayError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -883,6 +1023,31 @@ def create_app(
         if rt.venue != VenueId.OKX or rt.simulated:
             raise HTTPException(409, "V2 逐币模型仅用于 OKX 实盘跨币种全仓")
         return rt
+
+    async def capital_execution_context(rt, tasks):
+        """Count each owner/family once across live tasks and the in-memory ledger."""
+        if rt.venue != VenueId.OKX or rt.simulated:
+            return _compute_active_open_tasks_remaining_usdt(tasks), None
+        held = await rt.reservation_manager.snapshot()
+        groups = {}
+        parents = {t.task_id: t.parent_snipe_task_id or t.task_id for t in tasks}
+        for owner, amount in held['reserved_usdt_by_task'].items():
+            key = parents.get(owner, owner)
+            groups[key] = max(groups.get(key, Decimal('0')), Decimal(str(amount)))
+        for t in tasks:
+            key = parents[t.task_id]
+            remaining = _compute_active_open_tasks_remaining_usdt([t])
+            groups[key] = max(groups.get(key, Decimal('0')), remaining)
+        if rt.market_snipe:
+            for t in rt.market_snipe.tasks.values():
+                if t.control == 'run':
+                    remaining = max(Decimal('0'), t.request.target_notional_usdt - t.spot_notional)
+                    groups[t.task_id] = max(groups.get(t.task_id, Decimal('0')), remaining)
+        state = rt.risk_gate.v2_risk_ledger.snapshot()
+        policy = state['policy'].model_dump(mode='json')
+        policy.update(reserved_notional_usd=state['total_reserved_usd'], reservations=state['reservations'],
+                      source='V2 实际执行阈值；逐币容量以任务实际风控评估为准')
+        return sum(groups.values(), Decimal('0')), policy
 
     @app.get("/api/risk/v2/policy", dependencies=[Depends(require_auth)])
     async def get_risk_policy(venue: str | None = None):
@@ -1045,12 +1210,17 @@ def create_app(
                 max_arb_leverage_cap=_opt_dec(max_arb_leverage_cap),
             )
             tasks = await rt.supervisor.list_tasks()
-            active_rem = _compute_active_open_tasks_remaining_usdt(tasks)
-            return await rt.portfolio.get_account_capital_snapshot(
+            active_rem, execution_policy = await capital_execution_context(rt, tasks)
+            if execution_policy:
+                params = replace(params, target_margin_ratio=Decimal(execution_policy['post_open']),
+                                 reserve_margin_pct=Decimal(execution_policy['reserve_pct']))
+            result = await rt.portfolio.get_account_capital_snapshot(
                 params=params,
                 active_open_tasks_remaining_usdt=active_rem,
                 force_refresh=refresh,
             )
+            result.execution_policy = execution_policy
+            return result
         except (InvalidOperation, ValueError) as exc:
             raise HTTPException(
                 status_code=400, detail=f"Invalid capital monitor parameter: {exc}"
@@ -1289,6 +1459,7 @@ def create_app(
                 spot_symbol=spot_symbol,
                 direction=dir_enum,
                 state_store=rt.store,
+                market_snipe_store=rt.market_snipe.store if rt.market_snipe else None,
                 force_refresh=refresh,
             )
         except ValueError as exc:
@@ -1673,6 +1844,8 @@ def create_app(
             next_poll_ts_ms=rec.next_poll_ts_ms,
             is_high_priority=rec.is_high_priority,
             auto_execute_authorized=rec.auto_execute_authorized,
+            min_batch_usdt=str(json.loads(rec.metadata_json or "{}").get("min_batch_usdt", "0")),
+            wait_for_recovery=json.loads(rec.metadata_json or "{}").get("wait_for_recovery") is True,
             reserved_margin_usdt=quantize_str(rec.reserved_margin_usdt, 2) or "0.00",
             active_execution_task_id=rec.active_execution_task_id,
             last_execution_task_id=rec.last_execution_task_id,
@@ -1708,6 +1881,11 @@ def create_app(
             target_d = Decimal(target_notional_usdt.strip())
         except (InvalidOperation, ValueError) as exc:
             raise HTTPException(status_code=400, detail=f"Invalid numeric parameter: {exc}") from exc
+        if (not all(d.is_finite() for d in (min_vol_d, fee_d, hold_d, target_d))
+                or min_vol_d < 0 or fee_d < 0 or hold_d <= 0 or target_d <= 0):
+            raise HTTPException(400, "扫描金额及持有天数必须为有效正数，费用与成交额不得为负")
+        if direction not in {"all", "positive", "negative"}:
+            raise HTTPException(400, "无效套利方向")
         active_ccys = await rt.snipe_engine.active_snipe_ccys()
         try:
             scan_res = await rt.portfolio.scan_v2_opportunities(
@@ -1771,10 +1949,58 @@ def create_app(
                 min_conservative_apr_pct=payload.min_conservative_apr_pct,
                 is_high_priority=payload.is_high_priority,
                 auto_execute_authorized=payload.auto_execute_authorized,
+                min_batch_usdt=payload.min_batch_usdt,
+                wait_for_recovery=payload.wait_for_recovery,
             )
             return _serialize_snipe_task(rec, rt)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v2/snipe/tasks/batch", dependencies=[Depends(require_auth)])
+    async def v2_create_snipe_batch(payload: SnipeBatchCreateRequest, venue: str | None = None):
+        rt = _resolve_runtime(venue)
+        if rt.venue != VenueId.OKX:
+            raise HTTPException(409, "多币种等待借币仅适用于 OKX")
+        independent_coins = set()
+        if spot_borrow_queue is not None:
+            try:
+                independent_coins = {t.ccy for t in await spot_borrow_queue.tasks()
+                                     if t.status not in {"completed", "stopped", "failed"}}
+            except GatewayError as exc:
+                raise HTTPException(503, "无法核实独立借币任务，请稍后重试") from exc
+        created, errors = [], []
+        for item in payload.items:
+            symbol = item.perp_symbol.strip().upper()
+            tid = f"snipe-batch-{payload.batch_id}-{symbol}"
+            try:
+                if extract_base_ccy(symbol) in independent_coins:
+                    raise ValueError("该币种已有独立借币任务，请先终止该任务再设置自动对冲目标")
+                rec = await rt.snipe_engine.add_task(
+                    perp_symbol=symbol, spot_symbol=item.spot_symbol, direction=item.direction,
+                    target_notional_usdt=item.target_notional_usdt,
+                    single_exec_max_usdt=item.single_exec_max_usdt,
+                    min_conservative_apr_pct=item.min_conservative_apr_pct,
+                    is_high_priority=item.is_high_priority,
+                    auto_execute_authorized=item.auto_execute_authorized,
+                    min_batch_usdt=item.min_batch_usdt, wait_for_recovery=item.wait_for_recovery,
+                    task_id=tid,
+                )
+                created.append(_serialize_snipe_task(rec, rt))
+            except ValueError as exc:
+                errors.append({"perp_symbol": symbol, "reason": str(exc)})
+        return {"created": created, "errors": errors,
+                "global_execution_enabled": rt.snipe_engine.risk_config.auto_live_execution_enabled}
+
+    @app.post("/api/v2/snipe/tasks/{task_id}/authorize", dependencies=[Depends(require_auth)])
+    async def v2_authorize_snipe(task_id: str, payload: EmergencyToggleRequest, venue: str | None = None):
+        rt = _resolve_runtime(venue)
+        try:
+            rec = await rt.snipe_engine.set_task_authorization(task_id, payload.enabled)
+            return _serialize_snipe_task(rec, rt)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.post(
         "/api/v2/snipe/tasks/{task_id}/pause",
@@ -2061,7 +2287,8 @@ def create_app(
     async def v2_emergency_stop_snipers(venue: str | None = Query(default=None)) -> dict[str, Any]:
         rt = _resolve_runtime(venue)
         stopped = await rt.snipe_engine.stop_all_snipers()
-        return {"stopped_snipe_tasks": stopped}
+        market_stopped = await rt.market_snipe.stop_entries(action="stop") if rt.market_snipe else []
+        return {"stopped_snipe_tasks": stopped, "stopped_market_snipe_tasks":market_stopped}
 
     @app.post("/api/v2/emergency/cancel-open-orders", dependencies=[Depends(require_auth)])
     async def v2_emergency_cancel_open_orders(
@@ -2069,6 +2296,7 @@ def create_app(
     ) -> dict[str, Any]:
         """Cancel ONLY strategy-managed open opening tasks/orders (never touches external orders)."""
         rt = _resolve_runtime(venue)
+        market_stopped = await rt.market_snipe.stop_entries() if rt.market_snipe else []
         tasks = await rt.supervisor.list_tasks()
         stopped_tasks: list[str] = []
         for t in tasks:
@@ -2077,7 +2305,7 @@ def create_app(
                     await rt.supervisor.stop_task(t.task_id, reason="emergency_cancel_open_orders")
                     stopped_tasks.append(t.task_id)
         rt.ws_hub.notify_change()
-        return {"canceled_managed_open_tasks": stopped_tasks}
+        return {"canceled_managed_open_tasks": stopped_tasks,"paused_market_snipe_tasks":market_stopped}
 
     @app.post("/api/v2/emergency/reduce-only", dependencies=[Depends(require_auth)])
     async def v2_emergency_reduce_only(
@@ -2115,6 +2343,11 @@ def create_app(
             rt.position_manager.update_risk_config(rt.risk_config)
             await rt.store.save_global_risk_config(rt.risk_config.to_json_dict())
             stopped_snipers = await rt.snipe_engine.stop_all_snipers(reason="emergency_close_all")
+            if rt.market_snipe:
+                try:
+                    await rt.market_snipe.stop_entries(settle=True)
+                except ValueError as exc:
+                    raise HTTPException(status_code=409,detail=str(exc)) from exc
 
             # Identify strategy-managed symbols strictly from supervisor / snipe records
             managed_tasks = await rt.supervisor.list_tasks()
@@ -2122,6 +2355,8 @@ def create_app(
             managed_ccys = {t.symbol_base.upper() for t in managed_tasks} | {
                 s.ccy.upper() for s in snipe_tasks if s.completed_notional_usdt > Decimal("0")
             }
+            if rt.market_snipe:
+                managed_ccys.update(t.ccy for t in rt.market_snipe.tasks.values() if t.spot_notional > 0)
 
             closed_tasks: list[str] = []
             for t in managed_tasks:
@@ -2136,6 +2371,10 @@ def create_app(
                     continue
                 qty = Decimal(pair.recommended_close_qty_base or "0")
                 managed_cap = await rt.supervisor.compute_managed_position_cap(ccy_u)
+                if rt.market_snipe:
+                    for mt in rt.market_snipe.tasks.values():
+                        if mt.ccy == ccy_u:
+                            managed_cap += await rt.supervisor._remaining_close_qty(mt.task_id,mt.acc,ArbDirection.NEGATIVE)
                 if managed_cap > Decimal("0"):
                     qty = min(qty, managed_cap)
                 if qty <= Decimal("0"):

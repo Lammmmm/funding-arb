@@ -111,6 +111,10 @@ class RiskAdmissionError(PreTradeCheckError):
     """Margin ratio, borrow APR, or risk admission constraints rejected task entry."""
 
 
+class StaleMarketDataError(ValueError):
+    """Known pre-send market-data wait; never evidence that an order was submitted."""
+
+
 class LeverageSetupError(PreTradeCheckError):
     """Missing/invalid risk tiers, size above published tier, or leverage unconfirmed."""
 

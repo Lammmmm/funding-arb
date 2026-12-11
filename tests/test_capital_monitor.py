@@ -662,7 +662,8 @@ def test_fastapi_account_capital_endpoints_okx_and_binance(tmp_path: Path) -> No
         assert Decimal(bn["negative_capacity"]["net_max_new_usdt"]) > Decimal("0")
 
 
-def test_capital_active_open_tasks_deduction_via_api(tmp_path: Path) -> None:
+@pytest.mark.parametrize('live', [False, True])
+def test_capital_active_open_tasks_deduction_via_api(tmp_path: Path, live) -> None:
     from funding_arb.server.app import _compute_active_open_tasks_remaining_usdt
     from funding_arb.server.schemas import TaskSnapshotResponse
 
@@ -736,8 +737,8 @@ def test_capital_active_open_tasks_deduction_via_api(tmp_path: Path) -> None:
     app = create_app(
         venue=VenueId.OKX,
         db_path=tmp_path / "okx_active.sqlite3",
-        server_env=Environment.DEMO,
-        credentials_provider=lambda: ExchangeCredentials("k", "s", "p", simulated=True),
+        server_env=Environment.LIVE if live else Environment.DEMO,
+        credentials_provider=lambda: ExchangeCredentials("k", "s", "p", simulated=not live),
         gateway_factory=_gw_factory,
         portfolio_gateway_factory=_gw_factory,
         dashboard_token="",
@@ -756,3 +757,21 @@ def test_capital_active_open_tasks_deduction_via_api(tmp_path: Path) -> None:
         assert Decimal(ded_cap["negative_capacity"]["net_max_new_usdt"]) == (
             Decimal(base_cap["negative_capacity"]["gross_max_new_usdt"]) - Decimal("600.00")
         )
+        if live:
+            from funding_arb.execution.market_snipe import MarketSnipeRequest
+            rt = app.state.runtimes[VenueId.OKX]
+            async def seed():
+                await rt.market_snipe.create(MarketSnipeRequest(task_id='mstestuma', ccy='UMA',
+                                                               target_notional_usdt=Decimal('1800')))
+                rt.market_snipe.tasks['mstestuma'].control = 'run'  # No runner or live order.
+                await rt.reservation_manager.restore_reservation('mstestuma', 'UMA', Decimal('1800'))
+                await rt.reservation_manager.restore_reservation('t-open-1', 'BTC', Decimal('600'))
+            client.portal.call(seed)
+            capital = client.get('/api/account/capital?refresh=false&target_margin_ratio=1.5&reserve_margin_pct=5').json()
+            assert Decimal(capital['params']['target_margin_ratio']) == Decimal('3.4')
+            assert Decimal(capital['params']['reserve_margin_pct']) == Decimal('8')
+            assert Decimal(capital['active_open_tasks_remaining_usdt']) == Decimal('2400')
+            assert capital['execution_policy']['post_open'] == '3.4'
+            # The task and its manager reservation are counted together once.
+            assert Decimal(capital['negative_capacity']['gross_max_new_usdt']) - Decimal(capital['negative_capacity']['net_max_new_usdt']) == Decimal('2400')
+            rt.market_snipe.tasks['mstestuma'].control = 'pause'

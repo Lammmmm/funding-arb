@@ -1,6 +1,7 @@
 """OKX V5 Unified Account Exchange Gateway implementation (Phase 1 primary target)."""
 
 import asyncio
+from collections.abc import Callable
 from contextlib import suppress
 from decimal import Decimal, InvalidOperation
 import time
@@ -1550,7 +1551,9 @@ class OkxExchangeGateway(BaseExchangeGateway):
             raise_for_okx_error(s_code, str(item.get("sMsg") or context))
         return item
 
-    async def place_order(self, req: OrderRequest) -> OrderState:
+    async def place_order(
+        self, req: OrderRequest, *, pre_submit_check: Callable[[], None] | None = None,
+    ) -> OrderState:
         """Submit a new Maker or Taker order."""
         meta = await self.get_instrument_meta(req.symbol, req.inst_type)
         spot_td_mode = "cash"
@@ -1570,7 +1573,10 @@ class OkxExchangeGateway(BaseExchangeGateway):
         elif req.tag in {"arbmaker", "arb_maker"}:
             self.ws.register_order_role(req.client_order_id, LegRole.MAKER)
 
-        data = await self.http.post("/api/v5/trade/order", body=payload, auth=True)
+        data = await self.http.post(
+            "/api/v5/trade/order", body=payload, auth=True,
+            **({"before_send": pre_submit_check} if pre_submit_check else {}),
+        )
         item = self._ensure_okx_item_ok(data, "place_order")
 
         placed_px = Decimal(payload["px"]) if "px" in payload else req.price
@@ -1782,6 +1788,15 @@ class OkxExchangeGateway(BaseExchangeGateway):
             },
             auth=True,
         )
+        if not data and inst_type == InstrumentType.MARGIN:
+            # Multi-currency cross spot auto-borrow orders are reported as SPOT
+            # by OKX even though the strategy correctly models a margin leg.
+            # Query only this exact order; genuine MARGIN fills are unchanged.
+            data = await self.http.get(
+                "/api/v5/trade/fills",
+                params={"instType": "SPOT", "instId": symbol, "ordId": ord_id},
+                auth=True,
+            )
         resolved_leg_type = leg_type or (
             LegType.PERP if inst_type == InstrumentType.PERP else LegType.SPOT
         )
