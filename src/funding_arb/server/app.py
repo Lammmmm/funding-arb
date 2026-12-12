@@ -533,8 +533,8 @@ def create_app(
             title: str,
             msg: str,
             _disp: ArbitrageAlertDispatcher = v_alerts,
-        ) -> None:
-            await _disp.notify_event(ev_type, title, msg)
+        ) -> bool:
+            return await _disp.notify_event(ev_type, title, msg)
 
         v_snipe_engine = BorrowSnipeEngine(
             store=v_store,

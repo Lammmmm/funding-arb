@@ -11,8 +11,10 @@ import re
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
+from datetime import datetime
 from typing import Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
@@ -120,6 +122,8 @@ class MarketOrder:
     audit_queued: bool = False
     real_fills: dict = field(default_factory=dict)
     error_code: str = ""
+    timings: dict[str, int] = field(default_factory=dict)
+    terminal_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
 
     @property
     def pending(self):
@@ -138,6 +142,7 @@ class MarketOrder:
             rejected=self.rejected,
             error=self.error,
             error_code=self.error_code,
+            timings=self.timings.copy(),
             audited=self.audited,
             reference_price=str(self.reference_price),
         )
@@ -335,6 +340,8 @@ class MarketSnipeEngine:
         self._subscribed: set[int] = set()
         self._initialized = False
         self._init_lock = asyncio.Lock()
+        self._closing = False
+        self._pending_posts: set[asyncio.Task] = set()
 
     @property
     def reconcile_blocked(self):
@@ -417,6 +424,7 @@ class MarketSnipeEngine:
                 row.get("audited", False),
                 D(row.get("reference_price", "0")),
                 error_code=row.get("error_code", ""),
+                timings=row.get('timings', {}),
             )
             t.orders[order.request.client_order_id] = order
             # Background snapshots can lag a durable order intent. Recover the
@@ -476,6 +484,9 @@ class MarketSnipeEngine:
         )
         for t in self.tasks.values():
             self._schedule_progress_alert(t)
+        if await self.store.pending_control_alerts():
+            self._progress_idle.clear()
+            self._progress_wakeup.set()
 
     async def create(self, req: MarketSnipeRequest):
         async with self._control_lock:
@@ -506,9 +517,13 @@ class MarketSnipeEngine:
                 t.status, t.error = "preparing", ""
                 t.completed_with_dust, t.completion_note = False, ""
                 t.set_phase("连接账户并核对原订单")
-                await self.store.put("tasks", t.task_id, t.payload())
+                await self._queue_control_alert(t, action)
                 t.runner = asyncio.create_task(self._run(t), name="market-snipe-" + t.task_id)
             elif action in {"pause", "stop"}:
+                if t.status in {'completed', 'stopped'} or (
+                    t.control == action and t.status in {'paused', 'pausing', 'stopping', 'reconciling'}
+                ):
+                    return t.snapshot()
                 t.control_version += 1
                 t.control = action
                 if not t.runner or t.runner.done():
@@ -519,7 +534,7 @@ class MarketSnipeEngine:
                 else:
                     t.status = "stopping" if action == "stop" else "pausing"
                 t.changed.set()
-                await self.store.put("tasks", t.task_id, t.payload())
+                await self._queue_control_alert(t, action)
             else:
                 raise ValueError("不支持的任务操作")
             return t.snapshot()
@@ -562,6 +577,42 @@ class MarketSnipeEngine:
             self._progress_idle.clear()
             self._progress_wakeup.set()
 
+    async def _queue_control_alert(self, t, action):
+        if not self.alert:
+            await self.store.put("tasks", t.task_id, t.payload())
+            return
+        labels = dict(
+            start="启动请求已接受",
+            resume="恢复请求已接受",
+            pause="暂停请求已接受",
+            stop="停止请求已接受",
+            auto_paused="任务异常暂停",
+            service_paused="服务退出，任务暂停",
+        )
+        event_id = uuid4().hex
+        stamp = datetime.fromtimestamp(now_ms() // 1000, ZoneInfo("Asia/Shanghai")).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
+        note = (
+            "正在核对原订单和执行风控；此通知不代表借币或成交成功。"
+            if action in {"start", "resume"}
+            else "已禁止新增抢币；已受理订单仍会继续确认并完成可执行对冲，保留已有持仓。"
+        )
+        payload = dict(
+            # The unique event key prevents the shared dispatcher cooldown from
+            # suppressing another genuine control of this task within 5 minutes.
+            event=f"market_snipe_{action}:{event_id}",
+            title=f"循环抢币 {t.ccy} · {labels[action]}",
+            detail=f"时间：{stamp}（北京时间）\n任务：{t.task_id}\n"
+            f"累计目标：{t.request.target_notional_usdt} USDT\n"
+            f"现货已成交：{t.spot_notional} USDT；已配对：{t.hedged_notional} USDT\n"
+            f"未对冲：{t.acc.confirmed_net_exposure_base} {t.ccy}；在途对冲：{t.acc.in_flight_hedge_qty_base} {t.ccy}\n"
+            f"状态：{t.status}\n{note}" + (f"\n原因：{t.error}" if action == "auto_paused" else ""),
+        )
+        await self.store.save_control_alert(t.task_id, t.payload(), event_id, payload)
+        self._progress_idle.clear()
+        self._progress_wakeup.set()
+
     async def _write_progress_alerts(self):
         # One independent sender keeps Telegram/network/storage off both order
         # paths. Each pass serves at most one milestone per coin for fairness.
@@ -569,6 +620,18 @@ class MarketSnipeEngine:
             await self._progress_wakeup.wait()
             self._progress_wakeup.clear()
             failed = False
+            if self.alert:
+                for event_id, payload in await self.store.pending_control_alerts():
+                    try:
+                        sent = await self.alert(payload['event'], payload['title'], payload['detail'])
+                        if sent is False:
+                            failed = True
+                            break
+                        await self.store.mark_control_alert_sent(event_id)
+                    except Exception as exc:
+                        failed = True
+                        logger.warning('Market snipe control alert retry: {}', type(exc).__name__)
+                        break
             for t in list(self.tasks.values()):
                 milestone = t.progress_alert_milestone + 1
                 threshold = milestone * PROGRESS_ALERT_USDT
@@ -602,7 +665,8 @@ class MarketSnipeEngine:
                 t.spot_notional >= (t.progress_alert_milestone + 1) * PROGRESS_ALERT_USDT
                 for t in self.tasks.values()
             )
-            if pending:
+            pending_control = self.alert and bool(await self.store.pending_control_alerts())
+            if pending or pending_control:
                 if failed:
                     await asyncio.sleep(1)
                 self._progress_wakeup.set()
@@ -626,8 +690,12 @@ class MarketSnipeEngine:
             self._notify(t)
 
     async def _write_audit(self):
+        carry = None
         while True:
-            table, tid, payload, key = await self._audit.get()
+            item = carry if carry is not None else await self._audit.get()
+            carry = None
+            table, tid, payload, key = item
+            batch = [item]
             try:
                 if table == "fetch_fills":
                     t = self.tasks[tid]
@@ -659,30 +727,54 @@ class MarketSnipeEngine:
                             break
                         await asyncio.sleep(0.1)
                     confirmed_fills = list(o.real_fills.values())
-                    for fill in confirmed_fills:
-                        await self.store.put(
-                            "fills",
-                            tid,
-                            dict(task_id=tid, fill=asdict(fill)),
-                            "|".join(map(str, fill.dedup_key)),
-                        )
                     if (
                         sum((f.fill_qty_base for f in confirmed_fills), ZERO)
                         < o.state.filled_qty_base
                     ):
                         raise RuntimeError("已成交订单暂未取得真实成交明细，保留订单等待对账")
+                    # Native fills share one durable commit; pre-POST intents
+                    # remain independent, strictly durable transactions.
+                    records = [
+                        ("fills", tid, dict(task_id=tid, fill=asdict(fill)),
+                         "|".join(map(str, fill.dedup_key)))
+                        for fill in confirmed_fills
+                    ]
+                    audited_payload = o.payload()
+                    audited_payload["audited"] = True
+                    records.append(("orders", tid, audited_payload, key))
+                    await self.store.put_many(records)
                     o.audited = True
-                    await self.store.put("orders", tid, o.payload(), key)
                 else:
-                    await self.store.put(table, tid, payload, key)
+                    # Batch ordinary WS audit rows without crossing a fill-audit
+                    # barrier. Snapshot live state at flush time to avoid regressions.
+                    while len(batch) < 128:
+                        try:
+                            following = self._audit.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                        if following[0] == "fetch_fills":
+                            carry = following
+                            break
+                        batch.append(following)
+                    records = []
+                    for row_table, row_tid, row_payload, row_key in batch:
+                        current = self.tasks[row_tid]
+                        if row_table == "orders":
+                            row_payload = current.orders[row_key].payload()
+                        elif row_table == "tasks":
+                            row_payload = current.payload()
+                        records.append((row_table, row_tid, row_payload, row_key))
+                    await self.store.put_many(records)
             except Exception as exc:
-                t = self.tasks[tid]
-                t.control, t.status, t.error = "pause", "error", f"审计落盘失败：{exc}"
-                self._notify(t)
+                for failed_tid in {row[1] for row in batch}:
+                    t = self.tasks[failed_tid]
+                    t.control, t.status, t.error = "pause", "error", f"审计落盘失败：{exc}"
+                    self._notify(t)
             finally:
                 if table == "fetch_fills":
                     self.tasks[tid].orders[key].audit_queued = False
-                self._audit.task_done()
+                for _ in batch:
+                    self._audit.task_done()
 
     def _execution_guard(self, t, o, price):
         if not self._initialized:
@@ -734,6 +826,12 @@ class MarketSnipeEngine:
             return
         o.state = replace(state, inst_type=o.request.inst_type)
         o.unknown = False
+        if self._initialized and state.filled_qty_base > ZERO:
+            o.timings.setdefault('first_fill_seen_ts_ms', now_ms())
+        if state.status.is_terminal:
+            if self._initialized:
+                o.timings.setdefault('terminal_seen_ts_ms', now_ms())
+            o.terminal_event.set()
         role = LegRole.MAKER if o.request.side == OrderSide.SELL else LegRole.TAKER
         leg = LegType.SPOT if role == LegRole.MAKER else LegType.PERP
         t.acc.apply_order_snapshot(o.state, leg_type=leg, leg_role=role)
@@ -750,6 +848,11 @@ class MarketSnipeEngine:
         t.activity_version += 1
         t.hedge_ready.set()
         self._notify(t)
+        if self._initialized and state.status.is_terminal:
+            # The runner can drain and cancel the hedge coroutine before its
+            # HTTP/confirmation await resumes. Audit terminal evidence here so
+            # finishing never depends on that coroutine getting another turn.
+            self._queue("fetch_fills", t, {}, o.request.client_order_id)
 
     def _account_fill(self, t, fill, persist=True):
         o = t.orders.get(fill.client_order_id)
@@ -764,6 +867,8 @@ class MarketSnipeEngine:
         )
         is_new = t.acc.record_fill(fill)
         if is_new:
+            if self._initialized:
+                o.timings.setdefault('first_fill_seen_ts_ms', now_ms())
             o.real_fills[fill.dedup_key] = fill
             self._execution_guard(t, o, fill.fill_price)
             t.activity_version += 1
@@ -914,6 +1019,23 @@ class MarketSnipeEngine:
         return avg
 
     async def _liquid_books(self, t, *, budget=None, hedge_qty=None):
+        if hedge_qty is not None:
+            # A spot fill has already established the hedge quantity. Only the
+            # perpetual ask is needed; a slow/missing spot book cannot block it.
+            book = self._cached_book(t, t.perp_symbol, InstrumentType.PERP)
+            if book is None:
+                book = await t.gw.get_orderbook(t.perp_symbol, InstrumentType.PERP, depth=20)
+            if not 0 <= now_ms() - book.ts_ms <= 1500 or not book.best_ask:
+                raise StaleMarketDataError('永续盘口过期或缺失，停止新增抢币并处理对冲')
+            try:
+                average = self.check_depth(book.asks, hedge_qty, t.request.max_slippage_bps, True)
+            except InsufficientDepth:
+                book = await t.gw.get_orderbook(t.perp_symbol, InstrumentType.PERP, depth=400)
+                if not 0 <= now_ms() - book.ts_ms <= 1500 or not book.best_ask:
+                    raise StaleMarketDataError('永续深度盘口过期或缺失')
+                average = self.check_depth(book.asks, hedge_qty, t.request.max_slippage_bps, True)
+            t.deep_books[(t.perp_symbol, InstrumentType.PERP)] = book
+            return None, book, average
         def validate(spot, perp):
             if budget is not None:
                 return self._entry_depth(t, budget, spot, perp)
@@ -951,6 +1073,7 @@ class MarketSnipeEngine:
             raise RuntimeError("订单结果未确认；冻结原订单 ID，禁止重复下单或对冲")
         # Real fill IDs refine cumulative snapshots, fees and restart dedup. This
         # audit is off the entry producer's critical path.
+        o.timings.setdefault('confirmed_ts_ms', now_ms())
         self._queue("orders", t, o.payload(), o.request.client_order_id)
         if not o.audited:
             self._queue("fetch_fills", t, {}, o.request.client_order_id)
@@ -981,6 +1104,7 @@ class MarketSnipeEngine:
             t.acc.lock_in_flight_hedge(cid, qty)
         # Intent/sequence must survive a crash BEFORE any order is sent.
         await self.store.save_intent(t.task_id, t.payload(), o.payload(), cid)
+        o.timings['intent_durable_ts_ms'] = now_ms()
         send_check = None
         if spot:
             try:
@@ -1039,29 +1163,56 @@ class MarketSnipeEngine:
                 )
                 self._queue("orders", t, o.payload(), cid)
                 raise
-        try:
-            state = await t.gw.place_order(
-                req, **({"pre_submit_check": send_check} if send_check else {})
-            )
-            self._account_order(t, o, state)
-        except GatewayError as exc:
-            o.error = str(exc)
-            o.error_code = exc.code or ""
-            if not spot:
-                self._fail_hedge(t, str(exc))
-            accounting = t.acc._orders.get((cid, req.inst_type, req.symbol))
-            has_fills = bool(o.state and o.state.filled_qty_base) or bool(
-                accounting and accounting.applied_qty_base
-            )
-            if not exc.outcome_unknown and not has_fills:
-                o.unknown, o.rejected = False, True
+        def before_send():
+            if send_check:
+                send_check()
+            o.timings['wire_send_ts_ms'] = now_ms()
+
+        async def post_order():
+            try:
+                state = await t.gw.place_order(req, pre_submit_check=before_send)
+                o.timings['http_return_ts_ms'] = now_ms()
+                self._account_order(t, o, state)
+            except GatewayError as exc:
+                o.timings['http_return_ts_ms'] = now_ms()
+                # A terminal private-stream fill is authoritative even if its
+                # slower HTTP acknowledgement times out or arrives out of order.
+                if o.state is not None and o.state.status == OrderStatus.FILLED:
+                    o.error_code = exc.code or ''
+                    return
+                o.error = str(exc)
+                o.error_code = exc.code or ""
                 if not spot:
-                    t.acc.release_in_flight_hedge(cid)
-                self._queue("orders", t, o.payload(), cid)
-                raise
-            # A timeout is never a rejection. Query the same ID; do not retry POST.
-        self._queue("orders", t, o.payload(), cid)
-        return await self._confirm(t, o)
+                    self._fail_hedge(t, str(exc))
+                accounting = t.acc._orders.get((cid, req.inst_type, req.symbol))
+                has_fills = bool(o.state and o.state.filled_qty_base) or bool(accounting and accounting.applied_qty_base)
+                if not exc.outcome_unknown and not has_fills:
+                    o.unknown, o.rejected = False, True
+                    if not spot:
+                        t.acc.release_in_flight_hedge(cid)
+                    raise
+            finally:
+                self._queue('orders', t, o.payload(), cid)
+
+        o.timings['submit_called_ts_ms'] = now_ms()
+        post = asyncio.create_task(post_order(), name='market-post-'+cid)
+        self._pending_posts.add(post)
+        def post_finished(job):
+            self._pending_posts.discard(job)
+            if not job.cancelled():
+                job.exception()  # Retrieve a late exception after authoritative WS completion.
+        post.add_done_callback(post_finished)
+        terminal = asyncio.create_task(o.terminal_event.wait())
+        try:
+            await asyncio.wait({post, terminal}, return_when=asyncio.FIRST_COMPLETED)
+            if post.done():
+                await post
+            # With only an OPEN acknowledgement, _confirm still queries the
+            # same ID and never counts acceptance as a completed capture.
+            return await self._confirm(t, o)
+        finally:
+            terminal.cancel()
+            await asyncio.gather(terminal, return_exceptions=True)
 
     async def _hedger(self, t):
         while not asyncio.current_task().cancelling():
@@ -1341,6 +1492,9 @@ class MarketSnipeEngine:
             await self._audit.join()
             await self.store.put("tasks", t.task_id, t.payload())
             self._notify(t)
+            if (t.status == 'paused' and t.error and t.control_version == control_version
+                    and not self._closing):
+                await self._queue_control_alert(t, 'auto_paused')
             if self.alert and t.status in {"completed", "error", "reconciling"}:
                 await self._send_alert(
                     t,
@@ -1377,15 +1531,22 @@ class MarketSnipeEngine:
                 await asyncio.wait_for(t.changed.wait(), timeout=0.1)
 
     async def shutdown(self):
+        self._closing = True
         for t in self.tasks.values():
-            if t.runner and not t.runner.done():
+            if t.runner and not t.runner.done() and t.control == 'run':
                 t.control = "pause"
                 t.changed.set()
+                await self._queue_control_alert(t, 'service_paused')
         jobs = [t.runner for t in self.tasks.values() if t.runner and not t.runner.done()]
         if jobs:
             _, pending = await asyncio.wait(jobs, timeout=15)
             for job in pending:
                 job.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        if self._pending_posts:
+            _, pending = await asyncio.wait(self._pending_posts, timeout=15)
+            for post in pending:
+                post.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
         await self._audit.join()
         if self._progress_worker:

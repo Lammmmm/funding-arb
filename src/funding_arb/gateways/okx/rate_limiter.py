@@ -43,6 +43,9 @@ OKX_RATE_LIMIT_RULES: dict[str, RateLimitRule] = {
     "order_read": RateLimitRule(max_requests=60, window_sec=2.0, is_write=False),
     "fills_read": RateLimitRule(max_requests=60, window_sec=2.0, is_write=False),
     "public_market": RateLimitRule(max_requests=20, window_sec=2.0, is_write=False),
+    # /market/books has its own 40/2s per-IP quota. Keep our existing
+    # conservative 20/2s ceiling, independently of funding/index/ticker scans.
+    "orderbook_read": RateLimitRule(max_requests=20, window_sec=2.0, is_write=False),
     "trade_write": RateLimitRule(max_requests=60, window_sec=2.0, is_write=True),
     "account_write": RateLimitRule(max_requests=5, window_sec=2.0, is_write=True),
 }
@@ -67,6 +70,8 @@ def classify_okx_endpoint_bucket(method: str, path: str) -> str:
 
     if m == "GET" and clean_path == "/api/v5/trade/order":
         return "order_read"
+    if m == "GET" and clean_path == "/api/v5/market/books":
+        return "orderbook_read"
     if m == "GET" and clean_path == "/api/v5/trade/fills":
         return "fills_read"
     if m == "GET":

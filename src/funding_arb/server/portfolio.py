@@ -2543,9 +2543,10 @@ class VenuePortfolioService:
                             open_slippage_source = "order_reference" if len(market_orders) == len(open_orders) else "mixed"
                         else:
                             open_slippage_usdt = open_slippage_bps = None
-                            warnings.append("成交明细或下单参考价尚未完整，开仓总成本暂不计算")
+                            warnings.append("成交明细或下单参考价尚未完整，执行滑点暂不计算")
                         if any(r.order.client_order_id in incomplete_market for r in market_orders):
                             open_spot_fee_usdt = open_perp_fee_usdt = open_total_fee_usdt = None
+                            warnings.append("成交明细尚未完整，开仓净成本暂不计算")
                         if len(market_orders) == len(open_orders):
                             warnings = [w for w in warnings if w != "本地成交明细缺失，无法精确计算吃单滑点"]
                 else:
@@ -2559,8 +2560,13 @@ class VenuePortfolioService:
 
         open_total_cost_usdt: Decimal | None = None
         open_total_cost_bps: Decimal | None = None
-        if open_total_fee_usdt is not None and open_slippage_usdt is not None:
-            open_total_cost_usdt = open_total_fee_usdt + open_slippage_usdt
+        # Entry VWAPs already include the execution slippage of both legs.
+        # Charge fees minus the directional entry spread, rather than charging
+        # reference-price slippage again and losing the sell-high/buy-low benefit.
+        # Missing reference prices only affect the execution diagnostic; missing
+        # fills still prevent a reliable entry-cost calculation.
+        if open_total_fee_usdt is not None and entry_basis_pnl_usdt is not None:
+            open_total_cost_usdt = open_total_fee_usdt - entry_basis_pnl_usdt
             denom_notional = max(open_spot_notional_usdt, open_perp_notional_usdt)
             if denom_notional > Decimal("0"):
                 open_total_cost_bps = open_total_cost_usdt / denom_notional * _BPS_MULTIPLIER

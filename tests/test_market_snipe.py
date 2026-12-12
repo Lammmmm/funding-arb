@@ -290,7 +290,8 @@ async def test_ack_not_fill_and_spot_producer_overlaps_hedger(tmp_path):
     assert t.spot_notional == 0 and t.hedged_notional == 0 and t.successes == 0
     gw.hold_spot.set()
     for _ in range(100):
-        if sum(r.side == OrderSide.SELL for r in gw.requests) == 2:
+        if (sum(r.side == OrderSide.SELL for r in gw.requests) == 2
+                and any(r.side == OrderSide.BUY for r in gw.requests)):
             break
         await asyncio.sleep(0.005)
     assert sum(r.side == OrderSide.SELL for r in gw.requests) == 2
@@ -1754,13 +1755,13 @@ async def test_progress_alert_waits_for_real_500_but_not_for_hedge_completion(tm
     gw._fill = partial
     await engine.control(t.task_id, "start")
     await asyncio.wait_for(first_half.wait(), 2)
-    assert t.spot_notional == 250 and engine.alert.await_count == 0
+    assert t.spot_notional == 250 and not any(c.args[0] == 'market_snipe_progress' for c in engine.alert.await_args_list)
     second_half.set()
     for _ in range(100):
         if any(c.args[0] == "market_snipe_progress" for c in engine.alert.await_args_list):
             break
         await asyncio.sleep(0.005)
-    assert engine.alert.await_count == 1
+    assert sum(c.args[0] == 'market_snipe_progress' for c in engine.alert.await_args_list) == 1
     assert t.spot_notional == 500 and t.acc.gross_taker_filled_base == 0
     gw.hold_hedge.set()
     assert (await finish_task(engine, t))["status"] == "completed"
@@ -1810,7 +1811,7 @@ async def test_sent_progress_survives_restart_without_duplicate_500_alert(tmp_pa
     gw.hold_spot.set()
     await finish_task(engine, t)
     await asyncio.wait_for(engine._progress_idle.wait(), 2)
-    assert t.spot_notional == 500 and engine.alert.await_count == 1
+    assert t.spot_notional == 500 and sum(c.args[0] == 'market_snipe_progress' for c in engine.alert.await_args_list) == 1
     await engine.shutdown()
     alert = AsyncMock()
     second = MarketSnipeEngine(

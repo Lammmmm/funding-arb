@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Funding-Arb · OKX 低敞口套利控制台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261211-market-groups" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261211-hide-opportunity-panels" />
 </head>
 <body>
   <header class="topbar">
@@ -746,7 +746,7 @@
         <label>未对冲敞口上限<input value="已禁用" disabled aria-label="本模块独立敞口上限已禁用" /></label>
         <button class="btn btn-primary" type="submit">创建任务</button>
       </form>
-      <p class="panel-desc">启动时一次性检查账户并预占全部剩余目标金额，循环期间不重复采样账户；继续或重启时重新校验。每个币累计现货实际成交每满 500 USDT 推送 Telegram，目标完成及对冲异常另行通知。尾部低于最小可执行量且对账通过时，标记已完成并保留真实尾差。独立敞口上限已禁用；每批仍检查盘口、滑点和交易限额，对冲失败立即暂停新增抢币。暂停／停止会先确认已受理订单并完成可执行对冲，保留已建仓位。费率和收益估算使用启动快照。</p>
+      <p class="panel-desc">启动时一次性检查账户并预占全部剩余目标金额，循环期间不重复采样账户；继续或重启时重新校验。启动／恢复、暂停／停止及异常暂停均推送 Telegram；每个币累计现货实际成交每满 500 USDT 推送，目标完成及对冲异常另行通知。尾部低于最小可执行量且对账通过时，标记已完成并保留真实尾差。独立敞口上限已禁用；每批仍检查盘口、滑点和交易限额，对冲失败立即暂停新增抢币。暂停／停止会先确认已受理订单并完成可执行对冲，保留已建仓位。费率和收益估算使用启动快照。</p>
       <div id="market-snipe-risk-result" class="inline-alert" hidden aria-live="polite"></div>
       <div id="market-snipe-rows" class="market-snipe-list" aria-live="polite"><p class="empty-cell">暂无循环市价抢币任务</p></div>
     </section>
@@ -1042,11 +1042,11 @@
             <div id="dm-pos-sum-interest" class="metric-val">--</div>
           </div>
           <div class="metric-cell">
-            <div class="metric-label">开仓总成本 (手续费+滑点)</div>
+            <div class="metric-label">开仓净成本对收益的影响</div>
             <div id="dm-pos-sum-open-cost" class="metric-val">--</div>
           </div>
           <div class="metric-cell exposure-highlight">
-            <div class="metric-label">净已实现收益 (资金费-利息-开仓成本)</div>
+            <div class="metric-label">净收益 (资金费-利息-开仓净成本，未计平仓)</div>
             <div id="dm-pos-sum-net" class="metric-val">--</div>
           </div>
         </div>
@@ -1098,7 +1098,8 @@
 
         <!-- 2. 开仓手续费与滑点总成本 -->
         <div class="detail-section" style="margin-top:10px">
-          <div class="detail-section-title">2. 开仓手续费与滑点总成本</div>
+          <div class="detail-section-title">2. 开仓手续费、入场价差与执行滑点</div>
+          <div class="panel-desc">开仓净成本 = 手续费 − 入场价差收益；高卖低买抵减成本，低卖高买增加成本。执行滑点按各腿成交价与下单参考价比较，正数为损耗、负数为改善，已包含在入场成交价中，不重复计入净成本。</div>
           <div class="premium-kpis">
             <div class="metric-cell">
               <div class="metric-label">现货 / 杠杆开仓手续费</div>
@@ -1113,11 +1114,15 @@
               <div id="dm-pos-total-fee" class="metric-val">--</div>
             </div>
             <div class="metric-cell">
-              <div class="metric-label">开仓滑点成本</div>
+              <div class="metric-label">执行滑点 (相对下单参考价)</div>
               <div id="dm-pos-slippage" class="metric-val">--</div>
             </div>
+            <div class="metric-cell">
+              <div class="metric-label">入场价差收益 / 损耗</div>
+              <div id="dm-pos-entry-spread" class="metric-val">--</div>
+            </div>
             <div class="metric-cell exposure-highlight">
-              <div class="metric-label">开仓总成本 (手续费+滑点)</div>
+              <div class="metric-label">开仓净成本 (手续费−入场价差收益)</div>
               <div id="dm-pos-total-cost" class="metric-val">--</div>
             </div>
             <div class="metric-cell">
@@ -1456,6 +1461,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261211-risk-budget"></script>
+  <script src="/static/app.js?v=20261211-signed-entry-cost"></script>
 </body>
 </html>

@@ -1814,6 +1814,14 @@ body {
 
 .v2-lock-input { width: 140px; min-width: 100px; }
 #v2-lock-result { overflow-wrap: anywhere; }
+/* Hide these dashboard panels while preserving their backend tasks and controls. */
+#v2-scan-panel,
+#v2-lock-panel,
+#spot-borrow-panel,
+#snipe-center-panel,
+#borrow-stats-panel {
+  display: none;
+}
 .market-snipe-list { display: grid; gap: 16px; }
 .market-snipe-list > .task-history-group { min-width: 0; }
 .market-snipe-list .task-group-hint { overflow-wrap: anywhere; }

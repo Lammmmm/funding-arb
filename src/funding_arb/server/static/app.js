@@ -1544,7 +1544,7 @@
 
     const errEl = document.getElementById("dm-error");
     errEl.classList.add("hidden");
-    document.getElementById("dm-pos-scope").textContent = "正在加载实盘借币利息、开仓手续费/滑点与资金费结算明细...";
+    document.getElementById("dm-pos-scope").textContent = "正在加载实盘借币利息、开仓手续费/入场价差与资金费结算明细...";
 
     const params = new URLSearchParams({
       perp_symbol: dm.perpSymbol,
@@ -1598,10 +1598,13 @@
           : "--";
 
       const openCostSumEl = document.getElementById("dm-pos-sum-open-cost");
-      openCostSumEl.className = `metric-val ${Number(d.open_total_cost_usdt || 0) > 0 ? "text-neg" : ""}`;
+      const openCost = d.open_total_cost_usdt;
+      const openCostImpact = openCost == null ? null : (String(openCost).startsWith("-")
+        ? String(openCost).slice(1) : `-${openCost}`);
+      openCostSumEl.className = `metric-val ${openCost == null ? "" : Number(openCost) > 0 ? "text-neg" : "text-pos"}`;
       openCostSumEl.textContent =
-        d.open_total_cost_usdt != null
-          ? `-${fmtUsdFixed(d.open_total_cost_usdt, 4)} U (${d.open_total_cost_bps || "--"} bps)`
+        openCostImpact != null
+          ? `${fmtUsdFixed(openCostImpact, 4, { signed: true })} U (净成本 ${d.open_total_cost_bps || "--"} bps)`
           : "--";
 
       const netSumEl = document.getElementById("dm-pos-sum-net");
@@ -1672,13 +1675,23 @@
               : d.open_slippage_source === "mixed"
                 ? "多策略成交记录"
                 : "未知";
-      document.getElementById("dm-pos-slippage").textContent =
+      const slippageEl = document.getElementById("dm-pos-slippage");
+      const slipDirection = Number(d.open_slippage_usdt) < 0 ? "有利滑点" : Number(d.open_slippage_usdt) > 0 ? "不利滑点" : "无滑点";
+      slippageEl.className = `metric-val ${d.open_slippage_usdt == null ? "" : Number(d.open_slippage_usdt) < 0 ? "text-pos" : Number(d.open_slippage_usdt) > 0 ? "text-neg" : ""}`;
+      slippageEl.textContent =
         d.open_slippage_usdt != null
-          ? `${fmtUsdFixed(d.open_slippage_usdt, 4)} U (${d.open_slippage_bps || "0.00"} bps · ${slipSrcLabel})`
+          ? `${fmtUsdFixed(d.open_slippage_usdt, 4, { signed: true })} U (${d.open_slippage_bps || "0.00"} bps · ${slipDirection} · ${slipSrcLabel})`
           : `-- (${slipSrcLabel})`;
-      document.getElementById("dm-pos-total-cost").textContent =
+      const entrySpreadEl = document.getElementById("dm-pos-entry-spread");
+      entrySpreadEl.className = `metric-val ${d.entry_basis_pnl_usdt == null ? "" : Number(d.entry_basis_pnl_usdt) >= 0 ? "text-pos" : "text-neg"}`;
+      entrySpreadEl.textContent = d.entry_basis_pnl_usdt != null
+        ? `${fmtUsdFixed(d.entry_basis_pnl_usdt, 4, { signed: true })} U (${Number(d.entry_basis_pnl_usdt) >= 0 ? "高卖低买收益" : "低卖高买损耗"})`
+        : "--";
+      const totalCostEl = document.getElementById("dm-pos-total-cost");
+      totalCostEl.className = `metric-val ${openCost == null ? "" : Number(openCost) > 0 ? "text-neg" : "text-pos"}`;
+      totalCostEl.textContent =
         d.open_total_cost_usdt != null
-          ? `${fmtUsdFixed(d.open_total_cost_usdt, 4)} U (${d.open_total_cost_bps || "--"} bps)`
+          ? `${fmtUsdFixed(d.open_total_cost_usdt, 4, { signed: true })} U (${d.open_total_cost_bps || "--"} bps)`
           : "--";
       document.getElementById("dm-pos-vwap-basis").textContent =
         d.spot_open_vwap && d.perp_open_vwap

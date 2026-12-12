@@ -489,7 +489,8 @@ async def test_pair_detail_negative_arb_computes_interest_fees_sweep_slippage_an
         assert detail.interest_bill_count == 2
         assert Decimal(detail.accrued_interest_base) == Decimal("0.25000000")
 
-        # 2. Open fees + sweep slippage: 0.40 + 0.25 = 0.65 fees, 0.50 sweep -> 1.15 total
+        # Actual entry spread already includes the 0.50 sweep loss.
+        # Fees 0.65 minus entry spread (0.10 - 0.1001) * 5000 = 1.15.
         assert detail.open_orders_found is True
         assert Decimal(detail.open_spot_fee_usdt) == Decimal("0.400000")
         assert Decimal(detail.open_perp_fee_usdt) == Decimal("0.250000")
@@ -585,7 +586,8 @@ async def test_pair_detail_prefers_hedge_metrics_and_handles_missing_credentials
         )
         assert detail.open_slippage_source == "hedge_metrics"
         assert Decimal(detail.open_slippage_usdt) == Decimal("0.300000")
-        assert Decimal(detail.open_total_cost_usdt) == Decimal("0.500000")
+        # A single leg cannot establish a paired entry spread or net cost.
+        assert detail.open_total_cost_usdt is None
         assert detail.realized_funding_usdt is None
         assert detail.paid_interest_usdt is None
         assert any("未配置账户" in w for w in detail.warnings)
@@ -624,7 +626,7 @@ def test_api_pair_detail_endpoint_and_frontend_position_mode(tmp_path: Path) -> 
         )
         assert captured.status_code == 200
         assert captured.json()["open_orders_found"]
-        assert Decimal(captured.json()["open_total_cost_usdt"]) == Decimal("8.15")
+        assert Decimal(captured.json()["open_total_cost_usdt"]) == Decimal("5.65")
 
         html = client.get("/").text
         js = client.get("/static/app.js").text
@@ -647,7 +649,67 @@ def OrderPurpose_TAKER():
     return OrderPurpose.TAKER
 
 
-async def _capture_history(store, *, opened, tid="capture", reference=True, complete=True):
+@pytest.mark.asyncio
+@pytest.mark.parametrize("direction", [ArbDirection.POSITIVE, ArbDirection.NEGATIVE])
+@pytest.mark.parametrize("buy_price,sell_price,spread,cost", [
+    ("100", "101", "1.5", "-0.85"),
+    ("101", "100", "-1.5", "2.15"),
+    ("100", "100", "0", "0.65"),
+])
+async def test_entry_cost_uses_direction_and_paired_quantity(
+    tmp_path, direction, buy_price, sell_price, spread, cost
+):
+    store = SqliteStateStore(tmp_path / "direction.sqlite3")
+    await store.initialize()
+    try:
+        await store.save_task_config(
+            "entry", "{}", state=TaskState.COMPLETED, venue=VenueId.OKX,
+            spot_symbol="ALGO-USDT", perp_symbol="ALGO-USDT-SWAP",
+            direction=direction, action=ArbAction.OPEN, maker_leg=LegType.SPOT,
+        )
+        spot_buy = direction == ArbDirection.POSITIVE
+        for is_spot, qty, is_buy, fee in [
+            (True, "2", spot_buy, "0.4"), (False, "1.5", not spot_buy, "0.25")
+        ]:
+            await store.save_order_record(PersistedOrderRecord(
+                task_id="entry",
+                order=OrderState(
+                    client_order_id="spot" if is_spot else "perp",
+                    exchange_order_id="ex-spot" if is_spot else "ex-perp",
+                    venue=VenueId.OKX,
+                    symbol="ALGO-USDT" if is_spot else "ALGO-USDT-SWAP",
+                    inst_type=InstrumentType.SPOT if is_spot else InstrumentType.PERP,
+                    side=OrderSide.BUY if is_buy else OrderSide.SELL,
+                    order_type=OrderType.MARKET, price=None,
+                    qty_base=Decimal(qty), filled_qty_base=Decimal(qty),
+                    avg_fill_price=Decimal(buy_price if is_buy else sell_price),
+                    fee_paid=Decimal(fee), fee_ccy="USDT", status=OrderStatus.FILLED,
+                    created_ts_ms=now_ms() - 1000,
+                ),
+                leg_type=LegType.SPOT if is_spot else LegType.PERP,
+                leg_role=LegRole.MAKER if is_spot else LegRole.TAKER,
+                purpose=OrderPurpose_MAKER() if is_spot else OrderPurpose_TAKER(),
+            ))
+        svc = OkxPortfolioService(
+            env=Environment.LIVE, simulated=False,
+            credentials_provider=lambda: ExchangeCredentials("", "", "", simulated=False),
+            state_store=store,
+        )
+        detail = await svc.get_portfolio_pair_detail(
+            perp_symbol="ALGO-USDT-SWAP", direction=direction,
+        )
+        assert Decimal(detail.entry_basis_pnl_usdt) == Decimal(spread)
+        assert Decimal(detail.open_total_cost_usdt) == Decimal(cost)
+        # No fabricated execution slippage when historic references are unavailable.
+        assert detail.open_slippage_usdt is None
+    finally:
+        await store.close()
+
+
+async def _capture_history(
+    store, *, opened, tid="capture", reference=True, complete=True,
+    spot_price="0.10", perp_price="0.101",
+):
     await store.put(
         "tasks",
         tid,
@@ -659,8 +721,8 @@ async def _capture_history(store, *, opened, tid="capture", reference=True, comp
         ),
     )
     for leg, price, ref, side, fee in [
-        ("spot", "0.10", "0.101", OrderSide.SELL, "0.4"),
-        ("perp", "0.101", "0.1005", OrderSide.BUY, "0.25"),
+        ("spot", spot_price, "0.101", OrderSide.SELL, "0.4"),
+        ("perp", perp_price, "0.1005", OrderSide.BUY, "0.25"),
     ]:
         cid = f"{tid}-{leg}"
         order = OrderState(
@@ -715,13 +777,24 @@ async def _capture_history(store, *, opened, tid="capture", reference=True, comp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reference,complete", [(True, True), (False, True), (True, False)])
+@pytest.mark.parametrize("spot_price,perp_price,slippage,spread,cost,net", [
+    ("0.10", "0.101", "7.5", "-5", "5.65", "4.25"),
+    ("0.102", "0.099", "-12.5", "15", "-14.35", "24.25"),
+    ("0.102", "0.101", "-2.5", "5", "-4.35", "14.25"),
+    ("0.10", "0.099", "-2.5", "5", "-4.35", "14.25"),
+    # Both fills worse than their own references, yet sell-high/buy-low overall.
+    ("0.1009", "0.1006", "1", "1.5", "-0.85", "10.75"),
+])
 async def test_capture_pair_cost_uses_real_fills_and_actual_opening_window(
-    tmp_path, reference, complete
+    tmp_path, reference, complete, spot_price, perp_price, slippage, spread, cost, net
 ):
     opened = now_ms() - 3600000
     market = MarketSnipeStore(tmp_path / "capture.sqlite3")
     await market.initialize()
-    await _capture_history(market, opened=opened, reference=reference, complete=complete)
+    await _capture_history(
+        market, opened=opened, reference=reference, complete=complete,
+        spot_price=spot_price, perp_price=perp_price,
+    )
     # A task with no fills must not change the opening timestamp.
     await market.put(
         "tasks",
@@ -784,21 +857,24 @@ async def test_capture_pair_cost_uses_real_fills_and_actual_opening_window(
     assert d.opened_since_ts_ms == opened
     assert d.bill_scope_label == "本次持仓周期（自开仓时间起）"
     assert Decimal(d.paid_interest_base) == 1 and d.interest_bill_count == 1
-    assert Decimal(d.spot_open_vwap) == Decimal("0.10")
-    if reference and complete:
+    assert Decimal(d.spot_open_vwap) == Decimal(spot_price)
+    if complete:
         assert Decimal(d.open_total_fee_usdt) == Decimal("0.65")  # Not snapshot's 198.
-        assert Decimal(d.open_slippage_usdt) == Decimal("7.5")  # Both market legs.
-        assert Decimal(d.open_total_cost_usdt) == Decimal("8.15")
-        assert Decimal(d.net_realized_carry_usdt) == Decimal("1.75")
-        assert d.open_slippage_source == "order_reference"
-        assert not d.warnings
+        assert Decimal(d.entry_basis_pnl_usdt) == Decimal(spread)
+        assert Decimal(d.open_total_cost_usdt) == Decimal(cost)
+        assert Decimal(d.net_realized_carry_usdt) == Decimal(net)
+        if reference:
+            assert Decimal(d.open_slippage_usdt) == Decimal(slippage)  # Both market legs.
+            assert d.open_slippage_source == "order_reference"
+            assert not d.warnings
+        else:
+            # Entry accounting needs actual fills, not historic quote snapshots.
+            assert d.open_slippage_usdt is None
+            assert any("执行滑点暂不计算" in w for w in d.warnings)
     else:
         assert d.open_total_cost_usdt is None and d.net_realized_carry_usdt is None
-        if complete:
-            assert Decimal(d.open_total_fee_usdt) == Decimal("0.65")
-        else:
-            assert d.open_total_fee_usdt is None
-        assert any("总成本暂不计算" in w for w in d.warnings)
+        assert d.open_total_fee_usdt is None
+        assert any("净成本暂不计算" in w for w in d.warnings)
 
 
 @pytest.mark.asyncio
@@ -864,7 +940,7 @@ async def test_capture_history_resets_after_legacy_close_and_deduplicates_orders
         assert d.opened_since_ts_ms == opened + 2000
         assert d.open_spot_order_count == d.open_perp_order_count == 1
         assert Decimal(d.open_total_fee_usdt) == Decimal("0.65")
-        assert Decimal(d.open_total_cost_usdt) == Decimal("8.15")
+        assert Decimal(d.open_total_cost_usdt) == Decimal("5.65")
         opposite = await svc.get_portfolio_pair_detail(
             perp_symbol="ALGO-USDT-SWAP",
             direction=ArbDirection.POSITIVE,

@@ -54,7 +54,13 @@ class ArbitrageAlertDispatcher:
         key = dedup_key or f"{event_type}:{title}"
         if not self._can_send(key, cooldown_sec=cooldown_sec):
             return False
-        await self.notifier.send_alert(title=title, message=message, severity=severity)
+        stamp = self._last_sent_mono[key]
+        try:
+            await self.notifier.send_alert(title=title, message=message, severity=severity)
+        except Exception:
+            if self._last_sent_mono.get(key) == stamp:
+                self._last_sent_mono.pop(key, None)
+            raise
         return True
 
     async def notify_high_yield_opportunity(

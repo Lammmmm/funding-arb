@@ -30,11 +30,19 @@ class MarketSnipeStore:
                 CREATE TABLE IF NOT EXISTS market_snipe_alerts(
                     task_id TEXT NOT NULL, milestone INTEGER NOT NULL, payload TEXT NOT NULL,
                     sent INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(task_id,milestone));
+                CREATE TABLE IF NOT EXISTS market_snipe_lifecycle_alerts(
+                    event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL,
+                    payload TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0);
             """)
 
     async def put(self, table: str, task_id: str, payload: dict, key: str | None = None):
         encoded = json.dumps(payload, default=str, ensure_ascii=False, separators=(",", ":"))
         await asyncio.to_thread(self._put, table, task_id, encoded, key)
+
+    async def put_many(self, records):
+        encoded = [(table, tid, json.dumps(payload, default=str, ensure_ascii=False, separators=(',', ':')), key)
+                   for table, tid, payload, key in records]
+        await asyncio.to_thread(self._put_many, encoded)
 
     async def save_intent(self, task_id, task_payload, order_payload, client_id):
         encoded = [
@@ -55,22 +63,65 @@ class MarketSnipeStore:
             )
 
     def _put(self, table, task_id, encoded, key):
+        self._put_many([(table, task_id, encoded, key)])
+
+    def _put_many(self, records):
         tables = {
             "tasks": "market_snipe_tasks",
             "orders": "market_snipe_orders",
             "fills": "market_snipe_fills",
         }
-        name = tables[table]
         with self._lock, sqlite3.connect(self.path, timeout=5) as db:
-            if table == "tasks":
-                db.execute(f"INSERT OR REPLACE INTO {name} VALUES (?,?)", (task_id, encoded))
-            elif table == "orders":
-                db.execute(f"INSERT OR REPLACE INTO {name} VALUES (?,?,?)", (task_id, key, encoded))
-            else:
-                db.execute(f"INSERT OR IGNORE INTO {name} VALUES (?,?,?)", (task_id, key, encoded))
+            for table, task_id, encoded, key in records:
+                name = tables[table]
+                if table == "tasks":
+                    db.execute(f"INSERT OR REPLACE INTO {name} VALUES (?,?)", (task_id, encoded))
+                elif table == "orders":
+                    db.execute(f"INSERT OR REPLACE INTO {name} VALUES (?,?,?)", (task_id, key, encoded))
+                else:
+                    db.execute(f"INSERT OR IGNORE INTO {name} VALUES (?,?,?)", (task_id, key, encoded))
 
     async def load(self):
         return await asyncio.to_thread(self._load)
+
+    async def save_control_alert(self, task_id, task_payload, event_id, alert_payload):
+        encoded_task = json.dumps(task_payload, default=str, ensure_ascii=False)
+        encoded_alert = json.dumps(alert_payload, ensure_ascii=False)
+        await asyncio.to_thread(
+            self._save_control_alert, task_id, encoded_task, event_id, encoded_alert
+        )
+
+    def _save_control_alert(self, task_id, task_payload, event_id, alert_payload):
+        # The accepted control and its notification survive the same commit.
+        with self._lock, sqlite3.connect(self.path, timeout=5) as db:
+            db.execute(
+                "INSERT OR REPLACE INTO market_snipe_tasks VALUES (?,?)", (task_id, task_payload)
+            )
+            db.execute(
+                "INSERT OR IGNORE INTO market_snipe_lifecycle_alerts VALUES (?,?,?,0)",
+                (event_id, task_id, alert_payload),
+            )
+
+    async def pending_control_alerts(self):
+        return await asyncio.to_thread(self._pending_control_alerts)
+
+    def _pending_control_alerts(self):
+        with self._lock, sqlite3.connect(self.path, timeout=5) as db:
+            return [
+                (r[0], json.loads(r[1]))
+                for r in db.execute(
+                    "SELECT event_id,payload FROM market_snipe_lifecycle_alerts WHERE sent=0 ORDER BY rowid LIMIT 100"
+                )
+            ]
+
+    async def mark_control_alert_sent(self, event_id):
+        await asyncio.to_thread(self._mark_control_alert_sent, event_id)
+
+    def _mark_control_alert_sent(self, event_id):
+        with self._lock, sqlite3.connect(self.path, timeout=5) as db:
+            db.execute(
+                "UPDATE market_snipe_lifecycle_alerts SET sent=1 WHERE event_id=?", (event_id,)
+            )
 
     async def load_pair_history(self, ccy: str):
         """Read one pair's executions without scanning rejected intents or blocking the event loop."""

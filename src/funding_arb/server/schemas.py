@@ -1078,9 +1078,12 @@ class PortfolioPairDetailResponse(BaseModel):
     open_spot_fee_usdt: str | None = None
     open_perp_fee_usdt: str | None = None
     open_total_fee_usdt: str | None = None
+    # Execution versus order reference: positive = loss, negative = improvement.
+    # Diagnostic only; the actual entry spread already includes this effect.
     open_slippage_usdt: str | None = None
     open_slippage_bps: str | None = None
     open_slippage_source: str = "unavailable"
+    # Fees minus directional entry spread PnL (negative cost = net entry benefit).
     open_total_cost_usdt: str | None = None
     open_total_cost_bps: str | None = None
     spot_open_vwap: str | None = None
@@ -1099,4 +1102,5 @@ class PortfolioPairDetailResponse(BaseModel):
     estimated_next_funding_usdt: str | None = None
 
     # Summary
+    # Includes entry spread; excludes closing costs and subsequent basis changes.
     net_realized_carry_usdt: str | None = None
