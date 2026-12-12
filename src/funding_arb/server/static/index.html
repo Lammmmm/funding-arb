@@ -737,6 +737,7 @@
 
     <section class="panel panel-v2-full" id="market-snipe-panel">
       <div class="panel-header"><h2>OKX 循环市价抢币套利</h2><button id="market-snipe-refresh" class="btn btn-secondary btn-sm" type="button">刷新任务</button></div>
+      <p class="panel-desc">最多同时运行 3 个不同币种的循环任务，共享账户保证金预算；同币种保持互斥。新任务启动采样时，其余任务短暂等待新增订单，已成交敞口继续对冲。未知订单须完成核对后解除拦截。</p>
       <p class="panel-desc">现货杠杆市价卖出自动借币，按实际成交币数立即永续市价做多。500 → 1,000 → 2,000 → 4,000…；仅借币池库存不足重置为 500 重试。临时盘口深度不足时保留当前批次自动等待，恢复后继续，末笔按剩余目标执行。金额均为单边配对本金。</p>
       <form id="market-snipe-form" class="inline-filter-bar">
         <label>币种<input name="ccy" placeholder="如 ZETA" maxlength="24" required /></label>
