@@ -288,3 +288,17 @@ async def test_reconciliation_requires_explicit_empty_data_list(payload):
             with pytest.raises(GatewayError,match='explicit data list'):
                 await client.get('/api/v5/trade/fills-history',auth=True,require_data_list=True)
     finally:await client.close()
+
+
+@pytest.mark.asyncio
+async def test_empty_restarted_task_does_not_starve_later_unknown_recovery(tmp_path):
+    engine,gw,risk,t,o=await idle_unknown_task(tmp_path)
+    try:
+        snap=await engine.create(MarketSnipeRequest(ccy='ETH',target_notional_usdt=D(3000)))
+        empty=engine.tasks[snap['task_id']]
+        empty.status='reconciling';empty.baseline_spot=empty.baseline_perp=D(0)
+        engine.tasks={empty.task_id:empty,t.task_id:t}
+        await engine.reconcile_inactive()
+        assert t.status=='paused' and not o.pending
+        assert risk.finish.await_count==1 and not gw.requests
+    finally:await engine.shutdown()

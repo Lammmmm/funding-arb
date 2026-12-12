@@ -617,11 +617,10 @@ class MarketSnipeEngine:
                     ledger.unlock_executor(t.task_id)
 
     async def reconcile_inactive(self):
-        """One idle task per monitoring cycle; preserve all ambiguous outcomes."""
+        """Check idle tasks without letting an ineligible record starve others."""
         for t in self.tasks.values():
             if t.status == "reconciling" and (t.runner is None or t.runner.done()):
                 await self.reconcile_task(t.task_id)
-                break
 
     def list_tasks(self):
         return [
