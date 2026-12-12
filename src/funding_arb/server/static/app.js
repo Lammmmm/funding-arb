@@ -4697,6 +4697,7 @@
           <div class="panel-header"><div><strong>${value(t.ccy)}</strong> <span class="tag tag-info">${value(t.status === "completed" && t.completed_with_dust ? "已完成（微小尾差）" : labels[t.status] || t.status)}</span><span class="text-muted mono"> ${value(t.task_id)}</span></div>
             <div class="row-actions"><button class="btn btn-secondary btn-sm" data-market-risk="${value(t.task_id)}">实际风控</button>${!done && idle ? `<button class="btn btn-primary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="${t.status === "draft" ? "start" : "resume"}">${t.status === "draft" ? "启动实盘" : "核对并继续"}</button>` : ""}
               ${!done && !idle ? `<button class="btn btn-secondary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="pause">暂停</button>` : ""}
+              ${t.status === "reconciling" ? `<button class="btn btn-secondary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="reconcile">只核对原订单</button>` : ""}
               ${!done ? `<button class="btn btn-secondary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="stop">停止</button>` : ""}</div></div>
           <div class="market-snipe-grid">
             ${metric("当前 / 下一批 (USDT)", `${t.current_batch_usdt} / ${t.next_batch_usdt}`)}

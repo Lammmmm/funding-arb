@@ -49,6 +49,9 @@ class MarketSnipeRisk:
         self._frames = {}
         self._approvals = {}
         self._admission_lock = asyncio.Lock()
+        self._sample_lock = asyncio.Lock()
+        self._sampling_owner = None
+        self._tasks = {}
 
     def _cfg(self):
         return self.risk_config_provider()
@@ -59,6 +62,7 @@ class MarketSnipeRisk:
         # Acquire before recovery or hedger startup, not merely before entries:
         # two recovering processes must not hedge the same persisted fills.
         self.ledger.lock_executor(t.task_id)
+        self._tasks[t.task_id] = t
         self._approvals.pop(t.task_id, None)
         self._frames.pop(t.task_id, None)
 
@@ -78,6 +82,8 @@ class MarketSnipeRisk:
         return approval["report"]
 
     def validate_entry(self, t, spot, perp):
+        if self._sampling_owner not in (None, t.task_id):
+            raise StaleMarketDataError("其他循环任务正在启动采样，等待采样完成后自动继续")
         cfg = self._cfg()
         if cfg.pause_new_tasks or cfg.reduce_only_mode or self.ledger.snapshot()["reducing"]:
             raise AdmissionDenied("风控状态已变化，停止新增抢币")
@@ -112,7 +118,41 @@ class MarketSnipeRisk:
         target = next(c for c in f.coins if c.symbol == t.ccy)
         t.entry_fee_rate = max(ZERO, target.fee)
 
+    async def wait_entry(self, t):
+        while self._sampling_owner not in (None, t.task_id):
+            if t.control != "run" or t.hedge_failed:
+                return
+            await asyncio.sleep(0.02)
+
     async def _frame(self, t):
+        # Briefly fence new entries while collecting an account-wide frame.
+        # Independent hedgers keep running so already filled legs can settle.
+        async with self._sample_lock:
+            self._sampling_owner = t.task_id
+            try:
+                deadline = now_ms() + 15000
+                while any(
+                    other.task_id != t.task_id
+                    and (other.pending or other.acc.in_flight_hedge_qty_base)
+                    for other in self._tasks.values()
+                ):
+                    if now_ms() > deadline:
+                        raise AdmissionDenied("其他任务原订单或对冲尚未终结，启动采样等待超时")
+                    await asyncio.sleep(0.02)
+                for _ in range(2):
+                    released = self.ledger.snapshot()["released"] if self.ledger is not None else 0
+                    previous = self._frames.get(t.task_id)
+                    if previous is not None and previous[0].ts_ms <= released:
+                        self._frames.pop(t.task_id, None)
+                    frame = await self._collect_frame(t)
+                    if self.ledger is None or released == self.ledger.snapshot()["released"]:
+                        return frame
+                    self._frames.pop(t.task_id, None)
+                raise AdmissionDenied("采样期间其他任务释放预占，请重新评估")
+            finally:
+                self._sampling_owner = None
+
+    async def _collect_frame(self, t):
         previous = self._frames.get(t.task_id)
         if previous is not None:
             collected = previous[3] if len(previous) > 3 else previous[0].ts_ms
@@ -455,9 +495,11 @@ class MarketSnipeRisk:
             raise AdmissionDenied("仍有可执行的未对冲敞口")
         # Releasing a completed task's reservation must invalidate every older
         # cached account frame that could otherwise miss its new positions.
-        self._frames.clear()
-        await self.reservations.release(t.task_id, t.ccy)
-        if self.ledger:
-            await asyncio.to_thread(self.ledger.release, t.task_id, now_ms())
-            self.ledger.unlock_executor(t.task_id)
-        self._approvals.pop(t.task_id, None)
+        async with self._admission_lock:
+            self._frames.clear()
+            await self.reservations.release(t.task_id, t.ccy)
+            if self.ledger:
+                await asyncio.to_thread(self.ledger.release, t.task_id, now_ms())
+                self.ledger.unlock_executor(t.task_id)
+            self._approvals.pop(t.task_id, None)
+            self._tasks.pop(t.task_id, None)

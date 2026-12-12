@@ -34,12 +34,14 @@ from funding_arb.core.exceptions import GatewayError, StaleMarketDataError
 from funding_arb.core.precision import base_qty_to_exchange_size
 from funding_arb.core.types import FillEvent, OrderRequest, OrderState, now_ms
 from funding_arb.execution.accumulator import ExposureAccumulator
+from funding_arb.gateways.okx.order_evidence import verify_empty_entry
 from funding_arb.storage.market_snipe import MarketSnipeStore
 
 D = Decimal
 ZERO = D("0")
 INITIAL_BATCH = D("500")
 PROGRESS_ALERT_USDT = D("500")
+MAX_CONCURRENT_MARKET_TASKS = 3
 
 
 class InsufficientDepth(ValueError):
@@ -123,6 +125,7 @@ class MarketOrder:
     real_fills: dict = field(default_factory=dict)
     error_code: str = ""
     timings: dict[str, int] = field(default_factory=dict)
+    reconciliation: dict = field(default_factory=dict)
     terminal_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
 
     @property
@@ -143,6 +146,7 @@ class MarketOrder:
             error=self.error,
             error_code=self.error_code,
             timings=self.timings.copy(),
+            reconciliation=self.reconciliation.copy(),
             audited=self.audited,
             reference_price=str(self.reference_price),
         )
@@ -342,6 +346,7 @@ class MarketSnipeEngine:
         self._init_lock = asyncio.Lock()
         self._closing = False
         self._pending_posts: set[asyncio.Task] = set()
+        self._reconciliation_locks: dict[str, asyncio.Lock] = {}
 
     @property
     def reconcile_blocked(self):
@@ -425,6 +430,7 @@ class MarketSnipeEngine:
                 D(row.get("reference_price", "0")),
                 error_code=row.get("error_code", ""),
                 timings=row.get('timings', {}),
+                reconciliation=row.get('reconciliation', {}),
             )
             t.orders[order.request.client_order_id] = order
             # Background snapshots can lag a durable order intent. Recover the
@@ -506,6 +512,8 @@ class MarketSnipeEngine:
             return t.snapshot()
 
     async def control(self, task_id, action):
+        if action == "reconcile":
+            return await self.reconcile_task(task_id)
         async with self._control_lock:
             t = self.tasks[task_id]
             if action in {"start", "resume"}:
@@ -513,6 +521,16 @@ class MarketSnipeEngine:
                     raise ValueError("已结束任务不能再次启动")
                 if t.runner and not t.runner.done():
                     raise ValueError("上一轮仍在完成成交确认或对冲，请等待")
+                reconciliation_lock = self._reconciliation_locks.get(task_id)
+                if reconciliation_lock is not None and reconciliation_lock.locked():
+                    raise ValueError("正在只读核对原订单，请等待对账完成")
+                active = [other for other in self.tasks.values()
+                          if other.runner is not None and not other.runner.done()]
+                if len(active) >= MAX_CONCURRENT_MARKET_TASKS:
+                    raise ValueError(
+                        f"最多同时运行 {MAX_CONCURRENT_MARKET_TASKS} 个循环任务；"
+                        f"当前运行：{'、'.join(other.ccy for other in active)}"
+                    )
                 t.control, t.hedge_failed = "run", False
                 t.status, t.error = "preparing", ""
                 t.completed_with_dust, t.completion_note = False, ""
@@ -538,6 +556,72 @@ class MarketSnipeEngine:
             else:
                 raise ValueError("不支持的任务操作")
             return t.snapshot()
+
+    async def reconcile_task(self, task_id):
+        """Settle an idle original intent with GETs only; never resume or hedge."""
+        t = self.tasks[task_id]
+        lock = self._reconciliation_locks.setdefault(task_id, asyncio.Lock())
+        async with lock:
+            if (t.runner is not None and not t.runner.done()) or t.control == "run":
+                raise ValueError("任务运行中，请先暂停并等待当前订单终结")
+            if (t.status != "reconciling" or t.baseline_spot != ZERO
+                    or t.baseline_perp != ZERO or t.acc.gross_maker_filled_base
+                    or t.acc.gross_taker_filled_base or t.acc.in_flight_hedge_qty_base):
+                return t.snapshot()
+            proven = [o for o in t.orders.values()
+                      if o.reconciliation.get("kind") == "verified_empty_entry" and o.rejected]
+            if len(t.pending) == 1:
+                order = t.pending[0]
+            elif not t.pending and len(proven) == 1:
+                order = proven[0]  # Recover a crash after proof commit, before budget release.
+            else:
+                return t.snapshot()
+            if order.request.side != OrderSide.SELL or order.state is not None:
+                return t.snapshot()
+            acquire = getattr(self.risk, "acquire_task", None)
+            if acquire:
+                acquire(t)
+            try:
+                t.gw = await self.gateway_provider()
+                proof = order.reconciliation or await verify_empty_entry(
+                    t.gw, t.spot_symbol, order.request.client_order_id, order.sent_ts_ms,
+                )
+                if proof is None:
+                    return t.snapshot()
+                t.spot_meta, t.perp_meta = await asyncio.gather(
+                    t.gw.get_instrument_meta(t.spot_symbol, InstrumentType.MARGIN),
+                    t.gw.get_instrument_meta(t.perp_symbol, InstrumentType.PERP),
+                )
+                previous = (order.reconciliation, order.unknown, order.rejected,
+                            order.error_code, order.error)
+                order.reconciliation = proof
+                order.unknown, order.rejected = False, True
+                order.error_code = "VERIFIED_NO_EXECUTION"
+                order.error = "只读对账已核实无成交、无挂单、无持仓；原请求保留，不重复提交"
+                # Evidence must survive before releasing either risk reservation.
+                try:
+                    await self.store.put("orders", t.task_id, order.payload(), order.request.client_order_id)
+                except BaseException:
+                    (order.reconciliation, order.unknown, order.rejected,
+                     order.error_code, order.error) = previous
+                    raise
+                await self.risk.finish(t)
+                t.status = "stopped" if t.control == "stop" else "paused"
+                t.error = "已核实历史请求未产生仓位，已解除对账拦截；任务保持暂停，继续需手动恢复"
+                await self.store.put("tasks", t.task_id, t.payload())
+                self._notify(t)
+                return t.snapshot()
+            finally:
+                ledger = getattr(self.risk, "ledger", None)
+                if ledger is not None:
+                    ledger.unlock_executor(t.task_id)
+
+    async def reconcile_inactive(self):
+        """One idle task per monitoring cycle; preserve all ambiguous outcomes."""
+        for t in self.tasks.values():
+            if t.status == "reconciling" and (t.runner is None or t.runner.done()):
+                await self.reconcile_task(t.task_id)
+                break
 
     def list_tasks(self):
         return [
@@ -1268,6 +1352,9 @@ class MarketSnipeEngine:
             t.next_retry_ts_ms = None
 
     async def _admit_batch(self, t, budget):
+        wait_entry = getattr(self.risk, "wait_entry", None)
+        if wait_entry:
+            await wait_entry(t)
         preparer = getattr(self.risk, "prepare", None)
         try:
             if preparer:

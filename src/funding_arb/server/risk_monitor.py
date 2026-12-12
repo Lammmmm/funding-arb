@@ -342,6 +342,9 @@ class AccountRiskMonitor:
             self.ledger.unlock_executor(owner)
 
     async def cycle(self):
+        market = getattr(self.rt, "market_snipe", None)
+        if market is not None:
+            await market.reconcile_inactive()
         service = self.rt.portfolio
         async with service._gateway_lock:
             gw = await service._get_gateway()

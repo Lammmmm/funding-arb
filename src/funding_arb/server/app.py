@@ -943,7 +943,7 @@ def create_app(
 
 
     @app.post("/api/v2/market-snipe/tasks/{task_id}/{action}", dependencies=[Depends(require_auth)])
-    async def control_market_snipe(task_id: str, action: Literal["start", "pause", "resume", "stop"]):
+    async def control_market_snipe(task_id: str, action: Literal["start", "pause", "resume", "stop", "reconcile"]):
         engine = await require_market_snipe()
         try:
             return await engine.control(task_id, action)
@@ -951,6 +951,8 @@ def create_app(
             raise HTTPException(404, detail="循环抢币任务不存在") from exc
         except ValueError as exc:
             raise HTTPException(409, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(503, detail="交易所核对暂不可用，原订单和风险预占已保留") from exc
 
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     async def index(request: Request, response: Response) -> HTMLResponse:

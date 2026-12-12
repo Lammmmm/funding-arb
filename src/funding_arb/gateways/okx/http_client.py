@@ -146,9 +146,13 @@ class OkxHttpClient:
         *,
         params: dict[str, Any] | None = None,
         auth: bool = False,
+        require_data_list: bool = False,
     ) -> list[dict[str, Any]]:
         """Execute a GET request against OKX V5."""
-        return await self.request("GET", path, params=params, auth=auth)
+        return await self.request(
+            "GET", path, params=params, auth=auth,
+            **({"require_data_list": True} if require_data_list else {}),
+        )
 
     async def post(
         self,
@@ -173,11 +177,13 @@ class OkxHttpClient:
         body: Any = None,
         auth: bool = False,
         before_send: Callable[[], None] | None = None,
+        require_data_list: bool = False,
     ) -> list[dict[str, Any]]:
         """Retry only explicit timestamp rejections once, never ambiguous writes."""
         try:
             return await self._request_once(
                 method, path, params=params, body=body, auth=auth, before_send=before_send,
+                require_data_list=require_data_list,
             )
         except _TimestampRejected as exc:
             if not auth or exc.code not in {"50102", "50112"} or not self._auto_sync_time:
@@ -187,6 +193,7 @@ class OkxHttpClient:
             await self.sync_time(force=True, observed_generation=self._time_sync_generation)
             return await self._request_once(
                 method, path, params=params, body=body, auth=auth, before_send=before_send,
+                require_data_list=require_data_list,
             )
 
     async def sync_time(
@@ -239,6 +246,7 @@ class OkxHttpClient:
         body: Any = None,
         auth: bool = False,
         before_send: Callable[[], None] | None = None,
+        require_data_list: bool = False,
     ) -> list[dict[str, Any]]:
         """Send an HTTP request, sign if `auth=True`, validate OKX response envelope, and return `data`."""
         if self._client is None:
@@ -363,6 +371,8 @@ class OkxHttpClient:
             await self.rate_limiter.record_success(bucket, identity_key)
 
         if data is None:
+            if require_data_list:
+                raise GatewayError("OKX reconciliation response missing an explicit data list")
             return []
         if not isinstance(data, list):
             raise GatewayError(f"Unexpected OKX `data` field type: {type(data).__name__}")
