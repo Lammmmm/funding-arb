@@ -1352,7 +1352,21 @@ def create_app(
                     allow_decrease=bool(sym_input and amount_usdt > 0),
                     require_target_step_down=False,
                 )
-                after_frame, _ = await read_frame(gateway, sym, direction, Decimal("20"))
+                if apply_res.get("applied"):
+                    after_frame, _ = await read_frame(gateway, sym, direction, Decimal("20"))
+                else:
+                    after_frame = before_frame
+                report = await asyncio.to_thread(
+                    analyze_capital_efficiency,
+                    after_frame,
+                    policy,
+                    usd_per_usdt=usd,
+                    target_symbol=sym,
+                    target_direction=direction,
+                    planned_add_usdt=amount_usdt,
+                    now_ts_ms=now_ms(),
+                    pending_target_base_by_ccy=pending_map,
+                )
             out = {
                 "valid": True,
                 "before": {
@@ -1366,6 +1380,7 @@ def create_app(
                     "mm": after_frame.mm,
                 },
                 "summary": plan.summary,
+                "report": report,
                 **apply_res,
             }
             return TypeAdapter(dict).dump_python(out, mode="json")

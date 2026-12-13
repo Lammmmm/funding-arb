@@ -1259,3 +1259,80 @@ async def test_maker_assess_zero_borrow_and_zero_depth_wait_messages(tmp_path):
             market_snipe=False,
         )
     assert "当前盘口滑点内深度不足，等待盘口流动性恢复" in str(exc_depth.value)
+
+
+def test_server_v2_leverage_optimize_returns_report_and_avoids_redundant_resample(tmp_path, monkeypatch):
+    monkeypatch.setenv("FUNDING_ARB_OKX_RISK_DB", str(tmp_path / "opt-risk.sqlite3"))
+
+    app = create_app(
+        venues=[VenueId.OKX],
+        server_envs={VenueId.OKX: Environment.LIVE},
+        credentials_provider=lambda: ExchangeCredentials("k", "s", "p", simulated=False),
+        db_path=tmp_path / "state.sqlite3",
+        dashboard_token="test-token",
+    )
+    auth = {"X-Dashboard-Token": "test-token"}
+
+    state = {"imr": D("200"), "avail": D("9300"), "perp_lever": "20", "read_calls": 0}
+
+    async def fake_read_frame(*args, **kwargs):
+        state["read_calls"] += 1
+        ts = now_ms()
+        return replace(
+            _frame(
+                equity="10000",
+                available=str(state["avail"]),
+                imr=str(state["imr"]),
+                mmr="200",
+                coins=(_coin("BTC", perp="-2", perp_lever=state["perp_lever"], debt="0"),),
+            ),
+            ts_ms=ts,
+            balance_ts=ts,
+        ), D("1")
+
+    monkeypatch.setattr("funding_arb.server.app.read_frame", fake_read_frame)
+    fake_gw = SimpleNamespace(
+        list_usdt_margin_markets=AsyncMock(return_value={"BTC-USDT"}),
+        get_all_swap_positions=AsyncMock(return_value=[]),
+        get_orderbook=AsyncMock(return_value=None),
+    )
+    rt = app.state.runtimes[VenueId.OKX]
+    monkeypatch.setattr(rt.portfolio, "_has_credentials", lambda: True)
+    monkeypatch.setattr(rt.portfolio, "_get_gateway", AsyncMock(return_value=fake_gw))
+
+    with TestClient(app) as client:
+        # Case 1: 0 changes needed -> only 1 read_frame call, still returns full report
+        monkeypatch.setattr(
+            "funding_arb.server.app.apply_portfolio_leverage_plan",
+            AsyncMock(return_value={"applied": [], "skipped": [], "failed": [], "warnings": []}),
+        )
+        r_noop = client.post("/api/risk/v2/leverage/optimize?venue=okx", json={}, headers=auth)
+        assert r_noop.status_code == 200
+        d_noop = r_noop.json()
+        assert d_noop["valid"] is True
+        assert state["read_calls"] == 1
+        assert d_noop["report"]["valid"] is True
+        assert D(d_noop["report"]["summary"]["avail_eq_usd"]) == D("9300")
+
+        # Case 2: leverage adjusted -> must resample read_frame after apply (total +2 calls)
+        state["read_calls"] = 0
+
+        async def fake_apply_changed(gateway, plan, **kwargs):
+            state["imr"] = D("150")
+            state["avail"] = D("9350")
+            return {
+                "applied": [{"symbol": "BTC", "leg": "perp", "from": "3", "to": "20"}],
+                "skipped": [],
+                "failed": [],
+                "warnings": [],
+            }
+
+        monkeypatch.setattr("funding_arb.server.app.apply_portfolio_leverage_plan", fake_apply_changed)
+        r_chg = client.post("/api/risk/v2/leverage/optimize?venue=okx", json={"symbol": "BTC"}, headers=auth)
+        assert r_chg.status_code == 200
+        d_chg = r_chg.json()
+        assert d_chg["valid"] is True
+        assert state["read_calls"] == 2
+        assert D(d_chg["after"]["avail_eq_usd"]) == D("9350")
+        assert d_chg["report"]["valid"] is True
+        assert D(d_chg["report"]["summary"]["avail_eq_usd"]) == D("9350")

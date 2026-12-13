@@ -3867,6 +3867,81 @@
   // Global risk, position patrol and emergency controls.
 
   let currentV2Policy = null;
+  let v2LeverageLoading = false;
+  let optimizeConfirmArmed = false;
+  let optimizeConfirmTimer = null;
+
+  function formatLocalClock() {
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function disarmOptimizeConfirm(btn = document.getElementById("btn-optimize-leverage")) {
+    optimizeConfirmArmed = false;
+    if (optimizeConfirmTimer) {
+      clearTimeout(optimizeConfirmTimer);
+      optimizeConfirmTimer = null;
+    }
+    if (btn && !v2LeverageLoading) {
+      btn.textContent = "一键优化全仓杠杆";
+      btn.classList.remove("btn-warn");
+      btn.classList.add("btn-primary");
+    }
+  }
+
+  function renderV2LeveragePlanReport(rep, statusNote = "") {
+    const sumEl = document.getElementById("v2-leverage-summary");
+    const tbody = document.getElementById("v2-leverage-tbody");
+    if (!sumEl || !tbody) return;
+    if (!rep?.valid) {
+      sumEl.textContent = rep?.reason || "暂无法读取账户梯度数据";
+      return;
+    }
+    state.lastLeveragePlan = rep;
+    const s = rep.summary || {};
+    const lp = rep.leverage_plan || {};
+    const mmPct = s.official_mm != null ? `${(Number(s.official_mm) * 100).toFixed(2)}%` : "无持仓";
+    sumEl.textContent =
+      `当前 IMR: $${fmtRisk(s.imr_usd)} (${fmtRisk(s.imr_pct)}%) | ` +
+      `可用保证金 availEq: $${fmtRisk(s.avail_eq_usd)} | ` +
+      `实时 MM: ${mmPct} (开仓底线 ${fmtRisk(s.post_open_mm_floor_pct)}%) | ` +
+      `可释放闲置 IMR: $${fmtRisk(lp.total_releasable_imr_usd ?? s.total_releasable_imr_usd)} | ` +
+      `优化后预计 availEq: $${fmtRisk(s.projected_avail_eq_after_optimize_usd)} | ` +
+      `更新于 ${formatLocalClock()}` +
+      (statusNote ? ` | ${statusNote}` : "");
+
+    const legs = lp.legs || [];
+    if (!legs.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="empty-cell">当前账户无持仓或借币负债</td></tr>';
+      return;
+    }
+    tbody.innerHTML = legs.map((item) => {
+      const legName = item.leg === "borrow" ? "借币负债" : "永续合约";
+      const actLabel = item.action === "raise"
+        ? `<span class="tag tag-info">↑ 升档释放 (${item.current_leverage}x → ${item.optimal_leverage}x)</span>`
+        : item.action === "lower"
+          ? `<span class="tag tag-danger">↓ 降档扩梯 (${item.current_leverage}x → ${item.optimal_leverage}x)</span>`
+          : `<span class="tag">${item.current_leverage}x 最优</span>`;
+      const tags = [];
+      if (item.interest_buffer_applied) tags.push("3%滚息缓冲");
+      if (item.protected_by_pending_task) tags.push(`含待执行任务保护(${fmtRisk(item.pending_target_base)})`);
+      if (item.blocked_by_pending_orders) tags.push("有未终结挂单已跳过");
+      if (item.exceeds_published_tiers) tags.push("超最高公开梯度");
+      const relImr = Number(item.imr_delta_usd || 0) < 0 ? String(-Number(item.imr_delta_usd)) : "0";
+      return `
+        <tr>
+          <td><strong>${escapeHtml(item.symbol)}</strong> <span class="kpi-label">${legName}</span></td>
+          <td class="num mono">${fmtRisk(item.current_qty_base)} / ${fmtRisk(item.buffered_qty_base)}</td>
+          <td>第 ${escapeHtml(item.projected_tier_index)} 档 (上限 ${fmtRisk(item.tier_end_base)} 币 / $${fmtRisk(item.tier_end_usd)})</td>
+          <td class="num mono">${fmtRisk(item.current_lever_headroom_base)} 币 ($${fmtRisk(item.current_lever_headroom_usd)})</td>
+          <td class="num mono">${escapeHtml(item.current_leverage)}x → ${escapeHtml(item.optimal_leverage)}x / 梯限 ${escapeHtml(item.tier_max_leverage)}x<div class="kpi-label">${actLabel}</div></td>
+          <td class="num mono">$${fmtRisk(relImr)}</td>
+          <td>${tags.length ? `<span class="tag tag-info">${escapeHtml(tags.join(" · "))}</span> ` : ""}<span class="kpi-label">${escapeHtml(item.reason || "")}</span></td>
+        </tr>
+      `;
+    }).join("");
+  }
 
   async function loadV2RiskPolicy() {
     if (state.venue !== "okx" || state.simulated) return;
@@ -3899,58 +3974,55 @@
     }
   }
 
-  async function loadV2LeveragePlan() {
+  async function loadV2LeveragePlan(options = {}) {
+    const interactive = Boolean(options?.interactive || (typeof Event !== "undefined" && options instanceof Event));
     const sumEl = document.getElementById("v2-leverage-summary");
     const tbody = document.getElementById("v2-leverage-tbody");
-    if (!sumEl || !tbody || state.venue !== "okx" || state.simulated) return;
+    const btn = document.getElementById("btn-refresh-leverage-plan");
+    if (!sumEl || !tbody) return;
+    if (state.venue !== "okx" || state.simulated) {
+      if (interactive) {
+        const msg = "全仓梯度杠杆管理仅支持 OKX 实盘模式";
+        sumEl.textContent = msg;
+        showToast(msg, "error");
+      }
+      return;
+    }
+    if (v2LeverageLoading) {
+      if (interactive) showToast("正在刷新 OKX 实时梯度诊断，请稍候...");
+      return;
+    }
+    v2LeverageLoading = true;
+    const prevBtnText = btn ? btn.textContent : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "刷新中...";
+    }
+    if (interactive) {
+      sumEl.textContent = "正在向 OKX 拉取全仓实时梯度与杠杆诊断（约 5~12 秒），请稍候...";
+      showToast("正在刷新 OKX 梯度与杠杆诊断，请稍候...");
+    }
     try {
       const rep = await apiFetch("/api/risk/v2/leverage/preview?venue=okx");
-      if (!rep?.valid) {
-        sumEl.textContent = rep?.reason || "暂无法读取账户梯度数据";
-        return;
+      renderV2LeveragePlanReport(rep);
+      if (interactive) {
+        if (rep?.valid) {
+          showToast("已刷新全仓梯度与杠杆诊断");
+        } else {
+          showToast(rep?.reason || "暂无法读取账户梯度数据", "error");
+        }
       }
-      const s = rep.summary || {};
-      const lp = rep.leverage_plan || {};
-      const mmPct = s.official_mm != null ? `${(Number(s.official_mm) * 100).toFixed(2)}%` : "无持仓";
-      sumEl.textContent =
-        `当前 IMR: $${fmtRisk(s.imr_usd)} (${fmtRisk(s.imr_pct)}%) | ` +
-        `可用保证金 availEq: $${fmtRisk(s.avail_eq_usd)} | ` +
-        `实时 MM: ${mmPct} (开仓底线 ${fmtRisk(s.post_open_mm_floor_pct)}%) | ` +
-        `可释放闲置 IMR: $${fmtRisk(lp.total_releasable_imr_usd ?? s.total_releasable_imr_usd)} | ` +
-        `优化后预计 availEq: $${fmtRisk(s.projected_avail_eq_after_optimize_usd)}`;
-
-      const legs = lp.legs || [];
-      if (!legs.length) {
-        tbody.innerHTML = '<tr><td colspan="7" class="empty-cell">当前账户无持仓或借币负债</td></tr>';
-        return;
-      }
-      tbody.innerHTML = legs.map((item) => {
-        const legName = item.leg === "borrow" ? "借币负债" : "永续合约";
-        const actLabel = item.action === "raise"
-          ? `<span class="tag tag-info">↑ 升档释放 (${item.current_leverage}x → ${item.optimal_leverage}x)</span>`
-          : item.action === "lower"
-            ? `<span class="tag tag-danger">↓ 降档扩梯 (${item.current_leverage}x → ${item.optimal_leverage}x)</span>`
-            : `<span class="tag">${item.current_leverage}x 最优</span>`;
-        const tags = [];
-        if (item.interest_buffer_applied) tags.push("3%滚息缓冲");
-        if (item.protected_by_pending_task) tags.push(`含待执行任务保护(${fmtRisk(item.pending_target_base)})`);
-        if (item.blocked_by_pending_orders) tags.push("有未终结挂单已跳过");
-        if (item.exceeds_published_tiers) tags.push("超最高公开梯度");
-        const relImr = Number(item.imr_delta_usd || 0) < 0 ? String(-Number(item.imr_delta_usd)) : "0";
-        return `
-          <tr>
-            <td><strong>${escapeHtml(item.symbol)}</strong> <span class="kpi-label">${legName}</span></td>
-            <td class="num mono">${fmtRisk(item.current_qty_base)} / ${fmtRisk(item.buffered_qty_base)}</td>
-            <td>第 ${escapeHtml(item.projected_tier_index)} 档 (上限 ${fmtRisk(item.tier_end_base)} 币 / $${fmtRisk(item.tier_end_usd)})</td>
-            <td class="num mono">${fmtRisk(item.current_lever_headroom_base)} 币 ($${fmtRisk(item.current_lever_headroom_usd)})</td>
-            <td class="num mono">${escapeHtml(item.current_leverage)}x → ${escapeHtml(item.optimal_leverage)}x / 梯限 ${escapeHtml(item.tier_max_leverage)}x<div class="kpi-label">${actLabel}</div></td>
-            <td class="num mono">$${fmtRisk(relImr)}</td>
-            <td>${tags.length ? `<span class="tag tag-info">${escapeHtml(tags.join(" · "))}</span> ` : ""}<span class="kpi-label">${escapeHtml(item.reason || "")}</span></td>
-          </tr>
-        `;
-      }).join("");
     } catch (err) {
       sumEl.textContent = err.message || "读取全仓梯度诊断失败";
+      if (interactive) {
+        showToast(`刷新全仓梯度诊断失败: ${err.message || "请求异常"}`, "error");
+      }
+    } finally {
+      v2LeverageLoading = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = prevBtnText || "刷新梯度与杠杆诊断";
+      }
     }
   }
 
@@ -3960,13 +4032,22 @@
     const dir = document.getElementById("v2-cap-direction")?.value || "negative";
     const amt = (document.getElementById("v2-cap-amount")?.value || "1000").trim();
     const detailEl = document.getElementById("v2-capacity-detail");
+    const btn = document.getElementById("btn-diagnose-capacity");
+    const prevBtnText = btn ? btn.textContent : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "诊断中...";
+    }
+    if (detailEl) detailEl.textContent = `正在向 OKX 拉取 ${sym} 实时容量与梯度诊断，请稍候...`;
     try {
       const r = await apiFetch("/api/risk/v2/simulate?venue=okx", {
         method: "POST",
         body: JSON.stringify({ symbol: sym, direction: dir, amount_usdt: amt }),
       });
       if (!r?.valid) {
-        if (detailEl) detailEl.textContent = (r?.reasons || []).join("；") || "诊断失败";
+        const msg = (r?.reasons || []).join("；") || r?.reason || "诊断失败";
+        if (detailEl) detailEl.textContent = msg;
+        showToast(`逐币容量诊断失败: ${msg}`, "error");
         return;
       }
       const c = r.constraints || {};
@@ -3994,8 +4075,15 @@
           `${tierText || "无目标梯度信息"}` +
           (r.reasons?.length ? ` | 提示: ${r.reasons.join("；")}` : "");
       }
+      showToast(`已完成 ${sym} 实时容量与梯度诊断`);
     } catch (err) {
       if (detailEl) detailEl.textContent = err.message || "逐币容量诊断失败";
+      showToast(`逐币容量诊断失败: ${err.message || "请求异常"}`, "error");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = prevBtnText || "诊断逐币容量";
+      }
     }
   }
 
@@ -4485,15 +4573,23 @@
   function bindV2Events() {
     document.getElementById("btn-dn-research")?.addEventListener("click", loadV2DeltaNeutral);
     document.getElementById("btn-refresh-managed-pos")?.addEventListener("click", loadV2ManagedPositions);
-    document.getElementById("btn-refresh-leverage-plan")?.addEventListener("click", loadV2LeveragePlan);
+    document.getElementById("btn-refresh-leverage-plan")?.addEventListener("click", () => {
+      loadV2LeveragePlan({ interactive: true });
+    });
     document.getElementById("v2-capacity-form")?.addEventListener("submit", runV2CapacityDiagnostic);
     document.getElementById("v2-mm-floor-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
+      const saveBtn = document.getElementById("btn-save-v2-policy");
+      const prevBtnText = saveBtn ? saveBtn.textContent : "";
       const pctRaw = document.getElementById("v2-policy-post-open-pct")?.value.trim();
       const pctNum = Number(pctRaw);
       if (!Number.isFinite(pctNum) || pctNum < 120) {
         showToast("MM 底线必须不低于 120%", "error");
         return;
+      }
+      if (saveBtn) {
+        saveBtn.disabled = true;
+        saveBtn.textContent = "保存中...";
       }
       const fmtRatio = (num) => Number(num).toFixed(4).replace(/\.?0+$/, "");
       const postOpen = Number((pctNum / 100).toFixed(4));
@@ -4545,42 +4641,129 @@
         await Promise.all([loadV2RiskPolicy(), loadAccountCapital(true)]);
       } catch (err) {
         showToast(`保存 MM 底线失败: ${err.message}`, "error");
+      } finally {
+        if (saveBtn) {
+          saveBtn.disabled = false;
+          saveBtn.textContent = prevBtnText || "保存 MM 底线";
+        }
       }
     });
     document.getElementById("btn-optimize-leverage")?.addEventListener("click", async () => {
-      if (!window.confirm("确认按当前 OKX 梯度自动调整可优化币种的全仓杠杆以释放闲置 IMR？（存在挂单或待加仓任务的币种将受保护/跳过）")) {
+      const btn = document.getElementById("btn-optimize-leverage");
+      const refreshBtn = document.getElementById("btn-refresh-leverage-plan");
+      const sumEl = document.getElementById("v2-leverage-summary");
+      if (state.venue !== "okx" || state.simulated) {
+        const msg = "全仓梯度杠杆优化仅支持 OKX 实盘模式";
+        if (sumEl) sumEl.textContent = msg;
+        showToast(msg, "error");
         return;
       }
-      const btn = document.getElementById("btn-optimize-leverage");
-      if (btn) btn.disabled = true;
+      if (v2LeverageLoading) {
+        showToast("正在读取或优化全仓杠杆，请稍候...");
+        return;
+      }
+      if (!optimizeConfirmArmed) {
+        optimizeConfirmArmed = true;
+        if (btn) {
+          btn.textContent = "再次点击确认优化";
+          btn.classList.remove("btn-primary");
+          btn.classList.add("btn-warn");
+        }
+        if (sumEl && !sumEl.textContent.includes("请 8 秒内再次点击")) {
+          sumEl.textContent = `${sumEl.textContent} | 请 8 秒内再次点击「再次点击确认优化」提交 OKX 调优`;
+        }
+        showToast("请 8 秒内再次点击「再次点击确认优化」（挂单与待加仓币种自动受保护）");
+        optimizeConfirmTimer = setTimeout(() => {
+          disarmOptimizeConfirm(btn);
+        }, 8000);
+        return;
+      }
+      disarmOptimizeConfirm(btn);
+      v2LeverageLoading = true;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "正在优化全仓杠杆...";
+        btn.classList.remove("btn-warn");
+        btn.classList.add("btn-primary");
+      }
+      if (refreshBtn) refreshBtn.disabled = true;
+      if (sumEl) {
+        sumEl.textContent = "正在向 OKX 核验并执行全仓梯度杠杆优化（写后读回确认中，约 5~15 秒），请稍候...";
+      }
+      showToast("已开始执行全仓杠杆梯度优化，请稍候...");
       try {
         const res = await apiFetch("/api/risk/v2/leverage/optimize?venue=okx", {
           method: "POST",
           body: JSON.stringify({}),
         });
         if (!res?.valid) {
-          showToast(res?.reason || "全仓杠杆优化失败", "error");
+          const msg = res?.reason || "全仓杠杆优化失败";
+          if (sumEl) sumEl.textContent = msg;
+          showToast(msg, "error");
         } else {
           const cnt = (res.applied || []).length;
           const failCnt = (res.failed || []).length;
-          showToast(`已完成全仓杠杆优化：成功 ${cnt} 项${failCnt ? `，失败 ${failCnt} 项` : ""}；真实可用保证金 $${fmtRisk(res.after?.avail_eq_usd)}`);
-          await Promise.all([loadV2LeveragePlan(), loadV2RiskPolicy(), loadAccountCapital(true)]);
+          let statusNote = "";
+          if (cnt === 0 && failCnt === 0) {
+            statusNote = "实盘核验完成：当前均已处梯度最优杠杆，无需调整";
+            showToast(
+              `实盘核验完成：当前所有持仓币种均已处于梯度最优杠杆，无需调整（可用保证金 $${fmtRisk(res.after?.avail_eq_usd)}）`
+            );
+          } else {
+            statusNote = `优化完成：成功 ${cnt} 项${failCnt ? `，失败 ${failCnt} 项` : ""}，可用保证金 $${fmtRisk(res.before?.avail_eq_usd)} → $${fmtRisk(res.after?.avail_eq_usd)}`;
+            showToast(
+              `已完成全仓杠杆优化：成功 ${cnt} 项${failCnt ? `，失败 ${failCnt} 项` : ""}；可用保证金 $${fmtRisk(res.before?.avail_eq_usd)} → $${fmtRisk(res.after?.avail_eq_usd)}`,
+              failCnt && !cnt ? "error" : "ok"
+            );
+          }
+          if (res?.report?.valid) {
+            renderV2LeveragePlanReport(res.report, statusNote);
+          } else {
+            v2LeverageLoading = false;
+            await loadV2LeveragePlan();
+          }
+          await Promise.all([loadV2RiskPolicy(), loadAccountCapital(true)]);
         }
       } catch (err) {
-        showToast(`全仓杠杆优化失败: ${err.message}`, "error");
+        const msg = `全仓杠杆优化失败: ${err.message}`;
+        if (sumEl) sumEl.textContent = msg;
+        showToast(msg, "error");
       } finally {
-        if (btn) btn.disabled = false;
+        v2LeverageLoading = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "一键优化全仓杠杆";
+          btn.classList.remove("btn-warn");
+          btn.classList.add("btn-primary");
+        }
+        if (refreshBtn) {
+          refreshBtn.disabled = false;
+          refreshBtn.textContent = "刷新梯度与杠杆诊断";
+        }
       }
     });
     document.getElementById("btn-refresh-v2-risk")?.addEventListener("click", async () => {
-      await Promise.all([
-        loadV2RiskPolicy(),
-        loadV2RiskConfig(),
-        loadV2LeveragePlan(),
-        loadV2ManagedPositions(),
-        loadV2ExtremeStress(),
-        loadV2HedgeMetrics(),
-      ]);
+      const btn = document.getElementById("btn-refresh-v2-risk");
+      const prevBtnText = btn ? btn.textContent : "";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "刷新中...";
+      }
+      try {
+        await Promise.all([
+          loadV2RiskPolicy(),
+          loadV2RiskConfig(),
+          loadV2LeveragePlan({ interactive: true }),
+          loadV2ManagedPositions(),
+          loadV2ExtremeStress(),
+          loadV2HedgeMetrics(),
+        ]);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = prevBtnText || "刷新风控状态";
+        }
+      }
     });
 
     document.getElementById("btn-send-daily-report")?.addEventListener("click", async () => {
