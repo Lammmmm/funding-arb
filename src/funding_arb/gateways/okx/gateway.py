@@ -83,7 +83,7 @@ from funding_arb.gateways.okx.mapper import (
     parse_okx_ticker,
     parse_okx_trade_fee_rates,
 )
-from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
+from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter, build_identity_key
 from funding_arb.gateways.okx.ws_manager import OkxWsManager
 
 
@@ -1678,7 +1678,27 @@ class OkxExchangeGateway(BaseExchangeGateway):
         )
         effective_side = req.side or (prev.side if prev else OrderSide.BUY)
         payload = build_okx_amend_payload(req, meta, side=effective_side)
-        data = await self.http.post("/api/v5/trade/amend-order", body=payload, auth=True)
+        if self.ws.is_private_connected:
+            identity = build_identity_key(
+                auth=True, api_key=self.credentials.api_key, uid=self.http._uid,
+            )
+            if self.rate_limiter is not None:
+                await self.rate_limiter.acquire("trade_write", identity, apply_jitter=False)
+            try:
+                data = await self.ws.amend_order(payload)
+            except GatewayError as exc:
+                if exc.code == "ws_not_ready" and not exc.outcome_unknown:
+                    # The connection may have dropped while waiting for the shared quota.
+                    data = await self.http.post("/api/v5/trade/amend-order", body=payload, auth=True)
+                else:
+                    if self.rate_limiter is not None and exc.code == "50011":
+                        await self.rate_limiter.record_rate_limit("trade_write", identity)
+                    # Never replay an ambiguous write: reconcile via the existing engine path.
+                    raise
+            if self.rate_limiter is not None:
+                await self.rate_limiter.record_success("trade_write", identity)
+        else:
+            data = await self.http.post("/api/v5/trade/amend-order", body=payload, auth=True)
         item = self._ensure_okx_item_ok(data, "amend_order")
 
         cl_ord_id = str(item.get("clOrdId") or req.client_order_id or "")

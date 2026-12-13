@@ -116,7 +116,8 @@ class QuotingConfig(BaseModel):
     post_only: bool = True
     single_slice_usdt: Decimal = Field(default=Decimal("1000"), gt=Decimal("0"))
     requote_tolerance_bps: Decimal = Field(default=Decimal("1.5"), ge=Decimal("0"))
-    min_requote_interval_ms: int = Field(default=400, ge=50)
+    min_requote_interval_ms: int = Field(default=120, ge=30)
+    chase_immediately_on_undercut: bool = True
     max_order_age_sec: float = Field(default=30.0, gt=1.0)
     min_acceptable_basis_bps: Decimal = Decimal("-10.0")
 

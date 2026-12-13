@@ -5,6 +5,8 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 import json
 import time
+import uuid
+from dataclasses import replace
 from typing import Any
 
 from loguru import logger
@@ -17,15 +19,15 @@ except ImportError:  # pragma: no cover - fallback for older websockets versions
 from funding_arb.config.loader import ExchangeCredentials
 from funding_arb.core.enums import InstrumentType, LegRole, LegType, OrderType
 from funding_arb.core.events import AsyncEventBus
-from funding_arb.core.exceptions import ConfigValidationError, GatewayError
-from funding_arb.core.types import InstrumentMeta
+from funding_arb.core.exceptions import ConfigValidationError, GatewayError, NetworkTransientError
+from funding_arb.core.types import InstrumentMeta, OrderBookSnapshot
 from funding_arb.gateways.okx.constants import (
     OKX_DEMO_WS_PRIVATE_URL,
     OKX_DEMO_WS_PUBLIC_URL,
     OKX_WS_PRIVATE_URL,
     OKX_WS_PUBLIC_URL,
 )
-from funding_arb.gateways.okx.http_client import sign_okx_request
+from funding_arb.gateways.okx.http_client import raise_for_okx_error, sign_okx_request
 from funding_arb.gateways.okx.mapper import (
     OKX_INST_TYPE_REVERSE_MAP,
     parse_okx_fill_event,
@@ -97,6 +99,10 @@ class OkxWsManager:
         self._public_ws: Any = None
         self._private_ws: Any = None
         self._private_authed = False
+        self._pending_requests: dict[str, asyncio.Future] = {}
+        self._book_cache: dict[str, OrderBookSnapshot] = {}
+        self._depth_cache: dict[str, OrderBookSnapshot] = {}
+        self._bbo_disabled: set[str] = set()
 
         self._public_subs: list[dict[str, str]] = []
         self._private_subs: list[dict[str, str]] = []
@@ -211,6 +217,7 @@ class OkxWsManager:
         """Stop WS loops and close active sockets gracefully."""
         self._running = False
         self._private_authed = False
+        self._fail_pending_requests("OKX Private WS stopped")
 
         for ws in (self._public_ws, self._private_ws):
             if ws is not None:
@@ -250,6 +257,11 @@ class OkxWsManager:
             if arg not in self._public_subs:
                 self._public_subs.append(arg)
                 new_args.append(arg)
+            # Optional fast BBO subscriptions never delay books5 readiness.
+            bbo_arg = {"channel": "bbo-tbt", "instId": symbol}
+            if symbol not in self._bbo_disabled and bbo_arg not in self._public_subs:
+                self._public_subs.append(bbo_arg)
+                new_args.append(bbo_arg)
 
         self._running = True
         self._ensure_public_task()
@@ -405,6 +417,8 @@ class OkxWsManager:
                             )
                     else:
                         self._public_ws = ws
+                        self._book_cache.clear()
+                        self._depth_cache.clear()
                         if self._public_subs:
                             if attempt > 0:
                                 for ev in self._public_ack_events.values():
@@ -424,6 +438,11 @@ class OkxWsManager:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if is_private:
+                    self._private_authed = False
+                    self._fail_pending_requests("OKX Private WS disconnected")
+                else:
+                    self._public_ws = None
                 if not self._running:
                     break
                 if self._on_disconnect is not None:
@@ -444,6 +463,7 @@ class OkxWsManager:
                 if is_private:
                     self._private_ws = None
                     self._private_authed = False
+                    self._fail_pending_requests("OKX Private WS disconnected")
                 else:
                     self._public_ws = None
 
@@ -536,6 +556,22 @@ class OkxWsManager:
                 ack_arg = payload.get("arg") or {}
                 self._ack_subscription(ack_arg, self._public_ack_events, self._public_sub_errors)
             elif event == "error":
+                ack_arg = payload.get("arg") or {}
+                optional = [a for a in self._public_subs if a.get("channel") == "bbo-tbt"]
+                if ack_arg.get("channel") == "bbo-tbt" or (
+                    not ack_arg and optional and str(payload.get("code")) in {"60012", "60018"}
+                ):
+                    rejected = [ack_arg] if ack_arg else optional
+                    for arg in rejected:
+                        symbol = str(arg.get("instId") or "")
+                        self._bbo_disabled.add(symbol)
+                        self._public_subs = [a for a in self._public_subs if a != arg]
+                        logger.warning("OKX bbo-tbt unavailable for {}; using books5", symbol)
+                    # Some environments reject the whole combined subscription frame.
+                    if self._public_ws is not None and self._public_subs:
+                        with suppress(Exception):
+                            await self._public_ws.send(json.dumps({"op": "subscribe", "args": self._public_subs}))
+                    return
                 logger.warning(f"OKX public WS error event: {payload}")
                 err_msg = f"[{payload.get('code', '')}] {payload.get('msg', 'subscribe error')}"
                 ack_arg = payload.get("arg")
@@ -549,7 +585,7 @@ class OkxWsManager:
 
         arg = payload.get("arg") or {}
         channel = arg.get("channel")
-        if channel != "books5":
+        if channel not in {"books5", "bbo-tbt"}:
             return
 
         symbol = str(arg.get("instId") or "")
@@ -560,7 +596,70 @@ class OkxWsManager:
 
         for item in payload.get("data", []):
             snapshot = parse_okx_orderbook(item, meta)
+            previous = self._book_cache.get(symbol)
+            if channel == "books5":
+                depth = self._depth_cache.get(symbol)
+                if depth is None or snapshot.ts_ms >= depth.ts_ms:
+                    self._depth_cache[symbol] = snapshot
+                if previous is not None and snapshot.ts_ms < previous.ts_ms:
+                    # A delayed depth frame cannot overwrite a newer BBO.
+                    continue
+            else:
+                if previous is not None and snapshot.ts_ms <= previous.ts_ms:
+                    continue
+                depth = self._depth_cache.get(symbol)
+                if snapshot.best_bid is None or snapshot.best_ask is None:
+                    continue
+                if depth is not None:
+                    bid, ask = snapshot.best_bid.price, snapshot.best_ask.price
+                    snapshot = replace(
+                        snapshot,
+                        bids=(*snapshot.bids[:1], *(lv for lv in depth.bids if lv.price < bid))[:5],
+                        asks=(*snapshot.asks[:1], *(lv for lv in depth.asks if lv.price > ask))[:5],
+                    )
+            self._book_cache[symbol] = snapshot
             await self.event_bus.publish(snapshot)
+
+    def _fail_pending_requests(self, reason: str) -> None:
+        for future in self._pending_requests.values():
+            if not future.done():
+                future.set_exception(NetworkTransientError(reason, outcome_unknown=True))
+
+    async def amend_order(self, payload: dict[str, Any], *, timeout_ms: int = 1500) -> list[dict]:
+        """Await the private WS acknowledgement; execution remains authoritative on orders."""
+        if not self.is_private_connected:
+            raise GatewayError("OKX Private WS is not ready", code="ws_not_ready")
+        request_id = uuid.uuid4().hex
+        future = asyncio.get_running_loop().create_future()
+        self._pending_requests[request_id] = future
+        try:
+            try:
+                await self._private_ws.send(json.dumps({
+                    "id": request_id, "op": "amend-order", "args": [payload],
+                }))
+                response = await asyncio.wait_for(future, timeout=timeout_ms / 1000)
+            except Exception as exc:
+                raise NetworkTransientError("OKX WS amend acknowledgement unavailable", outcome_unknown=True) from exc
+            rows = response.get("data")
+            # Match REST: a generic envelope failure may contain the specific
+            # Post-Only / missing-order error in the item-level sCode.
+            if isinstance(rows, list):
+                for item in rows:
+                    item_code = str(item.get("sCode", "0"))
+                    if item_code != "0":
+                        raise_for_okx_error(item_code, str(item.get("sMsg", "")))
+            code = str(response.get("code", "0"))
+            if code != "0":
+                raise_for_okx_error(code, str(response.get("msg", "")))
+            if not isinstance(rows, list) or len(rows) != 1:
+                raise GatewayError("OKX WS amend response missing a single result", outcome_unknown=True)
+            return rows
+        finally:
+            self._pending_requests.pop(request_id, None)
+            if not future.done():
+                future.cancel()
+            elif not future.cancelled():
+                future.exception()
 
     async def handle_private_message(self, raw_message: str) -> None:
         """
@@ -569,6 +668,11 @@ class OkxWsManager:
         if raw_message == "pong":
             return
         payload = json.loads(raw_message)
+        request_id = str(payload.get("id") or "")
+        pending = self._pending_requests.get(request_id)
+        if pending is not None and not pending.done():
+            pending.set_result(payload)
+            return
         event = payload.get("event")
         if event:
             if event == "subscribe":

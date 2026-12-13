@@ -43,22 +43,22 @@ class RuntimeRiskGuard:
     ) -> RiskCheckVerdict:
         if (
             confirmed_abs_notional_usdt is not None
-            and confirmed_abs_notional_usdt > self.config.hard_max_unhedged_usdt
+            and confirmed_abs_notional_usdt >= self.config.hard_max_unhedged_usdt
         ):
             return RiskCheckVerdict(
                 passed=False,
                 should_halt=True,
                 reason=(
-                    f"confirmed_unhedged_notional {confirmed_abs_notional_usdt:.2f} USDT > "
+                    f"confirmed_unhedged_notional {confirmed_abs_notional_usdt:.2f} USDT >= "
                     f"hard_max {self.config.hard_max_unhedged_usdt:.2f} USDT"
                 ),
             )
-        if abs_unhedged_notional_usdt > self.config.hard_max_unhedged_usdt:
+        if abs_unhedged_notional_usdt >= self.config.hard_max_unhedged_usdt:
             return RiskCheckVerdict(
                 passed=False,
                 should_halt=True,
                 reason=(
-                    f"unhedged_notional {abs_unhedged_notional_usdt:.2f} USDT > "
+                    f"unhedged_notional {abs_unhedged_notional_usdt:.2f} USDT >= "
                     f"hard_max {self.config.hard_max_unhedged_usdt:.2f} USDT"
                 ),
             )

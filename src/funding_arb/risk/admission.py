@@ -150,6 +150,8 @@ async def assess(
     frame_snapshot=None,
     market_snipe=False,
     sampled_revision=None,
+    renewal_orders=(),
+    renewal_budget_usdt=None,
 ):
     state = ledger.snapshot()
     if frame_snapshot is None and sampled_revision is None:
@@ -167,7 +169,8 @@ async def assess(
         raise AdmissionDenied(f"{request.symbol} 不支持借币")
     if frame_snapshot is None:
         f, usd = await read_frame(gateway, request.symbol, request.direction, slippage,
-                                  **({"market_snipe": True} if market_snipe else {}))
+                                  **({"market_snipe": True} if market_snipe else {}),
+                                  **({"renewal_orders": renewal_orders} if renewal_orders else {}))
     else:
         f, usd = frame_snapshot
     reasons = list(f.issues)
@@ -218,6 +221,9 @@ async def assess(
             other_cash += legacy_notional
         other_fees += max(ZERO, leg_proj.fees)
     slice_usd = slice_base * target.px if slice_base is not None else None
+    renewal_min_usd = renewal_budget_usdt * usd if renewal_budget_usdt is not None else ZERO
+    if renewal_orders and slice_usd is not None:
+        slice_usd = max(slice_usd, renewal_min_usd)
     r = await asyncio.to_thread(
         ev.report,
         ZERO if owner and slice_base is not None else amount,
@@ -290,7 +296,9 @@ async def assess(
                     if depth_lim is not None and depth_lim < f.minimum_usd:
                         raise AdmissionDenied("当前盘口滑点内深度不足，等待盘口流动性恢复")
                 raise AdmissionDenied("单批双腿数量无法满足最小下单量")
-            admitted_usd = qty * price
+            if renewal_orders and (qty < slice_base or batch_budget_usd < renewal_min_usd):
+                raise AdmissionDenied("续期额度不足以覆盖在线 Maker 预占")
+            admitted_usd = max(qty * price, renewal_min_usd) if renewal_orders else qty * price
             if market_snipe:
                 admitted_usd = amount
             r.update(approved_base=qty, step_base=step, minimum_base=f.minimum_usd/target.px)
@@ -300,6 +308,8 @@ async def assess(
         claim_mmr = max(ZERO, claim_after_proj.maintenance - claim_base_proj.maintenance)
         claim_cash = admitted_usd if not negative else ZERO
         claim_fees = max(ZERO, claim_after_proj.fees)
+        if not 0 <= now_ms() - f.ts_ms <= 20000:
+            raise AdmissionDenied("账户或行情快照已过期")
         ledger.lock_executor(owner)
         try:
             ledger.claim(

@@ -54,7 +54,7 @@ from funding_arb.core.exceptions import (
     PreTradeCheckError,
     RiskAdmissionError,
 )
-from funding_arb.core.precision import base_qty_to_exchange_size, truncate_to_step
+from funding_arb.core.precision import base_qty_to_exchange_size, exchange_size_to_base_qty, truncate_to_step
 from funding_arb.core.types import (
     AmendOrderRequest,
     FillEvent,
@@ -177,6 +177,11 @@ class ArbitrageExecutionEngine:
         self._admitted_batch_usdt: Decimal | None = None
         self._admitted_filled_baseline_usdt: Decimal = Decimal("0")
         self._admitted_filled_base_baseline: Decimal = Decimal("0")
+        self._admission_renewing = False
+        self._admission_completed_ms = 0
+        self._admission_cancel_job: asyncio.Task[None] | None = None
+        self._admission_baseline_usdt = Decimal("0")
+        self._admission_baseline_base = Decimal("0")
         self._force_market_mode: bool = False
         self.pre_trade_checker = PreTradeChecker(config, gateway)
         self.risk_guard = RuntimeRiskGuard(config.risk)
@@ -219,6 +224,12 @@ class ArbitrageExecutionEngine:
         self._tail_sweep_wait_start_ts_ms: int | None = None
         self._tail_sweep_wait_start_mono: float | None = None
         self._tail_sweep_zero_fill_attempts: int = 0
+        self._hard_cap_breached: bool = False
+        self._hard_cap_reason: str | None = None
+        self._hard_cap_cancel_job: asyncio.Task[None] | None = None
+        self._maker_cancel_pending: set[str] = set()
+        self._post_only_rejections = 0
+        self._post_only_retry_at = 0
         self._emergency_triggered = False
         self._emergency_reason: str | None = None
         self._emergency_wait_start_ts_ms: int | None = None
@@ -239,6 +250,7 @@ class ArbitrageExecutionEngine:
         self.hedge_tracker = hedge_tracker or HedgeLatencyTracker(timeout_ms=hedge_timeout_ms)
         self.hedge_timeout_ms = hedge_timeout_ms
         self._pre_order_risk_gate = pre_order_risk_gate
+        self._last_fill_price: Decimal | None = None
         self._last_maker_fill_ts_ms: int | None = None
         self._taker_submit_meta: dict[str, tuple[int, int, Decimal, Decimal]] = {}
 
@@ -681,6 +693,10 @@ class ArbitrageExecutionEngine:
             confirmation_task.cancel()
             with suppress(asyncio.CancelledError):
                 await confirmation_task
+            for cancel_job in (self._hard_cap_cancel_job, self._admission_cancel_job):
+                if cancel_job is not None:
+                    with suppress(Exception):
+                        await asyncio.shield(cancel_job)
             try:
                 if self._risk_ledger:
                     await self._run_shielded(self._settle_admission())
@@ -1069,6 +1085,9 @@ class ArbitrageExecutionEngine:
         prev = rec.order
         was_unknown = rec.submission_unknown
         merged = self._merge_order_state_into_owned(rec, order, submission_unknown=False)
+        self._trip_hard_exposure_cap(merged.avg_fill_price or merged.price)
+        await self._persist_order_record(rec)
+
         if merged.status.is_terminal:
             self._terminal_order_ids.add(merged.client_order_id)
             if rec.purpose == OrderPurpose.TAKER:
@@ -1367,6 +1386,7 @@ class ArbitrageExecutionEngine:
             elif snapshot.symbol == self.leg_plan.perp_leg.symbol:
                 inferred_inst = self.leg_plan.perp_leg.inst_type
         self._store_orderbook(snapshot, fallback_inst_type=inferred_inst)
+        self._trip_hard_exposure_cap(snapshot.mid_price)
         self._wake_event.set()
         if self.fsm.is_terminal or self._done_event.is_set():
             return
@@ -1397,8 +1417,6 @@ class ArbitrageExecutionEngine:
 
         merged = self._merge_order_state_into_owned(rec, order, submission_unknown=False)
         self.reconciler.mark_order_known(merged.client_order_id, merged.exchange_order_id)
-        await self._persist_order_record(rec)
-
         if merged.filled_qty_base > Decimal("0"):
             self.accumulator.apply_order_snapshot(
                 merged,
@@ -1406,6 +1424,9 @@ class ArbitrageExecutionEngine:
                 leg_role=rec.leg_role,
                 purpose=rec.purpose,
             )
+
+        self._trip_hard_exposure_cap(merged.avg_fill_price or merged.price)
+        await self._persist_order_record(rec)
 
         if merged.status.is_terminal:
             self._terminal_order_ids.add(merged.client_order_id)
@@ -1426,6 +1447,7 @@ class ArbitrageExecutionEngine:
         ):
             self._active_maker_order = merged
 
+        self._trip_hard_exposure_cap(merged.avg_fill_price or merged.price)
         self._wake_event.set()
 
     async def _record_taker_completion(self, order: OrderState) -> None:
@@ -1528,13 +1550,15 @@ class ArbitrageExecutionEngine:
             )
         )
 
-        if self.state_store is not None:
-            await self.state_store.save_fill(self.config.task.task_id, owned_fill)
-
         if rec.purpose == OrderPurpose.UNWIND:
             is_new = self.accumulator.record_unwind_fill(owned_fill)
         else:
             is_new = self.accumulator.record_fill(owned_fill)
+
+        self._last_fill_price = owned_fill.fill_price
+        self._trip_hard_exposure_cap(owned_fill.fill_price)
+        if self.state_store is not None:
+            await self.state_store.save_fill(self.config.task.task_id, owned_fill)
 
         if is_new:
             self.reconciler.record_known_fill(owned_fill)
@@ -1551,12 +1575,11 @@ class ArbitrageExecutionEngine:
             if self.fsm.is_terminal or self._done_event.is_set():
                 return
 
+            await self._check_runtime_exposure_guard()
+            if self.fsm.is_terminal or self._done_event.is_set():
+                return
             state = self.fsm.state
             if state in {TaskState.RUNNING, TaskState.PAUSED_BASIS, TaskState.HEDGING}:
-                await self._check_runtime_exposure_guard()
-                if self.fsm.is_terminal or self._done_event.is_set():
-                    return
-
                 await self._handle_stale_or_unknown_orders_if_needed()
                 if self.fsm.is_terminal or self._done_event.is_set():
                     return
@@ -1600,7 +1623,7 @@ class ArbitrageExecutionEngine:
 
     async def on_ws_disconnected(self, *, is_private: bool = True) -> None:
         """Pause new quoting immediately when Private WS disconnects."""
-        if not is_private or self.fsm.is_terminal or self._done_event.is_set():
+        if (not is_private and not self._risk_ledger) or self.fsm.is_terminal or self._done_event.is_set():
             return
         self._paused_for_ws_disconnect = True
         self._ws_reconnected_needs_reconcile = True
@@ -1614,7 +1637,7 @@ class ArbitrageExecutionEngine:
 
     async def on_ws_reconnected(self, *, is_private: bool = True) -> None:
         """Trigger immediate REST reconciliation after Private WS reconnects."""
-        if not is_private or self.fsm.is_terminal:
+        if (not is_private and not self._risk_ledger) or self.fsm.is_terminal:
             return
         self._paused_for_ws_disconnect = False
         self._ws_reconnected_needs_reconcile = True
@@ -1723,47 +1746,81 @@ class ArbitrageExecutionEngine:
         except Exception as exc:
             self._record_event("error", "risk_reservation", f"对账未完成，保留预占：{type(exc).__name__}")
 
+    def _approved_remaining_base(self) -> Decimal:
+        return max(Decimal("0"), self._approved_base - (
+            self.accumulator.gross_maker_filled_base - self._admitted_filled_base_baseline
+        ))
+
+    def _batch_remaining_usdt(self) -> Decimal:
+        return max(Decimal("0"), (self._admitted_batch_usdt or Decimal("0")) - max(
+            Decimal("0"), self.accumulator.maker_filled_notional_usdt - self._admitted_filled_baseline_usdt,
+        ))
+
+    def _on_admission_completed(self, job: asyncio.Task) -> None:
+        if job is not self._admission_job:
+            return
+        self._admission_completed_ms = self._clock_ms()
+        if (self._admission_renewing and not job.cancelled()
+                and (job.exception() is not None or self._clock_ms() >= self._admitted_until + 5000)):
+            # A denial must cancel even if the main loop is awaiting slow reconciliation.
+            self._admission_cancel_job = asyncio.create_task(self._cancel_active_maker_order())
+
+    def _online_admission_valid(self, now: int) -> bool:
+        ledger = self._risk_ledger
+        if ledger is None:
+            return True
+        job = self._admission_job
+        failed = job is not None and job.done() and (job.cancelled() or job.exception() is not None)
+        return bool(
+            not failed
+            and self.gateway.ws.trading_streams_ready
+            and ledger.has_owner(self.config.task.task_id)
+            and ledger.snapshot()["revision"] == self._admission_revision
+            and (now < self._admitted_until or (
+                self._admission_renewing and self._admission_job is not None
+                and not self._admission_job.done() and now < self._admitted_until + 5000
+            ))
+        )
+
     async def _v2_maker_allowed(self, price, now):
         ledger = self._risk_ledger
         cfg = self.config
         owner = cfg.task.task_id
+        if self._is_hard_exposure_cap_touched(self._get_ref_price() or price):
+            self._trip_hard_exposure_cap(price)
+            return False
         if not self.gateway.ws.trading_streams_ready or any(
                 not 0 <= now-book.ts_ms <= 10000 for book in self._books_by_leg.values()):
             self._last_quote_reason = "公共行情或私有订单流未同步"
             return False
-        if self._active_maker_order is not None:
-            state = ledger.snapshot()
-            return (
-                now < self._admitted_until
-                and self._admission_revision == state["revision"]
-                and ledger.has_owner(owner)
-            )
-        if self._unresolved_taker_cids() or self._unresolved_unwind_cids():
+        online = self._active_maker_order is not None
+        ready_result = self._admission_job is not None and self._admission_job.done()
+        if online and self._admission_renewing and now >= self._admitted_until + 5000:
+            self._admitted_until = 0
+            await self._cancel_active_maker_order()
+            job, self._admission_job = self._admission_job, None
+            self._admission_renewing = False
+            if job is not None:
+                job.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await job
             return False
-        if (
-            self._force_market_mode
-            and self._admitted_batch_usdt is not None
-            and now < self._admitted_until
-            and ledger.has_owner(owner)
-        ):
-            state = ledger.snapshot()
-            batch_spent = max(
-                Decimal("0"),
-                self.accumulator.maker_filled_notional_usdt - self._admitted_filled_baseline_usdt,
-            )
-            approved_rem = max(
-                Decimal("0"),
-                self._approved_base - (
-                    self.accumulator.gross_maker_filled_base - self._admitted_filled_base_baseline
-                ),
-            )
-            if (
-                self._admission_revision == state["revision"]
-                and (self._admitted_batch_usdt - batch_spent) > Decimal("0")
-                and approved_rem >= self._approved_min
-            ):
+        if online and not ready_result:
+            if not self._online_admission_valid(now):
+                return False
+            if self._admitted_until - now >= 8000 or self._admission_job is not None:
                 return True
-        if now < self._admission_next:
+            # Renew the current reservation while the existing order keeps its FIFO place.
+        if not online and not ready_result:
+            if self._unresolved_taker_cids() or self._unresolved_unwind_cids():
+                return False
+            if (now < self._admitted_until and ledger.has_owner(owner)
+                    and ledger.snapshot()["revision"] == self._admission_revision
+                    and self._approved_remaining_base() >= max(self._approved_min, self._approved_step)
+                    and self._batch_remaining_usdt() >= self._approved_min * price
+                    and self._batch_remaining_usdt() > Decimal("0")):
+                return True
+        if now < self._admission_next and not ready_result and not online:
             return False
         if self._admitted_batch_usdt is not None:
             batch_spent = max(
@@ -1781,12 +1838,19 @@ class ArbitrageExecutionEngine:
             if wait and now < wait["next_check"]:
                 self._admission_next = wait["next_check"]
                 return False
-            self._admitted_batch_usdt = None  # A new claim uses a fresh snapshot and slice budget.
+            self._admission_renewing = online
+            self._admission_baseline_usdt = self.accumulator.maker_filled_notional_usdt
+            self._admission_baseline_base = self.accumulator.gross_maker_filled_base
+            if not online:
+                self._admitted_batch_usdt = None
+            active = self._active_maker_order
+            renewal_orders = ((active.client_order_id, active.exchange_order_id),) if online else ()
             request = Simulation(
                 symbol=cfg.task.symbol_base,
                 direction=cfg.task.direction,
                 amount_usdt=self._remaining_maker_base_qty(price) * price,
             )
+            self._admission_completed_ms = 0
             self._admission_job = asyncio.create_task(
                 assess(
                     self.gateway,
@@ -1797,34 +1861,48 @@ class ArbitrageExecutionEngine:
                     min_apr=cfg.risk.min_net_funding_apr_pct,
                     max_borrow_apr=cfg.risk.max_borrow_apr_pct,
                     remaining_base=self._remaining_maker_base_qty(price),
-                    slice_base=self._compute_next_slice_qty_base(price),
+                    slice_base=(self._approved_remaining_base() if online else self._compute_next_slice_qty_base(price)),
                     allow_partial=True,
                     parent_snipe_task_id=self._parent_snipe_task_id,
+                    renewal_orders=renewal_orders,
+                    renewal_budget_usdt=(self._batch_remaining_usdt() if online else None),
                 )
             )
-            return False
+            self._admission_job.add_done_callback(self._on_admission_completed)
+            self._admission_job.add_done_callback(lambda _: self._wake_event.set())
+            return online and self._online_admission_valid(now)
         if not self._admission_job.done():
-            return False
+            return online and self._online_admission_valid(now)
         job, self._admission_job = self._admission_job, None
+        renewing, self._admission_renewing = self._admission_renewing, False
         try:
             r = job.result()
             state = ledger.snapshot()
-            self._admitted_until = r["ts_ms"] + 20000
+            complete_now = self._admission_completed_ms or self._clock_ms()
             self._admission_revision = r["revision"]
             admitted_usdt = r.get("admitted_open_usdt", r["reserved_usdt"])
             if (
-                self._admitted_until <= now
+                not 0 <= self._clock_ms() - r["ts_ms"] <= 20000
+                or complete_now + 25000 <= self._clock_ms()
                 or state["revision"] != r["revision"]
                 or admitted_usdt <= Decimal("0")
                 or not ledger.has_owner(owner)
             ):
+                self._admitted_until = 0
                 return False
+            self._admitted_until = complete_now + 25000
             self._approved_base = r["approved_base"]
             self._approved_step = r["step_base"]
             self._approved_min = r["minimum_base"]
             self._admitted_batch_usdt = admitted_usdt
-            self._admitted_filled_baseline_usdt = self.accumulator.maker_filled_notional_usdt
-            self._admitted_filled_base_baseline = self.accumulator.gross_maker_filled_base
+            self._admitted_filled_baseline_usdt = self._admission_baseline_usdt
+            self._admitted_filled_base_baseline = self._admission_baseline_base
+            if (renewing and self._active_maker_order is not None
+                    and (self._active_maker_order.remaining_qty_base > self._approved_remaining_base()
+                         or self._active_maker_order.remaining_qty_base * price > self._batch_remaining_usdt())):
+                self._admitted_until = 0
+                await self._cancel_active_maker_order()
+                return False
             ledger.clear_wait(owner)
             if self._last_admission_reason is not None:
                 await self._transition_to(
@@ -1833,6 +1911,9 @@ class ArbitrageExecutionEngine:
                 self._last_admission_reason = None
             return True
         except (AdmissionDenied, ValueError) as exc:
+            self._admitted_until = 0
+            if renewing:
+                await self._cancel_active_maker_order()
             reason = str(exc)
             if (
                 "杠杆阶梯受限" in reason
@@ -1899,6 +1980,9 @@ class ArbitrageExecutionEngine:
                 self._admission_next = ledger.retry(owner, cfg.task.spot_symbol, reason, now)
             return False
         except GatewayError as exc:
+            self._admitted_until = 0
+            if renewing:
+                await self._cancel_active_maker_order()
             err_cat, _ = classify_startup_error(exc)
             reason = str(exc)
             self._last_quote_reason = reason
@@ -1925,7 +2009,11 @@ class ArbitrageExecutionEngine:
             return False
 
     async def _manage_maker_quote(self) -> None:
+        if await self._block_maker_on_hard_cap(self._get_ref_price()):
+            return
         async with self._quote_lock:
+            if await self._block_maker_on_hard_cap(self._get_ref_price()):
+                return
             if self.fsm.is_terminal or self._done_event.is_set():
                 return
             if self.fsm.state not in {TaskState.RUNNING, TaskState.PAUSED_BASIS}:
@@ -1946,10 +2034,11 @@ class ArbitrageExecutionEngine:
                 self._risk_ledger
                 and self._active_maker_order
                 and self._active_maker_order.order_type != OrderType.MARKET
-                and (not self.gateway.ws.trading_streams_ready or now_ts >= self._admitted_until)
             ):
-                await self._cancel_owned_orders(purpose=OrderPurpose.MAKER)
-                return
+                ref_price = self._get_ref_price() or self._active_maker_order.price
+                if ref_price is None or not await self._v2_maker_allowed(ref_price, now_ts):
+                    await self._cancel_active_maker_order()
+                    return
             if self._has_unknown_orders() or self._has_stale_in_flight_orders(now_ts):
                 await self._cancel_owned_orders(purpose=OrderPurpose.MAKER)
                 return
@@ -2023,6 +2112,7 @@ class ArbitrageExecutionEngine:
                 taker_book=taker_book,
                 maker_side=maker_leg.side,
                 maker_meta=self._maker_meta,
+                active_order=self._active_maker_order,
             )
             self._last_quote_target_price = proposal.target_price
             self._last_quote_allowed = proposal.allowed_by_basis
@@ -2042,13 +2132,15 @@ class ArbitrageExecutionEngine:
             if self._risk_ledger and not await self._v2_maker_allowed(desired_price, now_ts):
                 await self._cancel_active_maker_order()
                 return
+            if now_ts < self._post_only_retry_at:
+                return
             if self._active_maker_order is None:
                 # Extra guard: never place a second Maker order while another owned Maker is open/canceling/unknown
                 if self._unresolved_maker_cids():
                     return
                 slice_qty = self._compute_next_slice_qty_base(desired_price)
                 if self._risk_ledger:
-                    slice_qty = min(slice_qty, self._approved_base)
+                    slice_qty = min(slice_qty, self._approved_remaining_base())
                     if self._approved_step:
                         slice_qty = truncate_to_step(slice_qty, self._approved_step)
                     if slice_qty < self._approved_min:
@@ -2064,16 +2156,14 @@ class ArbitrageExecutionEngine:
             ):
                 return
 
-            if self.quoter.should_requote(
+            if (self._post_only_rejections and now_ts >= self._post_only_retry_at) or self.quoter.should_requote(
                 active_order=self._active_maker_order,
                 desired_price=desired_price,
                 now_ts_ms=now_ts,
                 last_requote_ts_ms=self._last_requote_ts_ms,
+                tick_size=self._maker_meta.tick_size,
             ):
-                if self._risk_ledger:
-                    await self._cancel_active_maker_order()
-                else:
-                    await self._amend_or_replace_maker_order(desired_price, now_ts)
+                await self._amend_or_replace_maker_order(desired_price, now_ts)
 
     async def _place_maker_order(
         self,
@@ -2083,6 +2173,10 @@ class ArbitrageExecutionEngine:
         *,
         force_market: bool = False,
     ) -> None:
+        if await self._block_maker_on_hard_cap(self._get_ref_price() or price):
+            return
+        if now_ts < self._post_only_retry_at:
+            return
         maker_leg = self.leg_plan.maker_leg
         cl_ord_id = f"{'mkm' if force_market else 'mkr'}{uuid.uuid4().hex[:20]}"
         if force_market:
@@ -2154,8 +2248,16 @@ class ArbitrageExecutionEngine:
             leg_role=LegRole.MAKER,
             purpose=OrderPurpose.MAKER,
         )
+        if await self._block_maker_on_hard_cap(self._get_ref_price() or price):
+            rec.submission_unknown = False
+            rec.order.status = OrderStatus.REJECTED
+            self.reconciler.mark_order_settled(req.client_order_id)
+            await self._persist_order_record(rec)
+            return
         try:
             order_state = await self.gateway.place_order(req)
+            self._post_only_rejections = 0
+            self._post_only_retry_at = 0
             self.risk_guard.record_api_success()
             self._consecutive_api_pause_cycles = 0
             self._last_error = None
@@ -2188,12 +2290,15 @@ class ArbitrageExecutionEngine:
                     else f"挂 Maker {maker_leg.side.value.upper()} {maker_leg.symbol} @ {merged.price} x {merged.qty_base}"
                 ),
             )
+            self._trip_hard_exposure_cap(price)
+            if self._hard_cap_breached:
+                await self._best_effort_cancel_active_maker_unlocked()
             await self._persist_order_record(rec)
             if merged.filled_qty_base > Decimal("0") or merged.status.is_terminal:
                 self._wake_event.set()
         except PostOnlyRejectedError as exc:
             logger.debug(f"Maker Post-Only rejected at {price}: {exc}")
-            self._last_requote_ts_ms = now_ts
+            self._schedule_post_only_retry(now_ts)
             self._record_event(
                 "warning",
                 "post_only_reject",
@@ -2257,11 +2362,34 @@ class ArbitrageExecutionEngine:
     async def _amend_or_replace_maker_order(
         self, desired_price: Decimal, now_ts: int
     ) -> None:
+        if await self._block_maker_on_hard_cap(self._get_ref_price() or desired_price):
+            return
+        if now_ts < self._post_only_retry_at:
+            return
         active = self._active_maker_order
         if active is None:
             return
         maker_leg = self.leg_plan.maker_leg
         rec = self._owned_orders.get(active.client_order_id)
+
+        new_qty_base = None
+        if self._risk_ledger:
+            if not self._online_admission_valid(self._clock_ms()):
+                await self._cancel_active_maker_order()
+                return
+            remaining = min(active.remaining_qty_base, self._approved_remaining_base())
+            budget = self._batch_remaining_usdt()
+            remaining = min(remaining, budget / desired_price)
+            if self._approved_step:
+                remaining = truncate_to_step(remaining, self._approved_step)
+            minimum_base = (exchange_size_to_base_qty(self._maker_meta.min_size, self._maker_meta)
+                            if self._maker_meta is not None else Decimal("0"))
+            if remaining <= Decimal("0") or remaining < max(minimum_base, self._approved_min):
+                self._admitted_until = 0
+                await self._cancel_active_maker_order()
+                return
+            if remaining < active.remaining_qty_base:
+                new_qty_base = active.filled_qty_base + remaining
 
         if self.gateway.capabilities.supports_native_amend:
             amend_req = AmendOrderRequest(
@@ -2271,11 +2399,14 @@ class ArbitrageExecutionEngine:
                 client_order_id=active.client_order_id,
                 exchange_order_id=active.exchange_order_id or None,
                 new_price=desired_price,
+                new_qty_base=new_qty_base,
                 side=active.side,
             )
             prev_price = active.price
             try:
                 amended = await self.gateway.amend_order(amend_req)
+                self._post_only_rejections = 0
+                self._post_only_retry_at = 0
                 self.risk_guard.record_api_success()
                 self._consecutive_api_pause_cycles = 0
                 self._last_error = None
@@ -2292,6 +2423,11 @@ class ArbitrageExecutionEngine:
                         amended = self._merge_order_state_into_owned(
                             rec, amended, submission_unknown=False
                         )
+                        if amended.filled_qty_base > Decimal("0"):
+                            self.accumulator.apply_order_snapshot(
+                                amended, leg_type=rec.leg_type, leg_role=rec.leg_role, purpose=rec.purpose,
+                            )
+                        self._trip_hard_exposure_cap(desired_price)
                         await self._persist_order_record(rec)
                     else:
                         if current.filled_qty_base > amended.filled_qty_base:
@@ -2302,6 +2438,9 @@ class ArbitrageExecutionEngine:
                             amended.status = current.status
                         amended.created_ts_ms = min(active.created_ts_ms, current.created_ts_ms)
                     self._active_maker_order = amended
+                self._trip_hard_exposure_cap(desired_price)
+                if self._hard_cap_breached:
+                    await self._best_effort_cancel_active_maker_unlocked()
                 self._record_event(
                     "info",
                     "maker_amend",
@@ -2310,7 +2449,7 @@ class ArbitrageExecutionEngine:
                 return
             except PostOnlyRejectedError as exc:
                 logger.debug(f"Amend Post-Only rejected at {desired_price}: {exc}")
-                self._last_requote_ts_ms = now_ts
+                self._schedule_post_only_retry(now_ts)
                 self._record_event(
                     "warning",
                     "post_only_reject",
@@ -2360,11 +2499,13 @@ class ArbitrageExecutionEngine:
         if (
             active is None
             or active.status == OrderStatus.CANCELING
+            or active.client_order_id in self._maker_cancel_pending
             or active.order_type == OrderType.MARKET
         ):
             return
         maker_leg = self.leg_plan.maker_leg
         rec = self._owned_orders.get(active.client_order_id)
+        self._maker_cancel_pending.add(active.client_order_id)
         try:
             ok = await self.gateway.cancel_order(
                 maker_leg.symbol,
@@ -2382,6 +2523,8 @@ class ArbitrageExecutionEngine:
                 )
                 if rec is not None:
                     await self._mark_order_canceling(rec)
+                else:
+                    active.status = OrderStatus.CANCELING
             elif rec is not None:
                 await self.reconciler.reconcile_tracked_orders(
                     only_cids={active.client_order_id}
@@ -2405,6 +2548,8 @@ class ArbitrageExecutionEngine:
                 )
         except GatewayError as exc:
             await self._handle_api_error(exc, holds_quote_lock=True)
+        finally:
+            self._maker_cancel_pending.discard(active.client_order_id)
 
     async def _cancel_owned_orders(
         self,
@@ -2454,6 +2599,8 @@ class ArbitrageExecutionEngine:
 
         canceled_count = 0
         for cid, rec in candidates.items():
+            if cid in self._maker_cancel_pending:
+                continue
             # Never cancel or fabricate terminal status while submission/existence is unconfirmed
             if rec.submission_unknown or self._lacks_authoritative_acceptance(rec):
                 continue
@@ -2461,6 +2608,7 @@ class ArbitrageExecutionEngine:
             if rec.order.order_type == OrderType.MARKET:
                 continue
 
+            self._maker_cancel_pending.add(cid)
             try:
                 ok = await self.gateway.cancel_order(
                     rec.order.symbol,
@@ -2477,6 +2625,8 @@ class ArbitrageExecutionEngine:
                 await self.reconciler.reconcile_tracked_orders(only_cids={cid})
             except GatewayError as exc:
                 logger.warning(f"Failed canceling owned order {cid}: {exc}")
+            finally:
+                self._maker_cancel_pending.discard(cid)
         return canceled_count
 
     async def _evaluate_and_hedge(self, *, is_tail_sweep: bool) -> bool:
@@ -2721,8 +2871,53 @@ class ArbitrageExecutionEngine:
                 return
             await asyncio.sleep(0.01)
 
+    def _is_hard_exposure_cap_touched(self, ref_price: Decimal | None) -> bool:
+        if self._hard_cap_breached or self._emergency_triggered:
+            return True
+        if ref_price is None or ref_price <= Decimal("0"):
+            return False
+        cap = self.config.risk.hard_max_unhedged_usdt
+        return (abs(self.accumulator.confirmed_net_exposure_base) * ref_price >= cap
+                or abs(self.accumulator.projected_unhedged_signed_base) * ref_price >= cap)
+
+    def _trip_hard_exposure_cap(self, fallback_price: Decimal | None = None) -> bool:
+        price = self._get_ref_price() or fallback_price or self._last_fill_price
+        if not self._is_hard_exposure_cap_touched(price):
+            return False
+        self._hard_cap_breached = True
+        if self._hard_cap_reason is None:
+            self._hard_cap_reason = (
+                f"hard_exposure_cap_touched: confirmed={self.accumulator.confirmed_net_exposure_base}, "
+                f"projected={self.accumulator.projected_unhedged_signed_base}, price={price}, "
+                f"hard_max={self.config.risk.hard_max_unhedged_usdt} USDT"
+            )
+        self._wake_event.set()
+        if self._hard_cap_cancel_job is None or self._hard_cap_cancel_job.done():
+            self._hard_cap_cancel_job = asyncio.create_task(
+                self._best_effort_cancel_active_maker_unlocked(), name="hard-cap-cancel-makers",
+            )
+        return True
+
+    async def _block_maker_on_hard_cap(self, price: Decimal | None) -> bool:
+        if not self._trip_hard_exposure_cap(price):
+            return False
+        await self._best_effort_cancel_active_maker_unlocked()
+        return True
+
+    def _schedule_post_only_retry(self, now: int) -> None:
+        self._post_only_rejections += 1
+        delay = 40 if self._post_only_rejections <= 2 else self.config.quoting.min_requote_interval_ms
+        self._last_requote_ts_ms = now
+        self._post_only_retry_at = now + delay
+        self._wake_event.set()
+        # The immediate wake may precede the short debounce; wake again at its edge.
+        asyncio.get_running_loop().call_later(delay / 1000, self._wake_event.set)
+
     async def _check_runtime_exposure_guard(self) -> None:
         if self.fsm.is_terminal or self._emergency_triggered:
+            return
+        if self._hard_cap_breached:
+            await self._handle_emergency(self._hard_cap_reason or "hard_exposure_cap_touched")
             return
         ref_price = self._get_ref_price()
         if ref_price is None or ref_price <= Decimal("0"):
@@ -2735,6 +2930,7 @@ class ArbitrageExecutionEngine:
             confirmed_abs_notional_usdt=confirmed_notional,
         )
         if not verdict.passed and verdict.should_halt:
+            self._trip_hard_exposure_cap(ref_price)
             await self._handle_emergency(verdict.reason)
 
     async def _enter_paused_risk(
@@ -2812,23 +3008,38 @@ class ArbitrageExecutionEngine:
                 )
 
     async def _best_effort_cancel_active_maker_unlocked(self) -> None:
-        """Cancel owned Maker orders directly without acquiring `_quote_lock`."""
-        maker_leg = self.leg_plan.maker_leg
+        """Bypass execution/quote locks and REST discovery; cancel every known Maker."""
+        candidates = {
+            cid: rec.order for cid, rec in self._owned_orders.items()
+            if rec.purpose == OrderPurpose.MAKER and not rec.order.status.is_terminal
+        }
         active = self._active_maker_order
-        if (
-            active is not None
-            and active.client_order_id not in self._owned_orders
-            and active.order_type != OrderType.MARKET
-        ):
-            with suppress(Exception):
-                await self.gateway.cancel_order(
-                    maker_leg.symbol,
-                    maker_leg.inst_type,
-                    client_order_id=active.client_order_id,
-                    exchange_order_id=active.exchange_order_id or None,
+        if active is not None and not active.status.is_terminal:
+            candidates[active.client_order_id] = active
+
+        async def cancel(order: OrderState) -> None:
+            cid = order.client_order_id
+            if (cid in self._maker_cancel_pending or order.status == OrderStatus.CANCELING
+                    or order.order_type == OrderType.MARKET):
+                return
+            self._maker_cancel_pending.add(cid)
+            try:
+                ok = await self.gateway.cancel_order(
+                    order.symbol, order.inst_type, client_order_id=cid,
+                    exchange_order_id=order.exchange_order_id or None,
                 )
-        with suppress(Exception):
-            await self._cancel_owned_orders(purpose=OrderPurpose.MAKER)
+                if ok:
+                    rec = self._owned_orders.get(cid)
+                    if rec is not None:
+                        await self._mark_order_canceling(rec)
+                    else:
+                        order.status = OrderStatus.CANCELING
+            except Exception as exc:
+                logger.warning("Hard-cap Maker cancel failed for {}: {}", cid, exc)
+            finally:
+                self._maker_cancel_pending.discard(cid)
+
+        await asyncio.gather(*(cancel(order) for order in candidates.values()))
 
     async def _attempt_risk_recovery(self) -> None:
         """Probe gateway health & verify any unconfirmed/stale orders while in `PAUSED_RISK`."""
@@ -3242,6 +3453,9 @@ class ArbitrageExecutionEngine:
 
     def _compute_next_slice_qty_base(self, desired_price: Decimal) -> Decimal:
         if self._maker_meta is None or desired_price <= Decimal("0"):
+            return Decimal("0")
+        if self._is_hard_exposure_cap_touched(self._get_ref_price() or desired_price):
+            self._trip_hard_exposure_cap(self._get_ref_price() or desired_price)
             return Decimal("0")
         rem_base = self._remaining_maker_base_qty(desired_price)
         rem_base = max(Decimal("0"), rem_base - self._reserved_maker_remaining_base())

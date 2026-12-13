@@ -58,6 +58,7 @@ class MakerQuoter:
         book: OrderBookSnapshot,
         side: OrderSide,
         meta: InstrumentMeta,
+        active_order: OrderState | None = None,
     ) -> Decimal:
         """Calculate passive Maker limit price guaranteed not to cross best opposite touch."""
         best_bid = book.best_bid
@@ -68,11 +69,26 @@ class MakerQuoter:
         tick = meta.tick_size
         mode = self.config.pricing_mode
 
+        own_touch = (
+            active_order is not None
+            and not active_order.status.is_terminal
+            and active_order.side == side
+            and active_order.remaining_qty_base > Decimal("0")
+        )
+        bid_anchor, ask_anchor = best_bid.price, best_ask.price
+        if own_touch and active_order is not None:
+            if (side == OrderSide.BUY and active_order.price == best_bid.price
+                    and best_bid.qty_base <= active_order.remaining_qty_base * Decimal("1.001")):
+                bid_anchor = book.bids[1].price if len(book.bids) > 1 else best_bid.price - tick
+            elif (side == OrderSide.SELL and active_order.price == best_ask.price
+                    and best_ask.qty_base <= active_order.remaining_qty_base * Decimal("1.001")):
+                ask_anchor = book.asks[1].price if len(book.asks) > 1 else best_ask.price + tick
+
         if side == OrderSide.BUY:
             if mode == PricingMode.BEST_TOUCH:
                 raw_px = best_bid.price
             elif mode == PricingMode.INSIDE_SPREAD:
-                candidate = best_bid.price + tick
+                candidate = bid_anchor + tick
                 raw_px = candidate if candidate < best_ask.price else best_bid.price
             else:  # OFFSET_BPS (positive offset_bps retreats deeper into passive book)
                 raw_px = best_bid.price * (Decimal("1") - self.config.offset_bps / BPS_DIVISOR)
@@ -86,7 +102,7 @@ class MakerQuoter:
         if mode == PricingMode.BEST_TOUCH:
             raw_px = best_ask.price
         elif mode == PricingMode.INSIDE_SPREAD:
-            candidate = best_ask.price - tick
+            candidate = ask_anchor - tick
             raw_px = candidate if candidate > best_bid.price else best_ask.price
         else:
             raw_px = best_ask.price * (Decimal("1") + self.config.offset_bps / BPS_DIVISOR)
@@ -102,9 +118,10 @@ class MakerQuoter:
         taker_book: OrderBookSnapshot,
         maker_side: OrderSide,
         maker_meta: InstrumentMeta,
+        active_order: OrderState | None = None,
     ) -> QuoteProposal:
         """Compute Maker quote price and check whether current cross-leg basis meets threshold."""
-        maker_px = self.compute_maker_price(maker_book, maker_side, maker_meta)
+        maker_px = self.compute_maker_price(maker_book, maker_side, maker_meta, active_order)
         if taker_book.best_bid is None or taker_book.best_ask is None:
             return QuoteProposal(False, Decimal("-9999"), None, "taker_book_empty")
 
@@ -141,6 +158,7 @@ class MakerQuoter:
         desired_price: Decimal,
         now_ts_ms: int,
         last_requote_ts_ms: int,
+        tick_size: Decimal | None = None,
     ) -> bool:
         """Decide whether an open Maker order should be amended to `desired_price`."""
         if active_order.price is None or active_order.price == desired_price:
@@ -149,8 +167,10 @@ class MakerQuoter:
         if now_ts_ms - last_requote_ts_ms < self.config.min_requote_interval_ms:
             return False
 
-        age_sec = (now_ts_ms - active_order.created_ts_ms) / 1000.0
-        if age_sec >= self.config.max_order_age_sec:
+        chasing = (desired_price > active_order.price if active_order.side == OrderSide.BUY
+                   else desired_price < active_order.price)
+        if (self.config.chase_immediately_on_undercut and chasing
+                and (tick_size is None or abs(desired_price - active_order.price) >= tick_size)):
             return True
 
         drift_bps = (abs(desired_price - active_order.price) / active_order.price) * BPS_DIVISOR

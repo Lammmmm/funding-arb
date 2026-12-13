@@ -1,6 +1,9 @@
 """Read-only OKX acctLv=3 adapter. All endpoints used here are GET requests."""
 
 import asyncio
+import hashlib
+import time
+from copy import deepcopy
 from dataclasses import replace
 from decimal import Decimal
 
@@ -12,6 +15,20 @@ from funding_arb.gateways.okx.mapper import parse_okx_funding_snapshot
 from funding_arb.risk.v2 import ONE, ZERO, Coin, Frame, Tier
 
 D = Decimal
+RULE_TTL_MS = 20000
+_RULE_CACHES: dict[tuple[str, bool, str], dict] = {}
+
+
+def _rule_cache(gw):
+    credentials = getattr(gw.http, "credentials", None)
+    if credentials is None:
+        # Test/custom transports have their own isolated scope.
+        if not hasattr(gw.http, "_v2_rule_cache"):
+            gw.http._v2_rule_cache = {}
+        return gw.http._v2_rule_cache
+    identity = hashlib.sha256(credentials.api_key.encode()).hexdigest()
+    key = (identity, credentials.simulated, str(getattr(gw.http, "base_url", "")))
+    return _RULE_CACHES.setdefault(key, {})
 
 
 def number(row, key, *, signed=False):
@@ -49,10 +66,13 @@ def ladder(rows, meta=None):
     return tuple(result)
 
 
-async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, market_snipe=False):
+async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, market_snipe=False,
+                     renewal_orders=()):
     """Read the account and target limits in USD using the USDT/USD index."""
 
-    async def get(path, **params):
+    cache = _rule_cache(gw)
+
+    async def fetch(path, params):
         for delay in (2, 4, None):
             try:
                 return await gw.http.get(
@@ -62,6 +82,36 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
                 if delay is None:
                     raise
                 await asyncio.sleep(delay)
+
+    async def get(path, **params):
+        cached_rule = (path in {"public/discount-rate-interest-free-quota", "account/trade-fee",
+                               "public/position-tiers"}
+                       or path == "public/instruments" and params.get("instType") == "MARGIN")
+        if not cached_rule:
+            return await fetch(path, params)
+        key = (path, tuple(sorted(params.items())))
+        entry = cache.get(key)
+        monotonic_ms = time.monotonic_ns() // 1_000_000
+        if entry is not None and 0 <= monotonic_ms - entry[0] < RULE_TTL_MS:
+            return deepcopy(entry[1])
+        pending_key = ("pending", asyncio.get_running_loop(), key)
+        job = cache.get(pending_key)
+        if job is None:
+            async def load_rule():
+                try:
+                    rows = await fetch(path, params)
+                    # Failed/empty responses must never poison the short cache.
+                    if rows:
+                        cache[key] = (time.monotonic_ns() // 1_000_000, deepcopy(rows))
+                    return rows
+                finally:
+                    cache.pop(pending_key, None)
+
+            job = asyncio.create_task(load_rule())
+            cache[pending_key] = job
+            # Observe errors even if every caller was cancelled while the shared GET ran.
+            job.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        return deepcopy(await asyncio.shield(job))
 
     async def one(path, **params):
         rows = await get(path, **params)
@@ -87,7 +137,10 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         )
         base_fees, target_fees = (sf_base, pf_base), (sf_target, pf_target)
     if not market_snipe:
-        margin_catalog = await get("public/instruments", instType="MARGIN")
+        margin_catalog, discount_rows = await asyncio.gather(
+            get("public/instruments", instType="MARGIN"),
+            get("public/discount-rate-interest-free-quota"),
+        )
     markets = {
         r["baseCcy"]: r
         for r in margin_catalog
@@ -112,9 +165,12 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
     if any(number(balance, k) for k in ("isoEq",) if balance.get(k) not in (None, "")):
         raise ValueError("账户含逐仓资产，无法验证全仓投影")
     # Trigger orders can become liabilities before a normal open-order query sees them.
-    for order_type in ("conditional", "oco", "trigger", "move_order_stop", "iceberg", "twap"):
-        if await get("trade/orders-algo-pending", ordType=order_type):
-            raise ValueError("存在未触发的算法委托，无法确认新增风险")
+    algo_pending = await asyncio.gather(*(
+        get("trade/orders-algo-pending", ordType=order_type)
+        for order_type in ("conditional", "oco", "trigger", "move_order_stop", "iceberg", "twap")
+    ))
+    if any(algo_pending):
+        raise ValueError("存在未触发的算法委托，无法确认新增风险")
     if usd <= 0 or not 0 <= now_ms() - int(number(fx, "ts")) <= 20000:
         raise ValueError("USDT/USD 价格无效或过期")
     details = {r["ccy"]: r for r in balance["details"]}
@@ -148,9 +204,8 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
             ),
         }
     )
-    # Existing paths stay sequential. Market sniping shares the gateway limiter
-    # while collecting independent currencies concurrently to keep the coherent
-    # account/price frame inside the unchanged 20-second freshness window.
+    # Every execution mode samples independent currencies concurrently; dynamic
+    # balances, positions and prices always bypass the rule cache.
     coins_by_sym: dict[str, Coin] = {}
     cap = borrow = depth = ZERO
     target_surplus_usd = None
@@ -428,7 +483,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         positions
     ) != position_signature(end_positions):
         raise ValueError("采样期间现货余额、负债或持仓已变化")
-    pending = pending or end_orders
+    pending = [*pending, *end_orders]
     balance = end_balance
     end_u_time = int(number(balance, "uTime"))
     stamp = min(end_u_time, coin_stamp) if coin_stamp is not None else end_u_time
@@ -457,7 +512,17 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         else False
     )
     issues = []
-    if symbol in pending_order_symbols or target_ord_frozen:
+    def owned_renewal_order(order):
+        return any(
+            bool((cid and order.get("clOrdId") == cid) or (oid and order.get("ordId") == oid))
+            and (not cid or not order.get("clOrdId") or order["clOrdId"] == cid)
+            and (not oid or not order.get("ordId") or order["ordId"] == oid)
+            for cid, oid in renewal_orders
+        )
+
+    target_pending = [o for o in pending if str(o.get("instId", "")).split("-")[0] == symbol]
+    owned_pending = bool(target_pending) and all(owned_renewal_order(o) for o in target_pending)
+    if (target_pending and not owned_pending) or (target_ord_frozen and not owned_pending):
         issues.append(f"{symbol} 存在未终结委托，等待对账后放行")
     if neg and not closing and config.get("autoLoan") is not True:
         issues.append("账户未启用自动借币")
