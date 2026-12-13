@@ -354,15 +354,27 @@ class MarketSnipeRisk:
             if t.hedge_failed or now_ms() > deadline:
                 raise AdmissionDenied("在途订单未终结，无法更新 V2 风控快照")
             await asyncio.sleep(0.02)
-        version = t.activity_version
-        committed = t.spot_notional
-        pre_rev, _ = self._ledger_watermark()
-        (f, usd), funding = await asyncio.gather(
-            read_frame(
-                t.gw, t.ccy, ArbDirection.NEGATIVE, t.request.max_slippage_bps, market_snipe=True
-            ),
-            t.gw.get_funding_snapshot(t.perp_symbol),
-        )
+        for attempt in range(2):
+            version = t.activity_version
+            committed = t.spot_notional
+            pre_rev, _ = self._ledger_watermark()
+            try:
+                (f, usd), funding = await asyncio.gather(
+                    read_frame(
+                        t.gw,
+                        t.ccy,
+                        ArbDirection.NEGATIVE,
+                        t.request.max_slippage_bps,
+                        market_snipe=True,
+                    ),
+                    t.gw.get_funding_snapshot(t.perp_symbol),
+                )
+                break
+            except ValueError as exc:
+                if attempt == 0 and "采样期间现货余额、负债或持仓已变化" in str(exc):
+                    await asyncio.sleep(0.2)
+                    continue
+                raise
         if version != t.activity_version:
             raise AdmissionDenied("采样期间本任务成交已变化，暂停等待重新评估")
         if not 0 <= now_ms() - f.ts_ms <= 20000:

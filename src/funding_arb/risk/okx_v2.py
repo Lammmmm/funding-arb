@@ -86,12 +86,6 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
             one("account/trade-fee", instType="SWAP", instFamily=symbol+"-USDT"),
         )
         base_fees, target_fees = (sf_base, pf_base), (sf_target, pf_target)
-    balance, positions, pending, fx = await asyncio.gather(
-        one("account/balance"),
-        get("account/positions"),
-        get("trade/orders-pending"),
-        one("market/index-tickers", instId="USDT-USD"),
-    )
     if not market_snipe:
         margin_catalog = await get("public/instruments", instType="MARGIN")
     markets = {
@@ -102,8 +96,19 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
     market_max_lever = max((number(r, "lever") for r in markets.values()), default=ZERO)
     if direction == ArbDirection.NEGATIVE and not closing and symbol not in markets:
         raise ValueError(f"{symbol} 不支持借币")
+    balance, positions, pending, fx = await asyncio.gather(
+        one("account/balance"),
+        get("account/positions"),
+        get("trade/orders-pending"),
+        one("market/index-tickers", instId="USDT-USD"),
+    )
     usd = number(fx, "idxPx")
-    stamp = int(number(balance, "uTime"))
+    coin_stamp: int | None = None
+
+    def _track_ts(ts_val: int) -> None:
+        nonlocal coin_stamp
+        if coin_stamp is None or ts_val < coin_stamp:
+            coin_stamp = ts_val
     if any(number(balance, k) for k in ("isoEq",) if balance.get(k) not in (None, "")):
         raise ValueError("账户含逐仓资产，无法验证全仓投影")
     # Trigger orders can become liabilities before a normal open-order query sees them.
@@ -156,7 +161,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
     neg = (direction == ArbDirection.NEGATIVE) != closing
 
     async def read_coin(base):
-        nonlocal stamp, cap, borrow, depth, target_surplus_usd
+        nonlocal cap, borrow, depth, target_surplus_usd
         nonlocal order_size_cap, spot_max_size_usd, swap_max_size_usd, step_usd, minimum_usd
         pair = f"{base}-USDT"
         swap = pair + "-SWAP"
@@ -197,7 +202,8 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
             one("account/leverage-info", instId=swap, mgnMode="cross"),
             loan_leverage_row(),
         )
-        stamp = min(stamp, int(number(index, "ts")), int(number(mark, "ts")))
+        _track_ts(int(number(index, "ts")))
+        _track_ts(int(number(mark, "ts")))
         px, mark_px = number(index, "idxPx") * usd, number(mark, "markPx") * usd
         if base in markets and number(loan_lever, "lever") > number(markets[base], "lever"):
             raise ValueError(f"{base}: 账户借币杠杆超过交易对公开上限")
@@ -328,7 +334,8 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
             coins_by_sym[base] = replace(
                 coin, inst_perp_max_lever=number(raw_inst, "lever")
             )
-        stamp = min(stamp, spot_book.ts_ms, perp_book.ts_ms)
+        _track_ts(spot_book.ts_ms)
+        _track_ts(perp_book.ts_ms)
 
         def depth_usd(levels, buying, price):
             if not levels:
@@ -381,18 +388,14 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
             # pool into a risk rejection: only an explicit order rejection is
             # classified as inventory exhaustion by the market-snipe runner.
             cap = min(swap_max_size_usd, order_size_cap)
-    if market_snipe:
-        jobs=[asyncio.create_task(read_coin(base)) for base in symbols]
-        try:
-            await asyncio.gather(*jobs)
-        except BaseException:
-            for job in jobs:
-                job.cancel()
-            await asyncio.gather(*jobs,return_exceptions=True)
-            raise
-    else:
-        for base in symbols:
-            await read_coin(base)
+    jobs = [asyncio.create_task(read_coin(base)) for base in symbols]
+    try:
+        await asyncio.gather(*jobs)
+    except BaseException:
+        for job in jobs:
+            job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
+        raise
     coins = [coins_by_sym[s] for s in sorted(coins_by_sym)]
     if len(coins) != len(symbols):
         raise ValueError(f"币种并发采样数量不一致 ({len(coins)} != {len(symbols)})")
@@ -401,14 +404,25 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         one("account/balance"), get("account/positions"), get("trade/orders-pending")
     )
 
+    def opt_dec(row, key, *, signed=False):
+        return number(row, key, signed=signed) if row.get(key) not in (None, "") else ZERO
+
     def cash_signature(row):
-        return {
-            r["ccy"]: (r.get("cashBal"), r.get("liab"), r.get("interest"), r.get("ordFrozen"))
-            for r in row["details"]
-        }
+        sig = {}
+        for r in row["details"]:
+            cb = opt_dec(r, "cashBal", signed=True)
+            lb = debt(r) if r.get("liab") not in (None, "") else ZERO
+            if cb != ZERO or lb != ZERO:
+                sig[r["ccy"]] = (cb, lb)
+        return sig
 
     def position_signature(rows):
-        return sorted((r["instId"], r.get("posSide"), r.get("pos"), r.get("mgnMode")) for r in rows)
+        sig = []
+        for r in rows:
+            p = number(r, "pos", signed=True)
+            if p != ZERO:
+                sig.append((r["instId"], r.get("posSide"), p, r.get("mgnMode")))
+        return sorted(sig)
 
     if cash_signature(balance) != cash_signature(end_balance) or position_signature(
         positions
@@ -416,6 +430,8 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         raise ValueError("采样期间现货余额、负债或持仓已变化")
     pending = pending or end_orders
     balance = end_balance
+    end_u_time = int(number(balance, "uTime"))
+    stamp = min(end_u_time, coin_stamp) if coin_stamp is not None else end_u_time
     e, im, mm = number(balance, "adjEq"), number(balance, "imr"), number(balance, "mmr")
     ratio = number(balance, "mgnRatio") if balance.get("mgnRatio") else None
     if (
@@ -424,9 +440,25 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         or (mm and (not ratio or e / ratio < mm * D(".999")))
     ):
         raise ValueError("账户有效保证金、官方 MM 与维持保证金字段冲突")
+    end_details = {r["ccy"]: r for r in balance["details"]}
+    pending_order_symbols = tuple(
+        sorted(
+            {
+                str(o.get("instId", "")).split("-")[0].upper()
+                for o in pending
+                if o.get("instId")
+            }
+        )
+    )
+    target_detail = end_details.get(symbol)
+    target_ord_frozen = (
+        opt_dec(target_detail, "ordFrozen", signed=True) != ZERO
+        if target_detail is not None
+        else False
+    )
     issues = []
-    if pending or number(balance, "ordFroz"):
-        issues.append("账户存在未终结委托或冻结保证金，等待对账后放行")
+    if symbol in pending_order_symbols or target_ord_frozen:
+        issues.append(f"{symbol} 存在未终结委托，等待对账后放行")
     if neg and not closing and config.get("autoLoan") is not True:
         issues.append("账户未启用自动借币")
     avail_eq = number(balance, "availEq")
@@ -445,15 +477,6 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
             borrow_limit_source = "account_margin"
         else:
             borrow_limit_source = "pool_liquidity"
-    pending_order_symbols = tuple(
-        sorted(
-            {
-                str(o.get("instId", "")).split("-")[0].upper()
-                for o in pending
-                if o.get("instId")
-            }
-        )
-    )
     return Frame(
         e,
         avail_eq,
@@ -467,7 +490,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         cap,
         number(usdt, "availBal") * usd,
         tuple(issues),
-        int(number(balance, "uTime")),
+        end_u_time,
         step_usd,
         minimum_usd,
         market_max_lever,

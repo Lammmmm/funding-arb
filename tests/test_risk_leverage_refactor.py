@@ -1336,3 +1336,167 @@ def test_server_v2_leverage_optimize_returns_report_and_avoids_redundant_resampl
         assert D(d_chg["after"]["avail_eq_usd"]) == D("9350")
         assert d_chg["report"]["valid"] is True
         assert D(d_chg["report"]["summary"]["avail_eq_usd"]) == D("9350")
+
+
+@pytest.mark.asyncio
+async def test_okx_v2_read_frame_ignores_ordfrozen_interest_churn_and_cross_coin_pending():
+    from funding_arb.core.enums import InstrumentType
+    from funding_arb.core.types import InstrumentMeta, OrderBookSnapshot, PriceLevel
+    from funding_arb.risk.okx_v2 import read_frame
+
+    ts = now_ms() - 5000
+    end_ts = ts + 2500
+    bal_calls = 0
+    mode_state = {"cash_delta": False, "pending_wlfi": False, "ordfrozen_wlfi": "0"}
+
+    async def http_get(path: str, params=None, auth=False):
+        nonlocal bal_calls
+        params = dict(params or {})
+        if path == "/api/v5/account/config":
+            return [{"acctLv": "3", "posMode": "net_mode", "autoLoan": True}]
+        if path == "/api/v5/market/index-tickers":
+            inst = params["instId"]
+            return [{"instId": inst, "idxPx": "1", "ts": str(end_ts)}]
+        if path == "/api/v5/public/mark-price":
+            return [{"instId": params["instId"], "markPx": "1", "ts": str(end_ts)}]
+        if path == "/api/v5/public/instruments":
+            inst_type = params.get("instType")
+            if inst_type == "MARGIN":
+                return [
+                    {"baseCcy": "BARD", "quoteCcy": "USDT", "state": "live", "lever": "5"},
+                    {"baseCcy": "WLFI", "quoteCcy": "USDT", "state": "live", "lever": "5"},
+                ]
+            if inst_type == "SPOT":
+                return [{"state": "live", "maxMktSz": "100000", "maxLmtSz": "100000"}]
+            return [{"ctType": "linear", "ctValCcy": params["instId"].split("-")[0], "state": "live", "maxMktSz": "100000", "maxLmtSz": "100000", "lever": "10"}]
+        if path == "/api/v5/account/balance":
+            bal_calls += 1
+            is_end = (bal_calls % 2) == 0
+            u_ts = ts if not is_end else end_ts
+            usdt_frozen = "500" if is_end else "0"
+            wlfi_interest = "0.025" if is_end else "0.010"
+            wlfi_cash = "-99" if (is_end and mode_state["cash_delta"]) else "-100"
+            return [
+                {
+                    "totalEq": "10000",
+                    "adjEq": "10000",
+                    "availEq": "8500",
+                    "imr": "1000",
+                    "mmr": "200",
+                    "mgnRatio": "50",
+                    "ordFroz": usdt_frozen,
+                    "uTime": str(u_ts),
+                    "details": [
+                        {"ccy": "USDT", "cashBal": "10000", "eq": "10000", "availBal": "8500", "liab": "0", "interest": "0", "ordFrozen": usdt_frozen},
+                        {"ccy": "WLFI", "cashBal": wlfi_cash, "eq": "-100", "liab": "100", "interest": wlfi_interest, "ordFrozen": mode_state["ordfrozen_wlfi"]},
+                    ],
+                }
+            ]
+        if path == "/api/v5/account/positions":
+            return [{"instId": "WLFI-USDT-SWAP", "posSide": "net", "mgnMode": "cross", "pos": "100", "lever": "10"}]
+        if path == "/api/v5/trade/orders-pending":
+            return [{"instId": "WLFI-USDT", "ordId": "o1"}] if mode_state["pending_wlfi"] else []
+        if path == "/api/v5/trade/orders-algo-pending":
+            return []
+        if path == "/api/v5/public/discount-rate-interest-free-quota":
+            ccy = params.get("ccy")
+            def _disc_row(sym):
+                return {"ccy": sym, "details": [{"tier": "1", "minAmt": "0", "maxAmt": "", "discountRate": "0.95"}]}
+            return [_disc_row(ccy)] if ccy else [_disc_row("BARD"), _disc_row("WLFI")]
+        if path == "/api/v5/account/trade-fee":
+            return [{"takerU": "-0.0005", "taker": "-0.0005", "feeGroup": []}]
+        if path == "/api/v5/public/position-tiers":
+            return [{"tier": "1", "minSz": "0", "maxSz": "100000", "mmr": "0.02", "imr": "0.10", "maxLever": "10"}]
+        if path == "/api/v5/account/leverage-info":
+            return [{"lever": "5", "mgnMode": "cross"}]
+        if path == "/api/v5/public/funding-rate":
+            return [{"instId": params["instId"], "fundingRate": "-0.001", "ts": str(end_ts), "fundingTime": str(end_ts + 3_600_000), "nextFundingTime": str(end_ts + 7_200_000)}]
+        if path == "/api/v5/account/interest-limits":
+            return [{"records": [{"ccy": params["ccy"], "rate": "0.0001", "surplusLmt": "50000", "loanQuota": "50000", "usedLmt": "0"}]}]
+        if path == "/api/v5/account/max-size":
+            return [{"maxBuy": "10000", "maxSell": "10000"}]
+        raise AssertionError(f"unexpected GET {path} params={params}")
+
+    async def get_instrument_meta(inst_id: str, inst_type: InstrumentType):
+        sym = inst_id.split("-")[0]
+        return InstrumentMeta(
+            venue=VenueId.OKX, symbol=inst_id, inst_type=inst_type, base_ccy=sym, quote_ccy="USDT",
+            tick_size=D("0.0001"), lot_size=D("1"), min_size=D("1"), min_notional=D("1"),
+            is_contract=(inst_type == InstrumentType.PERP), contract_val=D("1"),
+        )
+
+    async def get_orderbook(inst_id: str, inst_type: InstrumentType, depth: int = 20):
+        return OrderBookSnapshot(
+            venue=VenueId.OKX, symbol=inst_id,
+            bids=(PriceLevel(D("1"), D("10000")),), asks=(PriceLevel(D("1"), D("10000")),),
+            ts_ms=end_ts, inst_type=inst_type,
+        )
+
+    async def get_max_borrowable_batch(pairs):
+        return {p: D("10000") for p in pairs}
+
+    gw = SimpleNamespace(
+        http=SimpleNamespace(get=http_get),
+        get_instrument_meta=get_instrument_meta,
+        get_orderbook=get_orderbook,
+        get_max_borrowable_batch=get_max_borrowable_batch,
+    )
+
+    # 1. ordFrozen & interest churn does NOT trigger false mid-sample abort, and WLFI pending order does NOT block BARD
+    mode_state["pending_wlfi"] = True
+    mode_state["ordfrozen_wlfi"] = "10"
+    f_bard, _ = await read_frame(gw, "BARD", ArbDirection.NEGATIVE, D("20"), market_snipe=True)
+    assert f_bard.issues == ()
+    assert f_bard.pending_order_symbols == ("WLFI",)
+    assert f_bard.ts_ms == end_ts
+
+    # 2. WLFI itself IS flagged in issues when WLFI has pending orders
+    f_wlfi, _ = await read_frame(gw, "WLFI", ArbDirection.NEGATIVE, D("20"), market_snipe=False)
+    assert len(f_wlfi.issues) == 1 and "WLFI" in f_wlfi.issues[0]
+
+    # 3. Genuine cashBal/liab change mid-sample STILL aborts sampling safely
+    mode_state["cash_delta"] = True
+    with pytest.raises(ValueError, match="采样期间现货余额、负债或持仓已变化"):
+        await read_frame(gw, "BARD", ArbDirection.NEGATIVE, D("20"), market_snipe=True)
+
+
+@pytest.mark.asyncio
+async def test_market_snipe_collect_frame_retries_once_on_mid_sample_fill(monkeypatch, tmp_path):
+    from funding_arb.config.schema import HedgingConfig
+    from funding_arb.execution.accumulator import ExposureAccumulator
+    from funding_arb.risk.global_risk import CapitalReservationManager, GlobalCapitalRiskGate, GlobalRiskConfig
+    from funding_arb.risk.market_snipe import MarketSnipeRisk
+
+    ledger = RiskLedger(tmp_path / "retry-risk.sqlite3")
+    res = CapitalReservationManager()
+    cfg = GlobalRiskConfig()
+    gate = GlobalCapitalRiskGate(reservations=res, risk_config_provider=lambda: cfg, v2_risk_ledger=ledger)
+    risk = MarketSnipeRisk(gate=gate, reservations=res, risk_config_provider=lambda: cfg)
+
+    calls = 0
+    expected_f = _frame(equity="10000", available="9000", coins=(_coin("BARD"),))
+
+    async def flaky_read_frame(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ValueError("采样期间现货余额、负债或持仓已变化")
+        return expected_f, D("1")
+
+    monkeypatch.setattr("funding_arb.risk.market_snipe.read_frame", flaky_read_frame)
+    task = SimpleNamespace(
+        task_id="ms-retry",
+        ccy="BARD",
+        perp_symbol="BARD-USDT-SWAP",
+        spot_notional=D("0"),
+        activity_version=0,
+        pending={},
+        hedge_failed=False,
+        acc=ExposureAccumulator(base_ccy="BARD", taker_side=OrderSide.BUY, hedging_config=HedgingConfig()),
+        request=SimpleNamespace(max_slippage_bps=D("20")),
+        gw=SimpleNamespace(get_funding_snapshot=AsyncMock(return_value=SimpleNamespace(funding_rate=D("-0.001"), interval_hours=D("2")))),
+        rates={},
+    )
+    f, usd, committed = await risk._collect_frame(task)
+    assert calls == 2
+    assert f is expected_f and usd == D("1") and committed == D("0")
