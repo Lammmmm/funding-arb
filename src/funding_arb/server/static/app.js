@@ -1714,14 +1714,24 @@
     banner.classList.toggle("hidden", !message);
   }
 
+  function formatInventoryBalance(value) {
+    const match = /^(\d+)(?:\.(\d*))?$/.exec(String(value ?? "").trim());
+    if (!match) return "--";
+    const fraction = match[2] || "";
+    const cents = BigInt(match[1]) * 100n + BigInt((fraction + "00").slice(0, 2))
+      + (fraction.length > 2 && fraction[2] >= "5" ? 1n : 0n);
+    return `${cents / 100n}.${String(cents % 100n).padStart(2, "0")}`;
+  }
+
   function renderPortfolioBorrowInventory(pair) {
     const note = escapeHtml(pair.borrow_inventory_note || "当前账户可借额度尚未核实");
     if (pair.borrow_available_base == null) {
       return `<span class="kpi-label" title="${note}">${pair.borrow_inventory_status === "unavailable" ? "未接入" : "未核实"}</span>`;
     }
     const color = pair.borrow_inventory_status === "zero" ? "text-warn" : "text-pos";
-    const usd = pair.borrow_available_usdt == null ? "折算价未获取" : `≈ ${escapeHtml(pair.borrow_available_usdt)} USDT`;
-    return `<span class="${color}" title="${note}">${escapeHtml(pair.borrow_available_base)} ${escapeHtml(pair.base_ccy)}</span><div class="kpi-label" title="${note}">${usd}</div>`;
+    const usd = pair.borrow_available_usdt == null ? "折算价未获取" : `≈ ${formatInventoryBalance(pair.borrow_available_usdt)} USDT`;
+    const quantityTitle = `${note}；原始数量：${escapeHtml(pair.borrow_available_base)} ${escapeHtml(pair.base_ccy)}`;
+    return `<span class="${color}" title="${quantityTitle}">${formatInventoryBalance(pair.borrow_available_base)} ${escapeHtml(pair.base_ccy)}</span><div class="kpi-label" title="${note}">${usd}</div>`;
   }
 
   async function loadPortfolio(refresh = true) {
@@ -1809,7 +1819,7 @@
               <td class="num">${escapeHtml(p.borrow_apr_pct)}%</td>
               <td class="num ${aprCls}">${escapeHtml(netAprStr)}${invertedBadge}</td>
               <td>
-                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <div class="portfolio-actions">
                   <button
                     type="button"
                     class="btn btn-secondary btn-sm btn-open-detail"

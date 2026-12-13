@@ -302,6 +302,50 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+#portfolio-table th,
+#portfolio-table td {
+  padding-left: 12px;
+  padding-right: 12px;
+}
+
+#portfolio-table td {
+  padding-top: 12px;
+  padding-bottom: 12px;
+}
+
+#portfolio-table th {
+  white-space: normal;
+  line-height: 1.5;
+}
+
+#portfolio-table th:last-child,
+#portfolio-table td:last-child {
+  padding-left: 20px;
+  position: sticky;
+  right: 0;
+  z-index: 1;
+  background: var(--surface);
+  box-shadow: -6px 0 10px rgba(11, 16, 23, 0.35);
+}
+
+#portfolio-table th:last-child {
+  z-index: 3;
+  background: var(--surface-alt);
+}
+
+.portfolio-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(104px, 1fr));
+  gap: 8px;
+  min-width: 224px;
+}
+
+.portfolio-actions .btn {
+  width: 100%;
+  min-height: 34px;
+  white-space: nowrap;
+}
+
 .clickable-rows tbody tr {
   cursor: pointer;
   transition: background 0.12s ease;
