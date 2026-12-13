@@ -412,6 +412,7 @@ class TaskSnapshotResponse(BaseModel):
     is_terminal: bool
     can_resume: bool
     can_create_close: bool
+    force_market_mode: bool = False
     target_notional_usdt: str | None = None
     target_base_qty: str | None = None
     target_display: str

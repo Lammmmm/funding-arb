@@ -86,9 +86,11 @@ class TakerHedger:
         self,
         qty_base: Decimal,
         taker_book: OrderBookSnapshot | None = None,
+        *,
+        force_market: bool = False,
     ) -> OrderRequest:
         cl_ord_id = f"hdg{uuid.uuid4().hex[:20]}"
-        if self.config.taker_order_type == TakerOrderMode.MARKET:
+        if force_market or self.config.taker_order_type == TakerOrderMode.MARKET:
             ord_type = OrderType.MARKET
             price = None
         else:
@@ -133,6 +135,8 @@ class TakerHedger:
         self,
         qty_base: Decimal,
         taker_book: OrderBookSnapshot | None = None,
+        *,
+        force_market: bool = False,
     ) -> OrderState:
         """
         Persist intent & lock `qty_base` before placing Taker order.
@@ -143,7 +147,11 @@ class TakerHedger:
         """
         last_err: Exception | None = None
         for attempt in range(1, self.config.max_hedge_retries + 1):
-            req = self.build_hedge_request(qty_base=qty_base, taker_book=taker_book)
+            req = self.build_hedge_request(
+                qty_base=qty_base,
+                taker_book=taker_book,
+                force_market=force_market,
+            )
             if self.on_order_intent is not None:
                 await self.on_order_intent(req)
             self.accumulator.lock_in_flight_hedge(

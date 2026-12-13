@@ -32,6 +32,7 @@ from funding_arb.core.enums import (
     LegRole,
     LegType,
     OrderPurpose,
+    OrderSide,
     OrderStatus,
     OrderType,
     TaskState,
@@ -175,6 +176,8 @@ class ArbitrageExecutionEngine:
         self._admission_revision = -1
         self._admitted_batch_usdt: Decimal | None = None
         self._admitted_filled_baseline_usdt: Decimal = Decimal("0")
+        self._admitted_filled_base_baseline: Decimal = Decimal("0")
+        self._force_market_mode: bool = False
         self.pre_trade_checker = PreTradeChecker(config, gateway)
         self.risk_guard = RuntimeRiskGuard(config.risk)
         self.unwinder = EmergencyUnwinder(gateway)
@@ -294,6 +297,47 @@ class ArbitrageExecutionEngine:
     @property
     def last_quote_reason(self) -> str:
         return self._last_quote_reason
+
+    @property
+    def force_market_mode(self) -> bool:
+        return self._force_market_mode
+
+    async def enable_market_hedge_mode(self) -> None:
+        """Switch a running task from passive Maker quoting to dual-Market immediate execution."""
+        if self.fsm.is_terminal or self._done_event.is_set():
+            raise ValueError(f"当前任务状态 {self.fsm.state.value.upper()} 不支持切换市价对冲")
+        if self.fsm.state not in {TaskState.RUNNING, TaskState.PAUSED_BASIS, TaskState.HEDGING}:
+            raise ValueError(f"当前任务状态 {self.fsm.state.value.upper()} 不支持切换市价对冲")
+        if self._force_market_mode:
+            self._wake_event.set()
+            return
+        self._force_market_mode = True
+        self._admission_next = 0
+        self._state_metadata["force_market_mode"] = True
+        self._record_event(
+            "info",
+            "mode_switch",
+            "已切换为双边市价对冲：撤消被动挂单，主腿改用市价成交并立即市价对冲另一侧",
+        )
+        async with self._quote_lock:
+            if (
+                self._active_maker_order is not None
+                and self._active_maker_order.order_type != OrderType.MARKET
+            ):
+                await self._cancel_active_maker_order()
+        if self.fsm.state == TaskState.PAUSED_BASIS:
+            await self._transition_to(
+                TaskState.RUNNING,
+                "force_market_mode",
+                metadata={"force_market_mode": True},
+            )
+        elif self.state_store is not None:
+            await self._transition_to(
+                self.fsm.state,
+                "force_market_mode",
+                metadata={"force_market_mode": True},
+            )
+        self._wake_event.set()
 
     @property
     def recent_events(self) -> list[dict[str, Any]]:
@@ -1336,7 +1380,7 @@ class ArbitrageExecutionEngine:
                 await self._check_runtime_exposure_guard()
                 if self.fsm.is_terminal or self._done_event.is_set():
                     return
-                await self._evaluate_and_hedge(is_tail_sweep=False)
+                await self._evaluate_and_hedge(is_tail_sweep=self._force_market_mode)
                 if self.fsm.is_terminal or self._done_event.is_set():
                     return
                 if self._is_maker_target_reached():
@@ -1423,7 +1467,7 @@ class ArbitrageExecutionEngine:
             now = self._clock_ms()
             due = {
                 cid for cid, rec in self._owned_orders.items()
-                if rec.purpose == OrderPurpose.TAKER
+                if (rec.purpose == OrderPurpose.TAKER or rec.order.order_type == OrderType.MARKET)
                 and not rec.order.status.is_terminal
                 and not rec.submission_unknown
                 and rec.order.exchange_order_id
@@ -1525,7 +1569,7 @@ class ArbitrageExecutionEngine:
                 if self.fsm.state == TaskState.PAUSED_RISK:
                     return
 
-                await self._evaluate_and_hedge(is_tail_sweep=False)
+                await self._evaluate_and_hedge(is_tail_sweep=self._force_market_mode)
                 if self.fsm.is_terminal or self._done_event.is_set():
                     return
                 if self.fsm.state == TaskState.PAUSED_RISK:
@@ -1696,6 +1740,29 @@ class ArbitrageExecutionEngine:
             )
         if self._unresolved_taker_cids() or self._unresolved_unwind_cids():
             return False
+        if (
+            self._force_market_mode
+            and self._admitted_batch_usdt is not None
+            and now < self._admitted_until
+            and ledger.has_owner(owner)
+        ):
+            state = ledger.snapshot()
+            batch_spent = max(
+                Decimal("0"),
+                self.accumulator.maker_filled_notional_usdt - self._admitted_filled_baseline_usdt,
+            )
+            approved_rem = max(
+                Decimal("0"),
+                self._approved_base - (
+                    self.accumulator.gross_maker_filled_base - self._admitted_filled_base_baseline
+                ),
+            )
+            if (
+                self._admission_revision == state["revision"]
+                and (self._admitted_batch_usdt - batch_spent) > Decimal("0")
+                and approved_rem >= self._approved_min
+            ):
+                return True
         if now < self._admission_next:
             return False
         if self._admitted_batch_usdt is not None:
@@ -1757,6 +1824,7 @@ class ArbitrageExecutionEngine:
             self._approved_min = r["minimum_base"]
             self._admitted_batch_usdt = admitted_usdt
             self._admitted_filled_baseline_usdt = self.accumulator.maker_filled_notional_usdt
+            self._admitted_filled_base_baseline = self.accumulator.gross_maker_filled_base
             ledger.clear_wait(owner)
             if self._last_admission_reason is not None:
                 await self._transition_to(
@@ -1874,8 +1942,12 @@ class ArbitrageExecutionEngine:
                         f"开仓等待超时（15分钟）：{wait['reason']}",
                     )
                     return
-            if self._risk_ledger and self._active_maker_order and (
-                    not self.gateway.ws.trading_streams_ready or now_ts >= self._admitted_until):
+            if (
+                self._risk_ledger
+                and self._active_maker_order
+                and self._active_maker_order.order_type != OrderType.MARKET
+                and (not self.gateway.ws.trading_streams_ready or now_ts >= self._admitted_until)
+            ):
                 await self._cancel_owned_orders(purpose=OrderPurpose.MAKER)
                 return
             if self._has_unknown_orders() or self._has_stale_in_flight_orders(now_ts):
@@ -1898,6 +1970,52 @@ class ArbitrageExecutionEngine:
                 or taker_book.best_bid is None
                 or taker_book.best_ask is None
             ):
+                return
+
+            if self._force_market_mode:
+                if self._active_maker_order is not None:
+                    if self._active_maker_order.order_type != OrderType.MARKET:
+                        await self._cancel_active_maker_order()
+                    return
+                if (
+                    self._unresolved_maker_cids()
+                    or self._unresolved_taker_cids()
+                    or self._unresolved_unwind_cids()
+                    or self.accumulator.in_flight_hedge_qty_base > Decimal("0")
+                ):
+                    return
+                exec_price = (
+                    maker_book.best_ask.price
+                    if maker_leg.side == OrderSide.BUY
+                    else maker_book.best_bid.price
+                )
+                if exec_price is None or exec_price <= Decimal("0"):
+                    exec_price = maker_book.mid_price
+                if exec_price is None or exec_price <= Decimal("0"):
+                    return
+                self._last_quote_target_price = exec_price
+                self._last_quote_allowed = True
+                self._last_quote_reason = "force_market_mode"
+                if self.fsm.state == TaskState.PAUSED_BASIS:
+                    await self._transition_to(TaskState.RUNNING, "force_market_mode")
+                if self._risk_ledger and not await self._v2_maker_allowed(exec_price, now_ts):
+                    return
+                slice_qty = self._compute_next_slice_qty_base(exec_price)
+                if self._risk_ledger:
+                    approved_rem = max(
+                        Decimal("0"),
+                        self._approved_base - (
+                            self.accumulator.gross_maker_filled_base - self._admitted_filled_base_baseline
+                        ),
+                    )
+                    slice_qty = min(slice_qty, approved_rem)
+                    if self._approved_step:
+                        slice_qty = truncate_to_step(slice_qty, self._approved_step)
+                    if slice_qty < self._approved_min:
+                        return
+                if slice_qty <= Decimal("0"):
+                    return
+                await self._place_maker_order(exec_price, slice_qty, now_ts, force_market=True)
                 return
 
             proposal = self.quoter.propose_quote(
@@ -1958,11 +2076,21 @@ class ArbitrageExecutionEngine:
                     await self._amend_or_replace_maker_order(desired_price, now_ts)
 
     async def _place_maker_order(
-        self, price: Decimal, qty_base: Decimal, now_ts: int
+        self,
+        price: Decimal,
+        qty_base: Decimal,
+        now_ts: int,
+        *,
+        force_market: bool = False,
     ) -> None:
         maker_leg = self.leg_plan.maker_leg
-        cl_ord_id = f"mkr{uuid.uuid4().hex[:20]}"
-        ord_type = OrderType.POST_ONLY if self.config.quoting.post_only else OrderType.LIMIT
+        cl_ord_id = f"{'mkm' if force_market else 'mkr'}{uuid.uuid4().hex[:20]}"
+        if force_market:
+            ord_type = OrderType.MARKET
+            req_price: Decimal | None = None
+        else:
+            ord_type = OrderType.POST_ONLY if self.config.quoting.post_only else OrderType.LIMIT
+            req_price = price
         req = OrderRequest(
             client_order_id=cl_ord_id,
             venue=self.gateway.capabilities.venue,
@@ -1971,7 +2099,7 @@ class ArbitrageExecutionEngine:
             side=maker_leg.side,
             order_type=ord_type,
             qty_base=qty_base,
-            price=price,
+            price=req_price,
             margin_mode=maker_leg.margin_mode,
             reduce_only=maker_leg.reduce_only,
             auto_borrow_repay=maker_leg.auto_borrow_repay,
@@ -1981,7 +2109,25 @@ class ArbitrageExecutionEngine:
             self.config.task.action == ArbAction.OPEN
             and self._pre_order_risk_gate is not None
         ):
-            allowed, gate_reason = await self._pre_order_risk_gate(req)
+            gate_req = (
+                req
+                if req.price is not None
+                else OrderRequest(
+                    client_order_id=req.client_order_id,
+                    venue=req.venue,
+                    symbol=req.symbol,
+                    inst_type=req.inst_type,
+                    side=req.side,
+                    order_type=req.order_type,
+                    qty_base=req.qty_base,
+                    price=price,
+                    margin_mode=req.margin_mode,
+                    reduce_only=req.reduce_only,
+                    auto_borrow_repay=req.auto_borrow_repay,
+                    tag=req.tag,
+                )
+            )
+            allowed, gate_reason = await self._pre_order_risk_gate(gate_req)
             if not allowed:
                 self._last_error = gate_reason
                 self._record_event(
@@ -2036,9 +2182,15 @@ class ArbitrageExecutionEngine:
             self._record_event(
                 "info",
                 "maker_place",
-                f"挂 Maker {maker_leg.side.value.upper()} {maker_leg.symbol} @ {merged.price} x {merged.qty_base}",
+                (
+                    f"市价对冲主腿 {maker_leg.side.value.upper()} {maker_leg.symbol} x {merged.qty_base} (参考价 {price})"
+                    if force_market
+                    else f"挂 Maker {maker_leg.side.value.upper()} {maker_leg.symbol} @ {merged.price} x {merged.qty_base}"
+                ),
             )
             await self._persist_order_record(rec)
+            if merged.filled_qty_base > Decimal("0") or merged.status.is_terminal:
+                self._wake_event.set()
         except PostOnlyRejectedError as exc:
             logger.debug(f"Maker Post-Only rejected at {price}: {exc}")
             self._last_requote_ts_ms = now_ts
@@ -2205,7 +2357,11 @@ class ArbitrageExecutionEngine:
 
     async def _cancel_active_maker_order(self) -> None:
         active = self._active_maker_order
-        if active is None or active.status == OrderStatus.CANCELING:
+        if (
+            active is None
+            or active.status == OrderStatus.CANCELING
+            or active.order_type == OrderType.MARKET
+        ):
             return
         maker_leg = self.leg_plan.maker_leg
         rec = self._owned_orders.get(active.client_order_id)
@@ -2301,8 +2457,8 @@ class ArbitrageExecutionEngine:
             # Never cancel or fabricate terminal status while submission/existence is unconfirmed
             if rec.submission_unknown or self._lacks_authoritative_acceptance(rec):
                 continue
-            # Do not attempt to cancel MARKET Taker orders; verify via get_order/WS instead
-            if rec.purpose == OrderPurpose.TAKER and rec.order.order_type == OrderType.MARKET:
+            # Do not attempt to cancel MARKET orders; verify via get_order/WS instead
+            if rec.order.order_type == OrderType.MARKET:
                 continue
 
             try:
@@ -2368,6 +2524,7 @@ class ArbitrageExecutionEngine:
                 taker_order = await self.hedger.execute_hedge(
                     qty_base=decision.hedge_qty_base,
                     taker_book=taker_book,
+                    force_market=self._force_market_mode,
                 )
                 self._taker_submit_meta[taker_order.client_order_id] = (
                     maker_fill_ts, submit_ts, exp_taker_px, decision.unhedged_notional_usdt,
@@ -2658,7 +2815,11 @@ class ArbitrageExecutionEngine:
         """Cancel owned Maker orders directly without acquiring `_quote_lock`."""
         maker_leg = self.leg_plan.maker_leg
         active = self._active_maker_order
-        if active is not None and active.client_order_id not in self._owned_orders:
+        if (
+            active is not None
+            and active.client_order_id not in self._owned_orders
+            and active.order_type != OrderType.MARKET
+        ):
             with suppress(Exception):
                 await self.gateway.cancel_order(
                     maker_leg.symbol,

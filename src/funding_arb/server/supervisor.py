@@ -1287,6 +1287,21 @@ class TaskSupervisor:
 
         return await self.get_task_snapshot(task_id)
 
+    async def switch_task_to_market_hedge(self, task_id: str) -> TaskSnapshotResponse:
+        """Switch an active running task from passive Maker quoting to dual-Market execution."""
+        async with self._lock:
+            managed = self._active_tasks.get(task_id)
+
+        if managed is None:
+            rec = await self.state_store.load_task_record(task_id)
+            if rec is None:
+                raise TaskNotFoundError(f"Task {task_id!r} not found.")
+            raise TaskConflictError(f"Task {task_id!r} is not currently active.")
+
+        await managed.engine.enable_market_hedge_mode()
+        await managed._emit_change()
+        return await self.get_task_snapshot(task_id)
+
     async def create_close_draft(self, task_id: str) -> CloseDraftResponse:
         """Generate a ready-to-confirm close task draft from an OPEN task's filled quantity."""
         async with self._lock:
@@ -2048,6 +2063,7 @@ class TaskSupervisor:
             is_terminal=is_terminal,
             can_resume=False,
             can_create_close=can_close,
+            force_market_mode=engine.force_market_mode,
             target_notional_usdt=dec_to_str(cfg.task.target_notional_usdt),
             target_base_qty=dec_to_str(cfg.task.target_base_qty),
             target_display=cfg.task.format_target_display(),
@@ -2206,6 +2222,7 @@ class TaskSupervisor:
             is_terminal=rec.state in {TaskState.COMPLETED, TaskState.HALTED},
             can_resume=can_resume,
             can_create_close=can_close,
+            force_market_mode=bool(metadata.get("force_market_mode", False)),
             target_notional_usdt=target_notional,
             target_base_qty=target_base,
             target_display=target_display,

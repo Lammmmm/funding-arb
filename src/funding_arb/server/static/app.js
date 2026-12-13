@@ -26,6 +26,8 @@
     expandedTaskFills: new Set(),
     collapsedTaskBooks: new Set(),
     taskFillsCache: new Map(),
+    marketHedgeArmedUntil: new Map(),
+    marketHedgeSubmitting: new Set(),
     ws: null,
     wsReconnectTimer: null,
     premiumModal: {
@@ -2916,6 +2918,7 @@
       <div class="task-title-group">
         <span class="task-id-label">${escapeHtml(t.task_id)}</span>
         <span class="tag ${accountNeedsAttention ? "tag-danger" : stateBadgeClass(t.state)}">${escapeHtml(t.state_label || t.state)}</span>
+        ${t.force_market_mode ? '<span class="tag tag-info">双边市价对冲</span>' : ""}
         ${accountNeedsAttention ? '<span class="tag tag-danger">账户余仓 / 待复核</span>' : ""}
         ${
           showHeaderReason
@@ -2937,6 +2940,17 @@
         <button type="button" class="btn btn-ghost btn-sm btn-toggle-fills" data-id="${escapeHtml(t.task_id)}">
           ${isExpanded ? "收起明细" : `成交明细 (${escapeHtml(t.fill_count)})`}
         </button>
+        ${
+          t.is_active && ["RUNNING", "PAUSED_BASIS", "HEDGING"].includes(t.state)
+            ? t.force_market_mode
+              ? '<button type="button" class="btn btn-warn btn-sm" disabled>市价对冲中...</button>'
+              : state.marketHedgeSubmitting.has(t.task_id)
+                ? '<button type="button" class="btn btn-warn btn-sm" disabled>切换市价中...</button>'
+                : (state.marketHedgeArmedUntil.get(t.task_id) || 0) > Date.now()
+                  ? `<button type="button" class="btn btn-danger btn-sm btn-market-hedge-task" data-id="${escapeHtml(t.task_id)}">确认双边市价</button>`
+                  : `<button type="button" class="btn btn-warn btn-sm btn-market-hedge-task" data-id="${escapeHtml(t.task_id)}">市价对冲</button>`
+            : ""
+        }
         ${
           t.is_active
             ? `<button type="button" class="btn btn-danger btn-sm btn-stop-task" data-id="${escapeHtml(t.task_id)}">优雅停止</button>`
@@ -3478,6 +3492,39 @@
           showToast(err.message, "error");
         }
         renderTasks(state.tasks);
+        return;
+      }
+
+      if (btn.classList.contains("btn-market-hedge-task")) {
+        const nowTs = Date.now();
+        const armedUntil = state.marketHedgeArmedUntil.get(id) || 0;
+        if (armedUntil <= nowTs) {
+          state.marketHedgeArmedUntil.set(id, nowTs + 8000);
+          renderTasks(state.tasks);
+          showToast("请 8 秒内再次点击「确认双边市价」：将撤销当前 Maker 挂单，双边改用市价立即成交剩余金额");
+          setTimeout(() => {
+            if ((state.marketHedgeArmedUntil.get(id) || 0) <= Date.now()) {
+              state.marketHedgeArmedUntil.delete(id);
+              renderTasks(state.tasks);
+            }
+          }, 8050);
+          return;
+        }
+        state.marketHedgeArmedUntil.delete(id);
+        state.marketHedgeSubmitting.add(id);
+        renderTasks(state.tasks);
+        try {
+          await apiFetch(withVenue(`/api/tasks/${encodeURIComponent(id)}/market-hedge`), {
+            method: "POST",
+          });
+          showToast(`已切换为双边市价对冲，正在立即成交: ${id}`);
+          await loadTasks();
+        } catch (err) {
+          showToast(`切换市价对冲失败: ${err.message}`, "error");
+        } finally {
+          state.marketHedgeSubmitting.delete(id);
+          renderTasks(state.tasks);
+        }
         return;
       }
 

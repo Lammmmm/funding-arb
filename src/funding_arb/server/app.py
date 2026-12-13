@@ -1741,6 +1741,25 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post(
+        "/api/tasks/{task_id}/market-hedge",
+        response_model=TaskSnapshotResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def switch_task_to_market_hedge(
+        task_id: str,
+        venue: str | None = Query(default=None),
+    ) -> TaskSnapshotResponse:
+        rt = _resolve_runtime(venue)
+        try:
+            snap = await rt.supervisor.switch_task_to_market_hedge(task_id)
+            rt.ws_hub.notify_change()
+            return snap
+        except TaskNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (TaskConflictError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post(
         "/api/tasks/{task_id}/resume",
         response_model=TaskSnapshotResponse,
         dependencies=[Depends(require_auth)],
