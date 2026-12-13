@@ -557,6 +557,11 @@ class PortfolioPairResponse(BaseModel):
     spot_equity_usd: str
     spot_notional_usdt: str | None = None
     spot_liability_usdt: str | None = None
+    borrow_available_base: str | None = None
+    borrow_available_usdt: str | None = None
+    borrow_inventory_status: str = "unknown"
+    borrow_inventory_note: str = "当前账户可借额度尚未核实"
+    borrow_inventory_checked_ts_ms: int | None = None
     perp_notional_usdt: str | None = None
     perp_base: str
     perp_avg_price: str

@@ -123,6 +123,24 @@ class MarketSnipeStore:
                 "UPDATE market_snipe_lifecycle_alerts SET sent=1 WHERE event_id=?", (event_id,)
             )
 
+    async def load_fills_since(
+        self, since_ts_ms: int, *, limit: int = 10001, until_ts_ms: int | None = None
+    ) -> list[dict]:
+        """Read a bounded, timestamp-filtered audit for reporting off the trading loop."""
+        return await asyncio.to_thread(self._load_fills_since, since_ts_ms, limit, until_ts_ms)
+
+    def _load_fills_since(self, since_ts_ms: int, limit: int, until_ts_ms: int | None) -> list[dict]:
+        with self._lock, sqlite3.connect(self.path, timeout=5) as db:
+            return [
+                json.loads(row[0]) for row in db.execute(
+                    "SELECT payload FROM market_snipe_fills "
+                    "WHERE CAST(json_extract(payload, '$.fill.ts_ms') AS INTEGER)>=? "
+                    "AND (? IS NULL OR CAST(json_extract(payload, '$.fill.ts_ms') AS INTEGER)<?) "
+                    "ORDER BY CAST(json_extract(payload, '$.fill.ts_ms') AS INTEGER), rowid LIMIT ?",
+                    (since_ts_ms, until_ts_ms, until_ts_ms, limit),
+                )
+            ]
+
     async def load_pair_history(self, ccy: str):
         """Read one pair's executions without scanning rejected intents or blocking the event loop."""
         return await asyncio.to_thread(self._load_pair_history, ccy.upper())

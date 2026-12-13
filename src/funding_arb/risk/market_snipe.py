@@ -10,7 +10,7 @@ from dataclasses import replace
 from decimal import Decimal
 
 from funding_arb.core.enums import ArbDirection, InstrumentType, VenueId
-from funding_arb.core.exceptions import StaleMarketDataError
+from funding_arb.core.exceptions import ReconciliationPendingError, StaleMarketDataError
 from funding_arb.core.precision import base_qty_to_exchange_size
 from funding_arb.core.types import AccountHealth, PerpPositionSnapshot, SpotBalanceSnapshot, now_ms
 from funding_arb.risk.admission import Simulation, assess
@@ -88,7 +88,7 @@ class MarketSnipeRisk:
         if cfg.pause_new_tasks or cfg.reduce_only_mode or self.ledger.snapshot()["reducing"]:
             raise AdmissionDenied("风控状态已变化，停止新增抢币")
         if self.blocked_provider and self.blocked_provider(t.task_id):
-            raise AdmissionDenied("存在待处理订单或敞口")
+            raise ReconciliationPendingError("存在待核对订单或敞口，等待核对通过后自动继续")
         basis = (spot.best_bid.price - perp.best_ask.price) / spot.best_bid.price
         if basis < -cfg.basis_alert_adverse_pct / D("100"):
             raise AdmissionDenied("最新跨腿基差超过不利基差限制")
@@ -260,7 +260,7 @@ class MarketSnipeRisk:
         if cfg.pause_new_tasks or cfg.reduce_only_mode:
             raise AdmissionDenied("全局已暂停开仓或处于仅减仓模式")
         if self.blocked_provider and self.blocked_provider(t.task_id):
-            raise AdmissionDenied("其他任务尚有未知订单或待处理敞口")
+            raise ReconciliationPendingError("其他任务尚有订单或敞口待核对，等待核对通过后自动继续")
         if t.task_id in self._approvals:
             return self._allowance(t, batch_usdt)
         f, usd, _ = await self._frame(t)

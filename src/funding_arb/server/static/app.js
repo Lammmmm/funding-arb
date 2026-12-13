@@ -7,6 +7,12 @@
     venueInitialized: false,
     venueSwitchSeq: 0,
     scanCacheByVenue: {},
+    scanner: {
+      refreshTimer: null,
+      inFlight: false,
+      queriesByVenue: {},
+      errorByVenue: {},
+    },
     advancedManual: {
       singleSlice: false,
       hedgeThreshold: false,
@@ -44,7 +50,6 @@
       params: null,
       lastData: null,
       pollTimer: null,
-      debounceTimer: null,
       inFlight: false,
     },
   };
@@ -70,6 +75,69 @@
       stress_basis_shock_pct: "1.5",
     },
   };
+
+  // Workspaces retain their DOM, inputs and background subscriptions for the session.
+  const workspaceScroll = new Map();
+  let activeWorkspace = null;
+
+  function showWorkspace(name, { historyMode = "push", focus = true, restore = false } = {}) {
+    const pages = [...document.querySelectorAll("[data-workpage]")];
+    const page = pages.find((el) => el.dataset.workpage === name) || pages[0];
+    if (!page) return;
+    if (activeWorkspace) workspaceScroll.set(activeWorkspace, window.scrollY);
+    activeWorkspace = page.dataset.workpage;
+    pages.forEach((el) => { el.hidden = el !== page; });
+    document.querySelectorAll("[data-page-link]").forEach((link) => {
+      if (link.dataset.pageLink === activeWorkspace) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    });
+    const hash = `#${activeWorkspace}`;
+    if (window.location.hash !== hash && historyMode !== "none") {
+      window.history[historyMode === "replace" ? "replaceState" : "pushState"](
+        window.history.state, "", hash
+      );
+    }
+    window.scrollTo({ top: restore ? (workspaceScroll.get(activeWorkspace) || 0) : 0, behavior: "instant" });
+    if (focus) page.querySelector("h1").focus({ preventScroll: true });
+    scheduleScannerRefresh();
+  }
+
+  function syncWorkspaceVenue(venue) {
+    document.body.dataset.consoleVenue = venue;
+  }
+
+  function revealWorkspaceTarget(id) {
+    const target = document.getElementById(id);
+    if (!target) return;
+    const page = target.closest("[data-workpage]");
+    if (page) showWorkspace(page.dataset.workpage, { focus: false });
+    let parent = target.parentElement;
+    while (parent && parent !== page) {
+      if (parent.tagName === "DETAILS") parent.open = true;
+      parent = parent.parentElement;
+    }
+    if (!target.matches("input, select, textarea, button, a[href], [tabindex]")) target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  function bindWorkspaceNavigation() {
+    window.history.scrollRestoration = "manual";
+    showWorkspace(window.location.hash.slice(1), { historyMode: "replace", focus: false });
+    document.querySelectorAll("[data-page-link], .workspace-shortcut").forEach((link) => {
+      link.addEventListener("click", (event) => {
+        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        showWorkspace(link.hash.slice(1));
+      });
+    });
+    // Back/forward and manually edited fragments only update presentation.
+    const restoreWorkspace = () => showWorkspace(window.location.hash.slice(1), {
+      historyMode: "none", restore: true,
+    });
+    window.addEventListener("popstate", restoreWorkspace);
+    window.addEventListener("hashchange", restoreWorkspace);
+  }
 
   function defaultCapitalParams() {
     return {
@@ -132,55 +200,21 @@
     }
   }
 
-  function applyCapitalParamsToDom() {
+  // Retain saved monitor parameters after removing their editing UI.
+  function readCapitalParams() {
     if (!state.capital.params) loadSavedCapitalParams();
-    const p = state.capital.params;
-    const setVal = (id, v) => {
-      const el = document.getElementById(id);
-      if (el) el.value = v ?? "";
-    };
-    setVal("cap-target-mmr", p.target_margin_ratio);
-    setVal("cap-perp-lev", p.planned_perp_leverage);
-    setVal("cap-margin-lev", p.planned_margin_leverage);
-    setVal("cap-reserve-pct", p.reserve_margin_pct);
-    setVal("cap-spot-disc", p.spot_collateral_discount);
-    setVal("cap-perp-mmr", p.assumed_perp_mmr_pct);
-    setVal("cap-margin-mmr", p.assumed_margin_mmr_pct);
-    setVal("cap-stress-pump", p.stress_price_move_pct);
-    setVal("cap-stress-basis", p.stress_basis_shock_pct);
-    setVal("cap-max-lev", p.max_arb_leverage_cap);
-
-    document.querySelectorAll(".cap-preset-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.preset === state.capital.preset);
-    });
-  }
-
-  function readCapitalParamsFromDom() {
-    const getVal = (id, fallback = "") =>
-      (document.getElementById(id)?.value ?? fallback).trim();
-    const params = {
-      target_margin_ratio: getVal("cap-target-mmr", "2.00") || "2.00",
-      planned_perp_leverage: getVal("cap-perp-lev", "3") || "3",
-      planned_margin_leverage: getVal("cap-margin-lev", "3") || "3",
-      reserve_margin_pct: getVal("cap-reserve-pct", "10") || "10",
-      spot_collateral_discount: getVal("cap-spot-disc", "0.85") || "0.85",
-      assumed_perp_mmr_pct: getVal("cap-perp-mmr", ""),
-      assumed_margin_mmr_pct: getVal("cap-margin-mmr", ""),
-      stress_price_move_pct: getVal("cap-stress-pump", "30") || "30",
-      stress_basis_shock_pct: getVal("cap-stress-basis", "2") || "2",
-      max_arb_leverage_cap: getVal("cap-max-lev", ""),
-    };
+    const defaults = defaultCapitalParams();
+    const params = Object.fromEntries(Object.entries(defaults).map(([key, fallback]) => [
+      key, String(state.capital.params[key] ?? fallback).trim() || fallback,
+    ]));
     state.capital.params = params;
     state.capital.preset = detectCapitalPreset(params);
-    document.querySelectorAll(".cap-preset-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.preset === state.capital.preset);
-    });
     saveCapitalParams();
     return params;
   }
 
   function buildCapitalQueryString(refresh = true) {
-    const p = readCapitalParamsFromDom();
+    const p = readCapitalParams();
     const qs = new URLSearchParams({
       refresh: refresh ? "true" : "false",
       target_margin_ratio: p.target_margin_ratio,
@@ -296,6 +330,7 @@
     state.venueInitialized = true;
     const label = venueLabel();
 
+    syncWorkspaceVenue(v);
     renderVenueSwitcher();
 
     document.title = `Funding-Arb · ${label} 低敞口套利控制台`;
@@ -416,46 +451,6 @@
     return `${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} U`;
   }
 
-  function renderDirectionCapacity(prefix, cap, activeRemStr) {
-    const netEl = document.getElementById(`cap-${prefix}-net`);
-    const subEl = document.getElementById(`cap-${prefix}-sub`);
-    const projEl = document.getElementById(`cap-${prefix}-proj`);
-    const listEl = document.getElementById(`cap-${prefix}-constraints`);
-    const btn100 = document.getElementById(`btn-fill-${prefix}-100`);
-    const btn80 = document.getElementById(`btn-fill-${prefix}-80`);
-
-    if (!cap) {
-      netEl.textContent = "--";
-      netEl.classList.remove("hero-zero");
-      subEl.textContent = "毛上限 -- · 扣减在途 --";
-      projEl.textContent = "开满后预测：--";
-      listEl.innerHTML = "";
-      if (btn100) btn100.disabled = true;
-      if (btn80) btn80.disabled = true;
-      return;
-    }
-
-    const netNum = Number(cap.net_max_new_usdt);
-    const hasCap = Number.isFinite(netNum) && netNum > 0;
-    netEl.textContent = hasCap ? `+${formatUsdNum(cap.net_max_new_usdt)}` : "0.00 U (已满)";
-    netEl.classList.toggle("hero-zero", !hasCap);
-    subEl.textContent = `毛上限 ${formatUsdNum(cap.gross_max_new_usdt)} · 扣减在途 ${formatUsdNum(activeRemStr)} · 瓶颈: ${cap.bottleneck_label}`;
-    projEl.textContent = `开满后预测：总规模 ${formatUsdNum(cap.projected_total_arb_usdt)} | 维持率 ${cap.projected_margin_ratio != null ? `${cap.projected_margin_ratio}x` : "--"} | IMR占用 ${cap.projected_imr_utilization_pct}% | 套利杠杆 ${cap.projected_arb_leverage}x`;
-
-    listEl.innerHTML = (cap.constraints || [])
-      .map(
-        (c) => `
-          <span class="constraint-pill ${c.is_bottleneck ? "is-bottleneck" : ""}" title="${escapeHtml(c.detail)}">
-            ${c.is_bottleneck ? "⚠ 瓶颈 " : ""}${escapeHtml(c.label)}: ${escapeHtml(formatUsdNum(c.max_new_notional_usdt))}
-          </span>
-        `
-      )
-      .join("");
-
-    if (btn100) btn100.disabled = !hasCap;
-    if (btn80) btn80.disabled = !hasCap;
-  }
-
   function resetCapitalMonitorUi(statusText = "正在检测...") {
     const panel = document.getElementById("capital-monitor-panel");
     if (panel) {
@@ -469,8 +464,6 @@
     document.getElementById("cap-mode-badge").textContent = "--";
     document.getElementById("cap-sync-meta").textContent = "同步中...";
     document.getElementById("cap-alert").classList.add("hidden");
-    renderDirectionCapacity("neg", null, "0.00");
-    renderDirectionCapacity("pos", null, "0.00");
   }
 
   function renderAccountCapital(data) {
@@ -502,21 +495,18 @@
     const tsStr = data.ts_ms ? new Date(Number(data.ts_ms)).toLocaleTimeString() : "--";
     document.getElementById("cap-sync-meta").textContent = `最近同步 ${tsStr}`;
     const policy = data.execution_policy;
-    const capitalPresets = document.querySelector(".capital-presets");
-    if (capitalPresets) capitalPresets.classList.toggle("hidden", Boolean(policy));
-    for (const [id, key] of [["cap-target-mmr", "post_open"], ["cap-reserve-pct", "reserve_pct"]]) {
-      const input = document.getElementById(id);
-      if (input) {
-        input.disabled = Boolean(policy);
-        if (policy) input.value = policy[key];
-        input.title = policy ? "与 V2 实际执行阈值同步，请在账户风控配置中修改" : "";
-      }
+    if (policy) {
+      state.capital.params = {
+        ...(state.capital.params || defaultCapitalParams()),
+        target_margin_ratio: policy.post_open,
+        reserve_margin_pct: policy.reserve_pct,
+      };
     }
     const executionNote = document.getElementById("cap-execution-note");
     if (executionNote) {
       executionNote.hidden = !policy;
       executionNote.textContent = policy
-        ? `与实际风控同步：开仓后维持率 ≥ ${policy.post_open}x，基础预留 ${policy.reserve_pct}%；所有者去重后的预占名义本金 ${fmtRisk(policy.reserved_notional_usd)} USD。下方为通用杠杆估算；循环抢币请点击任务的“实际风控”查看同一执行模型、实际杠杆与完整目标的批准结果。`
+        ? `与实际风控同步：开仓后维持率 ≥ ${policy.post_open}x，基础预留 ${policy.reserve_pct}%；所有者去重后的预占名义本金 ${fmtRisk(policy.reserved_notional_usd)} USD。循环市价抢币任务可通过“实际风控”查看实际杠杆与完整目标的批准结果。`
         : "";
     }
 
@@ -526,10 +516,6 @@
       alertEl.classList.remove("hidden");
       document.getElementById("cap-reasons-list").innerHTML =
         `<li class="reason-warn">${escapeHtml(alertEl.textContent)}</li>`;
-      document.getElementById("cap-stress-tbody").innerHTML =
-        '<tr><td colspan="5" class="empty-cell">暂无账户数据</td></tr>';
-      renderDirectionCapacity("neg", null, "0.00");
-      renderDirectionCapacity("pos", null, "0.00");
       return;
     }
 
@@ -650,45 +636,6 @@
         ? reasons.map((r) => `<li class="${reasonCls}">${escapeHtml(r)}</li>`).join("")
         : '<li class="reason-safe">账户处于安全区间</li>';
 
-    // Capacity cards
-    renderDirectionCapacity("neg", data.negative_capacity, data.active_open_tasks_remaining_usdt);
-    renderDirectionCapacity("pos", data.positive_capacity, data.active_open_tasks_remaining_usdt);
-
-    // Stress table
-    const stressTbody = document.getElementById("cap-stress-tbody");
-    const scenarios = data.stress_scenarios || [];
-    if (scenarios.length === 0) {
-      stressTbody.innerHTML = '<tr><td colspan="5" class="empty-cell">暂无压测数据</td></tr>';
-    } else {
-      stressTbody.innerHTML = scenarios
-        .map((s) => {
-          const tagCls =
-            s.status === "safe"
-              ? "tag-pos"
-              : s.status === "warning"
-                ? "tag-warn"
-                : "tag-danger";
-          const statusLabel =
-            s.status === "safe"
-              ? "安全存活"
-              : s.status === "warning"
-                ? "低于目标线"
-                : s.status === "danger"
-                  ? "濒临强平"
-                  : "触发强平";
-          return `
-            <tr>
-              <td>${escapeHtml(s.label)}</td>
-              <td class="num">${escapeHtml(formatUsdNum(s.projected_adjusted_equity_usd))}</td>
-              <td class="num">${escapeHtml(formatUsdNum(s.projected_mmr_usd))}</td>
-              <td class="num">${s.projected_margin_ratio != null ? `${escapeHtml(s.projected_margin_ratio)}x` : "∞"}</td>
-              <td><span class="tag ${tagCls}">${statusLabel}</span></td>
-            </tr>
-          `;
-        })
-        .join("");
-    }
-
     // Breakdown grid
     document.getElementById("cap-usdt-free").textContent = formatUsdNum(data.free_usdt_usd);
     document.getElementById("cap-spot-long").textContent = formatUsdNum(data.total_spot_long_usd);
@@ -746,47 +693,6 @@
       }
       scheduleCapitalPoll();
     }, delayMs);
-  }
-
-  async function fillCapacityIntoForm(direction, ratio) {
-    if (state.venue === "okx") return;
-    const data = state.capital.lastData;
-    if (!data) {
-      showToast("请先完成一次资金安全检测", "error");
-      return;
-    }
-    const cap = direction === "negative" ? data.negative_capacity : data.positive_capacity;
-    if (!cap) {
-      showToast("当前暂无可用套利额度数据", "error");
-      return;
-    }
-    const rawNet = Number(cap.net_max_new_usdt);
-    if (!Number.isFinite(rawNet) || rawNet <= 0) {
-      showToast("当前剩余可套利额度为 0，请先减仓或调整安全参数", "error");
-      return;
-    }
-    const scaled = rawNet * ratio;
-    const formatted =
-      scaled >= 10
-        ? String(Math.floor(scaled))
-        : (Math.floor(scaled * 100) / 100).toFixed(2);
-    if (Number(formatted) <= 0) {
-      showToast("折算后金额过小，无法填入下单表单", "error");
-      return;
-    }
-    const lev = Math.max(
-      1,
-      Math.min(20, Math.round(Number(document.getElementById("cap-perp-lev")?.value || 3)))
-    );
-    prefillTaskForm({
-      direction,
-      action: "open",
-      targetNotionalUsdt: formatted,
-      leverage: lev,
-    });
-    await previewCurrentForm();
-    const dirLabel = direction === "negative" ? "反套" : "正套";
-    showToast(`已按 ${Math.round(ratio * 100)}% ${dirLabel}剩余额度填入 ${formatted} USDT，请核对双腿计划`);
   }
 
   function applyStatusSnapshot(data) {
@@ -1808,6 +1714,16 @@
     banner.classList.toggle("hidden", !message);
   }
 
+  function renderPortfolioBorrowInventory(pair) {
+    const note = escapeHtml(pair.borrow_inventory_note || "当前账户可借额度尚未核实");
+    if (pair.borrow_available_base == null) {
+      return `<span class="kpi-label" title="${note}">${pair.borrow_inventory_status === "unavailable" ? "未接入" : "未核实"}</span>`;
+    }
+    const color = pair.borrow_inventory_status === "zero" ? "text-warn" : "text-pos";
+    const usd = pair.borrow_available_usdt == null ? "折算价未获取" : `≈ ${escapeHtml(pair.borrow_available_usdt)} USDT`;
+    return `<span class="${color}" title="${note}">${escapeHtml(pair.borrow_available_base)} ${escapeHtml(pair.base_ccy)}</span><div class="kpi-label" title="${note}">${usd}</div>`;
+  }
+
   async function loadPortfolio(refresh = true) {
     const tbody = document.getElementById("portfolio-tbody");
     const warnEl = document.getElementById("portfolio-warning");
@@ -1846,7 +1762,7 @@
       }
 
       if (!data.pairs || data.pairs.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="13" class="empty-cell">当前账户暂无配对套利持仓</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="14" class="empty-cell">当前账户暂无配对套利持仓</td></tr>';
         return;
       }
 
@@ -1879,6 +1795,7 @@
               <td>${dirTag}${positionBadge}</td>
               <td class="num" title="${escapeHtml(p.spot_base)} ${escapeHtml(p.base_ccy)} · 参考价 ${escapeHtml(p.mark_price)} USDT">${escapeHtml(p.spot_notional_usdt ?? "--")} U</td>
               <td class="num" title="${escapeHtml(p.spot_liability_base)} ${escapeHtml(p.base_ccy)} · 参考价 ${escapeHtml(p.mark_price)} USDT">${escapeHtml(p.spot_liability_usdt ?? "--")} U</td>
+              <td class="num">${renderPortfolioBorrowInventory(p)}</td>
               <td class="num" title="${escapeHtml(p.perp_base)} ${escapeHtml(p.base_ccy)} · 参考价 ${escapeHtml(p.mark_price)} USDT">${escapeHtml(p.perp_notional_usdt ?? "--")} U</td>
               <td class="num ${deltaCls}" title="${escapeHtml(p.net_delta_base)} ${escapeHtml(p.base_ccy)}">
                 ${escapeHtml(p.net_delta_usdt)} U
@@ -2036,7 +1953,7 @@
     } catch (err) {
       if (reqVenue === state.venue && reqSeq === state.venueSwitchSeq) {
         updateExposureBanner(`持仓读取失败，无法确认已清仓或已对冲：${err.message}`);
-        tbody.innerHTML = `<tr><td colspan="13" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="14" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
       }
     } finally {
       portfolioRequests.delete(reqVenue);
@@ -2126,10 +2043,38 @@
     return `<span class="text-muted" title="${title}">未核实</span>`;
   }
 
+  function bindScanLayout() {
+    const panel = document.getElementById("scan-public");
+    const results = panel?.querySelector(".scan-results");
+    if (!results) return;
+    const fitResults = () => {
+      if (!panel.getClientRects().length) return;
+      const top = results.getBoundingClientRect().top;
+      results.style.setProperty("--scan-results-height", `${Math.max(160, window.innerHeight - top - 24)}px`);
+    };
+    const observer = new ResizeObserver(fitResults);
+    [panel, document.querySelector(".topbar"), document.getElementById("live-warning-banner"),
+      document.querySelector("#page-opportunities .workpage-header")].filter(Boolean)
+      .forEach((element) => observer.observe(element));
+    window.addEventListener("resize", fitResults);
+    fitResults();
+  }
+
+  function renderScanHistory(item) {
+    const rangeTip = item.premium_7d_min_pct != null && item.premium_7d_max_pct != null
+      ? `7d 区间: ${formatSignedPct(item.premium_7d_min_pct)} ~ ${formatSignedPct(item.premium_7d_max_pct)}`
+      : "点击查看历史溢价曲线";
+    const chart = item.spot_symbol && item.perp_symbol
+      ? `<button type="button" class="btn btn-ghost btn-xs btn-open-premium" data-spot="${escapeHtml(item.spot_symbol)}" data-perp="${escapeHtml(item.perp_symbol)}">曲线</button>`
+      : "";
+    return `<div class="scan-line" title="${escapeHtml(rangeTip)}"><span class="scan-label">24h</span> ${escapeHtml(formatSignedPct(item.premium_24h_avg_pct, 2))} <span class="scan-label">7d</span> ${escapeHtml(formatSignedPct(item.premium_7d_avg_pct, 2))}</div>
+      <div class="scan-line scan-secondary"><span class="scan-label">分位</span> ${item.premium_7d_percentile != null ? `P${escapeHtml(item.premium_7d_percentile)}` : "--"} ${chart}</div>`;
+  }
+
   function renderScanRows(rows) {
     const tbody = document.getElementById("scan-tbody");
     if (!rows || rows.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="16" class="empty-cell">未找到符合筛选条件的套利机会；可切换“全部”查看未核实状态</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="9" class="empty-cell">未找到符合筛选条件的套利机会；可切换“全部”查看未核实状态</td></tr>';
       return;
     }
     tbody.innerHTML = rows
@@ -2145,23 +2090,35 @@
               data-spot="${escapeHtml(r.spot_symbol)}"
               data-perp="${escapeHtml(r.perp_symbol)}"
               data-dir="${escapeHtml(r.direction)}"
+              data-ccy="${escapeHtml(r.base_ccy)}"
             >
-              <td>${escapeHtml(r.rank)}</td>
-              <td class="mono"><strong>${escapeHtml(r.perp_symbol)}</strong></td>
-              <td>${dirTag}</td>
-              <td>${renderSpotCollateralCell(r)}</td>
-              <td class="num">${escapeHtml(r.funding_rate_pct)}%</td>
-              <td class="num">${escapeHtml(r.interval_hours)}h</td>
-              <td class="num">${renderPremiumCell(r)}</td>
-              <td class="num">${renderHistoricalPremiumCell(r)}</td>
-              <td class="num">${escapeHtml(r.gross_funding_apr_pct)}%</td>
-              <td class="num">${escapeHtml(r.borrow_cost_apr_pct)}%</td>
-              <td>${renderBorrowSupportCell(r)}</td>
-              <td class="num">${renderBorrowAvailabilityCell(r)}</td>
-              <td class="num ${netCls}"><strong>${escapeHtml(r.net_apr_pct)}%</strong></td>
-              <td class="num">${escapeHtml(r.breakeven_days ?? "--")}</td>
-              <td class="num">${escapeHtml(volM)}</td>
-              <td>
+              <td data-label="标的" class="scan-instrument">
+                <div class="scan-line"><span class="scan-rank">${escapeHtml(r.rank)}</span> <strong class="mono">${escapeHtml(r.perp_symbol)}</strong></div>
+                <div class="scan-line scan-secondary">${dirTag}${r.direction === "positive" && state.venue === "okx" ? ` <span class="scan-label">抵押</span> ${renderSpotCollateralCell(r)}` : ""}</div>
+              </td>
+              <td data-label="净 APR" class="num scan-net ${netCls}"><strong>${escapeHtml(r.net_apr_pct)}%</strong></td>
+              <td data-label="借币" class="num">
+                <div class="scan-line">${renderBorrowSupportCell(r)}</div>
+                <div class="scan-line scan-secondary"><span class="scan-label">可借</span> ${renderBorrowAvailabilityCell(r)}</div>
+              </td>
+              <td data-label="当期费率" class="num">
+                <div class="scan-line">${escapeHtml(r.funding_rate_pct)}%</div>
+                <div class="scan-line scan-secondary"><span class="scan-label">周期</span> ${escapeHtml(r.interval_hours)}h</div>
+              </td>
+              <td data-label="当前溢价" class="num">
+                <div class="scan-line ${premiumColorClass(r.premium_pct)}" title="${escapeHtml(`现货参考价: ${r.spot_price ?? "--"} / 合约参考价: ${r.perp_price ?? "--"}`)}">${escapeHtml(formatSignedPct(r.premium_pct))}</div>
+                <div class="scan-line scan-secondary">${escapeHtml(formatSignedBps(r.premium_bps))}</div>
+              </td>
+              <td data-label="历史溢价" class="num">${renderScanHistory(r)}</td>
+              <td data-label="年化明细" class="num">
+                <div class="scan-line"><span class="scan-label">毛</span> ${escapeHtml(r.gross_funding_apr_pct)}%</div>
+                <div class="scan-line scan-secondary"><span class="scan-label">借币</span> ${escapeHtml(r.borrow_cost_apr_pct)}%</div>
+              </td>
+              <td data-label="市场与成本" class="num">
+                <div class="scan-line"><span class="scan-label">24h</span> ${escapeHtml(volM)} M USDT</div>
+                <div class="scan-line scan-secondary"><span class="scan-label">回本</span> ${escapeHtml(r.breakeven_days ?? "--")} 天</div>
+              </td>
+              <td data-label="操作" class="scan-actions">
                 <button
                   type="button"
                   class="btn btn-secondary btn-xs btn-open-detail"
@@ -2185,28 +2142,66 @@
           direction: tr.dataset.dir,
           action: "open",
         });
+        const loopCcy = document.querySelector('#market-snipe-form [name="ccy"]');
+        if (state.venue === "okx" && loopCcy && tr.dataset.ccy) {
+          if (loopCcy.value !== tr.dataset.ccy) marketSnipeDraftId = null;
+          loopCcy.value = tr.dataset.ccy;
+        }
         showToast(`已填充 ${tr.dataset.perp} (${tr.dataset.dir === "positive" ? "正套" : "反套"})`);
       });
     });
     updateTaskBorrowWarning();
   }
 
-  async function runScanner() {
+  function scheduleScannerRefresh() {
+    clearTimeout(state.scanner.refreshTimer);
+    state.scanner.refreshTimer = null;
+    const enabled = document.getElementById("scan-auto-refresh")?.checked;
+    const status = document.getElementById("scan-refresh-status");
+    const setStatus = (text) => { if (status) status.textContent = text; };
+    if (state.scanner.inFlight) {
+      setStatus("正在扫描…");
+      return;
+    }
+    if (!enabled) {
+      setStatus("自动刷新已关闭");
+      return;
+    }
+    if (!state.scanner.queriesByVenue[state.venue]) {
+      setStatus("筛选后生效");
+      return;
+    }
+    if (document.hidden || activeWorkspace !== "opportunities") {
+      setStatus("返回机会筛选后恢复");
+      return;
+    }
+    setStatus(state.scanner.errorByVenue[state.venue] ? "刷新失败，30 秒后重试" : "30 秒后刷新");
+    state.scanner.refreshTimer = setTimeout(() => {
+      state.scanner.refreshTimer = null;
+      runScanner({ automatic: true });
+    }, 30000);
+  }
+
+  async function runScanner({ automatic = false } = {}) {
+    if (state.scanner.inFlight) return;
+    if (automatic && (document.hidden || activeWorkspace !== "opportunities")) {
+      scheduleScannerRefresh();
+      return;
+    }
     const tbody = document.getElementById("scan-tbody");
-    const direction = document.getElementById("scan-direction").value;
-    const minVol = document.getElementById("scan-min-vol").value.trim();
-    const holdingDays = document.getElementById("scan-holding-days").value.trim();
-    const top = document.getElementById("scan-top").value;
-    const borrowSelect = document.getElementById("scan-borrow-filter");
-    const borrowFilter = borrowSelect && !borrowSelect.disabled ? borrowSelect.value : "all";
-    const collateralSelect = document.getElementById("scan-positive-collateral");
-    const positiveCollateral = collateralSelect && !collateralSelect.disabled ? collateralSelect.value : "all";
-    const minBorrowUsdt = (document.getElementById("scan-min-borrow-usdt")?.value || "").trim();
     const reqVenue = state.venue;
     const reqSeq = state.venueSwitchSeq;
-
-    tbody.innerHTML = `<tr><td colspan="16" class="empty-cell">正在扫描 ${escapeHtml(venueLabel())} 全市场资金费率、有效抵押与可借币额度...</td></tr>`;
-    try {
+    let query = state.scanner.queriesByVenue[reqVenue];
+    if (!automatic) {
+      const direction = document.getElementById("scan-direction").value;
+      const minVol = document.getElementById("scan-min-vol").value.trim();
+      const holdingDays = document.getElementById("scan-holding-days").value.trim();
+      const top = document.getElementById("scan-top").value;
+      const borrowSelect = document.getElementById("scan-borrow-filter");
+      const borrowFilter = borrowSelect && !borrowSelect.disabled ? borrowSelect.value : "all";
+      const collateralSelect = document.getElementById("scan-positive-collateral");
+      const positiveCollateral = collateralSelect && !collateralSelect.disabled ? collateralSelect.value : "all";
+      const minBorrowUsdt = (document.getElementById("scan-min-borrow-usdt")?.value || "").trim();
       const params = new URLSearchParams({
         top: String(top),
         min_volume: minVol,
@@ -2219,16 +2214,36 @@
       if (borrowFilter === "available" && minBorrowUsdt !== "") {
         params.set("min_borrow_usdt", minBorrowUsdt);
       }
-      const rows = await apiFetch(withVenue(`/api/scan?${params.toString()}`, reqVenue));
+      query = params.toString();
+      state.scanner.queriesByVenue[reqVenue] = query;
+    }
+    if (!query) return;
+    state.scanner.inFlight = true;
+    const button = document.getElementById("btn-scan");
+    if (button) button.disabled = true;
+    scheduleScannerRefresh();
+    if (!automatic) {
+      tbody.innerHTML = `<tr><td colspan="9" class="empty-cell">正在扫描 ${escapeHtml(venueLabel())} 全市场资金费率、有效抵押与可借币额度...</td></tr>`;
+    }
+    try {
+      const rows = await apiFetch(withVenue(`/api/scan?${query}`, reqVenue));
       if (reqVenue !== state.venue || reqSeq !== state.venueSwitchSeq) {
         return;
       }
       state.scanCacheByVenue[reqVenue] = rows || [];
+      state.scanner.errorByVenue[reqVenue] = false;
       renderScanRows(rows);
     } catch (err) {
       if (reqVenue === state.venue && reqSeq === state.venueSwitchSeq) {
-        tbody.innerHTML = `<tr><td colspan="16" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
+        state.scanner.errorByVenue[reqVenue] = true;
+        if (!automatic) {
+          tbody.innerHTML = `<tr><td colspan="9" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
+        }
       }
+    } finally {
+      state.scanner.inFlight = false;
+      if (button) button.disabled = false;
+      scheduleScannerRefresh();
     }
   }
 
@@ -2438,7 +2453,7 @@
       document.getElementById("preview-box")?.classList.add("hidden");
     }
     updateTaskBorrowWarning();
-    document.getElementById("task-form").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    revealWorkspaceTarget("task-form");
   }
 
   function buildTaskPayloadFromForm() {
@@ -3071,8 +3086,8 @@
     `;
   }
 
-  // Compare non-negative Decimal strings without rounding financial quantities.
-  function compareTaskAmounts(left, right) {
+  // Compare scaled Decimal strings exactly, including the 99% history threshold.
+  function compareTaskAmounts(left, right, leftFactor = 1n, rightFactor = 1n) {
     const parts = (value) => {
       const raw = String(value ?? "").trim();
       if (!/^\+?(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw)) return null;
@@ -3082,11 +3097,9 @@
     const a = parts(left);
     const b = parts(right);
     if (!a || !b) return null;
-    if (a[0].length !== b[0].length) return a[0].length > b[0].length ? 1 : -1;
-    if (a[0] !== b[0]) return a[0] > b[0] ? 1 : -1;
     const scale = Math.max(a[1].length, b[1].length);
-    const af = a[1].padEnd(scale, "0");
-    const bf = b[1].padEnd(scale, "0");
+    const af = BigInt(a[0] + a[1].padEnd(scale, "0")) * leftFactor;
+    const bf = BigInt(b[0] + b[1].padEnd(scale, "0")) * rightFactor;
     return af === bf ? 0 : af > bf ? 1 : -1;
   }
 
@@ -3100,24 +3113,25 @@
         .some((value) => compareTaskAmounts(value, "0") === 1)
     );
     if (!hasFills) return "unfilled";
-    // An interrupted close still needs attention even if its opening target was met.
-    if (entry.mode === "close_interrupted") return "partial";
-    const t = entry.primary;
-    if (typeof t.target_reached === "boolean") return t.target_reached ? "completed" : "partial";
+    // Use the closing task's progress when closing, rather than its opening target.
+    const t = entry.mode === "close_interrupted"
+      ? entry.latestClose : entry.displayTask || entry.primary;
+    if (!t) return "partial";
+    if (t.target_reached === true) return "completed";
     const byBase = compareTaskAmounts(t.target_base_qty, "0") === 1;
     const target = byBase ? t.target_base_qty : t.target_notional_usdt;
     const filled = byBase ? t.gross_maker_filled_base : t.maker_filled_notional_usdt;
-    const reached = compareTaskAmounts(filled, target);
+    const reached = compareTaskAmounts(filled, target, 100n, 99n);
     if (compareTaskAmounts(target, "0") === 1 && reached !== null) {
       return reached >= 0 ? "completed" : "partial";
     }
-    const progress = compareTaskAmounts(t.progress_pct, "100");
+    const progress = compareTaskAmounts(t.progress_pct, "99");
     return progress !== null && progress >= 0 ? "completed" : "partial";
   }
 
   const TASK_HISTORY_GROUPS = [
-    { key: "completed", label: "已完成成交", hint: "已达到原任务目标", open: false },
-    { key: "partial", label: "部分成交", hint: "已有成交但未达到目标，或平仓中断", open: true },
+    { key: "completed", label: "已完成成交", hint: "已达到目标的 99% 及以上；保留真实尾差与异常提示", open: false },
+    { key: "partial", label: "部分成交", hint: "已有成交且低于目标的 99%，或平仓未达该比例", open: true },
     { key: "unfilled", label: "完全未成交", hint: "没有任何成交记录", open: false },
   ];
 
@@ -3364,6 +3378,7 @@
 
     state.venueSwitchSeq += 1;
     state.venue = v;
+    scheduleScannerRefresh();
     localStorage.setItem("funding_arb_selected_venue", v);
     try {
       const nextUrl = new URL(window.location.href);
@@ -3396,17 +3411,16 @@
     document.getElementById("task-form").dataset.sourceOpenTaskId = "";
 
     applyVenueUi(v, true);
-    void loadRiskPolicy();
 
     document.getElementById("portfolio-tbody").innerHTML =
-      `<tr><td id="portfolio-empty-cell" colspan="13" class="empty-cell">正在加载 ${escapeHtml(venueLabel())} 账户持仓...</td></tr>`;
+      `<tr><td id="portfolio-empty-cell" colspan="14" class="empty-cell">正在加载 ${escapeHtml(venueLabel())} 账户持仓...</td></tr>`;
 
     const cachedScan = state.scanCacheByVenue[v];
     if (Array.isArray(cachedScan) && cachedScan.length > 0) {
       renderScanRows(cachedScan);
     } else {
       document.getElementById("scan-tbody").innerHTML =
-        `<tr><td id="scan-empty-cell" colspan="16" class="empty-cell">点击「扫描机会」获取 ${escapeHtml(venueLabel())} 全市场排行</td></tr>`;
+        `<tr><td id="scan-empty-cell" colspan="9" class="empty-cell">点击「扫描机会」获取 ${escapeHtml(venueLabel())} 全市场排行</td></tr>`;
     }
 
     state.capital.lastData = null;
@@ -3414,7 +3428,7 @@
 
     connectDashboardWs();
     await loadStatus(v);
-    await Promise.all([loadRiskPolicy(), loadAccountCapital(true), loadPortfolio(true), loadTasks()]);
+    await Promise.all([loadAccountCapital(true), loadPortfolio(true), loadTasks()]);
     showToast(`已切换至 ${venueLabel()} 单所套利控制台`);
   }
 
@@ -3590,57 +3604,8 @@
     document.getElementById("btn-refresh-capital").addEventListener("click", () => {
       loadAccountCapital(true);
     });
-    document.querySelectorAll(".cap-preset-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const presetKey = btn.dataset.preset;
-        const presetCfg = CAPITAL_PRESETS[presetKey];
-        if (!presetCfg) return;
-        state.capital.preset = presetKey;
-        state.capital.params = {
-          ...(state.capital.params || defaultCapitalParams()),
-          ...presetCfg,
-        };
-        applyCapitalParamsToDom();
-        saveCapitalParams();
-        loadAccountCapital(false);
-      });
-    });
-    [
-      "cap-target-mmr",
-      "cap-perp-lev",
-      "cap-margin-lev",
-      "cap-reserve-pct",
-      "cap-spot-disc",
-      "cap-perp-mmr",
-      "cap-margin-mmr",
-      "cap-stress-pump",
-      "cap-stress-basis",
-      "cap-max-lev",
-    ].forEach((id) => {
-      const el = document.getElementById(id);
-      if (!el) return;
-      const onChange = () => {
-        if (state.capital.debounceTimer) clearTimeout(state.capital.debounceTimer);
-        state.capital.debounceTimer = setTimeout(() => {
-          loadAccountCapital(false);
-        }, 250);
-      };
-      el.addEventListener("input", onChange);
-      el.addEventListener("change", onChange);
-    });
-    document.getElementById("btn-fill-neg-100").addEventListener("click", () => {
-      fillCapacityIntoForm("negative", 1.0);
-    });
-    document.getElementById("btn-fill-neg-80").addEventListener("click", () => {
-      fillCapacityIntoForm("negative", 0.8);
-    });
-    document.getElementById("btn-fill-pos-100").addEventListener("click", () => {
-      fillCapacityIntoForm("positive", 1.0);
-    });
-    document.getElementById("btn-fill-pos-80").addEventListener("click", () => {
-      fillCapacityIntoForm("positive", 0.8);
-    });
     document.addEventListener("visibilitychange", () => {
+      scheduleScannerRefresh();
       if (!document.hidden) {
         loadAccountCapital(true);
       }
@@ -3650,6 +3615,7 @@
       e.preventDefault();
       runScanner();
     });
+    document.getElementById("scan-auto-refresh").addEventListener("change", scheduleScannerRefresh);
     document.getElementById("scan-direction").addEventListener("change", syncCollateralFilter);
     syncCollateralFilter();
     document.getElementById("scan-borrow-filter").addEventListener("change", syncBorrowFilter);
@@ -3820,89 +3786,6 @@
     });
   }
 
-  const riskFields = {
-    normal: "正常开仓 MM（倍）", post_open: "开仓最低 MM（倍）", reduce: "减仓 MM（倍）",
-    emergency: "紧急 MM（倍）", recovery: "恢复目标 MM（倍）", max_imr_pct: "IMR 上限 %",
-    reserve_pct: "预留资金 %", stress_floor: "标准压力 MM 下限（倍）",
-    extreme_stress_floor: "极端场景加严线（实际至少为减仓线）", concentration_pct: "稳态单币占比 %",
-    cautious_pct: "谨慎区可用比例 %", single_coin_equity_mult: "单币绝对权益倍数",
-    single_coin_mm_budget_pct: "单币维持保证金预算 %", bootstrap_notional_mult: "初始建仓规模（权益倍数）",
-    min_partial_open_usd: "最小分批吃单 USD",
-    coin_cap: "单币单边上限 USD", coin_mm_cap: "单币维持保证金上限 USD",
-    coin_stress_loss_cap: "单币压力亏损上限 USD", max_coins: "最多币种数"
-  };
-  const optionalRiskFields = new Set([
-    "single_coin_equity_mult",
-    "single_coin_mm_budget_pct",
-    "coin_cap",
-    "coin_mm_cap",
-    "coin_stress_loss_cap",
-    "max_coins",
-  ]);
-  let riskPresets = {};
-  let riskSequence = 0;
-  const v2el = (id) => document.getElementById("v2-" + id);
-  function displayRiskPolicy(policy) {
-    const fields = v2el("fields");
-    fields.replaceChildren();
-    const stressGateLabel = document.createElement("label");
-    const stressGateInput = document.createElement("input");
-    stressGateInput.type = "checkbox";
-    stressGateInput.name = "stress_hard_gate";
-    stressGateInput.checked = policy.stress_hard_gate !== false;
-    stressGateLabel.append(stressGateInput, "压力测试限制新增仓位（关闭后只告警；MM、IMR、资金与单腿保护仍生效）");
-    fields.append(stressGateLabel);
-    for (const [key, label] of Object.entries(riskFields)) {
-      const wrapper = document.createElement("label");
-      wrapper.textContent = label;
-      const input = document.createElement("input");
-      input.name = key;
-      input.type = "number";
-      input.step = key === "max_coins" ? "1" : "any";
-      input.value = policy[key] ?? "";
-      input.placeholder = "不限";
-      wrapper.append(input);
-      fields.append(wrapper);
-    }
-    for (const [key, label] of Object.entries({standard:"标准", light:"轻度", medium:"中度", extreme_up:"极端上涨", tail_up:"尾部上涨", extreme_down:"极端下跌"})) {
-      const wrapper = document.createElement("label");
-      const input = document.createElement("input");
-      input.type = "checkbox"; input.name = "scenario"; input.value = key;
-      input.checked = policy.enforced.includes(key); input.disabled = key === "standard";
-      wrapper.append(input, label + "采用配置压力线（压力门禁关闭时只告警）");
-      fields.append(wrapper);
-    }
-  }
-  async function refreshRiskStatus() {
-    if (state.venue !== "okx") return;
-    const venueSeq = state.venueSwitchSeq;
-    try {
-      const r = await apiFetch(withVenue("/api/risk/v2/status", "okx"));
-      if (venueSeq !== state.venueSwitchSeq) return;
-      const level = {normal:"正常", cautious:"谨慎", warning:"警戒", reduce:"减仓", emergency:"紧急"}[r.level];
-      v2el("status").textContent = r.valid ?
-        [level, "官方 MM " + fmtRisk(r.mm,100) + "%", "IMR " + fmtRisk(r.imr_pct) + "%",
-         "预留 " + fmtRisk(r.reserve) + " USD", new Date(r.ts_ms).toLocaleTimeString()].join(" · ") :
-        "数据无效，暂停新增：" + r.reason;
-    } catch(err) { if (venueSeq === state.venueSwitchSeq) v2el("status").textContent = err.message; }
-  }
-  async function loadRiskPolicy() {
-    const seq = ++riskSequence;
-    const okx = state.venue === "okx";
-    v2el("panel").hidden = !okx;
-    document.querySelectorAll(".capacity-actions").forEach(el => { el.hidden = okx; el.style.display = okx ? "none" : ""; });
-    v2el("output").textContent = "";
-    if (v2el("advisor-output")) v2el("advisor-output").textContent = "";
-    if (!okx) return;
-    void refreshRiskStatus();
-    try {
-      const data = await apiFetch(withVenue("/api/risk/v2/policy"));
-      if (seq !== riskSequence) return;
-      riskPresets = data.presets;
-      displayRiskPolicy(data.policy);
-      v2el("preset").value = Object.keys(riskPresets).find(key => JSON.stringify(riskPresets[key]) === JSON.stringify(data.policy)) || "custom";
-    } catch (err) { if (seq === riskSequence) v2el("output").textContent = err.message; }
-  }
   function riskTable(headers, rows) {
     const wrap = document.createElement("div");
     wrap.className = "table-wrap";
@@ -3918,176 +3801,6 @@
     return wrap;
   }
   const fmtRisk = (val, scale = 1) => val == null ? "—" : (Number(val)*scale).toLocaleString("zh-CN", {maximumFractionDigits: 4});
-  function renderRisk(r) {
-    const out = v2el("output");
-    out.textContent = (r.reasons || []).join("；");
-    if (!r.valid) { out.prepend("数据无效，可执行 0 USDT。"); return; }
-    const limits = {MM:"维持保证金",IMR:"初始保证金",available:"可用资金",stress:"压力",borrow:"可借额度",concentration:"集中度",depth:"深度",exchange:"交易所",reserved:"在途预占",global_gate:"全局开仓风控",single_leg:"单腿成交压力"};
-    const borrowSrcLabel = {
-      account_margin: "推测为账户保证金限制",
-      account_surplus_limit: "账户/VIP 借币剩余限额",
-      pool_liquidity: "可能受借币池流动性限制",
-    };
-    const title = document.createElement("h4");
-    title.textContent = "当前资金与风控允许新增 " + fmtRisk(r.max_open_usdt) + " USDT，折合 " + r.complete_pairs + " 个千元单边仓位。成交前仍须复核收益与盘口。";
-    const status = document.createElement("p");
-    const originTxt = r.limit_origin_label ? ("（" + r.limit_origin_label + "）") : "";
-    status.textContent = "风险等级 " + ({normal:"正常",cautious:"谨慎",warning:"警戒",reduce:"减仓",emergency:"紧急"}[r.level]) +
-      " · 首要卡点 " + (limits[r.bottleneck] || r.bottleneck) + originTxt + " · 数据时间 " + new Date(r.ts_ms).toLocaleString();
-    out.prepend(title,status);
-    if (r.stress_hard_gate === false) {
-      const mode = document.createElement("p");
-      mode.textContent = "当前按实时及开仓后 MM 等门禁计算额度，组合压力测试仅告警。压测模式下参考容量 " + fmtRisk(r.stress_reference_capacity_usd) + " USD。";
-      out.append(mode);
-      if (Array.isArray(r.stress_alerts) && r.stress_alerts.length) {
-        const warning = document.createElement("p");
-        warning.className = "text-warning";
-        const scenarioNames = {light:"轻度波动",standard:"标准波动",medium:"中度波动",extreme_up:"上涨 100%",tail_up:"上涨 200%",extreme_down:"下跌 80%"};
-        warning.textContent = "压力告警：" + r.stress_alerts.map(a => (scenarioNames[a.scenario] || a.scenario) + "（" + a.scope + "，MM " + fmtRisk(a.mm,100) + "%）").join("；");
-        out.append(warning);
-      }
-    }
-    if (Array.isArray(r.actionable_remediation) && r.actionable_remediation.length) {
-      const tip = document.createElement("p");
-      tip.textContent = "解锁建议：" + r.actionable_remediation.join("；");
-      out.append(tip);
-    }
-    const setLevStr = r.set_leverage ? (r.set_leverage.perp + "x / " + r.set_leverage.spot + "x") : (fmtRisk(r.perp_leverage) + "x / " + fmtRisk(r.borrow_leverage) + "x");
-    out.append(riskTable(["指标","当前","模拟开仓后"], [
-      ["设置杠杆（永续 / 借币）", setLevStr, "—"],
-      ["策略总名义上限（权益 %）",fmtRisk(r.global_total_pct),"—"],
-      ["自动实盘授权",r.auto_enabled ? "已开启，另查任务授权" : "关闭","—"],
-      ["单腿先成交压力容量 USD",fmtRisk(r.constraints.single_leg),"—"],
-      ["MM %",fmtRisk(r.current_mm,100),fmtRisk(r.projected_mm,100)],
-      ["IMR %",fmtRisk(r.imr_pct),fmtRisk(r.projected_imr_pct)],
-      ["实际套利杠杆（单边配对/权益）",fmtRisk(r.paired_leverage),fmtRisk(r.projected_paired_leverage)],
-      ["双边名义杠杆（双腿总名义/权益）",fmtRisk(r.gross_leverage),fmtRisk(r.projected_gross_leverage)],
-      ["实际方向敞口杠杆（净Delta/权益）",fmtRisk(r.net_delta_leverage),fmtRisk(r.projected_net_delta_leverage)],
-      ["标准压力最低 MM %",fmtRisk(r.current_standard_stress_mm,100),fmtRisk(r.stress.standard.mm,100)],
-      ["极端翻倍 (+100%) 压力 MM %","—",fmtRisk(r.stress.extreme_up?.mm,100)],
-      ["净方向敞口 USD",fmtRisk(r.current_delta),fmtRisk(r.projected_delta)],
-      ["有效保证金 USD",fmtRisk(r.equity),"—"], ["可用资金 USD",fmtRisk(r.available),"—"],
-      ["风险预留 USD",fmtRisk(r.reserve),"—"], ["在途预占 USD",fmtRisk(r.other_reserved_usd ?? r.reserved_usd),"—"],
-      ["借币限制归因",borrowSrcLabel[r.borrow_limit_source] || r.borrow_limit_source || "—","—"]
-    ]));
-    if (Array.isArray(r.capacity_breakdown) && r.capacity_breakdown.length) {
-      out.append(riskTable(["容量分项","约束来源","容量 USD","补充说明"], r.capacity_breakdown.map(b => {
-        const notes = [];
-        if (b.mm_theoretical_usdt != null) notes.push("300%理论 " + fmtRisk(b.mm_theoretical_usdt) + " / 极端压测 " + fmtRisk(b.mm_stress_extreme_usdt));
-        if (b.avail_raw_exchange_usdt != null) notes.push( "未扣内部预留的资金模型 " + fmtRisk(b.avail_raw_exchange_usdt));
-        if (b.tier_cap_usdt != null) notes.push("阶梯余量 " + fmtRisk(b.tier_cap_usdt));
-        if (b.borrow_limit_source) notes.push(borrowSrcLabel[b.borrow_limit_source] || b.borrow_limit_source);
-        if (b.key === "concentration" && b.usd == null) {
-          notes.push("已禁用（不限单币）");
-        } else if (b.in_bootstrap != null) {
-          notes.push((b.in_bootstrap ? "初始建仓期" : "稳态分散期") + " · 单币MM预算 " + fmtRisk(b.single_coin_mm_budget_usd));
-        }
-        if (b.executable_usdt != null) notes.push("最终可执行 " + fmtRisk(b.executable_usdt));
-        return [
-          b.label,
-          b.origin_label || b.origin,
-          b.key === "concentration" && b.usd == null ? "不限" : fmtRisk(b.usd),
-          notes.join("；") || "—",
-        ];
-      })));
-    }
-    if (r.static_reference) {
-      const model = r.static_reference;
-      out.append(riskTable(["等权益、平均维持成本的静态对照","理论单边 USD"], [
-        ["减仓线",fmtRisk(model.reduction_floor)],["开仓线",fmtRisk(model.opening_floor)],
-        ["资金预留",fmtRisk(model.available)],["IMR 上限",fmtRisk(model.initial)]
-      ]));
-    }
-    out.append(riskTable(["压力场景","最差冲击范围","价格变动 %","最低 MM %","压力后权益 USD"],Object.entries(r.stress).map(([key,s])=>[key,s.scope,fmtRisk(s.move,100),fmtRisk(s.mm,100),fmtRisk(s.equity)])));
-    out.append(riskTable(["永续 / 借币","杠杆方案","容量 USDT","预计 IMR %","预计 MM %","标准压测 MM %","极端翻倍 MM %","双边杠杆","净持有年化 %"],r.comparison.map(s=>[
-      s.perp+" / "+s.borrow,
-      s.reason || (s.actual_settings ? (s.admissible ? "实际设置，V2 通过" : "实际设置，申请受限") : (s.notice || "仅模拟")),
-      fmtRisk(s.max_usdt),fmtRisk(s.imr_pct),fmtRisk(s.projected_mm,100),fmtRisk(s.stress_mm,100),fmtRisk(s.extreme_stress_mm,100),fmtRisk(s.gross_leverage),fmtRisk(s.carry_apr_pct)
-    ])));
-  }
-  function renderAdvisor(d) {
-    const out = v2el("advisor-output");
-    if (!out) return;
-    out.textContent = "";
-    if (!d.valid) { out.textContent = "体检失败：" + (d.reason || "未知错误"); return; }
-    const s = d.summary || {};
-    const h = document.createElement("h4");
-    h.textContent = "账户资金效率与杠杆优化体检（纯只读 · 零实盘修改）";
-    const meta = document.createElement("p");
-    meta.textContent = "有效权益 " + fmtRisk(s.equity_usd) + " USD · 当前 IMR " + fmtRisk(s.imr_usd) + " USD (" + fmtRisk(s.imr_pct) + "%) · 可释放闲置 IMR " + fmtRisk(s.releasable_imr_recommended_usd) + " USD（极限 " + fmtRisk(s.releasable_imr_tier_max_usd) + " USD）· 套利杠杆 " + fmtRisk(s.paired_leverage) + "x / 方向杠杆 " + fmtRisk(s.net_delta_leverage) + "x";
-    out.append(h, meta);
-    if (Array.isArray(d.unhedged_alerts) && d.unhedged_alerts.length) {
-      for (const al of d.unhedged_alerts) {
-        const warn = document.createElement("p");
-        warn.textContent = "⚠ " + al.message;
-        out.append(warn);
-      }
-    }
-    if (Array.isArray(d.legs) && d.legs.length) {
-      out.append(riskTable(["币种","腿","名义 USD","当前杠杆","阶梯上限","推荐杠杆","估算占用 USD","阶梯最低占用 USD","可释放 IMR (推荐/极限)"], d.legs.map(l => [
-        l.symbol, l.leg_label, fmtRisk(l.notional_usd), l.current_leverage + "x",
-        "T" + l.tier_index + " (" + l.tier_max_leverage + "x)", l.recommended_leverage + "x",
-        fmtRisk(l.actual_imr_usd), fmtRisk(l.tier_min_imr_usd),
-        fmtRisk(l.releasable_imr_recommended_usd) + " / " + fmtRisk(l.releasable_imr_tier_max_usd)
-      ])));
-    }
-    if (Array.isArray(d.plans) && d.plans.length) {
-      out.append(riskTable(["优化方案","IMR %","可用 availEq","释放 IMR","静态 MM %","±20% 压测","±50% 压测","+100% 极端","V2 模型容量 USDT","预计单边规模 / 权益","说明"], d.plans.map(p => [
-        p.title, fmtRisk(p.imr_pct) + "%", fmtRisk(p.avail_eq_usd), fmtRisk(p.released_imr_usd),
-        fmtRisk(p.static_mm, 100), fmtRisk(p.stress_standard_mm, 100), fmtRisk(p.stress_medium_mm, 100),
-        fmtRisk(p.stress_extreme_up_mm, 100), fmtRisk(p.max_additional_usdt), fmtRisk(p.projected_capital_utilization) + "x",
-        p.notice || "当前实际配置"
-      ])));
-    }
-  }
-  async function loadRiskAdvisor() {
-    const out = v2el("advisor-output");
-    if (!out) return;
-    const form = v2el("form");
-    const fd = form ? new FormData(form) : null;
-    const sym = fd ? String(fd.get("symbol") || "").trim().toUpperCase() : "";
-    const dir = fd ? String(fd.get("direction") || "negative") : "negative";
-    const amt = fd ? String(fd.get("amount_usdt") || "1000") : "1000";
-    const params = new URLSearchParams();
-    if (sym) params.set("symbol", sym);
-    params.set("direction", dir);
-    params.set("amount_usdt", amt);
-    out.textContent = "正在只读体检存量持仓杠杆与资金效率…";
-    try {
-      const r = await apiFetch(withVenue("/api/risk/v2/advisor?" + params.toString(), "okx"));
-      renderAdvisor(r);
-    } catch (err) {
-      out.textContent = "体检失败：" + err.message;
-    }
-  }
-  function bindRiskPanel() {
-    v2el("preset").onchange = e => { if(riskPresets[e.target.value]) displayRiskPolicy(riskPresets[e.target.value]); };
-    v2el("fields").oninput = () => { v2el("preset").value = "custom"; };
-    v2el("save").onclick = async () => {
-      const policy = {enforced: []};
-      for (const input of v2el("fields").querySelectorAll("input")) {
-        if(input.name === "scenario") { if(input.checked) policy.enforced.push(input.value); }
-        else if (input.name === "stress_hard_gate") policy.stress_hard_gate = input.checked;
-        else if (input.value !== "") policy[input.name] = input.value;
-        else if (optionalRiskFields.has(input.name)) policy[input.name] = null;
-      }
-      try { await apiFetch(withVenue("/api/risk/v2/policy"),{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(policy)}); await loadRiskPolicy(); showToast("账户风控配置已保存","success"); }
-      catch(err) { v2el("output").textContent = err.message; }
-    };
-    if (v2el("advisor-btn")) v2el("advisor-btn").onclick = loadRiskAdvisor;
-    v2el("form").onsubmit = async e => {
-      e.preventDefault();
-      const seq = ++riskSequence;
-      const data = Object.fromEntries([...new FormData(e.target)].filter(([,v])=>v!==""));
-      data.symbol = data.symbol.trim().toUpperCase();
-      v2el("output").textContent = "正在核对账户、保证金阶梯和盘口…";
-      try {
-        const r = await apiFetch(withVenue("/api/risk/v2/simulate"),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
-        if(seq === riskSequence) renderRisk(r);
-      } catch(err) { if(seq === riskSequence) v2el("output").textContent = err.message; }
-    };
-  }
-
   async function bootstrap() {
     let initial = null;
     try {
@@ -4128,13 +3841,9 @@
     }
 
     await Promise.all([
-      loadRiskPolicy(),
       loadAccountCapital(true),
       loadPortfolio(true),
       loadTasks(),
-      loadSpotBorrowTasks(),
-      loadV2SnipeTasks(),
-      loadV2BorrowStats(),
       loadV2RiskConfig(),
       loadV2ManagedPositions(),
       loadV2HedgeMetrics(),
@@ -4143,322 +3852,11 @@
     scheduleCapitalPoll();
   }
 
-  // =========================================================================
-  // V2 Console Modules: Three-Zone Scanner, Snipe Center, Borrow Stats,
-  // Global Risk & Emergency Controls, Delta Neutral Read-Only Research
-  // =========================================================================
-
-  let v2ScanData = { executable: [], waiting_borrow: [], non_executable: [] };
-  let v2CurrentZone = "waiting_borrow";
-  let v2ScanLoading = false;
-  let v2ScanTimer = null;
-  let v2GlobalRisk = null;
-  let v2SnipeCoins = new Set();
-  let v2LockBatchId = localStorage.getItem("funding_arb_locked_batch_id") || null;
-  const v2Locked = new Map();
-  try {
-    const saved = JSON.parse(localStorage.getItem("funding_arb_locked_opportunities_v1") || "[]");
-    if (Array.isArray(saved)) for (const row of saved.slice(0, 20)) {
-      if (row && /^[A-Z0-9]+-USDT-SWAP$/.test(row.perp_symbol)) v2Locked.set(row.perp_symbol, row);
-    }
-  } catch { /* A saved draft is optional. */ }
-
-  function saveV2Locked() {
-    try {
-      localStorage.setItem("funding_arb_locked_opportunities_v1", JSON.stringify([...v2Locked.values()]));
-      if (v2LockBatchId) localStorage.setItem("funding_arb_locked_batch_id", v2LockBatchId);
-      else localStorage.removeItem("funding_arb_locked_batch_id");
-    }
-    catch { /* Keep the in-memory draft available. */ }
-  }
-
-  function renderV2Locked() {
-    const rows = document.getElementById("v2-lock-rows");
-    if (!rows) return;
-    rows.innerHTML = [...v2Locked.values()].map((r) => `<tr>
-      <td><strong>${escapeHtml(r.base_ccy)}</strong><div class="kpi-label">锁定时净 APR: ${escapeHtml(r.apr ?? "未知")}%</div></td>
-      ${["target", "trigger", "single", "apr_floor"].map((key) => `<td><input class="v2-lock-input" aria-label="${escapeHtml(r.base_ccy)} ${key}" data-perp="${escapeHtml(r.perp_symbol)}" data-field="${key}" type="text" inputmode="decimal" value="${escapeHtml(r[key])}" /></td>`).join("")}
-      <td><button type="button" class="btn btn-ghost btn-xs v2-lock-remove" data-perp="${escapeHtml(r.perp_symbol)}">移除</button></td>
-    </tr>`).join("") || '<tr><td colspan="6" class="empty-cell">在机会榜点击「锁定机会」，再填写每币目标。</td></tr>';
-    document.getElementById("v2-lock-start").disabled = v2Locked.size === 0;
-    const status = document.getElementById("v2-lock-execution-status");
-    if (v2GlobalRisk) status.textContent = `全局自动实盘：${v2GlobalRisk.auto_live_execution_enabled ? "已开启" : "关闭，当前仅观察"}；最多同时建仓 ${v2GlobalRisk.max_active_open_tasks} 个币，单批全局上限 ${v2GlobalRisk.single_exec_max_usdt} U。`;
-  }
-
-  function lockV2Opportunity(r) {
-    if (v2Locked.size >= 20 && !v2Locked.has(r.perp_symbol)) {
-      showToast("最多锁定 20 个币种", "warning"); return;
-    }
-    const cap = v2GlobalRisk?.single_exec_max_usdt || "500";
-    if (!v2Locked.has(r.perp_symbol)) v2Locked.set(r.perp_symbol, {
-      base_ccy: r.base_ccy, perp_symbol: r.perp_symbol, spot_symbol: r.spot_symbol,
-      target: document.getElementById("v2-scan-target").value.trim() || "2000",
-      single: cap, trigger: "0", apr_floor: document.getElementById("v2-scan-minapr").value.trim() || "30",
-      apr: r.conservative_net_apr_pct,
-    });
-    v2LockBatchId = null;
-    saveV2Locked(); renderV2Locked(); renderV2ScanZone();
-    document.getElementById("v2-lock-panel").scrollIntoView({behavior: "smooth", block: "nearest"});
-  }
-
-  function scheduleV2Scan() {
-    clearTimeout(v2ScanTimer);
-    if (document.getElementById("v2-scan-auto")?.checked) v2ScanTimer = setTimeout(() => {
-      if (state.venue === "okx" && !document.hidden) void loadV2Scan();
-      else scheduleV2Scan();
-    }, 60000);
-  }
-
-  function borrowStatusBadge(status) {
-    const s = String(status || "").toLowerCase();
-    if (s === "available") return '<span class="borrow-badge bs-available">AVAILABLE 可借</span>';
-    if (s === "partial") return '<span class="borrow-badge bs-partial">PARTIAL 部分可借</span>';
-    if (s === "waiting") return '<span class="borrow-badge bs-waiting">WAITING 等待额度</span>';
-    if (s === "account_limit" || s === "margin_limit") return `<span class="borrow-badge bs-waiting">${escapeHtml(s.toUpperCase())}</span>`;
-    return `<span class="borrow-badge bs-blocked">${escapeHtml(s.toUpperCase())}</span>`;
-  }
-
-  function renderV2ScanZone() {
-    const tbody = document.getElementById("v2-scan-tbody");
-    if (!tbody) return;
-    const search = (document.getElementById("v2-scan-search")?.value || "").trim().toUpperCase();
-    const floor = Number(document.getElementById("v2-scan-minapr")?.value || 0);
-    const rows = (v2ScanData[v2CurrentZone] || []).filter((r) =>
-      (!search || r.base_ccy.toUpperCase().includes(search)) &&
-      (v2CurrentZone === "non_executable" || (r.conservative_net_apr_pct != null && Number(r.conservative_net_apr_pct) >= floor))
-    );
-    if (rows.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="13" class="empty-cell">当前分区暂无记录</td></tr>';
-      return;
-    }
-    tbody.innerHTML = rows.map((r) => {
-      const aprText = r.conservative_net_apr_pct != null ? `${r.conservative_net_apr_pct}%` : "未知";
-      const roeText = r.capital_roe_pct != null ? `${r.capital_roe_pct}%` : "--";
-      const bApr = r.borrow_rate_confirmed && r.actual_borrow_apr_pct != null ? `${r.actual_borrow_apr_pct}%` : "未知";
-      const availText = r.borrow_available_usdt != null
-        ? `${r.borrow_available_base || "--"} / ${r.borrow_available_usdt} U`
-        : "--";
-      const quotaText = `${r.account_loan_quota || "--"} / ${r.account_surplus_limit || "--"} / ${r.account_used_limit || "--"}`;
-      return `
-        <tr>
-          <td class="mono">${r.rank}</td>
-          <td><strong>${escapeHtml(r.base_ccy)}</strong><div class="kpi-label mono">${escapeHtml(r.perp_symbol)} (${escapeHtml(r.direction)})</div></td>
-          <td title="${escapeHtml(r.borrow_status_reason)}">${borrowStatusBadge(r.borrow_status)}<div class="kpi-label">${escapeHtml(r.borrow_status_reason)}</div></td>
-          <td class="num mono">${escapeHtml(r.funding_rate_pct)}% (${escapeHtml(r.interval_hours)}h)</td>
-          <td class="num mono">${escapeHtml(bApr)}</td>
-          <td class="num mono">${escapeHtml(availText)}</td>
-          <td class="num mono">${escapeHtml(quotaText)}</td>
-          <td class="num mono"><strong>${escapeHtml(aprText)}</strong> / ${escapeHtml(roeText)}</td>
-          <td class="num mono">${escapeHtml(r.executable_scale_usdt)}</td>
-          <td class="num mono text-pos">${escapeHtml(r.expected_daily_net_profit_usdt)}</td>
-          <td class="num mono">${escapeHtml(r.premium_bps != null ? r.premium_bps + " bps" : "--")}</td>
-          <td>${r.in_snipe_queue ? '<span class="tag tag-info">队列中</span>' : '--'}</td>
-          <td>
-            <div style="display:flex;gap:4px;flex-wrap:wrap">
-              ${r.direction === "negative" && r.supports_borrow && r.borrow_rate_confirmed && ["waiting", "partial", "available"].includes(r.borrow_status)
-                ? `<button type="button" class="btn btn-primary btn-xs v2-btn-lock" data-perp="${escapeHtml(r.perp_symbol)}" ${v2SnipeCoins.has(r.base_ccy) || v2Locked.has(r.perp_symbol) ? "disabled" : ""}>${v2SnipeCoins.has(r.base_ccy) ? "队列中" : v2Locked.has(r.perp_symbol) ? "已锁定" : "锁定机会"}</button>` : ""}
-              <button type="button" class="btn btn-primary btn-xs v2-btn-create" data-perp="${escapeHtml(r.perp_symbol)}" data-spot="${escapeHtml(r.spot_symbol)}" data-dir="${escapeHtml(r.direction)}">创建任务</button>
-              <button type="button" class="btn btn-secondary btn-xs v2-btn-snipe" data-perp="${escapeHtml(r.perp_symbol)}" data-spot="${escapeHtml(r.spot_symbol)}" data-dir="${escapeHtml(r.direction)}">加入抢币</button>
-            </div>
-          </td>
-        </tr>
-      `;
-    }).join("");
-
-    tbody.querySelectorAll(".v2-btn-lock").forEach((btn) => btn.addEventListener("click", () => {
-      const row = rows.find((r) => r.perp_symbol === btn.dataset.perp);
-      if (row) lockV2Opportunity(row);
-    }));
-    tbody.querySelectorAll(".v2-btn-create").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        document.getElementById("f-perp-symbol").value = btn.dataset.perp;
-        document.getElementById("f-spot-symbol").value = btn.dataset.spot;
-        document.getElementById("f-direction").value = btn.dataset.dir;
-        document.getElementById("f-action").value = "open";
-        document.getElementById("task-form").scrollIntoView({ behavior: "smooth" });
-        showToast(`已填入 ${btn.dataset.perp}`);
-      });
-    });
-    tbody.querySelectorAll(".v2-btn-snipe").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        try {
-          await apiFetch("/api/v2/snipe/tasks", {
-            method: "POST",
-            body: JSON.stringify({
-              perp_symbol: btn.dataset.perp,
-              spot_symbol: btn.dataset.spot,
-              direction: btn.dataset.dir,
-              target_notional_usdt: document.getElementById("v2-scan-target").value.trim() || "2000",
-              auto_execute_authorized: false,
-            }),
-          });
-          showToast(`已将 ${btn.dataset.perp} 加入抢币队列`);
-          await loadV2SnipeTasks();
-        } catch (err) {
-          showToast(`入队失败: ${err.message}`, "error");
-        }
-      });
-    });
-  }
-
-  async function loadV2Scan() {
-    if (v2ScanLoading || state.venue !== "okx") return;
-    v2ScanLoading = true;
-    const reqSeq = state.venueSwitchSeq;
-    const button = document.getElementById("btn-v2-scan");
-    const status = document.getElementById("v2-scan-status");
-    button.disabled = true;
-    status.textContent = "正在扫描实时借币、费率与历史收益…";
-    const dir = document.getElementById("v2-scan-dir")?.value || "all";
-    const target = document.getElementById("v2-scan-target")?.value.trim() || "2000";
-    const minVol = document.getElementById("v2-scan-minvol")?.value.trim() || "5000000";
-    const top = document.getElementById("v2-scan-top")?.value || "30";
-    try {
-      const data = await apiFetch(
-        `/api/v2/scan?direction=${encodeURIComponent(dir)}&target_notional_usdt=${encodeURIComponent(target)}&min_volume=${encodeURIComponent(minVol)}&top=${encodeURIComponent(top)}`
-      );
-      if (state.venue !== "okx" || state.venueSwitchSeq !== reqSeq) return;
-      v2ScanData = data;
-      status.textContent = `最近扫描：${new Date(data.checked_ts_ms).toLocaleTimeString()}；无库存的币进入「等待借币机会」，锁定后按各自目标持续轮询。`;
-      document.getElementById("v2-cnt-exec").textContent = (data.executable || []).length;
-      document.getElementById("v2-cnt-wait").textContent = (data.waiting_borrow || []).length;
-      document.getElementById("v2-cnt-non").textContent = (data.non_executable || []).length;
-      const badge = document.getElementById("v2-acct-mode-badge");
-      if (badge) {
-        badge.textContent = `账户模式: ${data.account_mode_label || "未连接"} (stgyType=${data.stgy_type || "--"})`;
-      }
-      renderV2ScanZone();
-    } catch (err) {
-      status.textContent = `扫描失败：${err.message}；保留上次结果，可重新扫描。`;
-      showToast(`V2 扫描失败: ${err.message}`, "error");
-    } finally {
-      v2ScanLoading = false; button.disabled = false; scheduleV2Scan();
-    }
-  }
-
-  async function loadV2SnipeTasks() {
-    const tbody = document.getElementById("snipe-tasks-tbody");
-    if (!tbody) return;
-    try {
-      const items = await apiFetch("/api/v2/snipe/tasks");
-      v2SnipeCoins = new Set(items.filter((t) => !["CLOSED", "ACTIVE"].includes(String(t.state).toUpperCase())).map((t) => t.ccy));
-      renderV2ScanZone();
-      if (!items.length) {
-        tbody.innerHTML = '<tr><td colspan="9" class="empty-cell">暂无抢币队列任务</td></tr>';
-        return;
-      }
-      tbody.innerHTML = items.map((t) => {
-        const childId = t.active_execution_task_id || t.last_execution_task_id || "--";
-        const childState = t.active_execution_state ? ` (${t.active_execution_state})` : "";
-        const recParts = [];
-        if (t.reconciled_liability_base != null) recParts.push(`负债:${t.reconciled_liability_base}`);
-        if (t.reconciled_spot_net_base != null) recParts.push(`现货:${t.reconciled_spot_net_base}`);
-        if (t.reconciled_perp_base != null) recParts.push(`永续:${t.reconciled_perp_base}`);
-        if (t.reconciled_net_delta_base != null) recParts.push(`Delta:${t.reconciled_net_delta_base}`);
-        if (Number(t.unhedged_exposure_base || 0) !== 0) {
-          recParts.push(`未对冲:${t.unhedged_exposure_base}`);
-        }
-        return `
-        <tr>
-          <td>
-            <strong>${escapeHtml(t.ccy)}</strong>
-            <div class="kpi-label mono">${escapeHtml(t.task_id)} (v${t.state_version ?? 0})</div>
-            <div class="kpi-label mono">子执行: ${escapeHtml(childId)}${escapeHtml(childState)}</div>
-          </td>
-          <td class="num mono">
-            <div>${escapeHtml(t.target_notional_usdt)} / ${escapeHtml(t.completed_notional_usdt)} / ${escapeHtml(t.remaining_notional_usdt)}</div>
-            <div class="kpi-label">已配对: ${escapeHtml(t.completed_base_qty || "0")} ${escapeHtml(t.ccy)}</div>
-          </td>
-          <td class="num mono">${escapeHtml(t.last_borrow_avail_usdt ?? "--")}</td>
-          <td>
-            <span class="tag tag-info">${String(t.state).toUpperCase() === "ACTIVE" && Number(t.remaining_notional_usdt) === 0 ? "目标已完成 · 已对冲持仓" : escapeHtml(t.state)}</span>
-            <div class="kpi-label">触发批次 ${escapeHtml(t.min_batch_usdt ?? "0")} U / 上限 ${escapeHtml(t.single_exec_max_usdt)} U</div>
-            ${t.wait_for_recovery ? '<div class="kpi-label">收益恢复后继续</div>' : ""}
-            ${t.auto_execute_authorized ? '<div class="kpi-label text-pos">已授权实盘</div>' : '<div class="kpi-label">仅观察(DryRun)</div>'}
-            ${recParts.length ? `<div class="kpi-label mono">${escapeHtml(recParts.join(" · "))}</div>` : ""}
-          </td>
-          <td class="num mono">${t.query_count} / ${t.attempt_count} / ${t.success_count}</td>
-          <td><div class="kpi-label mono">${t.last_success_ts_ms ? new Date(t.last_success_ts_ms).toLocaleTimeString() : "--"}</div><div class="kpi-label">${escapeHtml(t.last_failure_reason || "--")}</div></td>
-          <td class="num mono">${t.waited_sec}s / ${t.poll_interval_sec}s</td>
-          <td class="num mono">${escapeHtml(t.last_conservative_apr_pct ?? "--")}%</td>
-          <td>
-            <div style="display:flex;gap:4px">
-              ${!["CLOSED", "ACTIVE"].includes(String(t.state).toUpperCase()) ? `<button type="button" class="btn ${t.auto_execute_authorized ? "btn-secondary" : "btn-primary"} btn-xs snipe-authorize" data-id="${escapeHtml(t.task_id)}" data-enabled="${t.auto_execute_authorized ? "false" : "true"}">${t.auto_execute_authorized ? "撤销下批授权" : "授权实盘"}</button>` : ""}
-              <button type="button" class="btn btn-secondary btn-xs snipe-act" data-act="pause" data-id="${escapeHtml(t.task_id)}">暂停</button>
-              <button type="button" class="btn btn-primary btn-xs snipe-act" data-act="resume" data-id="${escapeHtml(t.task_id)}">恢复</button>
-              <button type="button" class="btn btn-danger btn-xs snipe-act" data-act="cancel" data-id="${escapeHtml(t.task_id)}">取消</button>
-            </div>
-          </td>
-        </tr>
-      `;
-      }).join("");
-
-      tbody.querySelectorAll(".snipe-authorize").forEach((button) => button.addEventListener("click", async () => {
-      button.disabled = true;
-      try {
-        await apiFetch(`/api/v2/snipe/tasks/${encodeURIComponent(button.dataset.id)}/authorize`, {
-          method: "POST", body: JSON.stringify({enabled: button.dataset.enabled === "true"}),
-        });
-        showToast(button.dataset.enabled === "true" ? "已授权该任务实盘；仍需全局开关开启，暂停的任务需另行恢复" : "已撤销后续批次授权，在途对冲会继续完成");
-        await loadV2SnipeTasks();
-      } catch (err) { showToast(err.message, "error"); }
-      finally { button.disabled = false; }
-    }));
-    tbody.querySelectorAll(".snipe-act").forEach((btn) => {
-        btn.addEventListener("click", async () => {
-          try {
-            await apiFetch(`/api/v2/snipe/tasks/${encodeURIComponent(btn.dataset.id)}/${btn.dataset.act}`, {
-              method: "POST",
-            });
-            await loadV2SnipeTasks();
-          } catch (err) {
-            showToast(err.message, "error");
-          }
-        });
-      });
-    } catch {
-      // ignore if endpoint unavailable
-    }
-  }
-
-  async function loadV2BorrowStats() {
-    const tbody = document.getElementById("borrow-stats-tbody");
-    if (!tbody) return;
-    try {
-      const stats = await apiFetch("/api/v2/borrow-stats");
-      if (!stats.length) {
-        tbody.innerHTML = '<tr><td colspan="10" class="empty-cell">暂无借币统计采样记录</td></tr>';
-        return;
-      }
-      tbody.innerHTML = stats.map((row) => {
-        const w24 = row.windows["24h"] || {};
-        const w7d = row.windows["7d"] || {};
-        const w30 = row.windows["30d"] || {};
-        return `
-          <tr>
-            <td><strong>${escapeHtml(row.ccy)}</strong></td>
-            <td class="num mono">${escapeHtml(w24.availability_ratio_pct ?? "--")}%</td>
-            <td class="num mono">${escapeHtml(w7d.availability_ratio_pct ?? "--")}%</td>
-            <td class="num mono">${escapeHtml(w30.release_count ?? 0)}</td>
-            <td class="num mono">${escapeHtml(w24.observed_available_duration_sec ?? 0)}</td>
-            <td class="num mono">${escapeHtml(w30.avg_success_borrow_usdt ?? "--")}</td>
-            <td class="num mono">${escapeHtml(w30.snipe_success_rate_pct ?? "--")}%</td>
-            <td class="num mono">${escapeHtml(row.avg_wait_sec ?? "--")}</td>
-            <td class="num mono">${escapeHtml(w24.borrow_apr_latest_pct ?? "--")} / ${escapeHtml(w30.borrow_apr_max_pct ?? "--")}%</td>
-            <td class="num mono">${escapeHtml(w30.restriction_or_forced_repay_events ?? 0)}</td>
-          </tr>
-        `;
-      }).join("");
-    } catch {
-      // ignore
-    }
-  }
+  // Global risk, position patrol and emergency controls.
 
   async function loadV2RiskConfig() {
     try {
       const cfg = await apiFetch("/api/v2/risk/config");
-      v2GlobalRisk = cfg;
-      renderV2Locked();
       const setVal = (id, v) => { const el = document.getElementById(id); if (el && v != null) el.value = String(v); };
       const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = Boolean(v); };
       setChk("gr-single-coin-cap-enabled", Boolean(cfg.single_coin_cap_enabled));
@@ -4526,6 +3924,21 @@
         return;
       }
       const fmtOpt = (val) => (val == null ? '<span class="kpi-label">未获取</span>' : escapeHtml(val));
+      const fmtBasis = (r) => {
+        const val = r.basis_floating_pnl_usd;
+        const note = r.basis_pnl_note || "";
+        if (val == null) return `<span class="kpi-label">未获取</span><div class="kpi-label">${escapeHtml(note)}</div>`;
+        const nonzero = /[1-9]/.test(String(val));
+        const negative = nonzero && String(val).startsWith("-");
+        const sign = nonzero && !negative ? "+" : "";
+        const color = nonzero ? (negative ? "text-neg" : "text-pos") : "";
+        const detail = r.basis_spot_open_price != null
+          ? `开仓现货 ${r.basis_spot_open_price} / 永续 ${r.basis_perp_open_price}；当前现货 ${r.basis_spot_price} / 永续 ${r.basis_perp_price}；计价 ${r.basis_verified_qty_base} ${r.base_ccy}。${note}`
+          : note;
+        const scope = r.basis_pnl_scope === "partial"
+          ? `仅核实 ${r.basis_coverage_pct}% 仓位` : (r.basis_pnl_scope === "unpaired" ? "无配对仓位" : "");
+        return `<span class="${color}" title="${escapeHtml(detail)}">${sign}${escapeHtml(val)}</span>${scope ? `<div class="kpi-label" title="${escapeHtml(note)}">${escapeHtml(scope)}</div>` : ""}`;
+      };
       tbody.innerHTML = rows.map((r) => `
         <tr>
           <td><strong>${escapeHtml(r.base_ccy)}</strong><div class="kpi-label">${escapeHtml(r.direction)}</div></td>
@@ -4535,7 +3948,7 @@
           <td class="num mono">${fmtOpt(r.realized_funding_usd)}</td>
           <td class="num mono">${fmtOpt(r.realized_borrow_interest_usd)}</td>
           <td class="num mono">${fmtOpt(r.realized_trading_fee_usd)}</td>
-          <td class="num mono">${fmtOpt(r.basis_floating_pnl_usd)}</td>
+          <td class="num mono">${fmtBasis(r)}</td>
           <td>
             <div>${r.exit_signal ? `<span class="tag tag-danger">${escapeHtml(r.exit_signal)}</span>` : '<span class="tag tag-info">正常</span>'}</div>
             <div class="kpi-label">${escapeHtml(r.action_taken || r.exit_reason || r.data_completeness_note || "--")}</div>
@@ -4614,6 +4027,8 @@
 
   let loadingMarketSnipe = false;
   let marketSnipeDraftId = null;
+  let marketSnipeTasks = new Map();
+  let savingMarketSnipeEdit = false;
   const MARKET_SNIPE_GROUPS = [
     { key: "active", label: "运行中", open: true },
     { key: "attention", label: "已暂停 / 需处理", open: false },
@@ -4624,7 +4039,7 @@
 
   function marketSnipeTaskCategory(task) {
     if (["completed", "stopped", "draft"].includes(task.status)) return task.status;
-    if (["preparing", "running", "waiting_inventory", "waiting_depth", "waiting_hedge",
+    if (["preparing", "running", "waiting_inventory", "waiting_depth", "waiting_hedge", "waiting_reconcile",
       "pausing", "stopping"].includes(task.status)) return "active";
     return "attention";
   }
@@ -4682,11 +4097,12 @@
     if (!root || state.venue !== "okx" || loadingMarketSnipe) return;
     loadingMarketSnipe = true;
     const labels = {draft:"待启动", preparing:"准备与对账", running:"正在抢币", waiting_inventory:"库存不足，循环重试", waiting_depth:"盘口不足，等待恢复后自动继续",
-      waiting_hedge:"等待永续对冲释放敞口", paused:"已暂停", pausing:"暂停中，完成当前对冲", stopping:"停止中，完成当前对冲",
+      waiting_reconcile:"等待其他任务核对，完成后自动继续", waiting_hedge:"等待永续对冲释放敞口", paused:"已暂停", pausing:"暂停中，完成当前对冲", stopping:"停止中，完成当前对冲",
       stopped:"已停止，保留仓位", completed:"目标已完成", error:"异常暂停", reconciling:"需核对订单或仓位"};
     const value = (x) => escapeHtml(x == null ? "—" : String(x));
     try {
       const tasks = await apiFetch("/api/v2/market-snipe/tasks");
+      marketSnipeTasks = new Map(tasks.map((task) => [task.task_id, task]));
       const cards = tasks.map((t) => {
         const done = ["completed", "stopped"].includes(t.status);
         const idle = ["draft", "paused", "error", "reconciling"].includes(t.status);
@@ -4695,7 +4111,7 @@
         const fees = Object.entries(t.fees_by_ccy || {}).map(([ccy, amount]) => `${amount} ${ccy}`).join(", ") || "0";
         return `<article class="market-snipe-card">
           <div class="panel-header"><div><strong>${value(t.ccy)}</strong> <span class="tag tag-info">${value(t.status === "completed" && t.completed_with_dust ? "已完成（微小尾差）" : labels[t.status] || t.status)}</span><span class="text-muted mono"> ${value(t.task_id)}</span></div>
-            <div class="row-actions"><button class="btn btn-secondary btn-sm" data-market-risk="${value(t.task_id)}">实际风控</button>${!done && idle ? `<button class="btn btn-primary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="${t.status === "draft" ? "start" : "resume"}">${t.status === "draft" ? "启动实盘" : "核对并继续"}</button>` : ""}
+            <div class="row-actions"><button class="btn btn-secondary btn-sm" data-market-risk="${value(t.task_id)}">实际风控</button>${!done && typeof t.can_edit_parameters === "boolean" ? `<button class="btn btn-secondary btn-sm" data-market-edit="${value(t.task_id)}">修改参数</button>` : ""}${!done && idle ? `<button class="btn btn-primary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="${t.status === "draft" ? "start" : "resume"}">${t.status === "draft" ? "启动实盘" : "核对并继续"}</button>` : ""}
               ${!done && !idle ? `<button class="btn btn-secondary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="pause">暂停</button>` : ""}
               ${t.status === "reconciling" ? `<button class="btn btn-secondary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="reconcile">只核对原订单</button>` : ""}
               ${!done ? `<button class="btn btn-secondary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="stop">停止</button>` : ""}</div></div>
@@ -4770,6 +4186,81 @@
   }
 
   function bindMarketSnipeEvents() {
+    const editDialog = document.getElementById("market-snipe-edit-dialog");
+    const editForm = document.getElementById("market-snipe-edit-form");
+    const editStatus = document.getElementById("market-snipe-edit-status");
+    const editError = document.getElementById("market-snipe-edit-error");
+    document.getElementById("market-snipe-edit-cancel")?.addEventListener("click", () => editDialog.close());
+    editDialog?.addEventListener("cancel", (event) => {
+      if (savingMarketSnipeEdit) event.preventDefault();
+    });
+    editForm?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (savingMarketSnipeEdit || !editForm.reportValidity()) return;
+      const fields = new FormData(editForm);
+      const parameters = {
+        target_notional_usdt: String(fields.get("target_notional_usdt")).trim(),
+        retry_interval_ms: Number(fields.get("retry_interval_ms")),
+        max_slippage_bps: String(fields.get("max_slippage_bps")).trim(),
+      };
+      editError.hidden = true;
+      const positive = compareTaskAmounts(parameters.target_notional_usdt, "0");
+      if (positive !== 1 || compareTaskAmounts(parameters.target_notional_usdt, "100000000") === 1) {
+        editError.textContent = "累计目标须为大于 0 且不超过 100000000 的十进制金额";
+        editError.hidden = false;
+        return;
+      }
+      savingMarketSnipeEdit = true;
+      editForm.setAttribute("aria-busy", "true");
+      [...editForm.elements].forEach((element) => { element.disabled = true; });
+      const id = editDialog.dataset.taskId;
+      const path = `/api/v2/market-snipe/tasks/${encodeURIComponent(id)}`;
+      try {
+        let task = (await apiFetch("/api/v2/market-snipe/tasks")).find((item) => item.task_id === id);
+        if (!task) throw new Error("任务已不存在");
+        if (["completed", "stopped"].includes(task.status) || task.control === "stop") throw new Error("终止中或已结束任务不能修改");
+        if (compareTaskAmounts(parameters.target_notional_usdt, task.spot_notional_usdt || "0") === -1) {
+          throw new Error(`累计目标不能低于已成交金额 ${task.spot_notional_usdt} USDT`);
+        }
+        if (!task.can_edit_parameters) {
+          editStatus.textContent = "正在暂停任务，等待当前订单确认、对冲与对账完成…";
+          task = await apiFetch(`${path}/pause`, { method: "POST" });
+          const deadline = performance.now() + 30000;
+          let reconciled = false;
+          while (!task.can_edit_parameters) {
+            if (task.control === "stop") throw new Error("任务正在终止，参数未修改");
+            if (task.status === "reconciling" && !reconciled) {
+              editStatus.textContent = "正在只读核对原订单和账户仓位，核对通过后保存参数…";
+              task = await apiFetch(`${path}/reconcile`, { method: "POST" });
+              reconciled = true;
+              if (task.can_edit_parameters) break;
+            }
+            if (["completed", "stopped", "reconciling", "error"].includes(task.status)) {
+              throw new Error(`参数未修改：${task.failure_reason || "任务已结束或原订单／仓位尚未核实，请查看任务提示"}`);
+            }
+            if (performance.now() >= deadline) {
+              throw new Error("暂停确认尚未结束，参数未修改；请等待任务暂停后重新保存");
+            }
+            await new Promise((resolve) => setTimeout(resolve, 750));
+            task = (await apiFetch("/api/v2/market-snipe/tasks")).find((item) => item.task_id === id);
+            if (!task) throw new Error("任务已不存在");
+          }
+        }
+        editStatus.textContent = "正在保存参数…";
+        await apiFetch(path, { method: "PATCH", body: JSON.stringify(parameters) });
+        editDialog.close();
+        showToast("参数已保存；任务未启动，点击启动或核对并继续后按新参数执行");
+      } catch (err) {
+        editError.textContent = err.message;
+        editError.hidden = false;
+      } finally {
+        savingMarketSnipeEdit = false;
+        editForm.removeAttribute("aria-busy");
+        [...editForm.elements].forEach((element) => { element.disabled = false; });
+        editStatus.textContent = "";
+        await loadMarketSnipeTasks();
+      }
+    });
     document.getElementById("market-snipe-form")?.addEventListener("submit", async (event) => {
       event.preventDefault();
       const button = event.currentTarget.querySelector("button");
@@ -4791,6 +4282,20 @@
       finally { button.disabled = false; }
     });
     document.getElementById("market-snipe-rows")?.addEventListener("click", async (event) => {
+      const editButton = event.target.closest("button[data-market-edit]");
+      if (editButton) {
+        const task = marketSnipeTasks.get(editButton.dataset.marketEdit);
+        if (!task || savingMarketSnipeEdit) return;
+        editDialog.dataset.taskId = task.task_id;
+        document.getElementById("market-snipe-edit-title").textContent = `修改 ${task.ccy} 循环任务参数`;
+        for (const name of ["target_notional_usdt", "retry_interval_ms", "max_slippage_bps"]) {
+          editForm.elements.namedItem(name).value = task[name];
+        }
+        editStatus.textContent = `已成交 ${task.spot_notional_usdt || "0"} USDT；任务 ${task.task_id}`;
+        editError.hidden = true;
+        editDialog.showModal();
+        return;
+      }
       const riskButton = event.target.closest("button[data-market-risk]");
       if (riskButton) {
         const out = document.getElementById("market-snipe-risk-result");
@@ -4818,176 +4323,7 @@
     setInterval(() => { if (!document.hidden) loadMarketSnipeTasks(); }, 1000);
   }
 
-  let loadingSpotBorrow = false;
-  let spotBorrowConfig = null;
-
-  async function loadSpotBorrowTasks() {
-    const panel = document.getElementById("spot-borrow-panel");
-    const body = document.getElementById("spot-borrow-rows");
-    const mode = document.getElementById("spot-borrow-mode");
-    panel?.classList.toggle("hidden", state.venue !== "okx");
-    if (!body || state.venue !== "okx" || loadingSpotBorrow) return;
-    loadingSpotBorrow = true;
-    const labels = {
-      waiting: "循环等待额度", disabled: "等待借币开放（自动重试）", paused: "已暂停循环",
-      reconciling: "核对上一笔，确认后继续循环", completed: "已借满目标", stopped: "已终止", failed: "需处理后继续",
-    };
-    try {
-      spotBorrowConfig ||= await apiFetch("/api/spot-borrow/config");
-      const tasks = await apiFetch("/api/spot-borrow/tasks");
-      const route = spotBorrowConfig.mode === "margin_transfer"
-        ? "跨币种全仓借币 · 借到的币进入资金账户" : "现货模式借币";
-      mode.textContent = spotBorrowConfig.telegram_configured ? route : `${route} · Telegram 未配置`;
-      mode.classList.remove("hidden");
-      document.querySelector("#spot-borrow-form button").disabled = false;
-      body.innerHTML = tasks.map((task) => {
-        const next = task.next_retry_ts_ms ? new Date(task.next_retry_ts_ms).toLocaleTimeString("zh-CN") : "—";
-        const active = !["completed", "stopped", "failed"].includes(task.status) && task.control !== "stop";
-        const canResume = task.can_resume === true || (active && task.control === "pause");
-        const resumeButton = canResume
-          ? `<button class="btn btn-primary btn-sm" data-borrow-id="${escapeHtml(task.task_id)}" data-borrow-action="resume">继续循环</button>` : "";
-        const id = escapeHtml(task.task_id);
-        const reason = [task.error_code, task.error].filter(Boolean).join(" · ");
-        const rate = task.hourly_rate_pct === null ? "—" : `${task.hourly_rate_pct}%`;
-        const cost = task.estimated_daily_cost === null ? "—" :
-          `${task.estimated_daily_cost} / ${task.estimated_daily_target_cost} ${task.ccy}`;
-        const status = task.control === "stop" && task.status === "reconciling"
-          ? "已请求终止，核对最后一笔（可继续循环）"
-          : task.control === "pause" && task.status === "reconciling"
-            ? "已暂停循环，核对最后一笔" : (labels[task.status] || task.status);
-        const available = task.available_qty == null ? ""
-          : `<div class="text-muted">最近可借：${escapeHtml(task.available_qty)} ${escapeHtml(task.ccy)}</div>`;
-        return `<tr><td>${escapeHtml(task.ccy)}</td>
-          <td>${escapeHtml([task.target, task.borrowed, task.remaining].join(" / "))}</td>
-          <td>${escapeHtml(status)}${reason ? `<br>${escapeHtml(reason)}` : ""}${available}</td>
-          <td>${escapeHtml(task.poll_count ?? "—")} 次查询 / ${escapeHtml(task.attempts)} 次提交<br>${escapeHtml(task.elapsed_sec)}s / ${escapeHtml(next)}</td>
-          <td>${escapeHtml(rate)} / ${escapeHtml(cost)}</td>
-          <td>${resumeButton}${active ? `${task.control === "run" ? `<button class="btn btn-secondary btn-sm" data-borrow-id="${id}" data-borrow-action="pause">暂停</button>` : ""}
-            <button class="btn btn-secondary btn-sm" data-borrow-id="${id}" data-borrow-action="stop">终止</button>` : resumeButton ? "" : "—"}</td></tr>`;
-      }).join("") || '<tr><td colspan="6" class="empty-cell">暂无独立借币任务</td></tr>';
-    } catch (err) {
-      mode.classList.add("hidden");
-      document.querySelector("#spot-borrow-form button").disabled = true;
-      body.innerHTML = `<tr><td colspan="6" class="empty-cell">${escapeHtml(err.message)}</td></tr>`;
-    } finally {
-      loadingSpotBorrow = false;
-    }
-  }
-
-  function bindSpotBorrowEvents() {
-    document.getElementById("spot-borrow-form")?.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const fields = new FormData(event.currentTarget);
-      try {
-        await apiFetch("/api/spot-borrow/tasks", {
-          method: "POST",
-          body: JSON.stringify({ccy: fields.get("ccy").trim(), amount: fields.get("amount").trim()}),
-        });
-        showToast("循环借币已创建：无额度自动等待，借满目标后停止");
-        await loadSpotBorrowTasks();
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    });
-    document.getElementById("spot-borrow-rows")?.addEventListener("click", async (event) => {
-      const button = event.target.closest("button[data-borrow-id]");
-      if (!button) return;
-      button.disabled = true;
-      try {
-        const id = encodeURIComponent(button.dataset.borrowId);
-        await apiFetch(`/api/spot-borrow/tasks/${id}/${button.dataset.borrowAction}`, {method: "POST"});
-        if (button.dataset.borrowAction === "resume") showToast("已继续循环，将保留已借数量并补足剩余目标");
-        await loadSpotBorrowTasks();
-      } catch (err) {
-        showToast(err.message, "error");
-      } finally {
-        button.disabled = false;
-      }
-    });
-  }
-
   function bindV2Events() {
-    renderV2Locked();
-    document.getElementById("btn-v2-scan")?.addEventListener("click", loadV2Scan);
-    document.getElementById("v2-scan-auto")?.addEventListener("change", scheduleV2Scan);
-    document.getElementById("v2-scan-form")?.addEventListener("submit", (event) => { event.preventDefault(); void loadV2Scan(); });
-    for (const id of ["v2-scan-minapr", "v2-scan-search"]) document.getElementById(id)?.addEventListener("input", renderV2ScanZone);
-    document.getElementById("v2-lock-risk-link")?.addEventListener("click", () => {
-      document.getElementById("v2-risk-panel").scrollIntoView({behavior: "smooth"});
-      document.getElementById("gr-auto-live").focus({preventScroll: true});
-    });
-    document.getElementById("v2-lock-rows")?.addEventListener("input", (event) => {
-      const input = event.target.closest("input[data-field]");
-      const row = input && v2Locked.get(input.dataset.perp);
-      if (!row) return;
-      row[input.dataset.field] = input.value; v2LockBatchId = null; saveV2Locked();
-    });
-    document.getElementById("v2-lock-rows")?.addEventListener("click", (event) => {
-      const button = event.target.closest(".v2-lock-remove");
-      if (!button) return;
-      v2Locked.delete(button.dataset.perp); v2LockBatchId = null;
-      saveV2Locked(); renderV2Locked(); renderV2ScanZone();
-    });
-    document.getElementById("v2-lock-form")?.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      if (!v2Locked.size || state.venue !== "okx") return;
-      const button = document.getElementById("v2-lock-start");
-      if (button.disabled) return;
-      const result = document.getElementById("v2-lock-result");
-      const live = document.getElementById("v2-lock-live").checked;
-      const items = [...v2Locked.values()].map((r) => ({
-        perp_symbol: r.perp_symbol, spot_symbol: r.spot_symbol, direction: "negative",
-        target_notional_usdt: r.target.trim(), single_exec_max_usdt: r.single.trim(),
-        min_batch_usdt: r.trigger.trim(), min_conservative_apr_pct: r.apr_floor.trim(),
-        auto_execute_authorized: live, wait_for_recovery: true, is_high_priority: true,
-      }));
-      button.disabled = true;
-      try {
-        v2LockBatchId ||= crypto.randomUUID();
-        saveV2Locked();
-        const data = await apiFetch("/api/v2/snipe/tasks/batch", {method: "POST", body: JSON.stringify({batch_id: v2LockBatchId, items})});
-        for (const task of data.created) v2Locked.delete(task.perp_symbol);
-        result.textContent = `已加入 ${data.created.length} 个币种；${data.errors.length ? data.errors.map((r) => r.perp_symbol + ": " + r.reason).join("；") : data.global_execution_enabled && live ? "等待额度并自动对冲" : "当前为观察模式，请核对全局开关和任务授权"}`;
-        v2LockBatchId = null; saveV2Locked(); renderV2Locked();
-        await loadV2SnipeTasks();
-      } catch (err) { result.textContent = `提交失败：${err.message}。目标已保留，可重试。`; }
-      finally { button.disabled = v2Locked.size === 0; }
-    });
-    document.querySelectorAll(".v2-zone-tab").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        document.querySelectorAll(".v2-zone-tab").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        v2CurrentZone = btn.dataset.zone;
-        renderV2ScanZone();
-      });
-    });
-
-    document.getElementById("snipe-create-form")?.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      try {
-        await apiFetch("/api/v2/snipe/tasks", {
-          method: "POST",
-          body: JSON.stringify({
-            perp_symbol: document.getElementById("snipe-perp-symbol").value.trim().toUpperCase(),
-            direction: "negative",
-            target_notional_usdt: document.getElementById("snipe-target-usdt").value.trim() || "2000",
-            single_exec_max_usdt: document.getElementById("snipe-single-max").value.trim() || "500",
-            min_batch_usdt: document.getElementById("snipe-min-batch").value.trim() || "0",
-            wait_for_recovery: document.getElementById("snipe-wait-recovery").checked,
-            min_conservative_apr_pct: document.getElementById("snipe-min-apr").value.trim() || "30",
-            is_high_priority: document.getElementById("snipe-high-prio").checked,
-            auto_execute_authorized: document.getElementById("snipe-auth-exec").checked,
-          }),
-        });
-        showToast("已新增循环抢币任务");
-        await loadV2SnipeTasks();
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    });
-
-    document.getElementById("btn-refresh-snipe")?.addEventListener("click", loadV2SnipeTasks);
-    document.getElementById("btn-refresh-borrow-stats")?.addEventListener("click", loadV2BorrowStats);
     document.getElementById("btn-dn-research")?.addEventListener("click", loadV2DeltaNeutral);
     document.getElementById("btn-refresh-managed-pos")?.addEventListener("click", loadV2ManagedPositions);
     document.getElementById("btn-refresh-v2-risk")?.addEventListener("click", async () => {
@@ -5058,7 +4394,7 @@
     document.getElementById("btn-em-stop-snipers")?.addEventListener("click", async () => {
       const res = await apiFetch("/api/v2/emergency/stop-snipers", { method: "POST" });
       showToast(`已停止 ${res.stopped_snipe_tasks} 个抢币任务`);
-      await Promise.all([loadV2SnipeTasks(), loadV2RiskConfig()]);
+      await loadV2RiskConfig();
     });
     document.getElementById("btn-em-cancel-open")?.addEventListener("click", async () => {
       const res = await apiFetch("/api/v2/emergency/cancel-open-orders", { method: "POST" });
@@ -5090,19 +4426,17 @@
   }
 
   document.addEventListener("DOMContentLoaded", () => {
+    bindWorkspaceNavigation();
+    bindScanLayout();
     loadSavedCapitalParams();
-    applyCapitalParamsToDom();
     bindEvents();
     bindV2Events();
-    bindSpotBorrowEvents();
     bindMarketSnipeEvents();
-    bindRiskPanel();
     syncSmartAdvancedDefaults({ force: true });
     updateTaskBorrowWarning();
     bootstrap();
     setInterval(refreshCountdowns, 1000);
-    setInterval(() => { if (!document.hidden) loadSpotBorrowTasks(); }, 5000);
-    setInterval(() => { loadStatus(); refreshRiskStatus(); }, 15000);
+    setInterval(loadStatus, 15000);
     setInterval(() => { if (!document.hidden) loadPortfolio(false); }, 15000);
   });
 })();

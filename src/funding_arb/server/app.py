@@ -53,12 +53,12 @@ from funding_arb.execution.engine import ArbitrageExecutionEngine
 from funding_arb.execution.hedge_metrics import HedgeLatencyTracker, SnipeLatencyTracker
 from funding_arb.execution.snipe_engine import BorrowSnipeEngine
 from funding_arb.execution.spot_borrow import SpotBorrowQueue
-from funding_arb.execution.market_snipe import MarketSnipeEngine, MarketSnipeRequest
+from funding_arb.execution.market_snipe import MarketSnipeEngine, MarketSnipeRequest, MarketSnipeUpdate
 from funding_arb.gateways.base import BaseExchangeGateway
 from funding_arb.gateways.okx.gateway import OkxExchangeGateway
 from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
-from funding_arb.monitor.alerts_v2 import ArbitrageAlertDispatcher, build_daily_arbitrage_report
-from funding_arb.monitor.notifier import BaseNotifier, TelegramNotifier, build_notifier_from_env
+from funding_arb.monitor.alerts_v2 import ArbitrageAlertDispatcher
+from funding_arb.monitor.notifier import AlertSeverity, BaseNotifier, TelegramNotifier, build_notifier_from_env
 from pydantic import TypeAdapter
 from funding_arb.risk.admission import Simulation, assess
 from funding_arb.risk.advisor import run_capital_efficiency_advisor
@@ -76,6 +76,7 @@ from funding_arb.risk.global_risk import (
 from funding_arb.risk.position_manager import PositionRiskManager
 from funding_arb.server.portfolio import OkxPortfolioService, VenuePortfolioService
 from funding_arb.server.risk_monitor import AccountRiskMonitor
+from funding_arb.server.reporting import collect_daily_report
 from funding_arb.server.schemas import (
     AccountCapitalMonitorResponse,
     CloseDraftResponse,
@@ -941,6 +942,16 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(409, detail=str(exc)) from exc
 
+
+    @app.patch("/api/v2/market-snipe/tasks/{task_id}", dependencies=[Depends(require_auth)])
+    async def update_market_snipe(task_id: str, request: MarketSnipeUpdate):
+        engine = await require_market_snipe()
+        try:
+            return await engine.update_parameters(task_id, request)
+        except KeyError as exc:
+            raise HTTPException(404, detail="循环抢币任务不存在") from exc
+        except ValueError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
 
     @app.post("/api/v2/market-snipe/tasks/{task_id}/{action}", dependencies=[Depends(require_auth)])
     async def control_market_snipe(task_id: str, action: Literal["start", "pause", "resume", "stop", "reconcile"]):
@@ -2138,6 +2149,7 @@ def create_app(
             rows = await rt.portfolio.get_managed_positions(
                 position_manager=rt.position_manager,
                 state_store=rt.store,
+                market_snipe_store=rt.market_snipe.store if rt.market_snipe else None,
             )
             patrol_st = rt.position_manager.status_snapshot()
             for r in rows:
@@ -2219,45 +2231,10 @@ def create_app(
     @app.get("/api/v2/reports/daily", dependencies=[Depends(require_auth)])
     async def v2_daily_report(venue: str | None = Query(default=None)) -> dict[str, Any]:
         rt = _resolve_runtime(venue)
-        pf = await rt.portfolio.get_portfolio_snapshot(force_refresh=False)
-        eq = Decimal(pf.account_health.total_equity_usd or "0")
-        mr = Decimal(pf.account_health.margin_ratio) if pf.account_health.margin_ratio else None
-        safety = pf.capital_monitor.safety_level if pf.capital_monitor else "unknown"
-        positions = await rt.portfolio.get_managed_positions(
-            position_manager=rt.position_manager, state_store=rt.store
-        )
-        spot_prices = {
-            p.base_ccy.upper(): Decimal(p.spot_price)
-            for p in pf.pairs
-            if p.spot_price and Decimal(p.spot_price) > Decimal("0")
-        }
-        managed_ccys = set(await rt.supervisor.list_managed_ccys()) or {
-            str(pos.get("base_ccy") or "").upper() for pos in positions if pos.get("base_ccy")
-        }
-        pnl_data = await rt.portfolio.fetch_realized_pnl_data(
-            state_store=rt.store,
-            managed_ccys=managed_ccys or None,
-            spot_prices=spot_prices,
-        )
-        if not positions:
-            basis_total: Decimal | None = Decimal("0")
-        elif all(pos.get("basis_floating_pnl_usd") is not None for pos in positions):
-            basis_total = sum(
-                (Decimal(str(pos["basis_floating_pnl_usd"])) for pos in positions),
-                Decimal("0"),
-            )
-        else:
-            basis_total = None
-        return build_daily_arbitrage_report(
-            account_equity_usd=eq,
-            margin_ratio=mr,
-            safety_level=safety,
-            positions=positions,
-            realized_funding_usd=pnl_data.get("total_realized_funding_usd"),
-            realized_interest_usd=pnl_data.get("total_realized_interest_usd"),
-            trading_cost_usd=pnl_data.get("total_trading_cost_usd"),
-            basis_pnl_usd=basis_total,
-            data_note=str(pnl_data.get("note") or ""),
+        return await collect_daily_report(
+            rt.portfolio, state_store=rt.store,
+            market_snipe_store=rt.market_snipe.store if rt.market_snipe else None,
+            managed_ccys=set(await rt.supervisor.list_managed_ccys()),
         )
 
     @app.post("/api/v2/reports/daily/send", dependencies=[Depends(require_auth)])
@@ -2266,8 +2243,11 @@ def create_app(
         rt = _resolve_runtime(venue)
         sent = await rt.alert_dispatcher.notify_event(
             "daily_report",
-            "OKX 资金费率套利每日报告",
+            f"{str(report['venue']).upper()} 资金费率套利每日报告",
             report["text"],
+            severity=(AlertSeverity.CRITICAL if report["safety_level"] in {"critical", "emergency", "danger"}
+                      else AlertSeverity.WARNING if report["safety_level"] in {"warning", "reduce"}
+                      else AlertSeverity.INFO),
             cooldown_sec=0.0,
         )
         return {"sent": sent, "report": report}

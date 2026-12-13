@@ -30,7 +30,7 @@ from funding_arb.core.enums import (
     OrderType,
     VenueId,
 )
-from funding_arb.core.exceptions import GatewayError, StaleMarketDataError
+from funding_arb.core.exceptions import GatewayError, ReconciliationPendingError, StaleMarketDataError
 from funding_arb.core.precision import base_qty_to_exchange_size
 from funding_arb.core.types import FillEvent, OrderRequest, OrderState, now_ms
 from funding_arb.execution.accumulator import ExposureAccumulator
@@ -63,6 +63,13 @@ class MarketSnipeRequest(BaseModel):
     # interlocks still apply; existing explicit numeric requests remain valid.
     max_unhedged_usdt: Decimal | None = Field(default=None, ge=1, le=D("1000000"))
     auto_fit_leverage: bool = True
+
+
+class MarketSnipeUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    target_notional_usdt: Decimal = Field(gt=0, le=D("100000000"))
+    retry_interval_ms: int = Field(ge=100, le=60000)
+    max_slippage_bps: Decimal = Field(ge=1, le=200, multiple_of=1)
 
 
 def inventory_exhausted(exc: Exception) -> bool:
@@ -224,6 +231,21 @@ class MarketTask:
     def pending(self):
         return [o for o in self.orders.values() if o.pending]
 
+    @property
+    def can_edit_parameters(self):
+        if (self.status not in {"draft", "paused"} or self.control != "pause"
+                or (self.runner is not None and not self.runner.done())
+                or self.pending or self.hedge_failed or self.acc.in_flight_hedge_qty_base
+                or any(not o.rejected and not o.audited for o in self.orders.values())):
+            return False
+        exposure = abs(self.acc.confirmed_net_exposure_base)
+        if exposure == ZERO:
+            return True
+        return self.perp_meta is not None and base_qty_to_exchange_size(
+            exposure, self.perp_meta, strict_min_check=False,
+            ref_price=self.ref_price if self.ref_price > ZERO else None,
+        )[1] <= ZERO
+
     def payload(self):
         return dict(
             request=self.request.model_dump(mode="json"),
@@ -270,6 +292,7 @@ class MarketTask:
             last_depth_wait_ts_ms=self.last_depth_wait_ts_ms,
             next_retry_ts_ms=self.next_retry_ts_ms,
             control=self.control,
+            can_edit_parameters=self.can_edit_parameters,
             target_notional_usdt=str(self.request.target_notional_usdt),
             current_batch_usdt=str(self.current_batch),
             next_batch_usdt=str(min(self.next_batch, available)),
@@ -558,6 +581,31 @@ class MarketSnipeEngine:
                 raise ValueError("不支持的任务操作")
             return t.snapshot()
 
+    async def update_parameters(self, task_id: str, update: MarketSnipeUpdate):
+        async with self._control_lock:
+            t = self.tasks[task_id]
+            lock = self._reconciliation_locks.get(task_id)
+            if lock is not None and lock.locked():
+                raise ValueError("正在核对原订单，请等待核对结束后修改")
+            if not t.can_edit_parameters:
+                raise ValueError("请先暂停任务并等待成交确认、对冲及对账完成；已结束任务不能修改")
+            # Drain older snapshots before persisting the new configuration.
+            await self._audit.join()
+            if not t.can_edit_parameters:
+                raise ValueError("任务状态已变化，请等待成交确认及对账完成后重试")
+            if update.target_notional_usdt < t.spot_notional:
+                raise ValueError(f"累计目标不能低于已成交金额 {t.spot_notional} USDT")
+            request = MarketSnipeRequest.model_validate({
+                **t.request.model_dump(), **update.model_dump(),
+            })
+            payload = t.payload()
+            payload["request"] = request.model_dump(mode="json")
+            # Failed writes leave the original in-memory request untouched.
+            await self.store.put("tasks", t.task_id, payload)
+            t.request = request
+            self._notify(t)
+            return t.snapshot()
+
     async def reconcile_task(self, task_id):
         """Settle an idle original intent with GETs only; never resume or hedge."""
         t = self.tasks[task_id]
@@ -565,47 +613,61 @@ class MarketSnipeEngine:
         async with lock:
             if (t.runner is not None and not t.runner.done()) or t.control == "run":
                 raise ValueError("任务运行中，请先暂停并等待当前订单终结")
+            if t.status == "reconciling" and t.acc.gross_maker_filled_base > ZERO:
+                return await self._reconcile_filled_task(t)
             if (t.status != "reconciling" or t.baseline_spot != ZERO
                     or t.baseline_perp != ZERO or t.acc.gross_maker_filled_base
                     or t.acc.gross_taker_filled_base or t.acc.in_flight_hedge_qty_base):
                 return t.snapshot()
             proven = [o for o in t.orders.values()
                       if o.reconciliation.get("kind") == "verified_empty_entry" and o.rejected]
-            if len(t.pending) == 1:
+            rejected_only = bool(t.orders) and not t.pending and all(
+                o.rejected and not o.unknown and o.state is None
+                and o.request.side == OrderSide.SELL
+                for o in t.orders.values()
+            )
+            if rejected_only:
+                # Restart also fences tasks whose submissions were all explicitly
+                # rejected (or never submitted). Verify account positions below;
+                # no uncertain intent is reclassified or resubmitted here.
+                order = None
+            elif len(t.pending) == 1:
                 order = t.pending[0]
             elif not t.pending and len(proven) == 1:
                 order = proven[0]  # Recover a crash after proof commit, before budget release.
             else:
                 return t.snapshot()
-            if order.request.side != OrderSide.SELL or order.state is not None:
+            if order is not None and (order.request.side != OrderSide.SELL or order.state is not None):
                 return t.snapshot()
             acquire = getattr(self.risk, "acquire_task", None)
             if acquire:
                 acquire(t)
             try:
                 t.gw = await self.gateway_provider()
-                proof = order.reconciliation or await verify_empty_entry(
-                    t.gw, t.spot_symbol, order.request.client_order_id, order.sent_ts_ms,
-                )
-                if proof is None:
-                    return t.snapshot()
+                if order is not None:
+                    proof = order.reconciliation or await verify_empty_entry(
+                        t.gw, t.spot_symbol, order.request.client_order_id, order.sent_ts_ms,
+                    )
+                    if proof is None:
+                        return t.snapshot()
                 t.spot_meta, t.perp_meta = await asyncio.gather(
                     t.gw.get_instrument_meta(t.spot_symbol, InstrumentType.MARGIN),
                     t.gw.get_instrument_meta(t.perp_symbol, InstrumentType.PERP),
                 )
-                previous = (order.reconciliation, order.unknown, order.rejected,
-                            order.error_code, order.error)
-                order.reconciliation = proof
-                order.unknown, order.rejected = False, True
-                order.error_code = "VERIFIED_NO_EXECUTION"
-                order.error = "只读对账已核实无成交、无挂单、无持仓；原请求保留，不重复提交"
-                # Evidence must survive before releasing either risk reservation.
-                try:
-                    await self.store.put("orders", t.task_id, order.payload(), order.request.client_order_id)
-                except BaseException:
-                    (order.reconciliation, order.unknown, order.rejected,
-                     order.error_code, order.error) = previous
-                    raise
+                if order is not None:
+                    previous = (order.reconciliation, order.unknown, order.rejected,
+                                order.error_code, order.error)
+                    order.reconciliation = proof
+                    order.unknown, order.rejected = False, True
+                    order.error_code = "VERIFIED_NO_EXECUTION"
+                    order.error = "只读对账已核实无成交、无挂单、无持仓；原请求保留，不重复提交"
+                    # Evidence must survive before releasing either risk reservation.
+                    try:
+                        await self.store.put("orders", t.task_id, order.payload(), order.request.client_order_id)
+                    except BaseException:
+                        (order.reconciliation, order.unknown, order.rejected,
+                         order.error_code, order.error) = previous
+                        raise
                 await self.risk.finish(t)
                 t.status = "stopped" if t.control == "stop" else "paused"
                 t.error = "已核实历史请求未产生仓位，已解除对账拦截；任务保持暂停，继续需手动恢复"
@@ -617,11 +679,66 @@ class MarketSnipeEngine:
                 if ledger is not None:
                     ledger.unlock_executor(t.task_id)
 
+    async def _reconcile_filled_task(self, t):
+        """Recover delayed trade evidence with GETs only, including after restart."""
+        if t.pending or t.hedge_failed or t.acc.in_flight_hedge_qty_base:
+            return t.snapshot()
+        if t.baseline_spot is None or t.baseline_perp is None:
+            return t.snapshot()  # Without the durable baseline, ownership cannot be proved.
+        acquire = getattr(self.risk, "acquire_task", None)
+        if acquire:
+            acquire(t)
+        try:
+            t.gw = await self.gateway_provider()
+            t.spot_meta, t.perp_meta = await asyncio.gather(
+                t.gw.get_instrument_meta(t.spot_symbol, InstrumentType.MARGIN),
+                t.gw.get_instrument_meta(t.perp_symbol, InstrumentType.PERP),
+            )
+            await self._audit.join()
+            for order in t.orders.values():
+                if not order.rejected and not order.audited:
+                    if order.state is None or not order.state.status.is_terminal:
+                        return t.snapshot()
+                    order.audit_queued = True
+                    try:
+                        await self._audit_order_fills(t, order)
+                    finally:
+                        order.audit_queued = False
+            await self._audit.join()
+            # Success counts are evidence-derived, including an entry whose runner
+            # stopped before incrementing its old loop-local counter.
+            t.successes = sum(
+                o.request.side == OrderSide.SELL and o.state is not None
+                and o.state.status == OrderStatus.FILLED for o in t.orders.values()
+            )
+            await self._books(t)
+            if t.spot_notional > t.request.target_notional_usdt + self._quote_rounding_tolerance(t):
+                raise ValueError("成交本金超出交易粒度允许的尾差，需核对")
+            completed = await self._dust_remainder(t)
+            await self.risk.finish(t)
+            if completed:
+                self._complete_with_dust(t)
+            else:
+                t.status = "stopped" if t.control == "stop" else "paused"
+                t.error = "真实成交、对冲及仓位已核实；剩余目标保留，继续需手动恢复"
+        except Exception as exc:
+            t.status, t.error = "reconciling", f"订单或仓位对账未通过，保留预占：{exc}"
+        finally:
+            await self.store.put("tasks", t.task_id, t.payload())
+            self._notify(t)
+            ledger = getattr(self.risk, "ledger", None)
+            if ledger is not None:
+                ledger.unlock_executor(t.task_id)
+        return t.snapshot()
+
     async def reconcile_inactive(self):
         """Check idle tasks without letting an ineligible record starve others."""
         for t in self.tasks.values():
             if t.status == "reconciling" and (t.runner is None or t.runner.done()):
-                await self.reconcile_task(t.task_id)
+                try:
+                    await self.reconcile_task(t.task_id)
+                except Exception as exc:
+                    logger.warning("Market snipe {} read-only recovery deferred: {}", t.task_id, exc)
 
     def list_tasks(self):
         return [
@@ -773,6 +890,39 @@ class MarketSnipeEngine:
             )
             self._notify(t)
 
+    async def _audit_order_fills(self, t, o):
+        """Acknowledge an audit only after complete native fills share a durable commit."""
+        key = o.request.client_order_id
+        for _ in range(3):
+            if sum((f.fill_qty_base for f in o.real_fills.values()), ZERO) >= o.state.filled_qty_base:
+                break
+            fills = await t.gw.get_order_fills(
+                o.request.symbol, o.request.inst_type, client_order_id=key,
+                exchange_order_id=o.state.exchange_order_id,
+                leg_type=LegType.SPOT if o.request.side == OrderSide.SELL else LegType.PERP,
+                leg_role=LegRole.MAKER if o.request.side == OrderSide.SELL else LegRole.TAKER,
+            )
+            for fill in fills or []:
+                self._account_fill(t, fill, persist=False)
+            if sum((f.fill_qty_base for f in o.real_fills.values()), ZERO) >= o.state.filled_qty_base:
+                break
+            await asyncio.sleep(0.1)
+        confirmed_fills = list(o.real_fills.values())
+        complete = sum((f.fill_qty_base for f in confirmed_fills), ZERO) == o.state.filled_qty_base
+        records = [
+            ("fills", t.task_id, dict(task_id=t.task_id, fill=asdict(fill)),
+             "|".join(map(str, fill.dedup_key)))
+            for fill in confirmed_fills
+        ]
+        audited_payload = o.payload()
+        audited_payload["audited"] = complete
+        records.append(("orders", t.task_id, audited_payload, key))
+        # Preserve even partial real evidence for recovery, but never certify it.
+        await self.store.put_many(records)
+        o.audited = complete
+        if not complete:
+            raise RuntimeError("已成交订单暂未取得完整真实成交明细，保留原订单等待只读补账")
+
     async def _write_audit(self):
         carry = None
         while True:
@@ -784,50 +934,7 @@ class MarketSnipeEngine:
                 if table == "fetch_fills":
                     t = self.tasks[tid]
                     o = t.orders[key]
-                    for _ in range(3):
-                        if (
-                            sum((f.fill_qty_base for f in o.real_fills.values()), ZERO)
-                            >= o.state.filled_qty_base
-                        ):
-                            break
-                        fills = await t.gw.get_order_fills(
-                            o.request.symbol,
-                            o.request.inst_type,
-                            client_order_id=key,
-                            exchange_order_id=o.state.exchange_order_id,
-                            leg_type=LegType.SPOT
-                            if o.request.side == OrderSide.SELL
-                            else LegType.PERP,
-                            leg_role=LegRole.MAKER
-                            if o.request.side == OrderSide.SELL
-                            else LegRole.TAKER,
-                        )
-                        for fill in fills or []:
-                            self._account_fill(t, fill, persist=False)
-                        if (
-                            sum((f.fill_qty_base for f in o.real_fills.values()), ZERO)
-                            >= o.state.filled_qty_base
-                        ):
-                            break
-                        await asyncio.sleep(0.1)
-                    confirmed_fills = list(o.real_fills.values())
-                    if (
-                        sum((f.fill_qty_base for f in confirmed_fills), ZERO)
-                        < o.state.filled_qty_base
-                    ):
-                        raise RuntimeError("已成交订单暂未取得真实成交明细，保留订单等待对账")
-                    # Native fills share one durable commit; pre-POST intents
-                    # remain independent, strictly durable transactions.
-                    records = [
-                        ("fills", tid, dict(task_id=tid, fill=asdict(fill)),
-                         "|".join(map(str, fill.dedup_key)))
-                        for fill in confirmed_fills
-                    ]
-                    audited_payload = o.payload()
-                    audited_payload["audited"] = True
-                    records.append(("orders", tid, audited_payload, key))
-                    await self.store.put_many(records)
-                    o.audited = True
+                    await self._audit_order_fills(t, o)
                 else:
                     # Batch ordinary WS audit rows without crossing a fill-audit
                     # barrier. Snapshot live state at flush time to avoid regressions.
@@ -852,7 +959,9 @@ class MarketSnipeEngine:
             except Exception as exc:
                 for failed_tid in {row[1] for row in batch}:
                     t = self.tasks[failed_tid]
-                    t.control, t.status, t.error = "pause", "error", f"审计落盘失败：{exc}"
+                    if t.control == "run":
+                        t.control = "pause"
+                    t.status, t.error = "error", f"审计落盘失败：{exc}"
                     self._notify(t)
             finally:
                 if table == "fetch_fills":
@@ -916,6 +1025,12 @@ class MarketSnipeEngine:
             if self._initialized:
                 o.timings.setdefault('terminal_seen_ts_ms', now_ms())
             o.terminal_event.set()
+            if o.request.side == OrderSide.SELL:
+                t.successes = sum(
+                    entry.request.side == OrderSide.SELL and entry.state is not None
+                    and entry.state.status == OrderStatus.FILLED
+                    for entry in t.orders.values()
+                )
         role = LegRole.MAKER if o.request.side == OrderSide.SELL else LegRole.TAKER
         leg = LegType.SPOT if role == LegRole.MAKER else LegType.PERP
         t.acc.apply_order_snapshot(o.state, leg_type=leg, leg_role=role)
@@ -1351,6 +1466,18 @@ class MarketSnipeEngine:
         finally:
             t.next_retry_ts_ms = None
 
+    async def _wait_reconciliation(self, t, exc):
+        if t.control != "run" or t.hedge_failed:
+            return
+        t.status, t.error = "waiting_reconcile", str(exc)
+        t.next_retry_ts_ms = now_ms() + t.request.retry_interval_ms
+        self._notify(t)
+        self._queue("tasks", t, t.payload())
+        try:
+            await self._wait(t, t.request.retry_interval_ms)
+        finally:
+            t.next_retry_ts_ms = None
+
     async def _admit_batch(self, t, budget):
         wait_entry = getattr(self.risk, "wait_entry", None)
         if wait_entry:
@@ -1417,6 +1544,27 @@ class MarketSnipeEngine:
             return qty, spot.best_bid.price
         raise ValueError("连续盘口变化超出本批已批准数量，尚未发送订单，请核对后继续")
 
+    @staticmethod
+    def _quote_rounding_tolerance(t):
+        # quote_ccy market sells can cross the quote target by one BASE lot.
+        # Preserve the actual amount; this bound never enlarges an order budget.
+        execution_price = max(
+            (o.state.avg_fill_price for o in t.orders.values()
+             if o.request.side == OrderSide.SELL and o.state and o.state.filled_qty_base > ZERO),
+            default=t.ref_price,
+        )
+        return max(D("0.00000001"), t.spot_meta.lot_size * max(t.ref_price, execution_price))
+
+    @staticmethod
+    def _complete_with_dust(t):
+        t.status, t.control, t.error = "completed", "stop", ""
+        t.completed_with_dust = True
+        remaining = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
+        t.completion_note = (
+            f"已按最小交易粒度正常完成；真实剩余目标 {remaining} USDT，"
+            f"交易尾差 {t.acc.confirmed_net_exposure_base} {t.ccy}，保留原数值"
+        )
+
     async def _dust_remainder(self, t):
         if (
             t.spot_notional <= ZERO
@@ -1476,6 +1624,9 @@ class MarketSnipeEngine:
                 t.current_batch = budget
                 try:
                     admission = await self._admit_batch(t, budget)
+                except ReconciliationPendingError as exc:
+                    await self._wait_reconciliation(t, exc)
+                    continue
                 except (InsufficientDepth, StaleMarketDataError) as exc:
                     await self._wait_depth(t, exc)
                     continue
@@ -1495,6 +1646,9 @@ class MarketSnipeEngine:
                     continue
                 except GatewayError as exc:
                     t.last_capture_ms = now_ms() - started
+                    if exc.code == "LOCAL_RECONCILIATION_WAIT" and not exc.outcome_unknown:
+                        await self._wait_reconciliation(t, exc)
+                        continue
                     if exc.code == "LOCAL_DEPTH_WAIT" and not exc.outcome_unknown:
                         await self._wait_depth(t, exc)
                         continue
@@ -1514,9 +1668,8 @@ class MarketSnipeEngine:
                     or not result.avg_fill_price
                 ):
                     raise RuntimeError("现货市价单未完整成交；已成交部分继续对冲，不自动重下")
-                if t.spot_notional > t.request.target_notional_usdt + D("0.00000001"):
+                if t.spot_notional > t.request.target_notional_usdt + self._quote_rounding_tolerance(t):
                     raise RuntimeError("实际成交名义本金超出目标，停止新增订单并保留成交证据")
-                t.successes += 1
                 t.next_batch *= 2
                 self._queue("tasks", t, t.payload())
                 self._notify(t)
@@ -1524,6 +1677,10 @@ class MarketSnipeEngine:
             await self._drain(t)
             await self._audit.join()
             await self._drain(t)
+            # Native fills can replace an earlier average-price watermark while
+            # draining. Recheck the real amount before choosing a final status.
+            if t.spot_notional > t.request.target_notional_usdt + self._quote_rounding_tolerance(t):
+                raise RuntimeError("实际成交名义本金超出目标，停止新增订单并保留成交证据")
             if t.control == "stop":
                 t.status = "stopped"
             elif t.control == "pause":
@@ -1567,13 +1724,7 @@ class MarketSnipeEngine:
                 )
                 await self.risk.finish(t)
                 if dust_ok and t.status == "paused" and t.control_version == control_version:
-                    t.status, t.control, t.error = "completed", "stop", ""
-                    t.completed_with_dust = True
-                    remaining = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
-                    t.completion_note = (
-                        f"已按最小交易粒度正常完成；真实剩余目标 {remaining} USDT，"
-                        f"交易尾差 {t.acc.confirmed_net_exposure_base} {t.ccy}，保留原数值"
-                    )
+                    self._complete_with_dust(t)
             except Exception as exc:
                 t.status, t.error = "reconciling", f"订单或仓位对账未通过，保留预占：{exc}"
             await self._audit.join()

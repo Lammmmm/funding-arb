@@ -115,6 +115,13 @@ class StaleMarketDataError(ValueError):
     """Known pre-send market-data wait; never evidence that an order was submitted."""
 
 
+class ReconciliationPendingError(GatewayError):
+    """A shared entry fence: wait for existing evidence without submitting an order."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="LOCAL_RECONCILIATION_WAIT", retryable=True)
+
+
 class LeverageSetupError(PreTradeCheckError):
     """Missing/invalid risk tiers, size above published tier, or leverage unconfirmed."""
 

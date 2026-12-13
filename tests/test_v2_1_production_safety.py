@@ -941,6 +941,7 @@ async def test_p0_5_p1_1_p1_2_p1_3_cache_concurrency_roe_and_daily_report(tmp_pa
 
 def test_p1_2_p1_3_auto_enqueue_and_real_bills_daily_report(tmp_path: Path) -> None:
     cur_ms = int(time.time() * 1000)
+    report_bill_ts = ((cur_ms + 28_800_000) // 86_400_000) * 86_400_000 - 28_800_000 - 1
 
     def _handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -983,9 +984,9 @@ def test_p1_2_p1_3_auto_enqueue_and_real_bills_daily_report(tmp_path: Path) -> N
             return httpx.Response(200, json={"code": "0", "data": [{"instId": "SOL-USDT", "side": "sell", "maxLoan": "0"}]})
         if path == "/api/v5/account/bills":
             if q.get("type") == "8":
-                return httpx.Response(200, json={"code": "0", "data": [{"instId": "SOL-USDT-SWAP", "ccy": "USDT", "pnl": "14.5000", "ts": str(cur_ms)}]})
+                return httpx.Response(200, json={"code": "0", "data": [{"instId": "SOL-USDT-SWAP", "ccy": "USDT", "pnl": "14.5000", "ts": str(report_bill_ts)}]})
             if q.get("type") == "7":
-                return httpx.Response(200, json={"code": "0", "data": [{"ccy": "SOL", "balChg": "-0.0225", "ts": str(cur_ms)}]})
+                return httpx.Response(200, json={"code": "0", "data": [{"ccy": "SOL", "balChg": "-0.0225", "ts": str(report_bill_ts)}]})
         if path == "/api/v5/account/interest-accrued":
             return httpx.Response(200, json={"code": "0", "data": [{"ccy": "SOL", "interest": "0.01", "ts": str(cur_ms)}]})
         return httpx.Response(200, json={"code": "0", "data": []})

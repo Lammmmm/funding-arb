@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Funding-Arb · OKX 低敞口套利控制台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261211-hide-opportunity-panels" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261212-scan-refresh" />
 </head>
 <body>
   <header class="topbar">
@@ -58,307 +58,28 @@
 
   <div id="toast-container" class="toast-container"></div>
 
-  <main class="dashboard-grid">
-    <!-- 0. 全仓账户资金与杠杆安全监控 -->
-    <section class="panel panel-capital" id="capital-monitor-panel">
-      <div class="panel-header">
-        <div>
-          <div class="capital-title-row">
-            <h2 id="capital-title">全仓账户资金与杠杆安全监控</h2>
-            <span id="cap-safety-badge" class="badge safety-unknown">检测中</span>
-            <span id="cap-mode-badge" class="tag tag-info">--</span>
-          </div>
-          <p class="panel-desc">实时监测全仓维持保证金安全垫、初始保证金占用与极端行情抗压能力，逐币风控面板显示当前账户的合规开仓额度</p>
-        </div>
-        <div class="panel-actions">
-          <div class="capital-presets" role="group" aria-label="理论估算参数"><span>理论估算</span>
-            <button type="button" class="tab-btn cap-preset-btn" data-preset="conservative" title="目标维持率 3.00x · 对冲预留 15% · 抗压 +50%">保守 3.0x</button>
-            <button type="button" class="tab-btn cap-preset-btn active" data-preset="balanced" title="目标维持率 2.00x · 对冲预留 10% · 抗压 +30%">均衡 2.0x</button>
-            <button type="button" class="tab-btn cap-preset-btn" data-preset="aggressive" title="目标维持率 1.50x · 对冲预留 5% · 抗压 +20%">榨干 1.5x</button>
-          </div>
-          <span id="cap-sync-meta" class="kpi-label mono">待同步</span>
-          <button id="btn-refresh-capital" class="btn btn-secondary btn-sm" type="button">立即检测</button>
-        </div>
-      </div>
+  <div class="console-shell">
+  <nav class="workspace-nav" aria-label="主导航">
+    <div class="nav-caption">工作区</div>
+    <a href="#opportunities" data-page-link="opportunities" aria-controls="page-opportunities" aria-current="page"><span class="nav-index">01</span><span>机会筛选</span></a>
+    <a href="#execution" data-page-link="execution" aria-controls="page-execution"><span class="nav-index">02</span><span>下单对冲</span></a>
+    <a href="#maintenance" data-page-link="maintenance" aria-controls="page-maintenance"><span class="nav-index">03</span><span>订单维护</span></a>
+    <a href="#leverage" data-page-link="leverage" aria-controls="page-leverage"><span class="nav-index">04</span><span>账户杠杆</span></a>
+    <p class="nav-note">筛选币种 → 预览双腿<br>跟踪任务与持仓</p>
+  </nav>
+  <main class="dashboard-grid" id="workspace-main">
+<section id="page-opportunities" class="workpage" data-workpage="opportunities" aria-labelledby="page-opportunities-title">
+      <div class="workpage-header"><div><div class="workspace-eyebrow">FUNDING ARBITRAGE / WORKSPACE</div><h1 id="page-opportunities-title" tabindex="-1">机会筛选</h1><p>筛选币种、核对收益与借币状态，将机会带入下单。</p></div><a class="workspace-shortcut" href="#leverage">账户杠杆 ↗</a></div>
 
-      <div id="cap-alert" class="inline-alert hidden"></div>
-      <p id="cap-execution-note" class="panel-desc" hidden></p>
-
-      <div class="capital-top-grid">
-        <div class="capital-gauges-card">
-          <div class="capital-gauge-block">
-            <div class="gauge-head">
-              <span class="gauge-title">维持保证金负载 (MMR 风险线)</span>
-              <div class="gauge-head-nums mono">
-                <span>维持率 <strong id="cap-mgn-ratio-val">--</strong></span>
-                <span class="text-muted">负载 <strong id="cap-mmr-pct-val">--</strong></span>
-              </div>
-            </div>
-            <div class="gauge-track">
-              <div id="cap-mmr-bar" class="gauge-fill gauge-fill-ok" style="width:0%"></div>
-              <div id="cap-mmr-target-marker" class="gauge-marker" style="left:50%" title="目标安全维持率警戒线"></div>
-            </div>
-            <div class="gauge-foot mono">
-              <span>强平线 <strong id="cap-liq-ratio-val">1.00x</strong></span>
-              <span>强平缓冲 <strong id="cap-liq-buffer-val">--</strong></span>
-              <span>可抗同步暴涨 <strong id="cap-max-pump-val">--</strong></span>
-            </div>
-          </div>
-
-          <div class="capital-gauge-block">
-            <div class="gauge-head">
-              <span class="gauge-title">初始保证金占用 (IMR &amp; 资金利用率)</span>
-              <div class="gauge-head-nums mono">
-                <span>占用 <strong id="cap-imr-pct-val">--</strong></span>
-                <span class="text-muted">可用 <strong id="cap-avail-margin-val">--</strong></span>
-              </div>
-            </div>
-            <div class="gauge-track gauge-stacked">
-              <div id="cap-imr-used-bar" class="gauge-seg gauge-seg-used" style="width:0%" title="已占用 IMR"></div>
-              <div id="cap-imr-reserve-bar" class="gauge-seg gauge-seg-reserve" style="width:0%" title="Taker 对冲安全预留"></div>
-              <div id="cap-imr-free-bar" class="gauge-seg gauge-seg-free" style="width:0%" title="可支配新增保证金"></div>
-            </div>
-            <div class="gauge-foot mono">
-              <span>已占IMR <strong id="cap-imr-usd-val">--</strong></span>
-              <span>对冲预留 <strong id="cap-reserve-usd-val">--</strong></span>
-              <span>可支配新增 <strong id="cap-deployable-margin-val">--</strong></span>
-            </div>
-          </div>
-        </div>
-
-        <div class="capital-leverage-card">
-          <div class="capital-kpi-grid">
-            <div class="metric-cell">
-              <div class="metric-label">有效保证金 / 总权益</div>
-              <div id="cap-eq-val" class="metric-val">--</div>
-              <div id="cap-haircut-sub" class="metric-sub mono">--</div>
-            </div>
-            <div class="metric-cell">
-              <div class="metric-label">套利名义杠杆 / 双腿总杠杆</div>
-              <div id="cap-lev-val" class="metric-val">--</div>
-              <div id="cap-lev-sub" class="metric-sub mono">--</div>
-            </div>
-            <div class="metric-cell">
-              <div class="metric-label">净方向裸敞口杠杆</div>
-              <div id="cap-delta-lev-val" class="metric-val">--</div>
-              <div id="cap-delta-sub" class="metric-sub mono">--</div>
-            </div>
-            <div class="metric-cell">
-              <div class="metric-label">维持保证金 / 组合实测费率</div>
-              <div id="cap-mmr-usd-val" class="metric-val">--</div>
-              <div id="cap-mmr-rate-sub" class="metric-sub mono">--</div>
-            </div>
-          </div>
-          <ul id="cap-reasons-list" class="capital-reasons-list">
-            <li class="reason-neutral">正在拉取全仓账户保证金数据...</li>
-          </ul>
-        </div>
-      </div>
-
-      <section id="v2-panel" class="capital-sizing-section" aria-label="逐币开仓风控">
-        <h3>逐币开仓风控</h3>
-        <p id="v2-status" class="panel-desc" aria-live="polite"></p>
-        <details><summary>账户风控配置</summary>
-          <div class="inline-filter-bar"><label>模式 <select id="v2-preset"><option value="balanced">均衡</option><option value="conservative">保守</option><option value="aggressive">激进</option><option value="custom">自定义</option></select></label>
-          <button type="button" id="v2-save" class="btn btn-secondary">保存账户规则</button></div>
-          <div id="v2-fields" class="capital-advanced-inputs"></div>
-        </details>
-        <form id="v2-form" class="inline-filter-bar">
-          <label>基础币<input name="symbol" placeholder="BTC" required pattern="[A-Za-z0-9]+" maxlength="24"></label>
-          <label>方向<select name="direction"><option value="negative">反向</option><option value="positive">正向</option></select></label>
-          <label>新增单边 USDT<input name="amount_usdt" type="number" min="0" step="any" value="1000" required></label>
-          <label>模拟永续杠杆<input name="perp_leverage" type="number" min="1" step="any" placeholder="实际值"></label>
-          <label>模拟借币杠杆<input name="borrow_leverage" type="number" min="1" step="any" placeholder="实际值"></label>
-          <label>借币年化 %<input name="borrow_apr_pct" type="number" min="0" step="any" placeholder="实际值"></label>
-          <label>资金费年化 %（带符号）<input name="funding_apr_pct" type="number" step="any" placeholder="实际值"></label>
-          <button class="btn btn-primary" type="submit">计算容量</button>
-          <button class="btn btn-secondary" type="button" id="v2-advisor-btn">资金效率与杠杆优化体检</button>
-        </form>
-        <div id="v2-output" aria-live="polite"></div>
-        <div id="v2-advisor-output" aria-live="polite"></div>
-      </section>
-      <div class="capital-sizing-section">
-        <form id="capital-params-form" class="inline-filter-bar capital-param-bar">
-          <label title="新增套利仓位后仍需维持的最低维持保证金倍数（强平线为 1.00x~1.05x）">
-            目标维持率 (x)
-            <input id="cap-target-mmr" type="text" value="2.00" />
-          </label>
-          <label title="新开永续合约腿计划使用的杠杆倍数">
-            永续杠杆 (x)
-            <input id="cap-perp-lev" type="number" min="1" max="20" step="1" value="10" />
-          </label>
-          <label title="反套杠杆借币卖空腿估算占用保证金比例">
-            借币杠杆 (x)
-            <input id="cap-margin-lev" type="number" min="1" max="10" step="0.5" value="10" />
-          </label>
-          <label title="为防 Maker 成交后 Taker 对冲单被拒单而保留的保证金缓冲占比">
-            对冲预留 (%)
-            <input id="cap-reserve-pct" type="text" value="10" />
-          </label>
-          <label title="正套买入现货后全仓抵押折算率（主流币 0.95~0.98，小币种可填 0~0.5）">
-            正套现货抵押率
-            <input id="cap-spot-disc" type="text" value="0.85" />
-          </label>
-          <label title="极端单边暴涨抗压跌幅/涨幅假设，确保压测后仍存活">
-            压测暴涨 (%)
-            <input id="cap-stress-pump" type="text" value="30" />
-          </label>
-          <details class="capital-advanced-row">
-            <summary>精细费率与上限参数</summary>
-            <div class="capital-advanced-inputs">
-              <label title="留空则从当前持仓实测或按 1.5% 默认">
-                永续MMR (%)
-                <input id="cap-perp-mmr" type="text" placeholder="自动" />
-              </label>
-              <label title="留空则从当前负债实测或按 5.0% 默认">
-                借币MMR (%)
-                <input id="cap-margin-mmr" type="text" placeholder="自动" />
-              </label>
-              <label title="极端行情下合约-现货基差瞬间走阔幅度">
-                基差冲击 (%)
-                <input id="cap-stress-basis" type="text" value="2" />
-              </label>
-              <label title="可选组合总套利名义杠杆硬上限，留空不限">
-                名义杠杆上限 (x)
-                <input id="cap-max-lev" type="text" placeholder="不限" />
-              </label>
-            </div>
-          </details>
-        </form>
-
-        <div class="capital-capacity-grid">
-          <div class="capacity-card" id="cap-neg-card">
-            <div class="capacity-head">
-              <div>
-                <div class="capacity-title">反向套利理论估算 <span class="tag tag-neg">借币卖现 + 多永续</span></div>
-                <div id="cap-neg-sub" class="capacity-sub mono">毛上限 -- · 扣减在途 --</div>
-              </div>
-              <div class="capacity-actions">
-                <button id="btn-fill-neg-100" type="button" class="btn btn-primary btn-xs">填入反套 100%</button>
-                <button id="btn-fill-neg-80" type="button" class="btn btn-secondary btn-xs">填入反套 80%</button>
-              </div>
-            </div>
-            <div id="cap-neg-net" class="capacity-hero mono">--</div>
-            <div id="cap-neg-proj" class="capacity-proj mono">开满后预测：总规模 -- | 维持率 -- | IMR占用 -- | 杠杆 --</div>
-            <div id="cap-neg-constraints" class="constraint-list"></div>
-          </div>
-
-          <div class="capacity-card" id="cap-pos-card">
-            <div class="capacity-head">
-              <div>
-                <div class="capacity-title">正向套利理论估算 <span class="tag tag-pos">买现 + 空永续</span></div>
-                <div id="cap-pos-sub" class="capacity-sub mono">毛上限 -- · 扣减在途 --</div>
-              </div>
-              <div class="capacity-actions">
-                <button id="btn-fill-pos-100" type="button" class="btn btn-primary btn-xs">填入正套 100%</button>
-                <button id="btn-fill-pos-80" type="button" class="btn btn-secondary btn-xs">填入正套 80%</button>
-              </div>
-            </div>
-            <div id="cap-pos-net" class="capacity-hero mono">--</div>
-            <div id="cap-pos-proj" class="capacity-proj mono">开满后预测：总规模 -- | 维持率 -- | IMR占用 -- | 杠杆 --</div>
-            <div id="cap-pos-constraints" class="constraint-list"></div>
-          </div>
-        </div>
-      </div>
-
-      <div class="capital-bottom-grid">
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>极端行情压测场景</th>
-                <th class="num">预期有效权益</th>
-                <th class="num">预期 MMR</th>
-                <th class="num">预期维持率</th>
-                <th>安全结论</th>
-              </tr>
-            </thead>
-            <tbody id="cap-stress-tbody">
-              <tr><td colspan="5" class="empty-cell">等待账户数据...</td></tr>
-            </tbody>
-          </table>
-        </div>
-
-        <div class="capital-breakdown-grid">
-          <div class="metric-cell">
-            <div class="metric-label">可用 USDT 现金</div>
-            <div id="cap-usdt-free" class="metric-val">--</div>
-          </div>
-          <div class="metric-cell">
-            <div class="metric-label">现货多头市值</div>
-            <div id="cap-spot-long" class="metric-val">--</div>
-          </div>
-          <div class="metric-cell">
-            <div class="metric-label">借币负债市值</div>
-            <div id="cap-spot-liab" class="metric-val">--</div>
-          </div>
-          <div class="metric-cell">
-            <div class="metric-label">永续总名义</div>
-            <div id="cap-perp-notional" class="metric-val">--</div>
-          </div>
-          <div class="metric-cell">
-            <div class="metric-label">挂单冻结保证金</div>
-            <div id="cap-ord-froz" class="metric-val">--</div>
-          </div>
-          <div class="metric-cell">
-            <div class="metric-label">开仓任务预占与待执行目标（去重）</div>
-            <div id="cap-active-rem" class="metric-val">--</div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- 1. 单交易所套利持仓看板 -->
-    <section class="panel panel-portfolio">
-      <div class="panel-header">
-        <div>
-          <h2 id="portfolio-title">当前 OKX 套利持仓对冲看板</h2>
-          <p id="portfolio-desc" class="panel-desc">自动配对 Spot/Margin 净持仓（含借币负债）与 USDT-SWAP 合约仓位，统一按参考价折算为 U，悬停金额查看币数量</p>
-        </div>
-        <div class="panel-actions">
-          <div class="portfolio-summary-pills">
-            <span class="summary-chip">组合名义规模: <strong id="pf-total-notional" class="mono">--</strong> USDT</span>
-            <span class="summary-chip">总净偏差: <strong id="pf-total-delta" class="mono">--</strong> USDT</span>
-            <span class="summary-chip">加权净 APR: <strong id="pf-weighted-apr" class="mono">--</strong></span>
-          </div>
-          <button id="btn-refresh-portfolio" class="btn btn-secondary btn-sm" type="button">刷新持仓</button>
-        </div>
-      </div>
-
-      <div id="portfolio-warning" class="inline-alert hidden"></div>
-
-      <div class="table-wrap">
-        <table class="data-table" id="portfolio-table">
-          <thead>
-            <tr>
-              <th>币种 / 配对</th>
-              <th>方向</th>
-              <th class="num">现货净持仓 (U)</th>
-              <th class="num">借币负债 (U)</th>
-              <th class="num">永续持仓 (U)</th>
-              <th class="num">双腿净偏差 (U)</th>
-              <th class="num">合约-现货溢价</th>
-              <th class="num">历史溢价 (24h / 7d)</th>
-              <th class="num">当期 / 预测费率</th>
-              <th class="num">下次结算倒计时</th>
-              <th class="num">借币年化</th>
-              <th class="num">净年化 APR</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody id="portfolio-tbody">
-            <tr><td id="portfolio-empty-cell" colspan="13" class="empty-cell">正在加载账户持仓...</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <!-- 2. 左侧：费率扫描器 + 下单表单 -->
-    <section class="panel panel-scanner">
+<section class="panel panel-scanner" id="scan-public">
       <div class="panel-header">
         <div>
           <h2 id="scan-title">OKX 实盘公开资金费率</h2>
-          <p class="panel-desc">点击任意行自动填充右侧任务下单表单（净APR已扣除反套借币成本，未扣交易手续费；交易费用见详情）</p>
+          <p class="panel-desc">净 APR 已扣反套借币成本、未扣交易手续费；点击币种带入下单，详情查看成本测算与走势。</p>
+        </div>
+        <div class="scan-refresh-controls">
+          <label><input id="scan-auto-refresh" type="checkbox" checked />每 30 秒自动刷新</label>
+          <span id="scan-refresh-status" class="kpi-label" role="status">筛选后生效</span>
         </div>
       </div>
 
@@ -380,7 +101,7 @@
           </select>
         </label>
         <label>
-          最低 24h 成交额 (U)
+          最低 24h 成交额 (USDT)
           <input id="scan-min-vol" type="text" value="5000000" />
         </label>
         <label class="hidden">
@@ -403,42 +124,38 @@
           </select>
         </label>
         <label>
-          最低可借额度 (U)
+          最低可借额度 (USDT)
           <input id="scan-min-borrow-usdt" type="text" value="100" disabled />
         </label>
         <button id="btn-scan" class="btn btn-primary btn-sm" type="submit">扫描机会</button>
       </form>
 
-      <div class="table-wrap table-scroll-md">
+      <div class="table-wrap scan-results" tabindex="0" role="region" aria-label="资金费率扫描结果">
         <table class="data-table clickable-rows" id="scan-table">
           <thead>
             <tr>
-              <th>#</th>
-              <th>永续合约</th>
-              <th>推荐方向</th>
-              <th title="当前账户抵押状态；百分比为公开首档折算率，实际折算随持仓档位变化">正套有效抵押</th>
-              <th class="num">当期费率</th>
-              <th class="num">周期</th>
-              <th class="num">合约-现货溢价</th>
-              <th class="num">历史溢价 (24h / 7d)</th>
-              <th class="num">毛APR%</th>
-              <th class="num">借币APR%</th>
-              <th>借币状态</th>
-              <th class="num" title="账户当前可借额度，不等同于平台纯库存；不支持与未核实单独显示">当前可借(U)</th>
-              <th class="num" title="资金费收益扣除反套借币成本，未扣交易手续费">净APR%</th>
-              <th class="num" title="扫描不估算交易费用；往返成本和回本测算请查看详情">回本(天)</th>
-              <th class="num">24h成交额(M)</th>
-              <th>详情</th>
+              <th scope="col">标的</th>
+              <th scope="col" class="num" title="资金费收益扣除反套借币成本，未扣交易手续费">净 APR</th>
+              <th scope="col" class="num" title="账户当前可借额度，不等同于平台纯库存；支持借币但可借为 0、不支持与未核实分别展示">借币</th>
+              <th scope="col" class="num">当期费率</th>
+              <th scope="col" class="num">当前溢价</th>
+              <th scope="col" class="num">历史溢价</th>
+              <th scope="col" class="num">年化明细</th>
+              <th scope="col" class="num" title="24h 成交额单位 M USDT；扫描不估算交易费用，回本测算请查看详情">市场与成本</th>
+              <th scope="col">操作</th>
             </tr>
           </thead>
           <tbody id="scan-tbody">
-            <tr><td id="scan-empty-cell" colspan="16" class="empty-cell">点击「扫描机会」获取全市场排行</td></tr>
+            <tr><td id="scan-empty-cell" colspan="9" class="empty-cell">点击「扫描机会」获取全市场排行</td></tr>
           </tbody>
         </table>
       </div>
     </section>
 
-    <section class="panel panel-order-form">
+    </section>
+<section id="page-execution" class="workpage" data-workpage="execution" aria-labelledby="page-execution-title" hidden>
+      <div class="workpage-header"><div><div class="workspace-eyebrow">FUNDING ARBITRAGE / WORKSPACE</div><h1 id="page-execution-title" tabindex="-1">下单对冲</h1><p>配置目标、核对双腿计划并启动执行，在对应任务列表跟踪进度。</p></div><a class="workspace-shortcut" href="#leverage">账户杠杆 ↗</a></div>
+      <section class="panel panel-order-form">
       <div class="panel-header">
         <div>
           <h2>新建低敞口套利任务</h2>
@@ -475,6 +192,13 @@
           </label>
         </div>
 
+        <div class="form-row-2 maker-choice"><label>
+                Maker 挂单腿
+                <select id="f-maker-leg">
+                  <option value="spot">spot (推荐)</option>
+                  <option value="perp">perp</option>
+                </select>
+              </label></div>
         <div class="basic-amount-grid">
           <div class="target-switcher">
             <div class="target-tabs">
@@ -526,14 +250,7 @@
               </label>
             </div>
 
-            <div class="form-row-3">
-              <label>
-                Maker 挂单腿
-                <select id="f-maker-leg">
-                  <option value="spot">spot (推荐)</option>
-                  <option value="perp">perp</option>
-                </select>
-              </label>
+            <div class="form-row-2">
               <label>
                 单切片规模 (USDT)
                 <input id="f-single-slice" type="text" value="100" required />
@@ -590,6 +307,7 @@
 
         <div id="task-borrow-warning" class="inline-alert hidden"></div>
 
+        <div id="preview-box" class="preview-box hidden"></div>
         <div class="form-actions">
           <button id="btn-view-form-detail" class="btn btn-ghost" type="button">费率与开仓成本测算</button>
           <button id="btn-view-form-premium" class="btn btn-ghost" type="button">查看溢价曲线</button>
@@ -598,15 +316,12 @@
         </div>
       </form>
 
-      <div id="preview-box" class="preview-box hidden"></div>
     </section>
-
-    <!-- 3. 运行中与历史任务实时监控区 -->
-    <section class="panel panel-tasks">
+      <section class="panel panel-tasks">
       <div class="panel-header">
         <div>
           <h2>运行中与历史任务实时监控</h2>
-          <p class="panel-desc">运行中任务置顶；历史记录按实际成交进度分类，不足目标的尾量归入部分成交。点击分类标题展开或收起，自动记住折叠状态。</p>
+          <p class="panel-desc">运行中任务置顶；历史任务实际成交达到目标的 99% 及以上归入已完成成交，保留真实进度、尾差和异常提示。点击分类标题展开或收起，自动记住折叠状态。</p>
         </div>
         <button id="btn-refresh-tasks" class="btn btn-secondary btn-sm" type="button">同步任务列表</button>
       </div>
@@ -615,9 +330,122 @@
         <div class="empty-cell">暂无运行中或历史任务</div>
       </div>
     </section>
+<div class="workspace-section-heading" data-venue-only="okx"><h2>循环任务 · 创建与跟踪</h2><p>创建循环市价抢币任务，在下方任务列表查看状态、失败原因并进行维护。</p></div>
 
-    <!-- 4. 实时成交流水 -->
-    <section class="panel panel-fills">
+<section class="panel loop-create-panel" data-venue-only="okx"><div class="workspace-section-heading"><h3>循环市价抢币套利 · 创建</h3></div>
+<p class="panel-desc">最多同时运行 3 个不同币种的循环任务，共享账户保证金预算；同币种保持互斥。新任务启动采样时，其余任务短暂等待新增订单，已成交敞口继续对冲。未知订单须完成核对后解除拦截。目标仓位受杠杆档位限制时，自动匹配对应杠杆并重新复核保证金后继续。</p>
+<p class="panel-desc">现货杠杆市价卖出自动借币，按实际成交币数立即永续市价做多。500 → 1,000 → 2,000 → 4,000…；仅借币池库存不足重置为 500 重试。临时盘口深度不足时保留当前批次自动等待，恢复后继续，末笔按剩余目标执行。金额均为单边配对本金。</p>
+<p class="panel-desc">启动时一次性检查账户并预占全部剩余目标金额，循环期间不重复采样账户；继续或重启时重新校验。启动／恢复、暂停／停止及异常暂停均推送 Telegram；每个币累计现货实际成交每满 500 USDT 推送，目标完成及对冲异常另行通知。尾部低于最小可执行量且对账通过时，标记已完成并保留真实尾差。独立敞口上限已禁用；每批仍检查盘口、滑点和交易限额，对冲失败立即暂停新增抢币。暂停／停止会先确认已受理订单并完成可执行对冲，保留已建仓位。费率和收益估算使用启动快照。</p>
+<form id="market-snipe-form" class="inline-filter-bar">
+        <label>币种<input name="ccy" placeholder="如 ZETA" maxlength="24" required /></label>
+        <label>累计目标金额（USDT）<input name="target_notional_usdt" inputmode="decimal" required /></label>
+        <label>库存不足重试间隔（毫秒）<input name="retry_interval_ms" type="number" min="100" max="60000" value="1000" required /></label>
+        <label>最大预估滑点（bps）<input name="max_slippage_bps" type="number" min="1" max="200" value="20" required /></label>
+        <label>未对冲敞口上限<input value="已禁用" disabled aria-label="本模块独立敞口上限已禁用" /></label>
+        <button class="btn btn-primary" type="submit">创建任务</button>
+      </form>
+</section>
+
+<div class="workspace-section-heading" data-venue-only="okx"><h2>循环市价抢币任务</h2></div>
+<section class="panel panel-v2-full" id="market-snipe-panel" data-venue-only="okx">
+      <div class="panel-header"><h2>OKX 循环市价抢币套利 · 维护</h2><button id="market-snipe-refresh" class="btn btn-secondary btn-sm" type="button">刷新任务</button></div>
+
+      <div id="market-snipe-risk-result" class="inline-alert" hidden aria-live="polite"></div>
+      <div id="market-snipe-rows" class="market-snipe-list" aria-live="polite"><p class="empty-cell">暂无循环市价抢币任务</p></div>
+    </section>
+
+<dialog id="market-snipe-edit-dialog" class="market-snipe-edit-dialog" aria-labelledby="market-snipe-edit-title">
+  <form id="market-snipe-edit-form" class="task-form">
+    <h2 id="market-snipe-edit-title">修改循环任务参数</h2>
+    <p class="panel-desc">保存前先暂停任务，等待当前订单确认和对冲完成。保存后保持暂停，点击“核对并继续”重新校验风控后执行；累计目标包含已成交金额。</p>
+    <label>累计目标金额（USDT）<input name="target_notional_usdt" inputmode="decimal" required /></label>
+    <label>库存不足重试间隔（毫秒）<input name="retry_interval_ms" type="number" min="100" max="60000" step="1" required /></label>
+    <label>最大预估滑点（bps）<input name="max_slippage_bps" type="number" min="1" max="200" step="1" required /></label>
+    <p id="market-snipe-edit-status" role="status" class="panel-desc"></p>
+    <p id="market-snipe-edit-error" role="alert" class="text-neg" hidden></p>
+    <div class="row-actions"><button type="button" id="market-snipe-edit-cancel" class="btn btn-secondary">取消</button><button type="submit" class="btn btn-primary">暂停并保存参数</button></div>
+  </form>
+</dialog>
+
+    </section>
+<section id="page-maintenance" class="workpage" data-workpage="maintenance" aria-labelledby="page-maintenance-title" hidden>
+      <div class="workpage-header"><div><div class="workspace-eyebrow">FUNDING ARBITRAGE / WORKSPACE</div><h1 id="page-maintenance-title" tabindex="-1">订单维护</h1><p>从持仓、风险巡检与成交流水核对双腿风险。</p></div><a class="workspace-shortcut" href="#leverage">账户杠杆 ↗</a></div>
+<div class="workspace-section-heading"><h2>持仓与巡检</h2></div>
+<section class="panel panel-portfolio">
+      <div class="panel-header">
+        <div>
+          <h2 id="portfolio-title">当前 OKX 套利持仓对冲看板</h2>
+          <p id="portfolio-desc" class="panel-desc">自动配对 Spot/Margin 净持仓（含借币负债）与 USDT-SWAP 合约仓位，统一按参考价折算为 U，悬停金额查看币数量</p>
+        </div>
+        <div class="panel-actions">
+          <div class="portfolio-summary-pills">
+            <span class="summary-chip">组合名义规模: <strong id="pf-total-notional" class="mono">--</strong> USDT</span>
+            <span class="summary-chip">总净偏差: <strong id="pf-total-delta" class="mono">--</strong> USDT</span>
+            <span class="summary-chip">加权净 APR: <strong id="pf-weighted-apr" class="mono">--</strong></span>
+          </div>
+          <button id="btn-refresh-portfolio" class="btn btn-secondary btn-sm" type="button">刷新持仓</button>
+        </div>
+      </div>
+
+      <div id="portfolio-warning" class="inline-alert hidden"></div>
+
+      <div class="table-wrap">
+        <table class="data-table" id="portfolio-table">
+          <thead>
+            <tr>
+              <th>币种 / 配对</th>
+              <th>方向</th>
+              <th class="num">现货净持仓 (USDT)</th>
+              <th class="num">借币负债 (USDT)</th>
+              <th class="num" title="当前账户可借数量及 USDT 折算额；受借币池、保证金和账户限额影响，非平台借币池总库存">当前借币库存</th>
+              <th class="num">永续持仓 (USDT)</th>
+              <th class="num">双腿净偏差 (USDT)</th>
+              <th class="num">合约-现货溢价 (%)</th>
+              <th class="num">历史溢价 (24h / 7d) (%)</th>
+              <th class="num">当期 / 预测费率 (%)</th>
+              <th class="num">下次结算倒计时</th>
+              <th class="num">借币年化 (%)</th>
+              <th class="num">净年化 APR (%)</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="portfolio-tbody">
+            <tr><td id="portfolio-empty-cell" colspan="14" class="empty-cell">正在加载账户持仓...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+<div id="v2-positions-panel" class="panel" data-venue-only="okx">
+        <div class="panel-header" style="margin-bottom:6px">
+          <div>
+            <div class="detail-section-title" style="margin:0">独立持仓风险巡检与收益审计</div>
+            <div id="v2-patrol-status-bar" class="kpi-label mono">后台巡检状态加载中...</div>
+          </div>
+          <button id="btn-refresh-managed-pos" class="btn btn-secondary btn-sm" type="button">刷新持仓巡检</button>
+        </div>
+        <div class="table-wrap table-scroll-sm">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>币种</th>
+                <th class="num">现货净持(负债 / 计息)</th>
+                <th class="num">永续仓位</th>
+                <th class="num">净 Delta (币 / U)</th>
+                <th class="num">资金费(USDT)</th>
+                <th class="num">借币息(USDT)</th>
+                <th class="num">手续费(USDT)</th>
+                <th class="num" title="已核实配对仓位的开仓与当前基差变化；不含资金费、利息及手续费">基差浮盈亏(USDT)</th>
+                <th>退出信号 / 已执行动作</th>
+              </tr>
+            </thead>
+            <tbody id="v2-managed-positions-tbody">
+              <tr><td colspan="9" class="empty-cell">暂无托管套利持仓</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+<div class="workspace-section-heading"><h2>成交流水</h2></div>
+<section class="panel panel-fills">
       <div class="panel-header">
         <div>
           <h2>实时成交流水 (WS 推送)</h2>
@@ -633,9 +461,9 @@
               <th>角色</th>
               <th>标的</th>
               <th>方向</th>
-              <th class="num">成交价</th>
-              <th class="num">成交量 (币)</th>
-              <th class="num">名义金额 (U)</th>
+              <th class="num">成交价 (USDT)</th>
+              <th class="num">成交量 (基础币)</th>
+              <th class="num">名义金额 (USDT)</th>
               <th class="num">手续费</th>
             </tr>
           </thead>
@@ -645,237 +473,132 @@
         </table>
       </div>
     </section>
-
-    <!-- 5. V2 借币可行性三区排行榜 (可执行 / 等待借币 / 不可执行) -->
-    <section class="panel panel-v2-full" id="v2-scan-panel">
+    </section>
+<section id="page-leverage" class="workpage" data-workpage="leverage" aria-labelledby="page-leverage-title" hidden>
+      <div class="workpage-header"><div><div class="workspace-eyebrow">FUNDING ARBITRAGE / WORKSPACE</div><h1 id="page-leverage-title" tabindex="-1">账户杠杆</h1><p>查看账户杠杆、保证金缓冲与实际风控状态。</p></div><a class="workspace-shortcut" href="#leverage">账户杠杆 ↗</a></div>
+      <section class="panel panel-capital" id="capital-monitor-panel">
       <div class="panel-header">
         <div>
-          <h2>V2 实时可执行机会与借币三区排行榜 (OKX)</h2>
-          <p class="panel-desc">借币可行性优先于费率排序；默认按「实际可执行规模 × 保守净日收益」降序排列（缺失利率绝不按 0% 处理）</p>
+          <div class="capital-title-row">
+            <h2 id="capital-title">全仓账户资金与杠杆安全监控</h2>
+            <span id="cap-safety-badge" class="badge safety-unknown">检测中</span>
+            <span id="cap-mode-badge" class="tag tag-info">--</span>
+          </div>
+          <p class="panel-desc">实时监测账户杠杆、维持保证金安全垫与初始保证金占用</p>
         </div>
         <div class="panel-actions">
-          <span id="v2-acct-mode-badge" class="tag tag-info">账户模式: --</span>
-          <button id="btn-v2-scan" class="btn btn-primary btn-sm" type="button">扫描 V2 三区机会</button>
+
+          <span id="cap-sync-meta" class="kpi-label mono">待同步</span>
+          <button id="btn-refresh-capital" class="btn btn-secondary btn-sm" type="button">立即检测</button>
         </div>
       </div>
 
-      <form id="v2-scan-form" class="inline-filter-bar">
-        <label>
-          方向
-          <select id="v2-scan-dir">
-            <option value="all">全部</option>
-            <option value="negative">仅反套 (借币)</option>
-            <option value="positive">仅正套</option>
-          </select>
-        </label>
-        <label>
-          计划规模 (U)
-          <input id="v2-scan-target" type="text" value="2000" />
-        </label>
-        <label>
-          最低成交额 (U)
-          <input id="v2-scan-minvol" type="text" value="5000000" />
-        </label>
-        <label>
-          Top N
-          <input id="v2-scan-top" type="number" min="1" max="100" value="30" />
-        </label>
-        <label>最低保守净 APR (%)<input id="v2-scan-minapr" type="text" value="30" /></label>
-        <label>搜索币种<input id="v2-scan-search" type="search" placeholder="如 ZETA" /></label>
-        <label class="filter-check"><input id="v2-scan-auto" type="checkbox" /><span>每 60 秒刷新机会</span></label>
-      </form>
-      <p id="v2-scan-status" class="panel-desc" role="status">先筛选支持借币的反套机会，再锁定币种并填写目标金额。</p>
+      <div id="cap-alert" class="inline-alert hidden"></div>
+      <p id="cap-execution-note" class="panel-desc" hidden></p>
 
-      <div class="v2-zone-tabs">
-        <button type="button" class="tab-btn v2-zone-tab" data-zone="executable">1. 可执行套利机会 (<span id="v2-cnt-exec">0</span>)</button>
-        <button type="button" class="tab-btn active v2-zone-tab" data-zone="waiting_borrow">2. 等待借币机会 (<span id="v2-cnt-wait">0</span>)</button>
-        <button type="button" class="tab-btn v2-zone-tab" data-zone="non_executable">3. 不可执行机会 (<span id="v2-cnt-non">0</span>)</button>
+      <div class="workspace-section-heading"><h3>当前实测</h3><p>按现有账户快照展示；套利名义杠杆与双腿总杠杆按显示顺序读取。</p></div>
+      <div class="capital-top-grid">
+        <div class="capital-leverage-card">
+          <div class="capital-kpi-grid">
+            <div class="metric-cell">
+              <div class="metric-label">套利名义杠杆 / 双腿总杠杆</div>
+              <div id="cap-lev-val" class="metric-val">--</div>
+              <div id="cap-lev-sub" class="metric-sub mono">--</div>
+            </div>
+            <div class="metric-cell">
+              <div class="metric-label">净方向裸敞口杠杆</div>
+              <div id="cap-delta-lev-val" class="metric-val">--</div>
+              <div id="cap-delta-sub" class="metric-sub mono">--</div>
+            </div>
+            <div class="metric-cell">
+              <div class="metric-label">有效保证金 / 总权益</div>
+              <div id="cap-eq-val" class="metric-val">--</div>
+              <div id="cap-haircut-sub" class="metric-sub mono">--</div>
+            </div>
+            <div class="metric-cell">
+              <div class="metric-label">维持保证金 / 组合实测费率</div>
+              <div id="cap-mmr-usd-val" class="metric-val">--</div>
+              <div id="cap-mmr-rate-sub" class="metric-sub mono">--</div>
+            </div>
+          </div>
+          <ul id="cap-reasons-list" class="capital-reasons-list">
+            <li class="reason-neutral">正在拉取全仓账户保证金数据...</li>
+          </ul>
+        </div>
+
+        <div class="capital-gauges-card">
+          <div class="capital-gauge-block">
+            <div class="gauge-head">
+              <span class="gauge-title">维持保证金负载 (MMR 风险线)</span>
+              <div class="gauge-head-nums mono">
+                <span>维持率 <strong id="cap-mgn-ratio-val">--</strong></span>
+                <span class="text-muted">负载 <strong id="cap-mmr-pct-val">--</strong></span>
+              </div>
+            </div>
+            <div class="gauge-track">
+              <div id="cap-mmr-bar" class="gauge-fill gauge-fill-ok" style="width:0%"></div>
+              <div id="cap-mmr-target-marker" class="gauge-marker" style="left:50%" title="目标安全维持率警戒线"></div>
+            </div>
+            <div class="gauge-foot mono">
+              <span>强平线 <strong id="cap-liq-ratio-val">1.00x</strong></span>
+              <span>强平缓冲 <strong id="cap-liq-buffer-val">--</strong></span>
+              <span>可抗同步暴涨 <strong id="cap-max-pump-val">--</strong></span>
+            </div>
+          </div>
+
+          <div class="capital-gauge-block">
+            <div class="gauge-head">
+              <span class="gauge-title">初始保证金占用 (IMR &amp; 资金利用率)</span>
+              <div class="gauge-head-nums mono">
+                <span>占用 <strong id="cap-imr-pct-val">--</strong></span>
+                <span class="text-muted">可用 <strong id="cap-avail-margin-val">--</strong></span>
+              </div>
+            </div>
+            <div class="gauge-track gauge-stacked">
+              <div id="cap-imr-used-bar" class="gauge-seg gauge-seg-used" style="width:0%" title="已占用 IMR"></div>
+              <div id="cap-imr-reserve-bar" class="gauge-seg gauge-seg-reserve" style="width:0%" title="Taker 对冲安全预留"></div>
+              <div id="cap-imr-free-bar" class="gauge-seg gauge-seg-free" style="width:0%" title="可支配新增保证金"></div>
+            </div>
+            <div class="gauge-foot mono">
+              <span>已占IMR <strong id="cap-imr-usd-val">--</strong></span>
+              <span>对冲预留 <strong id="cap-reserve-usd-val">--</strong></span>
+              <span>可支配新增 <strong id="cap-deployable-margin-val">--</strong></span>
+            </div>
+          </div>
+        </div>
       </div>
 
-      <div class="table-wrap table-scroll-md">
-        <table class="data-table" id="v2-scan-table">
-          <thead>
-            <tr>
-              <th>#</th>
-              <th>币种 / 合约</th>
-              <th>借币状态</th>
-              <th class="num">当期费率</th>
-              <th class="num">借币APR</th>
-              <th class="num">最大可借(币 / U)</th>
-              <th class="num">账户限额(总/余/用)</th>
-              <th class="num">保守净APR / ROE</th>
-              <th class="num">可执行规模(U)</th>
-              <th class="num">预计日净收益(U)</th>
-              <th class="num">基差</th>
-              <th>队列</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody id="v2-scan-tbody">
-            <tr><td colspan="13" class="empty-cell">点击「扫描 V2 三区机会」查看实时借币筛选与收益排行</td></tr>
-          </tbody>
-        </table>
-      </div>
+      <div class="capital-breakdown-grid">
+          <div class="metric-cell">
+            <div class="metric-label">可用 USDT 现金</div>
+            <div id="cap-usdt-free" class="metric-val">--</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-label">现货多头市值</div>
+            <div id="cap-spot-long" class="metric-val">--</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-label">借币负债市值</div>
+            <div id="cap-spot-liab" class="metric-val">--</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-label">永续总名义</div>
+            <div id="cap-perp-notional" class="metric-val">--</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-label">挂单冻结保证金</div>
+            <div id="cap-ord-froz" class="metric-val">--</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-label">开仓任务预占与待执行目标（去重）</div>
+            <div id="cap-active-rem" class="metric-val">--</div>
+          </div>
+        </div>
     </section>
-
-    <section class="panel panel-v2-full" id="v2-lock-panel">
-      <div class="panel-header"><div><h2>已锁定机会 · 多币种循环套利</h2>
-        <p class="panel-desc">锁定币种 → 设置目标和触发批次 → 等待可借额度 → 借币卖出现货并买入永续对冲 → 双腿确认后累计进度，循环至目标金额。</p></div></div>
-      <p id="v2-lock-execution-status" class="panel-desc" role="status">正在读取自动执行开关…</p>
-      <button id="v2-lock-risk-link" type="button" class="btn btn-ghost btn-sm">前往全局实盘开关</button>
-      <div class="table-wrap"><table class="data-table">
-        <thead><tr><th>币种 / 最近扫描净 APR</th><th>目标金额(U)</th><th>最低触发金额(U)</th><th>单批上限(U)</th><th>最低净 APR(%)</th><th>操作</th></tr></thead>
-        <tbody id="v2-lock-rows"><tr><td colspan="6" class="empty-cell">在上方机会榜点击「锁定机会」。可锁定多个币种，各自填写目标。</td></tr></tbody>
-      </table></div>
-      <form id="v2-lock-form" class="inline-filter-bar">
-        <label class="filter-check"><input id="v2-lock-live" type="checkbox" /><span>授权以上币种按目标分批实盘套利</span></label>
-        <button id="v2-lock-start" type="submit" class="btn btn-primary btn-sm">启动已锁定币种</button>
-        <span id="v2-lock-result" class="panel-desc" role="status"></span>
-      </form>
-      <p class="panel-desc">触发金额填 0 表示有可执行额度即分批套利；不足自设触发金额时继续等待，最后一批按剩余目标执行。收益恢复后继续，双腿确认后累计配对金额；达标后保留仓位并推送 Telegram。</p>
-    </section>
-
-    <section class="panel panel-v2-full" id="market-snipe-panel">
-      <div class="panel-header"><h2>OKX 循环市价抢币套利</h2><button id="market-snipe-refresh" class="btn btn-secondary btn-sm" type="button">刷新任务</button></div>
-      <p class="panel-desc">最多同时运行 3 个不同币种的循环任务，共享账户保证金预算；同币种保持互斥。新任务启动采样时，其余任务短暂等待新增订单，已成交敞口继续对冲。未知订单须完成核对后解除拦截。目标仓位受杠杆档位限制时，自动匹配对应杠杆并重新复核保证金后继续。</p>
-      <p class="panel-desc">现货杠杆市价卖出自动借币，按实际成交币数立即永续市价做多。500 → 1,000 → 2,000 → 4,000…；仅借币池库存不足重置为 500 重试。临时盘口深度不足时保留当前批次自动等待，恢复后继续，末笔按剩余目标执行。金额均为单边配对本金。</p>
-      <form id="market-snipe-form" class="inline-filter-bar">
-        <label>币种<input name="ccy" placeholder="如 ZETA" maxlength="24" required /></label>
-        <label>累计目标金额（USDT）<input name="target_notional_usdt" inputmode="decimal" required /></label>
-        <label>库存不足重试间隔（毫秒）<input name="retry_interval_ms" type="number" min="100" max="60000" value="1000" required /></label>
-        <label>最大预估滑点（bps）<input name="max_slippage_bps" type="number" min="1" max="200" value="20" required /></label>
-        <label>未对冲敞口上限<input value="已禁用" disabled aria-label="本模块独立敞口上限已禁用" /></label>
-        <button class="btn btn-primary" type="submit">创建任务</button>
-      </form>
-      <p class="panel-desc">启动时一次性检查账户并预占全部剩余目标金额，循环期间不重复采样账户；继续或重启时重新校验。启动／恢复、暂停／停止及异常暂停均推送 Telegram；每个币累计现货实际成交每满 500 USDT 推送，目标完成及对冲异常另行通知。尾部低于最小可执行量且对账通过时，标记已完成并保留真实尾差。独立敞口上限已禁用；每批仍检查盘口、滑点和交易限额，对冲失败立即暂停新增抢币。暂停／停止会先确认已受理订单并完成可执行对冲，保留已建仓位。费率和收益估算使用启动快照。</p>
-      <div id="market-snipe-risk-result" class="inline-alert" hidden aria-live="polite"></div>
-      <div id="market-snipe-rows" class="market-snipe-list" aria-live="polite"><p class="empty-cell">暂无循环市价抢币任务</p></div>
-    </section>
-
-    <section class="panel panel-v2-full" id="spot-borrow-panel">
-      <div class="panel-header"><h2>OKX 独立循环借币</h2></div>
-      <p id="spot-borrow-mode" class="panel-desc hidden"></p>
-      <p class="panel-desc">按本任务累计借入数量达标：无额度持续等待，有额度分批累加，借满自动停止。关闭网页不影响后台循环；暂停或终止后可继续补足剩余目标。</p>
-      <form id="spot-borrow-form" class="inline-filter-bar">
-        <label>币种 <input name="ccy" type="text" placeholder="如 ZETA" maxlength="32" required /></label>
-        <label>目标数量（按币） <input name="amount" type="text" inputmode="decimal" maxlength="28" required /></label>
-        <button class="btn btn-primary btn-sm" type="submit">开始循环借币</button>
-      </form>
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead><tr>
-            <th>币种</th><th>目标 / 已借 / 剩余</th><th>状态 / 最近失败</th>
-            <th>查询 / 提交次数 / 已运行 / 下次</th><th>小时利率 / 预计 24h 利息（已借 / 目标）</th><th>操作</th>
-          </tr></thead>
-          <tbody id="spot-borrow-rows"><tr><td colspan="6" class="empty-cell">暂无独立借币任务</td></tr></tbody>
-        </table>
-      </div>
-    </section>
-
-    <!-- 6. V2 循环抢币中心 -->
-    <section class="panel panel-v2-full" id="snipe-center-panel">
+<section class="panel panel-v2-full" id="v2-risk-panel" data-venue-only="okx">
       <div class="panel-header">
         <div>
-          <h2>循环抢币中心 (Adaptive Borrow Sniping)</h2>
-          <p class="panel-desc">零额度不提前开永续多单、不频繁发失败单；共享限频器与币种互斥锁；默认仅只读等待（需显式授权才自动实盘）</p>
-        </div>
-        <div class="panel-actions">
-          <button id="btn-refresh-snipe" class="btn btn-secondary btn-sm" type="button">刷新队列</button>
-        </div>
-      </div>
-
-      <form id="snipe-create-form" class="inline-filter-bar">
-        <label>
-          永续合约
-          <input id="snipe-perp-symbol" type="text" placeholder="如 SOL-USDT-SWAP" required />
-        </label>
-        <label>
-          目标规模 (U)
-          <input id="snipe-target-usdt" type="text" value="2000" />
-        </label>
-        <label>
-          单次上限 (U)
-          <input id="snipe-single-max" type="text" value="500" />
-        </label>
-        <label>
-          最低保守APR (%)
-          <input id="snipe-min-apr" type="text" value="30" />
-        </label>
-        <label class="filter-check">
-          <input id="snipe-high-prio" type="checkbox" />
-          <span>高优先级(5s)</span>
-        </label>
-        <label class="filter-check" title="即使全局开启自动实盘，也仅执行勾选了单任务实盘授权的任务">
-          <input id="snipe-auth-exec" type="checkbox" />
-          <span>授权该任务实盘分批执行</span>
-        </label>
-        <label>凑够此金额执行(U)<input id="snipe-min-batch" type="text" value="0" /></label>
-        <label class="filter-check"><input id="snipe-wait-recovery" type="checkbox" checked /><span>收益恢复后继续补足目标</span></label>
-        <button class="btn btn-primary btn-sm" type="submit">加入抢币队列</button>
-      </form>
-
-      <div class="table-wrap table-scroll-md">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>币种 / 关联子批次</th>
-              <th class="num">目标 / 已配对 / 剩余(U)</th>
-              <th class="num">当前可借(U)</th>
-              <th>状态 / 对账明细</th>
-              <th class="num">查询 / 尝试 / 成功</th>
-              <th>最近成功 / 失败原因</th>
-              <th class="num">已等待 / 频率 / 下次</th>
-              <th class="num">保守净APR</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody id="snipe-tasks-tbody">
-            <tr><td colspan="9" class="empty-cell">暂无抢币队列任务</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <!-- 7. V2 借币统计中心 -->
-    <section class="panel panel-v2-full" id="borrow-stats-panel">
-      <div class="panel-header">
-        <div>
-          <h2>借币统计中心 (24h / 7d / 30d 轮询采样统计)</h2>
-          <p class="panel-desc">注：可用时间占比与释放时长基于系统轮询采样结果，不代表捕获两次轮询之间的全部瞬时额度变化</p>
-        </div>
-        <div class="panel-actions">
-          <button id="btn-refresh-borrow-stats" class="btn btn-secondary btn-sm" type="button">刷新统计</button>
-        </div>
-      </div>
-
-      <div class="table-wrap table-scroll-sm">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>币种</th>
-              <th class="num">24h 有额度占比</th>
-              <th class="num">7d 有额度占比</th>
-              <th class="num">30d 释放次数</th>
-              <th class="num">观测持续(s)</th>
-              <th class="num">平均成功规模(U)</th>
-              <th class="num">抢币成功率</th>
-              <th class="num">平均等待(s)</th>
-              <th class="num">最新/最高借币APR</th>
-              <th class="num">强还/受限事件</th>
-            </tr>
-          </thead>
-          <tbody id="borrow-stats-tbody">
-            <tr><td colspan="10" class="empty-cell">暂无借币统计采样记录</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <!-- 8. V2 全局资金安全、极端压测、紧急控制 & Delta 中性只读研究 -->
-    <section class="panel panel-v2-full" id="v2-risk-panel">
-      <div class="panel-header">
-        <div>
-          <h2>全局资金安全、极端压测、紧急控制与 Delta 中性研究</h2>
+          <h2>全局风控配置与 Delta 中性研究</h2>
           <p class="panel-desc">全部参数可调并持久化；严禁自动加杠杆/跨所/链上操作；Delta 中性仅作只读研究与资格预检</p>
         </div>
         <div class="panel-actions">
@@ -895,7 +618,7 @@
         <label class="filter-check"><input id="gr-single-coin-cap-enabled" type="checkbox" /><span>启用单币种上限限制</span></label>
         <label>单币种上限(%权益)<input id="gr-single-coin-pct" type="text" value="120" /></label>
         <label>总策略上限(%权益)<input id="gr-total-pct" type="text" value="350" /></label>
-        <label>单次执行上限(U)<input id="gr-single-exec" type="text" value="500" /></label>
+        <label>单次执行上限(USDT)<input id="gr-single-exec" type="text" value="500" /></label>
         <label>活跃建仓上限<input id="gr-max-active" type="number" min="1" max="20" value="3" /></label>
         <label class="filter-check"><input id="gr-margin-gate-enabled" type="checkbox" /><span>启用维持保证金率限制下单</span></label>
         <label>最低维持保证金率(%)<input id="gr-min-margin-pct" type="text" value="300" /></label>
@@ -917,44 +640,6 @@
         <button class="btn btn-primary btn-sm" type="submit">保存全局风控配置</button>
       </form>
 
-      <div id="v2-positions-panel" style="margin:12px 0">
-        <div class="panel-header" style="margin-bottom:6px">
-          <div>
-            <div class="detail-section-title" style="margin:0">独立持仓风险巡检与收益审计</div>
-            <div id="v2-patrol-status-bar" class="kpi-label mono">后台巡检状态加载中...</div>
-          </div>
-          <button id="btn-refresh-managed-pos" class="btn btn-secondary btn-sm" type="button">刷新持仓巡检</button>
-        </div>
-        <div class="table-wrap table-scroll-sm">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>币种</th>
-                <th class="num">现货净持(负债 / 计息)</th>
-                <th class="num">永续仓位</th>
-                <th class="num">净 Delta (币 / U)</th>
-                <th class="num">资金费(U)</th>
-                <th class="num">借币息(U)</th>
-                <th class="num">手续费(U)</th>
-                <th class="num">基差浮盈(U)</th>
-                <th>退出信号 / 已执行动作</th>
-              </tr>
-            </thead>
-            <tbody id="v2-managed-positions-tbody">
-              <tr><td colspan="9" class="empty-cell">暂无托管套利持仓</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="emergency-bar">
-        <button id="btn-em-pause-new" class="btn btn-secondary btn-sm" type="button">1. 暂停所有新任务</button>
-        <button id="btn-em-stop-snipers" class="btn btn-secondary btn-sm" type="button">2. 停止全部抢币任务</button>
-        <button id="btn-em-cancel-open" class="btn btn-secondary btn-sm" type="button">3. 撤销策略未成交开仓单</button>
-        <button id="btn-em-reduce-only" class="btn btn-secondary btn-sm" type="button">4. 切换仅降敞口模式</button>
-        <button id="btn-em-close-all" class="btn btn-danger btn-sm" type="button">5. [紧急] 全部平仓并偿还负债</button>
-      </div>
-
       <div class="v2-split-grid">
         <div>
           <div class="detail-section-title">极端行情与风险情景压力测试 (7 项必测)</div>
@@ -963,8 +648,8 @@
               <thead>
                 <tr>
                   <th>极端情景</th>
-                  <th class="num">预计有效保证金</th>
-                  <th class="num">预计维持率</th>
+                  <th class="num">预计有效保证金 (USD)</th>
+                  <th class="num">预计维持率 (x)</th>
                   <th>状态</th>
                   <th>影响说明</th>
                 </tr>
@@ -1004,7 +689,16 @@
         <div id="v2-hedge-metrics-bar" class="metric-cell mono">P50/P95/P99 延迟与限频统计加载中...</div>
       </div>
     </section>
+<section class="panel emergency-section" data-venue-only="okx"><div class="workspace-section-heading"><h2>紧急控制</h2><p>暂停、撤单、降敞口与平仓操作，请按原确认流程执行。</p></div><div class="emergency-bar">
+        <button id="btn-em-pause-new" class="btn btn-secondary btn-sm" type="button">1. 暂停所有新任务</button>
+        <button id="btn-em-stop-snipers" class="btn btn-secondary btn-sm" type="button">2. 停止全部抢币任务</button>
+        <button id="btn-em-cancel-open" class="btn btn-secondary btn-sm" type="button">3. 撤销策略未成交开仓单</button>
+        <button id="btn-em-reduce-only" class="btn btn-secondary btn-sm" type="button">4. 切换仅降敞口模式</button>
+        <button id="btn-em-close-all" class="btn btn-danger btn-sm" type="button">5. [紧急] 全部平仓并偿还负债</button>
+      </div></section>
+    </section>
   </main>
+  </div>
 
   <!-- 资金费率历史与开仓成本详情弹窗 -->
   <div id="detail-modal" class="modal-backdrop hidden">
@@ -1209,7 +903,7 @@
                 <th class="num">最低 ~ 最高</th>
                 <th class="num">同向占比</th>
                 <th class="num">净年化 APR%</th>
-                <th class="num">预计日净收益 (U)</th>
+                <th class="num">预计日净收益 (USDT)</th>
               </tr>
             </thead>
             <tbody id="dm-windows-tbody">
@@ -1251,7 +945,7 @@
             <input id="dm-notional" type="text" value="2000" />
           </label>
           <label>
-            单次吃单切片 (U)
+            单次吃单切片 (USDT)
             <input id="dm-slice" type="text" value="500" />
           </label>
           <label>
@@ -1343,8 +1037,8 @@
             <thead>
               <tr>
                 <th class="num">逆向冲击</th>
-                <th class="num">预计组合浮亏 (U)</th>
-                <th class="num">预计维持率</th>
+                <th class="num">预计组合浮亏 (USDT)</th>
+                <th class="num">预计维持率 (x)</th>
                 <th class="num">预计费率覆盖天数</th>
                 <th>风险判定</th>
               </tr>
@@ -1462,6 +1156,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261211-signed-entry-cost"></script>
+  <script src="/static/app.js?v=20261213-portfolio-borrow-inventory"></script>
 </body>
 </html>

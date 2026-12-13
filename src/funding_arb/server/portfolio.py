@@ -90,6 +90,7 @@ from funding_arb.server.schemas import (
     dec_to_str,
     quantize_str,
 )
+from funding_arb.server.position_basis import position_basis_fields
 from funding_arb.core.exceptions import GatewayError
 from funding_arb.risk.capital import run_extreme_stress_suite
 from funding_arb.risk.global_risk import GlobalRiskConfig
@@ -1136,12 +1137,58 @@ class VenuePortfolioService:
                 account_mode=self.account_mode,
                 active_open_tasks_remaining_usdt=active_open_tasks_remaining_usdt,
             )
+            await self._enrich_portfolio_borrow_inventory(summary, gw)
             self._cached_portfolio = summary
             summary.external_alerts_configured = not isinstance(self.notifier, NoopNotifier)
             self._cached_portfolio_mono = time.monotonic()
             self._cached_health = summary.account_health
             self._cached_health_mono = self._cached_portfolio_mono
             return summary
+
+    async def _enrich_portfolio_borrow_inventory(self, summary, gateway):
+        """Read account max-loan once for the displayed holdings, separately from debt.
+
+        This is account capacity, affected by liquidity/margin/limits; it is not a
+        measurement of the exchange's entire lending pool. Missing evidence stays null.
+        """
+        pairs = summary.pairs
+        if not pairs:
+            return
+        if self.venue != VenueId.OKX:
+            for pair in pairs:
+                pair.borrow_inventory_status = "unavailable"
+                pair.borrow_inventory_note = "该交易所暂未接入账户当前可借额度"
+            return
+        getter = getattr(gateway, "get_max_loan_detailed", None)
+        if not callable(getter):
+            return
+        try:
+            loans, errors = await getter([p.spot_symbol for p in pairs])
+        except Exception as exc:
+            logger.warning("持仓当前可借额度查询失败: {}", type(exc).__name__)
+            for pair in pairs:
+                pair.borrow_inventory_note = "账户可借额度查询失败，未核实；请稍后刷新"
+            return
+        checked = now_ms()
+        for pair in pairs:
+            qty = loans.get(pair.spot_symbol) if pair.spot_symbol not in errors else None
+            if qty is None or not qty.is_finite() or qty < Decimal("0"):
+                pair.borrow_inventory_note = "账户可借额度未核实，不能视为库存为 0"
+                continue
+            pair.borrow_available_base = dec_to_str(qty)
+            pair.borrow_inventory_status = "zero" if qty == Decimal("0") else "available"
+            pair.borrow_inventory_checked_ts_ms = checked
+            pair.borrow_inventory_note = (
+                "OKX 当前账户可借额度；受借币池流动性、账户保证金和限额影响，非平台借币池总库存"
+            )
+            price = Decimal(pair.spot_price or pair.mark_price or "0")
+            if qty == Decimal("0"):
+                pair.borrow_available_usdt = "0.00"
+            elif price.is_finite() and price > Decimal("0"):
+                value = qty * price
+                pair.borrow_available_usdt = (
+                    dec_to_str(value) if value < Decimal("0.01") else quantize_str(value, 2)
+                )
 
     async def scan_opportunities(
         self,
@@ -2798,6 +2845,7 @@ class VenuePortfolioService:
         position_manager: PositionRiskManager,
         managed_ccys: set[str] | None = None,
         state_store: SqliteStateStore | None = None,
+        market_snipe_store: MarketSnipeStore | None = None,
     ) -> list[dict[str, Any]]:
         if not self._has_credentials():
             return []
@@ -2841,7 +2889,7 @@ class VenuePortfolioService:
             spot_prices=spot_prices,
             managed_ccys=managed_ccys,
         )
-        return [
+        rows = [
             {
                 "base_ccy": r.base_ccy,
                 "spot_symbol": r.spot_symbol,
@@ -2876,6 +2924,94 @@ class VenuePortfolioService:
             }
             for r in reports
         ]
+        if not rows:
+            return rows
+
+        # Display accounting reads the full local audit, independently of the
+        # patrol's 24h income window and entry-basis cache. No risk actions change.
+        eff_store = state_store or self.state_store
+        tasks, all_orders = [], []
+        history_error = None
+        try:
+            if eff_store is not None:
+                tasks = await eff_store.list_task_records(limit=10001)
+                all_orders = await eff_store.load_all_managed_orders(
+                    symbols={s for row in rows for s in (row["spot_symbol"], row["perp_symbol"])},
+                    limit=10001,
+                )
+                if len(tasks) >= 10001 or len(all_orders) >= 10001:
+                    raise ValueError("历史成交超过读取上限，开仓成本待核对")
+        except Exception as exc:
+            history_error = f"开仓账本读取失败：{exc}"
+
+        spot_ticks, perp_ticks = {}, {}
+        try:
+            market = await self._get_market_gateway()
+            ticks = await asyncio.gather(
+                market.get_tickers(InstrumentType.SPOT),
+                market.get_tickers(InstrumentType.PERP),
+                return_exceptions=True,
+            )
+            spot_ticks = ticks[0] if isinstance(ticks[0], dict) else {}
+            perp_ticks = ticks[1] if isinstance(ticks[1], dict) else {}
+        except Exception as exc:
+            logger.warning(f"持仓基差实时报价读取失败：{exc}")
+
+        for row in rows:
+            try:
+                if history_error:
+                    raise ValueError(history_error)
+                pair_tasks = list(tasks)
+                # Prefer the dedicated audit's fill-derived VWAP for duplicates.
+                pair_orders = {r.order.client_order_id: r for r in all_orders}
+                if market_snipe_store is not None:
+                    mt, mo, _, _, _ = _market_open_records(
+                        await market_snipe_store.load_pair_history(row["base_ccy"])
+                    )
+                    pair_tasks.extend(mt)
+                    pair_orders.update({r.order.client_order_id: r for r in mo})
+                direction = ArbDirection(row["direction"])
+                symbols = {row["spot_symbol"], row["perp_symbol"]}
+                task_ids = {
+                    t.task_id for t in pair_tasks
+                    if (t.spot_symbol in symbols or t.perp_symbol in symbols)
+                    and t.direction in (None, direction)
+                }
+                spot_tick, perp_tick = (
+                    spot_ticks.get(row["spot_symbol"]), perp_ticks.get(row["perp_symbol"]),
+                )
+                fields = position_basis_fields(
+                    orders=[r for r in pair_orders.values()
+                            if r.task_id in task_ids and r.order.symbol in symbols],
+                    direction=direction,
+                    spot_qty=Decimal(row["spot_net_base"]), perp_qty=Decimal(row["perp_base"]),
+                    spot_price=spot_tick.ref_price if spot_tick else None,
+                    perp_price=perp_tick.ref_price if perp_tick else None,
+                )
+            except Exception as exc:
+                fields = {
+                    "basis_floating_pnl_usd": None, "basis_pnl_scope": "unavailable",
+                    "basis_pnl_note": f"开仓成本待核对：{exc}",
+                }
+            row.update(fields)
+            notes = [n for n in row["data_completeness_note"].split("；")
+                     if n and n != "开仓基差未获取"]
+            if fields["basis_pnl_scope"] != "full":
+                notes.append(fields["basis_pnl_note"])
+            row["data_completeness_note"] = "；".join(notes)
+            # A partial valuation must not masquerade as a complete exit estimate.
+            components = [row[k] for k in (
+                "realized_funding_usd", "realized_borrow_interest_usd", "realized_trading_fee_usd",
+            )]
+            row["estimated_net_exit_pnl_usd"] = (
+                quantize_str(
+                    Decimal(components[0]) - Decimal(components[1]) - Decimal(components[2])
+                    + Decimal(fields["basis_floating_pnl_usd"])
+                    - Decimal(row["estimated_exit_cost_usd"]), 2,
+                ) if fields["basis_pnl_scope"] == "full" and all(v is not None for v in components)
+                else None
+            )
+        return rows
 
     async def check_exposure_and_alert_once(self) -> None:
         """Always-on, read-only safety patrol, independent of optional APR/margin alerts."""

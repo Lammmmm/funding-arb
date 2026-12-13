@@ -1449,7 +1449,7 @@ class SqliteStateStore(BaseStateStore):
             return records
 
     async def load_fills_since(
-        self, since_ts_ms: int = 0, *, limit: int = 5000
+        self, since_ts_ms: int = 0, *, limit: int = 5000, until_ts_ms: int | None = None
     ) -> list[tuple[str, FillEvent]]:
         """Load persisted `(task_id, FillEvent)` rows at or after `since_ts_ms`."""
         async with self._lock:
@@ -1460,11 +1460,11 @@ class SqliteStateStore(BaseStateStore):
                        inst_type, leg_type, leg_role, side, fill_price, fill_qty_base,
                        fee, fee_ccy, is_maker, ts_ms
                 FROM fills
-                WHERE ts_ms >= ?
+                WHERE ts_ms >= ? AND (? IS NULL OR ts_ms < ?)
                 ORDER BY ts_ms ASC, rowid ASC
                 LIMIT ?
                 """,
-                (since_ts_ms, limit),
+                (since_ts_ms, until_ts_ms, until_ts_ms, limit),
             ).fetchall()
             return [
                 (
