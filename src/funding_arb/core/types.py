@@ -101,6 +101,8 @@ class InstrumentMeta:
     is_contract: bool = False
     contract_val: Decimal = Decimal("1")
     max_market_size: Decimal | None = None
+    # Quote notional limit, separate from native quantity (contracts or base).
+    max_market_notional: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -500,6 +500,12 @@ class PortfolioRebalanceResponse(BaseModel):
     filled_qty_base: str | None = None
     post_net_delta_base: str | None = None
     post_net_delta_usdt: str | None = None
+    planned_order_count: int = 1
+    batch_qty_base: list[str] = Field(default_factory=list)
+    order_count: int = 0
+    client_order_ids: list[str] = Field(default_factory=list)
+    exchange_order_ids: list[str] = Field(default_factory=list)
+    warning: str | None = None
 
 
 class CloseDraftResponse(BaseModel):

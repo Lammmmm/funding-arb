@@ -1,3 +1,4 @@
+from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -16,7 +17,11 @@ from funding_arb.core.enums import (
     OrderType,
     VenueId,
 )
-from funding_arb.core.types import InstrumentMeta, OrderState, PerpPositionSnapshot, SpotBalanceSnapshot
+from funding_arb.core.exceptions import GatewayError
+from funding_arb.core.precision import rebalance_market_batches
+from funding_arb.core.types import InstrumentMeta, OrderRequest, OrderState, PerpPositionSnapshot, SpotBalanceSnapshot
+from funding_arb.execution.rebalance import execute_rebalance_market
+from funding_arb.gateways.okx.mapper import parse_okx_instrument_meta
 from funding_arb.server.app import create_app
 from funding_arb.strategy.rebalance import plan_dual_leg_rebalance
 
@@ -222,7 +227,8 @@ def test_rebalance_rejections_zero_delta_min_size_and_reduce_cap():
     assert p_capped.qty_base == Decimal("200")
 
 
-def test_api_portfolio_rebalance_dry_run_execute_and_conflicts(tmp_path):
+@pytest.mark.parametrize("market_cap,expected_count", [(None, 1), (Decimal("1000"), 2)])
+def test_api_portfolio_rebalance_dry_run_execute_and_conflicts(tmp_path, market_cap, expected_count):
     placed_orders = []
     spot_bal = [Decimal("-165572.69")]
     perp_pos = [Decimal("151490")]
@@ -267,7 +273,7 @@ def test_api_portfolio_rebalance_dry_run_execute_and_conflicts(tmp_path):
             ]
 
         async def get_instrument_meta(self, symbol, inst_type):
-            return _perp_meta(symbol) if inst_type == InstrumentType.PERP else _spot_meta(symbol, inst_type)
+            return replace(_perp_meta(symbol), max_market_size=market_cap) if inst_type == InstrumentType.PERP else _spot_meta(symbol, inst_type)
 
         async def place_order(self, req):
             placed_orders.append(req)
@@ -324,6 +330,7 @@ def test_api_portfolio_rebalance_dry_run_execute_and_conflicts(tmp_path):
         d = r_dry.json()
         assert d["executed"] is False and d["dry_run"] is True
         assert d["symbol"] == "WLFI-USDT-SWAP" and d["qty_base"] == "14080"
+        assert d["planned_order_count"] == expected_count
         assert placed_orders == []
 
         # Live execution: places market order, refreshes delta, clears unresolved block via patrol
@@ -332,10 +339,129 @@ def test_api_portfolio_rebalance_dry_run_execute_and_conflicts(tmp_path):
         e = r_exec.json()
         assert e["executed"] is True and e["order_status"] == "filled"
         assert e["qty_base"] == "14080" and Decimal(e["post_net_delta_base"]) == Decimal("-2.69")
-        assert len(placed_orders) == 1
+        assert len(placed_orders) == expected_count
+        assert e["order_count"] == expected_count
+        assert e["filled_qty_base"] == "14080"
+        assert len(set(e["client_order_ids"])) == expected_count
+        assert all(market_cap is None or o.qty_base / Decimal("10") <= market_cap for o in placed_orders)
         assert not rt.position_manager.has_unresolved_exposures()
 
         # Conflict check when an active task holds the symbol pair
         rt.supervisor._symbol_locks[("WLFI-USDT", "WLFI-USDT-SWAP")] = "active-task-1"
         r_conf = c.post(url, json={**payload, "dry_run": False})
         assert r_conf.status_code == 409
+
+        # A prior market order still awaiting settlement must block another click.
+        rt.supervisor._symbol_locks.clear()
+        spot_bal[0] -= Decimal("1000")
+        pending_order = _execution_state(placed_orders[-1], OrderStatus.OPEN, Decimal("0"))
+        gw.get_open_orders = AsyncMock(return_value=[pending_order])
+        r_pending = c.post(url, json={**payload, "dry_run": False})
+        assert r_pending.status_code == 409 and "等待成交" in r_pending.json()["detail"]
+        assert len(placed_orders) == expected_count
+
+
+def test_baby_market_limit_regression_and_exact_boundary():
+    meta = replace(_perp_meta("BABY-USDT-SWAP"), max_market_size=Decimal("34000"))
+    batches = rebalance_market_batches(Decimal("341830"), meta, Decimal("0.004913"))
+    assert batches == (Decimal("170920"), Decimal("170910"))
+    assert sum(batches) == Decimal("341830")
+    assert all(q / Decimal("10") <= Decimal("34000") for q in batches)
+    assert rebalance_market_batches(Decimal("340000"), meta, Decimal("0.004913")) == (Decimal("340000"),)
+
+
+@pytest.mark.parametrize("inst_type", [InstrumentType.SPOT, InstrumentType.MARGIN])
+@pytest.mark.parametrize("size,amount,expected", [("1000", "500", "500"), ("", "500", "500"), ("1000", "", "1000"), ("0", "0", None)])
+def test_okx_spot_market_limit_is_notional(inst_type, size, amount, expected):
+    meta = parse_okx_instrument_meta({
+        "instId": "BTC-USDT", "baseCcy": "BTC", "quoteCcy": "USDT",
+        "tickSz": "0.1", "lotSz": "0.00001", "minSz": "0.00001",
+        "maxMktSz": size, "maxMktAmt": amount,
+    }, inst_type)
+    assert meta.max_market_size is None
+    assert meta.max_market_notional == (Decimal(expected) if expected else None)
+    batches = rebalance_market_batches(Decimal("0.02"), meta, Decimal("100000"))
+    assert sum(batches) == Decimal("0.02")
+    assert all(expected is None or q * Decimal("100000") <= Decimal(expected) for q in batches)
+
+
+def test_market_batches_distribute_dust_and_reject_impossible_minimum():
+    meta = replace(_spot_meta(), min_size=Decimal("3"), min_notional=Decimal("0"), max_market_size=Decimal("10"))
+    assert rebalance_market_batches(Decimal("11"), meta, Decimal("1")) == (Decimal("6"), Decimal("5"))
+    with pytest.raises(ValueError, match="市价单上限"):
+        rebalance_market_batches(Decimal("11"), replace(meta, max_market_size=Decimal("2")), Decimal("1"))
+
+
+def _execution_request():
+    return OrderRequest(
+        client_order_id="template", venue=VenueId.OKX, symbol="WLFI-USDT-SWAP",
+        inst_type=InstrumentType.PERP, side=OrderSide.BUY, order_type=OrderType.MARKET,
+        qty_base=Decimal("200"), price=Decimal("1"), margin_mode=MarginMode.CROSS,
+    )
+
+
+def _execution_state(req, status=OrderStatus.FILLED, filled=None):
+    return OrderState(
+        client_order_id=req.client_order_id, exchange_order_id="ex-" + req.client_order_id,
+        venue=req.venue, symbol=req.symbol, inst_type=req.inst_type,
+        side=req.side, order_type=req.order_type, price=req.price, qty_base=req.qty_base,
+        filled_qty_base=req.qty_base if filled is None else filled, status=status,
+    )
+
+
+@pytest.mark.asyncio
+async def test_rebalance_waits_for_each_batch_before_next_submission():
+    events = []
+    requests = []
+
+    async def place(req):
+        events.append("place")
+        requests.append(req)
+        return _execution_state(req, OrderStatus.OPEN, Decimal("0"))
+
+    async def get_order(*args, **kwargs):
+        events.append("filled")
+        return _execution_state(requests[-1])
+
+    gw = SimpleNamespace(place_order=place, get_order=get_order)
+    result = await execute_rebalance_market(gw, _execution_request(), replace(_perp_meta(), max_market_size=Decimal("10")))
+    assert events == ["place", "filled", "place", "filled"]
+    assert result.filled_qty_base == Decimal("200") and result.status == "filled"
+    assert len({r.client_order_id for r in requests}) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["partial", "timeout", "lookup", "unknown_submit", "reject_submit"])
+async def test_rebalance_stops_on_partial_or_uncertain_execution(failure):
+    requests = []
+
+    async def place(req):
+        requests.append(req)
+        if failure in {"unknown_submit", "reject_submit"} and len(requests) == 2:
+            raise GatewayError("failed", outcome_unknown=failure == "unknown_submit")
+        if failure == "partial":
+            return _execution_state(req, OrderStatus.CANCELED, Decimal("50"))
+        if failure in {"timeout", "lookup"}:
+            return _execution_state(req, OrderStatus.OPEN, Decimal("0"))
+        return _execution_state(req)
+
+    async def get_order(*args, **kwargs):
+        if failure == "lookup":
+            raise GatewayError("query failed")
+        return _execution_state(requests[-1], OrderStatus.OPEN, Decimal("0"))
+
+    gw = SimpleNamespace(place_order=place, get_order=get_order)
+    result = await execute_rebalance_market(
+        gw, _execution_request(), replace(_perp_meta(), max_market_size=Decimal("10")),
+        settlement_timeout_sec=0.01, poll_interval_sec=0.001,
+    )
+    assert result.warning and result.status != "filled"
+    assert len(requests) == (2 if failure in {"unknown_submit", "reject_submit"} else 1)
+
+
+@pytest.mark.asyncio
+async def test_rebalance_does_not_retry_initial_ambiguous_write():
+    gw = SimpleNamespace(place_order=AsyncMock(side_effect=GatewayError("timeout", outcome_unknown=True)))
+    with pytest.raises(GatewayError):
+        await execute_rebalance_market(gw, _execution_request(), _perp_meta())
+    assert gw.place_order.await_count == 1

@@ -255,6 +255,13 @@ def parse_okx_instrument_meta(raw: dict[str, Any], inst_type: InstrumentType) ->
         ct_val = Decimal("1")
     base_ccy = raw.get("ctValCcy") or raw.get("baseCcy") or ""
     quote_ccy = raw.get("settleCcy") or raw.get("quoteCcy") or ""
+    market_size = Decimal(raw["maxMktSz"]) if raw.get("maxMktSz") else None
+    # OKX SPOT/MARGIN maxMktSz is an amount in USDT, SWAP is contracts.
+    market_amounts = [
+        Decimal(str(value))
+        for value in (raw.get("maxMktAmt"), market_size if not is_contract else None)
+        if value not in (None, "") and Decimal(str(value)) > 0
+    ] if not is_contract else []
 
     return InstrumentMeta(
         venue=VenueId.OKX,
@@ -268,7 +275,8 @@ def parse_okx_instrument_meta(raw: dict[str, Any], inst_type: InstrumentType) ->
         min_notional=Decimal("0"),
         is_contract=is_contract,
         contract_val=ct_val,
-        max_market_size=Decimal(raw["maxMktSz"]) if raw.get("maxMktSz") else None,
+        max_market_size=market_size if is_contract else None,
+        max_market_notional=min(market_amounts) if market_amounts else None,
     )
 
 

@@ -1931,7 +1931,7 @@
                 `交易标的: ${preview.symbol} (${sideTxt} ${preview.qty_base}, 约 ${preview.estimated_notional_usdt} U)\n` +
                 `当前净敞口: ${preview.current_net_delta_base} (${preview.current_net_delta_usdt} U)\n` +
                 `预计拉平后: ${preview.projected_net_delta_base} (${preview.projected_net_delta_usdt} U)\n\n` +
-                `确认以市价单立即执行？`
+                `确认以市价单立即执行？共 ${preview.planned_order_count ?? 1} 笔，逐笔确认成交。`
             );
             if (!ok) return;
             const res = await apiFetch(withVenue("/api/portfolio/rebalance"), {
@@ -1944,10 +1944,17 @@
                 dry_run: false,
               }),
             });
-            showToast(
-              `${modeLabel}已执行 (${res.action_label} ${res.qty_base})，拉平后净敞口 ${res.post_net_delta_base ?? res.projected_net_delta_base}`,
-              "success"
-            );
+            if (res.warning || res.order_status !== "filled") {
+              showToast(
+                `${modeLabel}已成交 ${res.filled_qty_base ?? "0"}，${res.warning ?? "订单等待成交确认"}`,
+                "error"
+              );
+            } else {
+              showToast(
+                `${modeLabel}已执行 ${res.order_count ?? 1} 笔 (${res.action_label} ${res.filled_qty_base ?? res.qty_base})，拉平后净敞口 ${res.post_net_delta_base ?? res.projected_net_delta_base}`,
+                "success"
+              );
+            }
             await Promise.all([
               loadPortfolio(true),
               loadAccountCapital(true),

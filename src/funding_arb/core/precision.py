@@ -120,3 +120,35 @@ def compute_net_fill_delta(
     if compensate_base_fee and fill.fee_ccy.upper() == base_ccy.upper():
         return gross_signed - fill.fee
     return gross_signed
+
+
+def rebalance_market_batches(
+    qty_base: Decimal, meta: InstrumentMeta, ref_price: Decimal,
+) -> tuple[Decimal, ...]:
+    """Split into valid market sizes, distributing lots to avoid a dust last order."""
+    size, _ = base_qty_to_exchange_size(qty_base, meta, ref_price=ref_price)
+    cap = size
+    if meta.max_market_size is not None and meta.max_market_size > Decimal("0"):
+        cap = min(cap, meta.max_market_size)
+    if meta.max_market_notional is not None and meta.max_market_notional > Decimal("0"):
+        if ref_price <= Decimal("0"):
+            raise ValueError("无法获取有效参考价格，禁止拆分市价单")
+        # Leave 1% room for price movement between quote and submission.
+        cap_base = meta.max_market_notional * Decimal("0.99") / ref_price
+        cap = min(cap, cap_base / meta.contract_val if meta.is_contract else cap_base)
+    cap = truncate_to_step(cap, meta.lot_size)
+    if cap < meta.min_size or cap <= Decimal("0"):
+        raise ValueError("市价单上限低于最小下单数量，无法执行拉平")
+    count = int((size / cap).to_integral_value(rounding=ROUND_CEILING))
+    lots, extra = divmod(int(size / meta.lot_size), count)
+    multiplier = meta.contract_val if meta.is_contract else Decimal("1")
+    batches = tuple(
+        (Decimal(lots) + (1 if i < extra else 0)) * meta.lot_size * multiplier
+        for i in range(count)
+    )
+    for qty in batches:
+        try:
+            base_qty_to_exchange_size(qty, meta, ref_price=ref_price)
+        except PrecisionConstraintError as exc:
+            raise ValueError(f"市价单分批数量低于最小下单门槛: {exc}") from exc
+    return batches

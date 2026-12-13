@@ -48,8 +48,10 @@ from funding_arb.core.enums import (
 )
 from funding_arb.core.events import AsyncEventBus
 from funding_arb.core.exceptions import ConfigValidationError, GatewayError, PreTradeCheckError
+from funding_arb.core.precision import rebalance_market_batches
 from funding_arb.core.types import OrderRequest, SnipeTaskRecord, extract_base_ccy, now_ms
 from funding_arb.execution.engine import ArbitrageExecutionEngine
+from funding_arb.execution.rebalance import execute_rebalance_market
 from funding_arb.execution.hedge_metrics import HedgeLatencyTracker, SnipeLatencyTracker
 from funding_arb.execution.snipe_engine import BorrowSnipeEngine
 from funding_arb.execution.spot_borrow import SpotBorrowQueue
@@ -1900,6 +1902,8 @@ def create_app(
                     perp_meta=perp_meta,
                     ref_price=ref_price,
                 )
+                leg_meta = perp_meta if plan.inst_type == InstrumentType.PERP else spot_meta
+                batches = rebalance_market_batches(plan.qty_base, leg_meta, plan.ref_price)
                 if payload.dry_run:
                     return PortfolioRebalanceResponse(
                         executed=False,
@@ -1921,8 +1925,15 @@ def create_app(
                         current_net_delta_usdt=quantize_str(plan.current_net_delta_usdt, 2) or "0",
                         projected_net_delta_base=dec_to_str(plan.projected_net_delta_base) or "0",
                         projected_net_delta_usdt=quantize_str(plan.projected_net_delta_usdt, 2) or "0",
+                        planned_order_count=len(batches),
+                        batch_qty_base=[dec_to_str(q) or "0" for q in batches],
                     )
 
+                get_open = getattr(gw, "get_open_orders", None)
+                if callable(get_open):
+                    pending = await get_open(plan.symbol, plan.inst_type)
+                    if any(o.client_order_id.startswith("rbl") for o in pending):
+                        raise HTTPException(status_code=409, detail="已有拉平订单等待成交，请待成交确认后再操作")
                 req = OrderRequest(
                     client_order_id=f"rbl{uuid4().hex[:20]}",
                     venue=rt.venue,
@@ -1937,10 +1948,12 @@ def create_app(
                     auto_borrow_repay=plan.auto_borrow_repay,
                     tag="arbrebal",
                 )
-                ord_state = await gw.place_order(req)
+                execution = await execute_rebalance_market(gw, req, leg_meta)
+                ord_state = execution.orders[-1]
 
-                post_net_delta_base = plan.projected_net_delta_base
-                post_net_delta_usdt = plan.projected_net_delta_usdt
+                signed_filled = execution.filled_qty_base if plan.side.value == "buy" else -execution.filled_qty_base
+                post_net_delta_base = plan.current_net_delta_base + signed_filled
+                post_net_delta_usdt = post_net_delta_base * plan.ref_price
                 if callable(get_hb) and callable(get_pos):
                     with suppress(Exception):
                         (_, post_bals), post_pos = await asyncio.gather(get_hb(), get_pos())
@@ -1985,10 +1998,16 @@ def create_app(
                 projected_net_delta_usdt=quantize_str(plan.projected_net_delta_usdt, 2) or "0",
                 client_order_id=ord_state.client_order_id,
                 exchange_order_id=ord_state.exchange_order_id or None,
-                order_status=ord_state.status.value,
-                filled_qty_base=dec_to_str(ord_state.filled_qty_base),
+                order_status=execution.status,
+                filled_qty_base=dec_to_str(execution.filled_qty_base),
                 post_net_delta_base=dec_to_str(post_net_delta_base),
                 post_net_delta_usdt=quantize_str(post_net_delta_usdt, 2),
+                planned_order_count=len(batches),
+                batch_qty_base=[dec_to_str(q) or "0" for q in batches],
+                order_count=len(execution.orders),
+                client_order_ids=[o.client_order_id for o in execution.orders],
+                exchange_order_ids=[o.exchange_order_id for o in execution.orders if o.exchange_order_id],
+                warning=execution.warning,
             )
         except (TaskConflictError, SymbolConflictError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
