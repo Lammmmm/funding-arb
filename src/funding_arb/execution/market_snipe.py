@@ -1478,6 +1478,31 @@ class MarketSnipeEngine:
         await self._drain(t)
         await self._release_inflight_if_settled(t, positions_changed=True)
 
+    @staticmethod
+    def _is_sibling_sampling_wait(exc: Exception) -> bool:
+        return "启动采样" in str(exc)
+
+    async def _wait_sampling(self, t) -> None:
+        if t.control != "run" or t.hedge_failed:
+            return
+        had_burst_fills = (
+            callable(getattr(self.risk, "has_unsettled_burst_fills", None))
+            and self.risk.has_unsettled_burst_fills(t)
+        )
+        if not had_burst_fills and not t.pending and not t.acc.in_flight_hedge_qty_base:
+            unfilled_fn = getattr(self.risk, "release_unfilled_inflight", None)
+            if callable(unfilled_fn):
+                await unfilled_fn(t)
+            else:
+                await self._release_inflight_if_settled(t, positions_changed=False)
+        else:
+            await self._release_inflight_if_settled(t, positions_changed=had_burst_fills)
+        wait_entry = getattr(self.risk, "wait_entry", None)
+        if callable(wait_entry):
+            await wait_entry(t)
+        else:
+            await self._wait(t, 100)
+
     async def _wait_depth(self, t, exc):
         if t.control != "run" or t.hedge_failed:
             return
@@ -1685,7 +1710,10 @@ class MarketSnipeEngine:
                     await self._wait_reconciliation(t, exc)
                     continue
                 except (InsufficientDepth, StaleMarketDataError) as exc:
-                    await self._wait_depth(t, exc)
+                    if self._is_sibling_sampling_wait(exc):
+                        await self._wait_sampling(t)
+                    else:
+                        await self._wait_depth(t, exc)
                     continue
                 if admission is None:
                     continue
@@ -1699,7 +1727,10 @@ class MarketSnipeEngine:
                     )
                 except (InsufficientDepth, StaleMarketDataError) as exc:
                     t.last_capture_ms = now_ms() - started
-                    await self._wait_depth(t, exc)
+                    if self._is_sibling_sampling_wait(exc):
+                        await self._wait_sampling(t)
+                    else:
+                        await self._wait_depth(t, exc)
                     continue
                 except GatewayError as exc:
                     t.last_capture_ms = now_ms() - started
@@ -1707,7 +1738,10 @@ class MarketSnipeEngine:
                         await self._wait_reconciliation(t, exc)
                         continue
                     if exc.code == "LOCAL_DEPTH_WAIT" and not exc.outcome_unknown:
-                        await self._wait_depth(t, exc)
+                        if self._is_sibling_sampling_wait(exc):
+                            await self._wait_sampling(t)
+                        else:
+                            await self._wait_depth(t, exc)
                         continue
                     if inventory_exhausted(exc):
                         t.next_batch = INITIAL_BATCH

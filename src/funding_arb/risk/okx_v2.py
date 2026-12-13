@@ -16,6 +16,7 @@ from funding_arb.risk.v2 import ONE, ZERO, Coin, Frame, Tier
 
 D = Decimal
 RULE_TTL_MS = 20000
+MARKET_SNIPE_RULE_TTL_MS = 120000
 _RULE_CACHES: dict[tuple[str, bool, str], dict] = {}
 
 
@@ -71,6 +72,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
     """Read the account and target limits in USD using the USDT/USD index."""
 
     cache = _rule_cache(gw)
+    rule_ttl_ms = MARKET_SNIPE_RULE_TTL_MS if market_snipe else RULE_TTL_MS
 
     async def fetch(path, params):
         for delay in (2, 4, None):
@@ -92,7 +94,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         key = (path, tuple(sorted(params.items())))
         entry = cache.get(key)
         monotonic_ms = time.monotonic_ns() // 1_000_000
-        if entry is not None and 0 <= monotonic_ms - entry[0] < RULE_TTL_MS:
+        if entry is not None and 0 <= monotonic_ms - entry[0] < rule_ttl_ms:
             return deepcopy(entry[1])
         pending_key = ("pending", asyncio.get_running_loop(), key)
         job = cache.get(pending_key)

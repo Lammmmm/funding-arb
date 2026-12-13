@@ -25,6 +25,7 @@ from funding_arb.risk.v2 import Evaluator
 
 D = Decimal
 ZERO = D("0")
+IDLE_REFRESH_MS = 15000
 
 
 class MarketSnipeRisk:
@@ -166,7 +167,7 @@ class MarketSnipeRisk:
         if f.ts_ms < released or (f.ts_ms == released and not same_ms_fresh):
             return False, None
         in_burst = t.spot_notional > baseline or bool(t.pending or t.acc.in_flight_hedge_qty_base)
-        if not allow_stale_collected_idle and not in_burst and not 0 <= now - collected <= 10000:
+        if not allow_stale_collected_idle and not in_burst and not 0 <= now - collected <= IDLE_REFRESH_MS:
             return False, None
         return True, (f, usd, baseline, collected, sampled_rev)
 
@@ -184,7 +185,7 @@ class MarketSnipeRisk:
         if ok and t.task_id in self._fitted_tasks:
             f, usd, baseline, collected, _ = unpacked
             in_burst = t.spot_notional > baseline or bool(t.pending or t.acc.in_flight_hedge_qty_base)
-            if not in_burst and now_ms() - collected > 10000:
+            if not in_burst and now_ms() - collected > IDLE_REFRESH_MS:
                 f, usd, _ = await self._frame(t, force=True)
                 target = next(c for c in f.coins if c.symbol == t.ccy)
                 t.entry_fee_rate = max(ZERO, target.fee)
@@ -395,6 +396,7 @@ class MarketSnipeRisk:
                 await asyncio.to_thread(
                     self.ledger.release, t.task_id, now_ms(), positions_changed=False
                 )
+            t.rates["inflight_reserved_usdt"] = "0"
 
     async def release_inflight(self, t, *, positions_changed: bool = True) -> None:
         """Release settled in-flight batch reservation while preserving coin & executor locks."""
@@ -423,6 +425,7 @@ class MarketSnipeRisk:
                     now_ms(),
                     positions_changed=positions_changed,
                 )
+            t.rates["inflight_reserved_usdt"] = "0"
 
     async def _admit_with_frame(
         self, t, f, usd, baseline_spot, batch_usdt, net_basis, spot_price, *, allow_tier_fit: bool

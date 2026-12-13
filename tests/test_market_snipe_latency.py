@@ -519,3 +519,183 @@ async def test_multi_coin_51008_retries_preserve_hot_frames_no_rest_storm(tmp_pa
     assert ledger.snapshot()['revision'] == rev_initial
     for t in tasks:
         ledger.unlock_executor(t.task_id)
+
+
+@pytest.mark.asyncio
+async def test_sibling_sampling_waits_without_false_waiting_depth(tmp_path):
+    import time
+
+    from funding_arb.core.exceptions import StaleMarketDataError
+
+    engine, _, task, risk = await setup(tmp_path, '500')
+    task.request = task.request.model_copy(update={'retry_interval_ms': 1000})
+    statuses = []
+    orig_notify = engine._notify
+    unfilled_calls = 0
+    wait_entry_calls = 0
+    validate_calls = 0
+    sampling_owner = None
+
+    def track_notify(t):
+        statuses.append(t.status)
+        orig_notify(t)
+
+    async def release_unfilled(t):
+        nonlocal unfilled_calls
+        unfilled_calls += 1
+
+    async def wait_entry(t):
+        nonlocal wait_entry_calls
+        wait_entry_calls += 1
+        while sampling_owner is not None:
+            await asyncio.sleep(0.01)
+
+    async def release_sibling():
+        nonlocal sampling_owner
+        await asyncio.sleep(0.05)
+        sampling_owner = None
+
+    releaser = None
+
+    def fake_validate(t, spot, perp):
+        nonlocal validate_calls, sampling_owner, releaser
+        validate_calls += 1
+        if validate_calls == 1:
+            sampling_owner = 'sibling-task'
+            releaser = asyncio.create_task(release_sibling())
+            raise StaleMarketDataError('其他循环任务正在启动采样，等待采样完成后自动继续')
+
+    engine._notify = track_notify
+    risk.release_unfilled_inflight = release_unfilled
+    risk.wait_entry = wait_entry
+    risk.validate_entry = fake_validate
+    t0 = time.perf_counter()
+    try:
+        await engine.control(task.task_id, 'start')
+        snap = await finish_task(engine, task)
+        elapsed_s = time.perf_counter() - t0
+        assert releaser is not None
+        await releaser
+        assert snap['status'] == 'completed'
+        assert task.depth_wait_count == 0
+        assert 'waiting_depth' not in statuses
+        assert validate_calls >= 2
+        assert unfilled_calls >= 1
+        assert wait_entry_calls >= 2
+        assert elapsed_s < 0.8, f'sibling sampling wait hit retry sleep penalty: {elapsed_s:.3f}s'
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_release_unfilled_and_settled_inflight_resets_ui_reserved_usdt(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from test_risk_v2 import coin, frame
+
+    from funding_arb.core.types import now_ms
+    from funding_arb.risk.global_risk import (
+        CapitalReservationManager,
+        GlobalCapitalRiskGate,
+        GlobalRiskConfig,
+    )
+    from funding_arb.risk.ledger import RiskLedger
+    from funding_arb.risk.market_snipe import MarketSnipeRisk
+    from funding_arb.risk.v2 import Tier
+
+    ledger = RiskLedger(tmp_path / 'ui-reset-risk.sqlite3')
+    reservations = CapitalReservationManager()
+    cfg = GlobalRiskConfig()
+    gate = GlobalCapitalRiskGate(
+        reservations=reservations, risk_config_provider=lambda: cfg, v2_risk_ledger=ledger
+    )
+    risk = MarketSnipeRisk(gate=gate, reservations=reservations, risk_config_provider=lambda: cfg)
+
+    async def read_once(*args, **kwargs):
+        ts = now_ms()
+        c = replace(
+            coin('SOL', '0'),
+            perp_lever=D('10'),
+            spot_lever=D('10'),
+            perp_tiers=(Tier(D('1000'), D('0.01'), D('0.05'), D('10')),),
+            margin_tiers=(Tier(D('1000'), D('0.02'), D('0.10'), D('10')),),
+            funding_apr=D('-300'),
+            borrow_apr=D('5'),
+        )
+        return (
+            replace(
+                frame(),
+                equity=D('100000'),
+                available=D('90000'),
+                imr=D('1000'),
+                mmr=D('200'),
+                mm=D('500'),
+                coins=(c,),
+                ts_ms=ts,
+                balance_ts=ts,
+                borrow_cap=D('50000'),
+                book_cap=D('5000'),
+                exchange_cap=D('5000'),
+                free_cash=D('90000'),
+                minimum_usd=D('1'),
+                swap_max_size_usd=D('5000'),
+                order_size_cap_usd=D('5000'),
+            ),
+            D('1'),
+        )
+
+    monkeypatch.setattr('funding_arb.risk.market_snipe.read_frame', read_once)
+
+    task = SimpleNamespace(
+        task_id='sn-ui-reset',
+        ccy='SOL',
+        spot_symbol='SOL-USDT',
+        perp_symbol='SOL-USDT-SWAP',
+        request=SimpleNamespace(
+            target_notional_usdt=D('2000'),
+            max_slippage_bps=D('20'),
+            auto_fit_leverage=False,
+        ),
+        status='waiting_inventory',
+        control='run',
+        spot_notional=D('0'),
+        hedged_notional=D('0'),
+        activity_version=1,
+        pending={},
+        hedge_failed=False,
+        perp_meta=None,
+        ref_price=D('100'),
+        entry_fee_rate=D('0'),
+        rates={},
+        acc=SimpleNamespace(
+            in_flight_hedge_qty_base=D('0'),
+            confirmed_net_exposure_base=D('0'),
+        ),
+        gw=SimpleNamespace(
+            get_funding_snapshot=AsyncMock(
+                return_value=SimpleNamespace(funding_rate=D('-0.001'), interval_hours=D('2'))
+            )
+        ),
+        set_phase=lambda msg: None,
+    )
+
+    risk.acquire_task(task)
+    await risk.prepare(task)
+    await risk.authorize(task, D('500'), D('0'), D('100'), D('100'))
+    assert task.rates['inflight_reserved_usdt'] == '500'
+    rev_before = ledger.snapshot()['revision']
+
+    await risk.release_unfilled_inflight(task)
+    assert task.rates['inflight_reserved_usdt'] == '0'
+    assert ledger.snapshot()['revision'] == rev_before
+    assert ledger.other_reserved_usd() == D('0')
+
+    await risk.authorize(task, D('500'), D('0'), D('100'), D('100'))
+    assert task.rates['inflight_reserved_usdt'] == '500'
+
+    await risk.release_inflight(task, positions_changed=True)
+    assert task.rates['inflight_reserved_usdt'] == '0'
+    assert ledger.other_reserved_usd() == D('0')
+    ledger.unlock_executor(task.task_id)
