@@ -479,11 +479,12 @@ def build_daily_arbitrage_report(
     lev_str = f"{fmt_num(arb_lev_d, digits=2)}x" if arb_lev_d is not None else "未获取"
     arb_size_seg = f"（套利规模 ${fmt_num(total_arb_d, digits=2)}）" if total_arb_d is not None else ""
 
+    equity_str = f"${fmt_num(account_equity_usd, digits=2)}" if account_equity_usd is not None else "未获取"
     lines.extend(
         [
             "",
             f"🛡️ 账户风控（{stamp(generated)[11:16]} 北京时间｜状态：{labels.get(safety_level, '未确认')}）",
-            f"• 账户净权益：${fmt_num(account_equity_usd, digits=2) if account_equity_usd is not None else '未获取'}{avail_seg}{imr_seg}",
+            f"• 账户净权益：{equity_str}{avail_seg}{imr_seg}",
             f"• 账户总杠杆：{lev_str}{arb_size_seg}",
             f"• 当前 MM：{mm_pct_str}",
         ]
