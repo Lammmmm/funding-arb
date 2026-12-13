@@ -586,6 +586,7 @@ class PortfolioPairResponse(BaseModel):
     is_rate_inverted: bool = False
     arb_notional_usdt: str
     recommended_close_qty_base: str
+    position_created_ts_ms: int | None = None
     spot_price: str | None = None
     perp_price: str | None = None
     premium_pct: str | None = None

@@ -74,10 +74,11 @@ def test_reported_example_keeps_net_income_when_basis_is_missing():
     assert result["net_profit_usd"] == "25.3980"
     assert result["daily_roe_pct"] == "0.2537"
     assert result["basis_pnl_usd"] is None
-    assert "前一日收支净额：+25.3980 USDT" in result["text"]
-    assert "风险等级：预警" in result["text"]
+    assert "昨日净赚：+25.40 USDT" in result["text"]
+    assert "状态：预警" in result["text"]
     assert "warning" not in result["text"]
-    assert "北京时间" in result["text"] and "非账户净值ROE" in result["text"]
+    assert "北京时间" in result["text"]
+    assert "518%（5.18x" in result["text"]
     assert result["net_profit_scope"] == "funding_less_paid_interest_and_system_fees"
     assert "未确认：持仓开仓基差或实时价格" in result["data_note"]
 
@@ -91,7 +92,7 @@ def test_lifetime_basis_never_changes_period_profit_and_refunds_keep_their_sign(
     )
     assert result["net_profit_usd"] == "-0.5000"
     assert result["basis_pnl_usd"] == "500.0000"
-    assert "前一日收支净额：-0.5000 USDT" in result["text"]
+    assert "昨日净赚：-0.50 USDT" in result["text"]
     assert "--" not in result["text"] and "-0.0000" not in result["text"]
     assert report(account_equity_usd=None)["daily_roe_pct"] is None
     assert report(realized_funding_usd=None)["net_profit_usd"] is None
@@ -330,15 +331,37 @@ def test_daily_notification_contains_the_generated_report_and_risk_severity(
         assert sent["title"] == "OKX 资金费率套利每日报告"
         assert sent["severity"] == severity
         assert sent["message"] == response.json()["report"]["text"]
-        assert "前一日收支净额：+25.3980 USDT" in sent["message"]
+        assert "昨日净赚：+25.40 USDT" in sent["message"]
 
 
-def test_long_data_explanation_does_not_break_notification_size():
-    result = report(data_note="暂未取得完整开仓历史；" * 600)
+def test_long_report_does_not_break_notification_size():
+    many_coins = [
+        {
+            "base_ccy": f"COIN{i:02d}_" + "X" * 40,
+            "funding": D("10"),
+            "interest": D("2"),
+            "fees": D("1"),
+        }
+        for i in range(15)
+    ]
+    many_pos = [
+        {
+            "base_ccy": f"POS{i:02d}_" + "Y" * 400,
+            "direction": "negative",
+            "arb_notional_usdt": D("1000"),
+            "opened_ts_ms": REF - 3_600_000,
+        }
+        for i in range(15)
+    ]
+    result = report(
+        per_coin=many_coins,
+        positions=many_pos,
+        data_note="暂未取得完整开仓历史；" * 600,
+    )
     assert len(result["text"]) <= 3500
     assert "明细已省略" in result["text"]
     assert len(result["data_note"]) > 3500
-    assert "前一日收支净额：+25.3980 USDT" in result["text"]
+    assert "昨日净赚：+25.40 USDT" in result["text"]
 
 
 @pytest.mark.asyncio
@@ -460,7 +483,7 @@ async def test_closed_asset_interest_gets_one_public_reference_price(venue, symb
     assert result["total_income_usd"] == "10.1250"
     assert result["total_expense_usd"] == "0.5000"
     assert "ADA 已补查当前现货参考价 0.25 USDT" in result["data_note"]
-    assert "非稳定币借息按生成时现货参考价折算" in result["text"]
+    assert "ADA" in result["text"]
 
 
 @pytest.mark.asyncio
@@ -521,3 +544,145 @@ async def test_unconfigured_account_never_becomes_a_zero_profit_account():
     result = await collect_daily_report(pf, state_store=store, ref_ts_ms=REF)
     assert result["account_equity_usd"] is None and result["daily_roe_pct"] is None
     assert result["net_profit_usd"] is None and result["basis_pnl_usd"] is None
+
+
+def test_concise_daily_report_hides_zero_coins_and_shows_duration_leverage_mm_headroom():
+    # Active positions with varying holding durations; historic coins with zero activity must be hidden.
+    per_coin = [
+        {"base_ccy": "ALGO", "funding": D("0"), "interest": D("0"), "fees": D("0"), "total_income_usd": D("0"), "total_expense_usd": D("0")},
+        {"base_ccy": "OKB", "funding": D("0"), "interest": D("0"), "fees": D("0"), "total_income_usd": D("0"), "total_expense_usd": D("0")},
+        {"base_ccy": "APE", "funding": D("37.8524"), "interest": D("21.2236"), "fees": D("0")},
+        {"base_ccy": "WLFI", "funding": D("27.7967"), "interest": D("6.9555"), "fees": D("0")},
+        {"base_ccy": "BERA", "funding": D("0"), "interest": D("3.6239"), "fees": D("0")},
+        {"base_ccy": "BABY", "funding": D("0"), "interest": D("0"), "fees": D("0"), "total_income_usd": D("0"), "total_expense_usd": D("0")},
+    ]
+    positions = [
+        {
+            "base_ccy": "APE",
+            "direction": "negative",
+            "arb_notional_usdt": D("8500"),
+            "net_apr_pct": D("42.5"),
+            "is_rate_inverted": False,
+            "opened_ts_ms": REF - (3 * 86_400_000 + 14 * 3_600_000),  # 3天14小时
+        },
+        {
+            "base_ccy": "WLFI",
+            "direction": "negative",
+            "arb_notional_usdt": D("5200"),
+            "net_apr_pct": D("38.1"),
+            "is_rate_inverted": False,
+            "opened_ts_ms": REF - (5 * 3_600_000 + 25 * 60_000),  # 5小时25分
+        },
+        {
+            "base_ccy": "BERA",
+            "direction": "negative",
+            "arb_notional_usdt": D("2640"),
+            "net_apr_pct": D("-12.0"),
+            "is_rate_inverted": True,
+            "opened_ts_ms": REF - 40 * 60_000,  # 40分钟
+        },
+    ]
+    res = build_daily_arbitrage_report(
+        account_equity_usd=D("20051.12"),
+        margin_ratio=D("9.59"),
+        safety_level="safe",
+        positions=positions,
+        realized_funding_usd=D("65.6491"),
+        realized_interest_usd=D("31.8030"),
+        trading_cost_usd=D("2.6476"),
+        basis_pnl_usd=None,
+        data_note="APE 持仓基差未确认：ValueError（本地双腿成交数量不足以覆盖当前仓位）",
+        per_coin=per_coin,
+        risk_reasons=["维持保证金率 9.59x、IMR占用 22.4%、极端压测均处于安全阈值内"],
+        available_margin_usd="15561.40",
+        arb_leverage="0.89",
+        net_delta_usd="-25.94",
+        imr_utilization_pct="22.4",
+        total_arb_notional_usd="17840",
+        weighted_net_apr_pct="35.2",
+        mm_floor=D("5.0"),
+        mm_headroom_mmr_usd=D("1918.23"),
+        mm_headroom_arb_usdt=D("30691.68"),
+        mm_headroom_mmr_rate_pct=D("6.25"),
+        generated_ts_ms=REF,
+        period_start_ts_ms=START,
+        period_end_ts_ms=END,
+    )
+    txt = res["text"]
+    assert "昨日净赚：+31.20 USDT" in txt
+    assert "WLFI：+20.84 U" in txt and "APE：+16.63 U" in txt and "BERA：-3.62 U" in txt
+    # Contributors sorted highest net first
+    assert txt.index("WLFI：") < txt.index("APE：") < txt.index("BERA：")
+    # Zero-activity coins and noisy boilerplate/ValueError omitted from Telegram text
+    assert "ALGO" not in txt and "OKB" not in txt and "ValueError" not in txt and "口径：" not in txt
+    # Holding durations & inverted warning
+    assert "已持 3天14小时" in txt and "已持 5小时25分" in txt and "已持 40分钟" in txt and "⚠️倒挂" in txt
+    # Leverage, MM, and headroom to 500% MM
+    assert "账户总杠杆：0.89x" in txt
+    assert "当前 MM：959%（9.59x，底线 500%）" in txt
+    assert "距 500% MM 还可套：约 $30,692 U" in txt
+    # Audit fields remain intact in JSON
+    assert res["mm_headroom_arb_usdt"] == "30691.68"
+    assert len(res["per_coin"]) == 6
+
+
+@pytest.mark.asyncio
+async def test_collect_daily_report_prefers_okx_ctime_and_computes_mm_headroom(tmp_path, monkeypatch):
+    monkeypatch.setenv("FUNDING_ARB_OKX_RISK_DB", str(tmp_path / "risk-daily.sqlite3"))
+    from funding_arb.core.enums import MarginMode
+    from funding_arb.core.types import InstrumentMeta
+    from funding_arb.gateways.okx.mapper import parse_okx_swap_position
+
+    meta = InstrumentMeta(
+        venue=VenueId.OKX,
+        symbol="APE-USDT-SWAP",
+        inst_type=InstrumentType.PERP,
+        base_ccy="APE",
+        quote_ccy="USDT",
+        tick_size=D("0.0001"),
+        lot_size=D("1"),
+        min_size=D("1"),
+        min_notional=D("1"),
+        is_contract=True,
+        contract_val=D("10"),
+    )
+    c_ts = REF - (2 * 86_400_000 + 3 * 3_600_000)  # 2天3小时 ago
+    pos = parse_okx_swap_position(
+        {
+            "instId": "APE-USDT-SWAP",
+            "posSide": "net",
+            "pos": "100",
+            "avgPx": "1.0",
+            "markPx": "1.0",
+            "upl": "0",
+            "lever": "10",
+            "mgnMode": MarginMode.CROSS.value,
+            "cTime": str(c_ts),
+            "uTime": str(REF - 1000),
+            "notionalUsd": "1000",
+            "imr": "100",
+            "mmr": "10",
+        },
+        meta,
+    )
+    assert pos is not None and pos.created_ts_ms == c_ts
+
+    pf = Portfolio()
+    pf.pair.position_created_ts_ms = c_ts
+    pf.pair.arb_notional_usdt = "3000"
+    pf.pair.net_apr_pct = "45.0"
+    pf.pair.is_rate_inverted = False
+    pf.snapshot.capital_monitor.adjusted_equity_usd = "20000"
+    pf.snapshot.capital_monitor.maintenance_margin_usd = "2000"
+    pf.snapshot.capital_monitor.empirical_portfolio_mmr_pct = "5.00"
+    pf.snapshot.capital_monitor.imr_utilization_pct = "15.0"
+    pf.snapshot.capital_monitor.total_arb_notional_usd = "3000"
+    pf.snapshot.weighted_net_apr_pct = "45.0"
+    store = SimpleNamespace(load_fills_since=AsyncMock(return_value=[]))
+
+    res = await collect_daily_report(pf, state_store=store, ref_ts_ms=REF)
+    # adj_eq=20000, mm_floor=5.0 -> budget MMR=4000, used=2000 -> rem MMR=2000 / 5% = 40000 U
+    assert D(res["mm_headroom_mmr_usd"]) == D("2000.00")
+    assert D(res["mm_headroom_arb_usdt"]) == D("40000.00")
+    assert "已持 2天3小时" in res["text"]
+    assert "距 500% MM 还可套：约 $40,000 U" in res["text"]

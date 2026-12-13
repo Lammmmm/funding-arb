@@ -8,6 +8,7 @@ from typing import Any
 from funding_arb.core.enums import ArbDirection, InstrumentType
 from funding_arb.core.types import extract_base_ccy, now_ms
 from funding_arb.monitor.alerts_v2 import build_daily_arbitrage_report, previous_beijing_day_window
+from funding_arb.risk.ledger import RiskLedger
 from funding_arb.strategy.premium import compute_basis_pnl_usdt
 
 _ZERO = Decimal("0")
@@ -21,6 +22,13 @@ def _decimal(raw: Any) -> Decimal:
     if not value.is_finite():
         raise ValueError("数值非有限值")
     return value
+
+
+def _opt_decimal(raw: Any) -> Decimal | None:
+    try:
+        return _decimal(raw)
+    except (ValueError, InvalidOperation):
+        return None
 
 
 async def _bills(gateway: Any, kind: str, start: int, end: int) -> list[dict]:
@@ -258,7 +266,23 @@ async def collect_daily_report(
     basis_by_ccy: dict[str, Decimal | None] = {}
     position_rows: list[dict] = []
     for ccy, pair in pairs.items():
-        row = {"base_ccy": ccy, "direction": pair.direction, "net_delta_usdt": pair.net_delta_usdt}
+        pos_created_ts = getattr(pair, "position_created_ts_ms", None)
+        opened_ts_ms = (
+            int(pos_created_ts)
+            if isinstance(pos_created_ts, int) and 0 < pos_created_ts <= generated
+            else None
+        )
+        detail = None
+        row: dict[str, Any] = {
+            "base_ccy": ccy,
+            "direction": pair.direction,
+            "net_delta_usdt": pair.net_delta_usdt,
+            "arb_notional_usdt": getattr(pair, "arb_notional_usdt", None),
+            "net_apr_pct": getattr(pair, "net_apr_pct", None),
+            "is_rate_inverted": bool(getattr(pair, "is_rate_inverted", False)),
+            "opened_ts_ms": opened_ts_ms,
+            "holding_hours": None,
+        }
         basis_by_ccy[ccy] = None
         try:
             spot_qty, perp_qty = _decimal(pair.spot_base), _decimal(pair.perp_base)
@@ -303,6 +327,13 @@ async def collect_daily_report(
                 )
         except Exception as exc:
             notes.append(f"{ccy} 持仓基差未确认：{type(exc).__name__}（{exc}）")
+        if detail is not None:
+            det_ts = getattr(detail, "opened_since_ts_ms", None)
+            if row["opened_ts_ms"] is None and isinstance(det_ts, int) and 0 < det_ts <= generated:
+                row["opened_ts_ms"] = int(det_ts)
+            det_hrs = _opt_decimal(getattr(detail, "holding_hours", None))
+            if det_hrs is not None and det_hrs >= _ZERO:
+                row["holding_hours"] = det_hrs
         row["basis_floating_pnl_usd"] = basis_by_ccy[ccy]
         position_rows.append(row)
 
@@ -314,7 +345,7 @@ async def collect_daily_report(
     for ccy in sorted(
         scope | {c for values in components.values() if values is not None for c in values}
     ):
-        row: dict[str, Any] = {"base_ccy": ccy}
+        row = {"base_ccy": ccy}
         for key in components:
             row[key] = components[key].get(ccy, _ZERO) if components[key] is not None else None
         for label, index in [("total_income_usd", 0), ("total_expense_usd", 1)]:
@@ -325,15 +356,49 @@ async def collect_daily_report(
             )
         row["basis_pnl_usd"] = basis_by_ccy.get(ccy)
         per_coin.append(row)
-    try:
-        equity = _decimal(snapshot.account_health.total_equity_usd)
-    except (ValueError, InvalidOperation):
-        equity = None
-    try:
-        margin = _decimal(snapshot.account_health.margin_ratio)
-    except (ValueError, InvalidOperation):
-        margin = None
+    equity = _opt_decimal(getattr(snapshot.account_health, "total_equity_usd", None))
+    margin = _opt_decimal(getattr(snapshot.account_health, "margin_ratio", None))
     monitor = snapshot.capital_monitor
+
+    mm_floor = Decimal("5.0")
+    if venue == "OKX":
+        try:
+            mm_floor = RiskLedger().snapshot()["policy"].post_open
+        except Exception:
+            mm_floor = Decimal("5.0")
+
+    adj_eq = _opt_decimal(getattr(monitor, "adjusted_equity_usd", None))
+    if adj_eq is None:
+        adj_eq = _opt_decimal(getattr(snapshot.account_health, "adjusted_equity_usd", None))
+    if adj_eq is None:
+        adj_eq = equity
+
+    cur_mmr = _opt_decimal(getattr(monitor, "maintenance_margin_usd", None))
+    if cur_mmr is None:
+        cur_mmr = _opt_decimal(getattr(snapshot.account_health, "maintenance_margin_usd", None))
+    if cur_mmr is None and adj_eq is not None and margin is not None and margin > _ZERO:
+        cur_mmr = adj_eq / margin
+
+    emp_mmr_pct = _opt_decimal(getattr(monitor, "empirical_portfolio_mmr_pct", None))
+    eff_perp_mmr_pct = _opt_decimal(getattr(monitor, "effective_perp_mmr_pct", None))
+    eff_margin_mmr_pct = _opt_decimal(getattr(monitor, "effective_margin_mmr_pct", None))
+    if emp_mmr_pct is not None and emp_mmr_pct > _ZERO:
+        mmr_rate_pct = emp_mmr_pct
+        mmr_rate_source_label = "按当前持仓均MMR"
+    elif eff_perp_mmr_pct is not None and eff_margin_mmr_pct is not None and (eff_perp_mmr_pct + eff_margin_mmr_pct) > _ZERO:
+        mmr_rate_pct = eff_perp_mmr_pct + eff_margin_mmr_pct
+        mmr_rate_source_label = "按参考双腿MMR"
+    else:
+        mmr_rate_pct = Decimal("6.5")
+        mmr_rate_source_label = "按参考MMR"
+
+    remaining_mmr_usd: Decimal | None = None
+    mm_headroom_arb_usdt: Decimal | None = None
+    if adj_eq is not None and cur_mmr is not None and mm_floor > _ZERO:
+        remaining_mmr_usd = max(_ZERO, adj_eq / mm_floor - cur_mmr)
+        if mmr_rate_pct > _ZERO:
+            mm_headroom_arb_usdt = remaining_mmr_usd / (mmr_rate_pct / Decimal("100"))
+
     return build_daily_arbitrage_report(
         account_equity_usd=equity,
         margin_ratio=margin,
@@ -368,4 +433,15 @@ async def collect_daily_report(
         available_margin_usd=monitor.available_margin_usd if monitor else None,
         arb_leverage=monitor.arb_leverage if monitor else None,
         net_delta_usd=snapshot.total_net_delta_usdt,
+        imr_utilization_pct=getattr(monitor, "imr_utilization_pct", None) if monitor else None,
+        total_arb_notional_usd=(
+            getattr(monitor, "total_arb_notional_usd", None)
+            or getattr(snapshot, "total_arb_notional_usdt", None)
+        ),
+        weighted_net_apr_pct=getattr(snapshot, "weighted_net_apr_pct", None),
+        mm_floor=mm_floor,
+        mm_headroom_mmr_usd=remaining_mmr_usd,
+        mm_headroom_arb_usdt=mm_headroom_arb_usdt,
+        mm_headroom_mmr_rate_pct=mmr_rate_pct,
+        mm_headroom_source_label=mmr_rate_source_label,
     )

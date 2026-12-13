@@ -438,6 +438,15 @@ def parse_okx_swap_position(
     leverage = Decimal(str(lever_raw)) if lever_raw not in (None, "") else None
     ts_raw = raw.get("uTime") or raw.get("cTime")
     ts_ms = int(ts_raw) if ts_raw not in (None, "") else now_ms()
+    created_ts_ms: int | None = None
+    c_raw = raw.get("cTime")
+    if c_raw not in (None, ""):
+        try:
+            c_val = int(c_raw)
+            if c_val > 0:
+                created_ts_ms = c_val
+        except (TypeError, ValueError):
+            created_ts_ms = None
     raw_notional = _opt_dec(raw.get("notionalUsd"))
     notional_usd = abs(raw_notional) if raw_notional is not None else None
     initial_margin_usd = (
@@ -472,6 +481,7 @@ def parse_okx_swap_position(
         maintenance_margin_usd=maintenance_margin_usd,
         liquidation_price=liquidation_price,
         adl_level=adl_level,
+        created_ts_ms=created_ts_ms,
     )
 
 

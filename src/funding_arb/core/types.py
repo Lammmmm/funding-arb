@@ -522,6 +522,7 @@ class PerpPositionSnapshot:
     maintenance_margin_usd: Decimal | None = None
     liquidation_price: Decimal | None = None
     adl_level: int | None = None
+    created_ts_ms: int | None = None
 
 
 @dataclass(slots=True)

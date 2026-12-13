@@ -173,6 +173,14 @@ def build_daily_arbitrage_report(
     available_margin_usd: str | None = None,
     arb_leverage: str | None = None,
     net_delta_usd: str | None = None,
+    imr_utilization_pct: str | None = None,
+    total_arb_notional_usd: str | None = None,
+    weighted_net_apr_pct: str | None = None,
+    mm_floor: Decimal | str | None = Decimal("5.0"),
+    mm_headroom_mmr_usd: Decimal | str | None = None,
+    mm_headroom_arb_usdt: Decimal | str | None = None,
+    mm_headroom_mmr_rate_pct: Decimal | str | None = None,
+    mm_headroom_source_label: str = "按当前持仓均MMR",
 ) -> dict[str, Any]:
     """Keep period carry income separate from lifetime, unrealized position basis PnL.
 
@@ -223,11 +231,29 @@ def build_daily_arbitrage_report(
         else None
     )
 
+    def to_dec(raw: Any) -> Decimal | None:
+        if raw is None or raw == "" or isinstance(raw, (bool, float)):
+            return None
+        try:
+            d = Decimal(str(raw))
+        except Exception:
+            return None
+        return d if d.is_finite() else None
+
     def value(v: Decimal | None, digits: int = 4) -> str | None:
         return f"{(_ZERO if v == _ZERO else v):.{digits}f}" if v is not None else None
 
-    def money(v: Decimal | None) -> str:
-        return f"{(_ZERO if v == _ZERO else v):+.4f} USDT" if v is not None else "未获取"
+    def fmt_num(v: Decimal | None, *, digits: int = 2, signed: bool = False, adaptive: bool = False) -> str:
+        if v is None:
+            return "未获取"
+        eff_digits = digits
+        if adaptive and _ZERO < abs(v) < Decimal("0.01"):
+            eff_digits = 4
+        step = Decimal("1") if eff_digits == 0 else Decimal(f"1e-{eff_digits}")
+        q = v.quantize(step)
+        if q == _ZERO:
+            q = _ZERO
+        return f"{q:+,.{eff_digits}f}" if signed else f"{q:,.{eff_digits}f}"
 
     def negative(v: Decimal | None) -> Decimal | None:
         return -v if v is not None else None
@@ -239,9 +265,30 @@ def build_daily_arbitrage_report(
             .strftime("%Y-%m-%d %H:%M:%S")
         )
 
+    def fmt_duration(opened_ts_ms: Any, holding_hours: Any = None) -> str:
+        elapsed_ms: int | None = None
+        if isinstance(opened_ts_ms, int) and 0 < opened_ts_ms <= generated:
+            elapsed_ms = generated - opened_ts_ms
+        else:
+            hrs = to_dec(holding_hours)
+            if hrs is not None and hrs >= _ZERO:
+                elapsed_ms = int(hrs * Decimal("3600000"))
+        if elapsed_ms is None:
+            return "时长未知"
+        total_mins = elapsed_ms // 60_000
+        days, rem_mins = divmod(total_mins, 1440)
+        hours, mins = divmod(rem_mins, 60)
+        if days > 0:
+            return f"{days}天{hours}小时" if hours > 0 else f"{days}天"
+        if hours > 0:
+            return f"{hours}小时{mins}分" if mins > 0 else f"{hours}小时"
+        if mins > 0:
+            return f"{mins}分钟"
+        return "1分钟内"
+
     labels = {
-        "safe": "正常",
-        "normal": "正常",
+        "safe": "安全",
+        "normal": "安全",
         "cautious": "谨慎",
         "warning": "预警",
         "danger": "危险",
@@ -267,40 +314,27 @@ def build_daily_arbitrage_report(
         notes.append("账户权益缺失或非正，收益率不计算")
     if total_income is None or total_expense is None:
         notes.append("逐笔收支明细不完整，收入或支出合计未确认")
+
+    # 1. Block 1: Yesterday net profit & active contributors
+    roe_parts = []
+    if roe_pct is not None:
+        roe_parts.append(f"日化 {fmt_num(roe_pct, digits=2, adaptive=True)}%")
+    if annualized_roe_pct is not None:
+        roe_parts.append(f"年化 {fmt_num(annualized_roe_pct, digits=2)}%")
+    roe_suffix = f"（{'｜'.join(roe_parts)}）" if roe_parts else ""
+
     lines = [
-        f"=== {venue.upper()} 资金费率套利日报 ===",
-        f"统计日期：{stamp(start)[:10]}（北京时间，前一日完整24小时）",
-        f"统计区间：{stamp(start)} → {stamp(end)}（不含终点）",
-        f"前一日收入合计：{money(total_income)}",
-        f"  资金费收款：{money(breakdown['funding_income'])}",
-        f"  手续费返佣：{money(breakdown['fee_rebate'])}",
-        f"  借息返还：{money(breakdown['interest_refund'])}",
-        f"前一日支出合计：{money(negative(total_expense))}",
-        f"  资金费付款：{money(negative(breakdown['funding_expense']))}",
-        f"  借币利息扣款：{money(negative(breakdown['interest_expense']))}",
-        f"  交易手续费扣款：{money(negative(breakdown['fee_expense']))}",
-        f"前一日收支净额：{money(net_profit)}",
-        f"以下为当前账户快照（生成于 {stamp(generated)} 北京时间）：",
-        f"持仓基差参考浮盈亏（自开仓累计）：{money(basis_pnl_usd)}",
-        f"账户净权益：{value(account_equity_usd, 2) or '未获取'} USD",
-        f"净资金费收益率参考：{value(roe_pct) + '%' if roe_pct is not None else '未获取'}"
-        f" | 简单年化：{value(annualized_roe_pct, 2) + '%' if annualized_roe_pct is not None else '未获取'}",
-        f"风险等级：{labels.get(safety_level, '未确认')} | 维持保证金率："
-        f"{value(margin_ratio, 2) + 'x' if margin_ratio is not None else '未获取'} | 持仓币对数：{len(positions)}",
+        f"📊 {venue.upper()} 套利日报｜{stamp(start)[:10]}（北京时间）",
+        "",
+        f"💰 昨日净赚：{fmt_num(net_profit, digits=2, signed=True, adaptive=True) + ' USDT' if net_profit is not None else '未获取'}{roe_suffix}",
+        "收支："
+        f"资金费 {fmt_num(realized_funding_usd, digits=2, signed=True, adaptive=True)}｜"
+        f"借息 {fmt_num(negative(realized_interest_usd), digits=2, signed=True, adaptive=True)}｜"
+        f"手续费 {fmt_num(negative(trading_cost_usd), digits=2, signed=True, adaptive=True)}",
     ]
-    if available_margin_usd is not None:
-        lines.append(
-            f"可用保证金：{available_margin_usd} USD | 套利名义杠杆：{arb_leverage or '未获取'}x"
-            f" | 净方向敞口：{net_delta_usd or '未获取'} USDT"
-        )
-    if risk_reasons:
-        lines.append("风险说明：" + "；".join(risk_reasons))
+
     coins = []
-    directions = {
-        p["base_ccy"]: p.get("direction")
-        for p in positions
-        if isinstance(p, dict) and p.get("base_ccy")
-    }
+    active_contributors: list[dict[str, Any]] = []
     for row in per_coin or []:
         funding, interest, fees = row["funding"], row["interest"], row["fees"]
         net = (
@@ -320,34 +354,179 @@ def build_daily_arbitrage_report(
                 "total_expense_usd": value(row.get("total_expense_usd")),
             }
         )
-        if len(coins) <= 10:
-            direction = {"positive": "当前正套", "negative": "当前反套"}.get(
-                directions.get(row["base_ccy"]), "前一日账单"
+        has_activity = any(
+            v is not None and v != _ZERO
+            for v in (funding, interest, fees, row.get("total_income_usd"), row.get("total_expense_usd"))
+        )
+        if has_activity:
+            active_contributors.append(
+                {
+                    "base_ccy": row["base_ccy"],
+                    "funding": funding,
+                    "interest_signed": negative(interest),
+                    "fees_signed": negative(fees),
+                    "net": net,
+                }
             )
-            lines.append(
-                f"{row['base_ccy']}（{direction}）：收入 {money(row.get('total_income_usd'))}"
-                f" / 支出 {money(negative(row.get('total_expense_usd')))} / 净额 {money(net)}"
-                + (
-                    f" / 当前基差 {money(row.get('basis_pnl_usd'))}"
-                    if row["base_ccy"] in directions
-                    else ""
-                )
+
+    if active_contributors:
+        active_contributors.sort(
+            key=lambda x: (x["net"] is not None, x["net"] or _ZERO),
+            reverse=True,
+        )
+        lines.append("来源贡献：")
+        for item in active_contributors[:8]:
+            parts = []
+            if item["funding"] is not None and item["funding"] != _ZERO:
+                parts.append(f"费 {fmt_num(item['funding'], digits=2, signed=True, adaptive=True)}")
+            if item["interest_signed"] is not None and item["interest_signed"] != _ZERO:
+                parts.append(f"息 {fmt_num(item['interest_signed'], digits=2, signed=True, adaptive=True)}")
+            if item["fees_signed"] is not None and item["fees_signed"] != _ZERO:
+                parts.append(f"手 {fmt_num(item['fees_signed'], digits=2, signed=True, adaptive=True)}")
+            detail_str = f"（{' / '.join(parts)}）" if parts else ""
+            net_str = (
+                f"{fmt_num(item['net'], digits=2, signed=True, adaptive=True)} U"
+                if item["net"] is not None
+                else "未获取"
             )
-    if len(coins) > 10:
-        lines.append(f"另有 {len(coins) - 10} 个币种未展开")
-    lines.append(
-        "口径：前一日净额=收入合计−支出合计=资金费净额−借息净额−手续费净额；"
-        "本金买卖和账户转账不作收支，当前累计基差浮盈不并入前一日净额。"
-        "收益率以当前权益为分母，USD/USDT/USDC 按等值参考折算，非账户净值ROE；年化仅作线性参考。"
+            lines.append(f"• {item['base_ccy']}：{net_str}{detail_str}")
+        if len(active_contributors) > 8:
+            rest = active_contributors[8:]
+            rest_sum = (
+                sum((r["net"] for r in rest), _ZERO)
+                if all(r["net"] is not None for r in rest)
+                else None
+            )
+            rest_str = (
+                f"（合计 {fmt_num(rest_sum, digits=2, signed=True, adaptive=True)} U）"
+                if rest_sum is not None
+                else ""
+            )
+            lines.append(f"• 另有 {len(rest)} 个小额币种{rest_str}")
+    else:
+        lines.append("来源贡献：昨日无已结算套利流水")
+
+    # 2. Block 2: Current open positions & holding duration
+    norm_positions: list[dict[str, Any]] = []
+    for p in positions:
+        if not isinstance(p, dict) or not p.get("base_ccy"):
+            continue
+        notional_d = to_dec(p.get("arb_notional_usdt"))
+        apr_d = to_dec(p.get("net_apr_pct"))
+        opened_ts = p.get("opened_ts_ms")
+        holding_hrs = to_dec(p.get("holding_hours"))
+        norm_positions.append(
+            {
+                "base_ccy": str(p["base_ccy"]).upper(),
+                "direction": p.get("direction"),
+                "arb_notional_usd": notional_d,
+                "net_apr_pct": apr_d,
+                "is_rate_inverted": bool(p.get("is_rate_inverted", False)),
+                "opened_ts_ms": opened_ts,
+                "holding_hours": holding_hrs,
+                "duration_label": fmt_duration(opened_ts, holding_hrs),
+            }
+        )
+
+    total_arb_d = to_dec(total_arb_notional_usd)
+    if total_arb_d is None and norm_positions and all(p["arb_notional_usd"] is not None for p in norm_positions):
+        total_arb_d = sum((p["arb_notional_usd"] for p in norm_positions), _ZERO)
+    w_apr_d = to_dec(weighted_net_apr_pct)
+
+    lines.append("")
+    if norm_positions:
+        pos_hdr_parts = [f"{len(norm_positions)} 对"]
+        if total_arb_d is not None:
+            pos_hdr_parts.append(f"总规模 ${fmt_num(total_arb_d, digits=0)}")
+        if w_apr_d is not None:
+            pos_hdr_parts.append(f"加权净年化 {fmt_num(w_apr_d, digits=1, signed=True)}%")
+        lines.append(f"📌 当前持仓（{'｜'.join(pos_hdr_parts)}）")
+        norm_positions.sort(key=lambda x: x["arb_notional_usd"] or _ZERO, reverse=True)
+        for p in norm_positions[:10]:
+            dir_label = {"positive": "正套", "negative": "反套"}.get(p["direction"], "套利")
+            segs = [f"{p['base_ccy']} {dir_label}"]
+            if p["arb_notional_usd"] is not None:
+                segs.append(f"${fmt_num(p['arb_notional_usd'], digits=0)}")
+            segs.append(f"已持 {p['duration_label']}")
+            if p["net_apr_pct"] is not None:
+                segs.append(f"净年化 {fmt_num(p['net_apr_pct'], digits=1, signed=True)}%")
+            inv_mark = " ⚠️倒挂" if p["is_rate_inverted"] else ""
+            lines.append("• " + "｜".join(segs) + inv_mark)
+        if len(norm_positions) > 10:
+            lines.append(f"• 另有 {len(norm_positions) - 10} 对小额持仓未展开")
+    else:
+        lines.append("📌 当前持仓：空仓（0 对）")
+
+    # 3. Block 3: Account risk & capacity headroom to MM floor (default 500%)
+    mm_floor_d = to_dec(mm_floor) or Decimal("5.0")
+    mm_floor_pct = mm_floor_d * Decimal("100")
+    avail_d = to_dec(available_margin_usd)
+    imr_pct_d = to_dec(imr_utilization_pct)
+    arb_lev_d = to_dec(arb_leverage)
+    headroom_arb_d = to_dec(mm_headroom_arb_usdt)
+    headroom_mmr_d = to_dec(mm_headroom_mmr_usd)
+    mmr_rate_d = to_dec(mm_headroom_mmr_rate_pct)
+    net_delta_d = to_dec(net_delta_usd)
+
+    mm_pct_str = (
+        f"{fmt_num(margin_ratio * Decimal('100'), digits=0)}%（{fmt_num(margin_ratio, digits=2)}x，"
+        f"底线 {fmt_num(mm_floor_pct, digits=0)}%）"
+        if margin_ratio is not None
+        else f"未获取（底线 {fmt_num(mm_floor_pct, digits=0)}%）"
     )
-    lines.append(
-        "手续费覆盖普通任务和循环市价抢币账本；同币种外部仓位账单无法拆分。"
-        "非稳定币借息按生成时现货参考价折算。"
-        "滑点已体现在成交价中，不另行重复扣减；未包含平仓价差等账户总盈亏。"
+    avail_seg = f"｜可用保证金：${fmt_num(avail_d, digits=2)}" if avail_d is not None else ""
+    imr_seg = f"（IMR占用 {fmt_num(imr_pct_d, digits=1)}%）" if imr_pct_d is not None else ""
+    lev_str = f"{fmt_num(arb_lev_d, digits=2)}x" if arb_lev_d is not None else "未获取"
+    arb_size_seg = f"（套利规模 ${fmt_num(total_arb_d, digits=2)}）" if total_arb_d is not None else ""
+
+    lines.extend(
+        [
+            "",
+            f"🛡️ 账户风控（{stamp(generated)[11:16]} 北京时间｜状态：{labels.get(safety_level, '未确认')}）",
+            f"• 账户净权益：${fmt_num(account_equity_usd, digits=2) if account_equity_usd is not None else '未获取'}{avail_seg}{imr_seg}",
+            f"• 账户总杠杆：{lev_str}{arb_size_seg}",
+            f"• 当前 MM：{mm_pct_str}",
+        ]
     )
+
+    if margin_ratio is not None and margin_ratio < mm_floor_d:
+        lines.append(
+            f"• 距 {fmt_num(mm_floor_pct, digits=0)}% MM 还可套：0 U（当前 MM 已低于 {fmt_num(mm_floor_pct, digits=0)}% 底线）"
+        )
+    elif headroom_arb_d is not None:
+        mmr_detail_parts = []
+        if headroom_mmr_d is not None:
+            mmr_detail_parts.append(f"剩 MMR 预算 ${fmt_num(headroom_mmr_d, digits=2)}")
+        if mmr_rate_d is not None:
+            mmr_detail_parts.append(f"{mm_headroom_source_label} {fmt_num(mmr_rate_d, digits=2)}%")
+        mmr_suffix = f"（{'，'.join(mmr_detail_parts)}）" if mmr_detail_parts else ""
+        lines.append(
+            f"• 距 {fmt_num(mm_floor_pct, digits=0)}% MM 还可套：约 ${fmt_num(headroom_arb_d, digits=0)} U{mmr_suffix}"
+        )
+    else:
+        lines.append(f"• 距 {fmt_num(mm_floor_pct, digits=0)}% MM 还可套：未获取")
+
+    if net_delta_d is not None:
+        delta_flag = "基本中性" if abs(net_delta_d) <= Decimal("200") else "⚠️存在方向敞口"
+        lines.append(f"• 净方向敞口：{fmt_num(net_delta_d, digits=2, signed=True, adaptive=True)} U（{delta_flag}）")
+
+    # 4. Actionable alerts only (skip noisy info/ValueError/boilerplate lines)
+    if safety_level not in {"safe", "normal"} and risk_reasons:
+        lines.append(f"⚠️ 风险提示：{'；'.join(risk_reasons[:3])}")
+
+    critical_missing = [
+        name
+        for name, v in [
+            ("资金费账单", realized_funding_usd),
+            ("借息账单", realized_interest_usd),
+            ("成交手续费", trading_cost_usd),
+        ]
+        if v is None
+    ]
+    if critical_missing:
+        lines.append(f"⚠️ 昨日账单未完整获取：{'、'.join(critical_missing)}")
+
     combined_note = "；".join(notes)
-    if combined_note:
-        lines.append(f"数据说明：{combined_note}")
     text = "\n".join(lines)
     if len(text) > 3500:
         text = text[:3450] + "\n…（通知过长，后续明细已省略）"
@@ -380,6 +559,22 @@ def build_daily_arbitrage_report(
         "risk_reasons": risk_reasons or [],
         "margin_ratio": value(margin_ratio, 2),
         "position_count": len(positions),
+        "positions": [
+            {
+                "base_ccy": p["base_ccy"],
+                "direction": p["direction"],
+                "arb_notional_usdt": value(p["arb_notional_usd"], 2),
+                "net_apr_pct": value(p["net_apr_pct"], 2),
+                "is_rate_inverted": p["is_rate_inverted"],
+                "opened_ts_ms": p["opened_ts_ms"],
+                "duration_label": p["duration_label"],
+            }
+            for p in norm_positions
+        ],
+        "mm_floor_pct": value(mm_floor_pct, 0),
+        "mm_headroom_mmr_usd": value(headroom_mmr_d, 2),
+        "mm_headroom_arb_usdt": value(headroom_arb_d, 2),
+        "mm_headroom_mmr_rate_pct": value(mmr_rate_d, 2),
         "per_coin": coins,
         "data_note": combined_note,
         "text": text,

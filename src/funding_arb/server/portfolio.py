@@ -644,6 +644,7 @@ def aggregate_arb_portfolio(
                 is_rate_inverted=is_rate_inverted,
                 arb_notional_usdt=quantize_str(arb_notional, 2) or "0.00",
                 recommended_close_qty_base=dec_to_str(close_qty) or "0",
+                position_created_ts_ms=(pos.created_ts_ms if pos is not None else None),
                 **prem_fields,
             )
         )
