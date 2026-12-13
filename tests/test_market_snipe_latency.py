@@ -166,3 +166,356 @@ async def test_terminal_event_schedules_audit_even_if_hedge_coroutine_has_not_re
     finally:
         hedge_confirm_wait.set()
         await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_real_risk_burst_3_batches_zero_rest_under_1s(tmp_path, monkeypatch):
+    import time
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from test_risk_v2 import coin, frame
+
+    from funding_arb.core.types import now_ms
+    from funding_arb.risk.global_risk import (
+        CapitalReservationManager,
+        GlobalCapitalRiskGate,
+        GlobalRiskConfig,
+    )
+    from funding_arb.risk.ledger import RiskLedger
+    from funding_arb.risk.market_snipe import MarketSnipeRisk
+    from funding_arb.risk.v2 import Tier
+
+    engine, gw, t, _ = await setup(tmp_path, '3500')
+    t.request = t.request.model_copy(
+        update={'max_unhedged_usdt': None, 'auto_fit_leverage': True}
+    )
+    ledger = RiskLedger(tmp_path / 'burst-risk.sqlite3')
+    reservations = CapitalReservationManager()
+    cfg = GlobalRiskConfig()
+    gate = GlobalCapitalRiskGate(
+        reservations=reservations, risk_config_provider=lambda: cfg, v2_risk_ledger=ledger
+    )
+    risk = MarketSnipeRisk(gate=gate, reservations=reservations, risk_config_provider=lambda: cfg)
+    engine.risk = risk
+
+    read_calls = 0
+
+    async def slow_rest_frame(*args, **kwargs):
+        nonlocal read_calls
+        read_calls += 1
+        await asyncio.sleep(0.30)  # 300ms OKX REST penalty if called during burst
+        ts = now_ms()
+        c = replace(
+            coin('SOL', '0'),
+            perp_lever=D('10'),
+            spot_lever=D('10'),
+            perp_tiers=(Tier(D('1000'), D('0.01'), D('0.05'), D('20')),),
+            margin_tiers=(Tier(D('1000'), D('0.02'), D('0.10'), D('10')),),
+            funding_apr=D('-300'),
+            borrow_apr=D('5'),
+        )
+        return (
+            replace(
+                frame(),
+                equity=D('100000'),
+                available=D('95000'),
+                imr=D('5000'),
+                mmr=D('1000'),
+                mm=D('100'),
+                coins=(c,),
+                ts_ms=ts,
+                balance_ts=ts,
+                borrow_cap=D('50000'),
+                book_cap=D('5000'),
+                exchange_cap=D('5000'),
+                free_cash=D('95000'),
+                minimum_usd=D('1'),
+                swap_max_size_usd=D('5000'),
+                order_size_cap_usd=D('5000'),
+            ),
+            D('1'),
+        )
+
+    monkeypatch.setattr('funding_arb.risk.market_snipe.read_frame', slow_rest_frame)
+    gw.get_funding_snapshot = AsyncMock(
+        return_value=SimpleNamespace(funding_rate=D('-0.001'), interval_hours=D('2'))
+    )
+
+    # Simulate slow HTTP ACK (WS pushes terminal fills early while HTTP POST returns 250ms later)
+    orig_place = gw.place_order
+    burst_reads_before_first_spot = None
+    burst_start_t = None
+
+    async def slow_ack_place(req, **kwargs):
+        nonlocal burst_reads_before_first_spot, burst_start_t
+        if req.side == OrderSide.SELL and burst_start_t is None:
+            burst_reads_before_first_spot = read_calls
+            burst_start_t = time.perf_counter()
+        state = await orig_place(req, **kwargs)
+        await asyncio.sleep(0.25)
+        return state
+
+    gw.place_order = slow_ack_place
+
+    auth_latencies_ms = []
+    orig_auth = risk.authorize
+
+    async def timed_authorize(*args, **kwargs):
+        t0 = time.perf_counter()
+        try:
+            return await orig_auth(*args, **kwargs)
+        finally:
+            auth_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+
+    risk.authorize = timed_authorize
+
+    try:
+        await engine.control(t.task_id, 'start')
+        snap = await finish_task(engine, t)
+        burst_elapsed_s = time.perf_counter() - burst_start_t
+        assert snap['status'] == 'completed', snap
+        assert [r.market_quote_notional_usdt for r in gw.requests if r.side == OrderSide.SELL] == [
+            D('500'),
+            D('1000'),
+            D('2000'),
+        ]
+        assert read_calls == 1 and burst_reads_before_first_spot == 1
+        assert len(auth_latencies_ms) == 3
+        assert max(auth_latencies_ms) < 20.0, f'slow authorize: {auth_latencies_ms}'
+        assert burst_elapsed_s < 1.0, f'3-batch burst too slow: {burst_elapsed_s:.3f}s'
+        assert gw.spot + gw.perp == 0
+        assert ledger.other_reserved_usd() == 0
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_real_risk_burst_stops_precisely_at_mm_500_floor(tmp_path, monkeypatch):
+    import time
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from test_risk_v2 import coin, frame
+
+    from funding_arb.core.types import now_ms
+    from funding_arb.risk.global_risk import (
+        CapitalReservationManager,
+        GlobalCapitalRiskGate,
+        GlobalRiskConfig,
+    )
+    from funding_arb.risk.ledger import RiskLedger
+    from funding_arb.risk.market_snipe import MarketSnipeRisk
+    from funding_arb.risk.v2 import Tier
+
+    engine, gw, t, _ = await setup(tmp_path, '3500')
+    t.request = t.request.model_copy(
+        update={'max_unhedged_usdt': None, 'auto_fit_leverage': False}
+    )
+    ledger = RiskLedger(tmp_path / 'mm-stop-risk.sqlite3')
+    reservations = CapitalReservationManager()
+    cfg = GlobalRiskConfig()
+    gate = GlobalCapitalRiskGate(
+        reservations=reservations, risk_config_provider=lambda: cfg, v2_risk_ledger=ledger
+    )
+    risk = MarketSnipeRisk(gate=gate, reservations=reservations, risk_config_provider=lambda: cfg)
+    engine.risk = risk
+
+    # equity=1000, mmr=135 -> MM floor 5.0 allows ~1625 USDT cumulative; 500 + 1000 = 1500 passes, +2000=3500 blocks
+    read_calls = 0
+
+    async def limited_frame(*args, **kwargs):
+        nonlocal read_calls
+        read_calls += 1
+        ts = now_ms()
+        c = replace(
+            coin('SOL', '0'),
+            perp_lever=D('10'),
+            spot_lever=D('10'),
+            perp_tiers=(Tier(D('1000'), D('0.02'), D('0.10'), D('10')),),
+            margin_tiers=(Tier(D('1000'), D('0.02'), D('0.10'), D('10')),),
+            funding_apr=D('-300'),
+            borrow_apr=D('5'),
+        )
+        return (
+            replace(
+                frame(),
+                equity=D('1000'),
+                available=D('900'),
+                imr=D('100'),
+                mmr=D('135'),
+                mm=D('1000') / D('135'),
+                coins=(c,),
+                ts_ms=ts,
+                balance_ts=ts,
+                borrow_cap=D('50000'),
+                book_cap=D('5000'),
+                exchange_cap=D('5000'),
+                free_cash=D('900'),
+                minimum_usd=D('1'),
+                swap_max_size_usd=D('5000'),
+                order_size_cap_usd=D('5000'),
+            ),
+            D('1'),
+        )
+
+    monkeypatch.setattr('funding_arb.risk.market_snipe.read_frame', limited_frame)
+    gw.get_funding_snapshot = AsyncMock(
+        return_value=SimpleNamespace(funding_rate=D('-0.001'), interval_hours=D('2'))
+    )
+
+    auth_latencies_ms = []
+    orig_auth = risk.authorize
+
+    async def timed_authorize(*args, **kwargs):
+        t0 = time.perf_counter()
+        try:
+            return await orig_auth(*args, **kwargs)
+        finally:
+            auth_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+
+    risk.authorize = timed_authorize
+
+    try:
+        await engine.control(t.task_id, 'start')
+        snap = await finish_task(engine, t)
+        assert snap['status'] == 'paused', snap
+        assert 'MM' in (snap.get('failure_reason') or snap.get('error') or ''), snap
+        assert read_calls == 1
+        assert [r.market_quote_notional_usdt for r in gw.requests if r.side == OrderSide.SELL] == [
+            D('500'),
+            D('1000'),
+        ]
+        assert max(auth_latencies_ms[:2]) < 20.0
+        assert t.spot_notional == D('1500') and t.hedged_notional == D('1500')
+        assert gw.spot + gw.perp == 0
+        assert ledger.other_reserved_usd() == 0
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_multi_coin_51008_retries_preserve_hot_frames_no_rest_storm(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from test_risk_v2 import coin, frame
+
+    from funding_arb.core.types import now_ms
+    from funding_arb.risk.global_risk import (
+        CapitalReservationManager,
+        GlobalCapitalRiskGate,
+        GlobalRiskConfig,
+    )
+    from funding_arb.risk.ledger import RiskLedger
+    from funding_arb.risk.market_snipe import MarketSnipeRisk
+    from funding_arb.risk.v2 import Tier
+
+    ledger = RiskLedger(tmp_path / 'multi-51008.sqlite3')
+    reservations = CapitalReservationManager()
+    cfg = GlobalRiskConfig()
+    gate = GlobalCapitalRiskGate(
+        reservations=reservations, risk_config_provider=lambda: cfg, v2_risk_ledger=ledger
+    )
+    risk = MarketSnipeRisk(gate=gate, reservations=reservations, risk_config_provider=lambda: cfg)
+
+    coins = tuple(
+        replace(
+            coin(sym, '0'),
+            perp_lever=D('10'),
+            spot_lever=D('10'),
+            perp_tiers=(Tier(D('1000'), D('0.01'), D('0.05'), D('10')),),
+            margin_tiers=(Tier(D('1000'), D('0.02'), D('0.10'), D('10')),),
+            funding_apr=D('-300'),
+            borrow_apr=D('5'),
+        )
+        for sym in ('BTC', 'ETH', 'SOL')
+    )
+    read_calls = 0
+
+    async def read_once(*args, **kwargs):
+        nonlocal read_calls
+        read_calls += 1
+        ts = now_ms()
+        return (
+            replace(
+                frame(),
+                equity=D('100000'),
+                available=D('90000'),
+                imr=D('1000'),
+                mmr=D('200'),
+                mm=D('500'),
+                coins=coins,
+                ts_ms=ts,
+                balance_ts=ts,
+                borrow_cap=D('50000'),
+                book_cap=D('5000'),
+                exchange_cap=D('5000'),
+                free_cash=D('90000'),
+                minimum_usd=D('1'),
+                swap_max_size_usd=D('5000'),
+                order_size_cap_usd=D('5000'),
+            ),
+            D('1'),
+        )
+
+    monkeypatch.setattr('funding_arb.risk.market_snipe.read_frame', read_once)
+
+    class Stub:
+        def __init__(self, tid: str, ccy: str) -> None:
+            self.task_id = tid
+            self.ccy = ccy
+            self.spot_symbol = f'{ccy}-USDT'
+            self.perp_symbol = f'{ccy}-USDT-SWAP'
+            self.request = SimpleNamespace(
+                target_notional_usdt=D('2000'),
+                max_slippage_bps=D('20'),
+                auto_fit_leverage=False,
+            )
+            self.status = 'waiting_inventory'
+            self.control = 'run'
+            self.spot_notional = D('0')
+            self.hedged_notional = D('0')
+            self.activity_version = 1
+            self.pending = {}
+            self.hedge_failed = False
+            self.perp_meta = None
+            self.ref_price = D('100')
+            self.entry_fee_rate = D('0')
+            self.rates = {}
+            self.acc = SimpleNamespace(
+                in_flight_hedge_qty_base=D('0'),
+                confirmed_net_exposure_base=D('0'),
+            )
+            self.gw = SimpleNamespace(
+                get_funding_snapshot=AsyncMock(
+                    return_value=SimpleNamespace(funding_rate=D('-0.001'), interval_hours=D('2'))
+                )
+            )
+
+        def set_phase(self, msg: str) -> None:
+            self.rates['phase'] = msg
+
+    tasks = [Stub('sn-btc', 'BTC'), Stub('sn-eth', 'ETH'), Stub('sn-sol', 'SOL')]
+    for t in tasks:
+        risk.acquire_task(t)
+        await risk.prepare(t)
+
+    assert read_calls == 3
+    rev_initial = ledger.snapshot()['revision']
+
+    # 4 consecutive 51008 unfilled rounds across all 3 coins within warm window -> ZERO extra read_frame!
+    for _ in range(4):
+        for t in tasks:
+            await risk.prepare(t)
+            await risk.authorize(t, D('500'), D('0'), D('100'), D('100'))
+            await risk.release_unfilled_inflight(t)
+        assert ledger.other_reserved_usd() == D('0')
+
+    assert read_calls == 3
+    assert ledger.snapshot()['revision'] == rev_initial
+    for t in tasks:
+        ledger.unlock_executor(t.task_id)

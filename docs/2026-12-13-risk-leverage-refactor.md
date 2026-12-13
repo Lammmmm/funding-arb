@@ -108,3 +108,26 @@
      - 否则若 `r["constraints"].get("depth") < f.minimum_usd`，抛出 `AdmissionDenied("当前盘口滑点内深度不足，等待盘口流动性恢复")`；
      - 其余情况维持 `"单批双腿数量无法满足最小下单量"`。
    - 新增回归测试 `test_maker_assess_zero_borrow_and_zero_depth_wait_messages`。
+
+---
+
+## 五、市价循环抢币连发（Burst）热路径延迟优化记录
+
+1. **移除现货连发循环中的同步 `_drain` 阻塞（`src/funding_arb/execution/market_snipe.py`）**：
+   - 现货收到终态成交后立即执行 `t.next_batch *= 2` 并进入下一轮倍增抢币，由后台 `_hedger(t)` 并行异步对冲永续腿；不再于每笔现货成交后同步等待 `_drain` 与释放预占。
+   - 仅当进入等待或退出循环时按本轮是否已有成交分级处理：
+     - **未成交空池/缺深回滚**：通过 `release_unfilled_inflight(t)`（`positions_changed=False`）快速归零在途预占，同时保留当前热账户快照。
+     - **已成交后碰空池/暂停退出**：先 `await self._drain(t)` 等待并行对冲落定，再以 `positions_changed=True` 释放预占并失效旧快照；`_wait_depth` / `_wait_reconciliation` 保持非阻塞，避免在已有未完结并行对冲时卡死等待状态更新。
+
+2. **连发窗口热快照复用 + `Evaluator.fast_admit_burst` `O(1)` 极速准入（`src/funding_arb/risk/market_snipe.py`、`src/funding_arb/risk/v2.py`）**：
+   - `_fitted_tasks` 跟踪已完成启动调杠的任务；`prepare(t)` 与 `_frame(t)` 在 `20000ms` 有效期内直接复用基准快照（`waiting_inventory` 空闲超过 `10000ms` 才主动刷新保持快照常热），移除 `_collect_frame` 中按 `activity_version` 触发的缓存失效。
+   - `Evaluator.fast_admit_burst(...)` 以纯内存 `O(1)` 投影替代 `asyncio.to_thread(ev.report)` 的多轮二分搜索与压力测试：单次基准累计投影核验 `MM >= 500%`（`post_open`）、`availEq * 99.5%`、当前杠杆梯度上限，叠加单批 4 次单腿 ±5% 冲击检查（实测纯内存耗时约 `0.35ms`），仅撞梯度或自定义策略才触发动态降档/慢路径诊断；并按本轮累计增量 `(t.spot_notional - baseline_spot_notional) + batch_usdt` 原子刷新在途边际预占。
+
+3. **SQLite WAL 模式、单次快照读与无成交不失效广播（`src/funding_arb/risk/ledger.py`）**：
+   - `RiskLedger` 启用 `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;`，新增 `RiskPolicy` 缓存、`fast_watermark()` 与单连接锁外 `burst_read_context()`（实测单次完整 `authorize` 含 WAL 写盘总耗时约 `5.3ms~6.7ms`，且连发期间 `read_frame` 调用次数严格为 `0`）。
+   - `RiskLedger.release(..., positions_changed=False)` 仅清理预占表记录，不改动 `released` 水位线也不递增 `revision`，彻底消除多币 `51008` 轮询期间的跨任务 REST 失效风暴。
+
+4. **新增实盘级端到端延迟回归测试（`tests/test_market_snipe_latency.py`）**：
+   - `test_real_risk_burst_3_batches_zero_rest_under_1s`（挂载真实 `MarketSnipeRisk` + SQLite `RiskLedger`、注入 `300ms` REST 延迟与 `250ms` 慢 HTTP ACK：`500 -> 1000 -> 2000` 三连发期间 `0` 次 REST、`authorize < 20ms`、总耗时 `< 1s`）；
+   - `test_real_risk_burst_stops_precisely_at_mm_500_floor`（连发第 3 笔在内存级毫秒拦截 `MM < 500%` 并安全对冲退场）；
+   - `test_multi_coin_51008_retries_preserve_hot_frames_no_rest_storm`（3 币种 12 轮 `51008` 回滚零额外 REST 与零 `revision` 递增）。

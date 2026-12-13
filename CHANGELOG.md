@@ -15,6 +15,10 @@
   - 修复 `src/funding_arb/risk/okx_v2.py` 在 `market_snipe=True` 多币并发采样时 `coins[-1]` 覆盖其他存量币种的竞态，改用 `coins_by_sym` 字典与 `dataclasses.replace` 更新并校验采样币种完整性。
   - 修复前端 `v2-mm-floor-form`（`src/funding_arb/server/static/app.js`）保存 MM 底线时残留旧库 `max_imr_pct="92"`/`reserve_pct="8"` 的问题，并放宽 `RiskPolicy.reduce` 下界至 `ge=Decimal("1.1")`（同时在低 `post_open` 时联动缩放 `reduce`/`emergency` 避免 `422`）。
   - 细化 `src/funding_arb/risk/admission.py` 普通 Maker 任务借币池/盘口流动性瞬时不足等待文案（确保触发 `ledger.retry()` 退避而非误切 `TAIL_SWEEPING`），并补充 3 项回归单测。
+- **循环市价抢币（`MarketSnipeEngine` + `MarketSnipeRisk`）连发零 REST 热路径优化**：
+  - 移除每笔现货成交后的同步 `_drain` 与预占释放阻塞，让后台 `_hedger` 并行对冲，实现 `500 -> 1000 -> 2000` 连续倍增触发。
+  - 新增 `Evaluator.fast_admit_burst` `O(1)` 内存级准入与热快照连发复用、累计在途边际预占更新，以及 `RiskLedger` SQLite WAL + `burst_read_context()` + `release(..., positions_changed=False)` 防 `51008` 全局快照失效风暴。
+  - 在 `tests/test_market_snipe_latency.py` 补充真实风控链路的 3 项端到端连发延迟回归测试。
 
 ## 2026-12-10 · 恢复能否借币筛选
 

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 from decimal import ROUND_CEILING, ROUND_DOWN, Decimal
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -1045,3 +1046,134 @@ class Evaluator:
             stress_alerts=stress_alerts,
             ts_ms=eff_f.ts_ms,
         )
+
+    def fast_admit_burst(
+        self,
+        cumulative_usd: Decimal,
+        live_unhedged_plus_batch_usd: Decimal,
+        now_ms_val: int,
+        *,
+        other_inflight_imr_usd: Decimal = ZERO,
+        other_inflight_mmr_usd: Decimal = ZERO,
+        other_inflight_cash_usd: Decimal = ZERO,
+        other_inflight_fees_usd: Decimal = ZERO,
+    ) -> dict[str, Any]:
+        """O(1) pure-memory burst check: avoids binary searches, stress scenarios, and threads."""
+        f, p, c = self.f, self.p, self.target
+        if (
+            p.stress_hard_gate
+            or p.concentration_pct < HUNDRED
+            or p.single_coin_equity_mult is not None
+            or p.single_coin_mm_budget_pct is not None
+            or p.coin_cap is not None
+            or p.coin_mm_cap is not None
+            or p.coin_stress_loss_cap is not None
+            or p.max_coins is not None
+            or p.cautious_pct < HUNDRED
+        ):
+            return {"ok": False, "reason_code": "policy_slow_path"}
+
+        res_imr = max(ZERO, other_inflight_imr_usd)
+        res_mmr = max(ZERO, other_inflight_mmr_usd)
+        res_cash = max(ZERO, other_inflight_cash_usd)
+        res_fees = max(ZERO, other_inflight_fees_usd)
+        if res_imr > ZERO or res_mmr > ZERO or res_cash > ZERO or res_fees > ZERO:
+            eff_f = with_inflight_reservations(
+                f,
+                imr_usd=res_imr,
+                mmr_usd=res_mmr,
+                cash_usd=res_cash,
+                fees_usd=res_fees,
+            )
+            eff_ev = Evaluator(eff_f, self.symbol, self.direction, p)
+        else:
+            eff_f = f
+            eff_ev = self
+
+        snapshot_age_ms = now_ms_val - eff_f.ts_ms
+        if not 0 <= snapshot_age_ms <= 20000:
+            return {"ok": False, "reason_code": "stale_frame"}
+        if eff_f.issues:
+            return {"ok": False, "reason_code": "frame_issues"}
+        if eff_f.equity <= ZERO or (eff_f.mm is None and eff_f.mmr > ZERO):
+            return {"ok": False, "reason_code": "invalid_equity"}
+        if eff_f.mm is not None and eff_f.mm < p.post_open:
+            return {"ok": False, "reason_code": "mm_below_floor"}
+        if p.max_imr_pct < HUNDRED and eff_f.imr * HUNDRED >= p.max_imr_pct * eff_f.equity:
+            return {"ok": False, "reason_code": "imr_cap"}
+        if self.sign * c.spot < ZERO or self.sign * c.perp > ZERO:
+            return {"ok": False, "reason_code": "opposite_side_block"}
+
+        published_tier_cap = max(ZERO, (c.perp_tiers[-1].end - abs(c.perp)) * c.px)
+        if self.sign < 0:
+            published_tier_cap = min(
+                published_tier_cap,
+                max(ZERO, (c.margin_tiers[-1].end - c.debt) * c.px),
+            )
+            if eff_f.borrow_surplus_usd is not None:
+                published_tier_cap = min(published_tier_cap, max(ZERO, eff_f.borrow_surplus_usd))
+
+        current_tier_cap = published_tier_cap
+        if (
+            c.perp_lever > c.perp_tiers[0].max_leverage
+            or (self.sign < 0 and c.spot_lever > c.margin_tiers[0].max_leverage)
+        ):
+            current_tier_cap = ZERO
+        else:
+            perp_end = max(t.end for t in c.perp_tiers if t.max_leverage >= c.perp_lever)
+            current_tier_cap = min(current_tier_cap, max(ZERO, perp_end - abs(c.perp)) * c.px)
+            if self.sign < 0:
+                loan_end = max(t.end for t in c.margin_tiers if t.max_leverage >= c.spot_lever)
+                current_tier_cap = min(current_tier_cap, max(ZERO, loan_end - c.debt) * c.px)
+
+        if cumulative_usd > current_tier_cap or (
+            eff_f.order_size_cap_usd is None and cumulative_usd > eff_f.exchange_cap
+        ):
+            return {
+                "ok": False,
+                "reason_code": "tier_cap",
+                "tier_cap_usd": current_tier_cap,
+                "published_tier_cap_usd": published_tier_cap,
+            }
+
+        try:
+            after = eff_ev.project(cumulative_usd)
+        except ValueError:
+            return {
+                "ok": False,
+                "reason_code": "tier_cap",
+                "tier_cap_usd": current_tier_cap,
+                "published_tier_cap_usd": published_tier_cap,
+            }
+
+        if after.equity <= ZERO or (after.mm is not None and after.mm < p.post_open):
+            return {"ok": False, "reason_code": "mm_floor"}
+        if p.max_imr_pct < HUNDRED and after.initial * HUNDRED >= p.max_imr_pct * after.equity:
+            return {"ok": False, "reason_code": "imr_cap"}
+
+        delta_imr = max(ZERO, after.initial - eff_f.imr)
+        delta_mmr = max(ZERO, after.maintenance - eff_f.mmr)
+        cumulative_fees = max(ZERO, after.fees)
+        cash_cost = cumulative_usd if self.sign > ZERO else ZERO
+        base_reserve = max(ZERO, eff_f.equity * p.reserve_pct / HUNDRED)
+        required_usd = delta_imr + cash_cost + cumulative_fees + base_reserve
+        effective_available = max(ZERO, eff_f.available * D("0.995"))
+        if required_usd > effective_available or cash_cost > eff_f.free_cash:
+            return {"ok": False, "reason_code": "available"}
+
+        single_batch_ok, worst_batch_mm = eff_ev.check_single_batch_liquidation_safety(
+            live_unhedged_plus_batch_usd, D("1.5")
+        )
+        if not single_batch_ok:
+            return {"ok": False, "reason_code": "single_batch_liquidation"}
+
+        return {
+            "ok": True,
+            "projected_mm": after.mm,
+            "cumulative_imr_usd": delta_imr,
+            "cumulative_mmr_usd": delta_mmr,
+            "cumulative_fees_usd": cumulative_fees,
+            "tier_cap_usd": current_tier_cap,
+            "published_tier_cap_usd": published_tier_cap,
+            "single_batch_worst_mm": worst_batch_mm,
+        }

@@ -54,7 +54,14 @@ class RiskLedger:
             or Path.home() / ".funding-arb" / "okx-cross-risk.sqlite3"
         )
         self._execution_connections: dict[str, sqlite3.Connection] = {}
+        self._policy_cache: tuple[str, RiskPolicy] | None = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        init_db = sqlite3.connect(self.path, timeout=5)
+        try:
+            init_db.execute("PRAGMA journal_mode=WAL")
+            init_db.execute("PRAGMA synchronous=NORMAL")
+        finally:
+            init_db.close()
         with self.transaction() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS risk_state (
                 id INTEGER PRIMARY KEY, policy TEXT NOT NULL, revision INTEGER NOT NULL,
@@ -90,6 +97,7 @@ class RiskLedger:
         db = sqlite3.connect(self.path, timeout=5)
         db.row_factory = sqlite3.Row
         try:
+            db.execute("PRAGMA synchronous=NORMAL")
             db.execute("BEGIN IMMEDIATE")
             yield db
             db.commit()
@@ -139,11 +147,113 @@ class RiskLedger:
                     "ORDER BY r.updated_ts"
                 ).fetchall()
             ]
-        row["policy"] = RiskPolicy.model_validate_json(row["policy"])
+        row["policy"] = self._parse_policy(row["policy"])
         row["reservations"] = res_rows
         total_res = _dedup_reserved_total(res_rows) if res_rows else Decimal(str(row["reserved_usd"] or "0"))
         row["total_reserved_usd"] = str(total_res)
         return row
+
+    def _parse_policy(self, raw_json: str) -> RiskPolicy:
+        cached = self._policy_cache
+        if cached is not None and cached[0] == raw_json:
+            return cached[1]
+        parsed = RiskPolicy.model_validate_json(raw_json)
+        self._policy_cache = (raw_json, parsed)
+        return parsed
+
+    def burst_read_context(
+        self, owner: str, symbol: str, *, parent_snipe_task_id: str | None = None
+    ) -> dict:
+        """Read policy, revision, symbol conflict, and marginal reservations in one WAL snapshot."""
+        sym = symbol.strip().upper()
+        db = sqlite3.connect(self.path, timeout=5)
+        db.row_factory = sqlite3.Row
+        try:
+            st = db.execute("SELECT policy, revision, released, owner, reserved_usd FROM risk_state").fetchone()
+            rows = db.execute(
+                "SELECT r.owner, r.parent_snipe_task_id, r.symbol, r.reserved_usd, "
+                "COALESCE(m.imr_usd, '') AS reserved_imr_usd, "
+                "COALESCE(m.mmr_usd, '') AS reserved_mmr_usd, "
+                "COALESCE(m.cash_usd, '') AS reserved_cash_usd, "
+                "COALESCE(m.fees_usd, '') AS reserved_fees_usd "
+                "FROM task_reservations r "
+                "LEFT JOIN task_reservation_margins m ON r.owner = m.owner "
+                "ORDER BY r.updated_ts"
+            ).fetchall()
+        finally:
+            db.close()
+
+        policy = self._parse_policy(st["policy"])
+        conflict: str | None = None
+        zero = Decimal("0")
+        if not rows:
+            if st["owner"] and st["owner"] not in (owner, parent_snipe_task_id):
+                conflict = "其他任务已预占账户资金"
+            legacy = (
+                Decimal(str(st["reserved_usd"]))
+                if (st["owner"] and st["owner"] not in (owner, parent_snipe_task_id) and st["reserved_usd"])
+                else zero
+            )
+            marginal = {
+                "notional_usd": legacy,
+                "imr_usd": zero,
+                "mmr_usd": zero,
+                "cash_usd": zero,
+                "fees_usd": zero,
+                "legacy_notional_usd": legacy,
+            }
+        else:
+            filtered = []
+            for r in rows:
+                if _is_family_linked(
+                    r["owner"], r["parent_snipe_task_id"], owner=owner, parent_snipe_task_id=parent_snipe_task_id
+                ):
+                    continue
+                r_sym = str(r["symbol"] or "").strip().upper()
+                if conflict is None:
+                    if not sym or not r_sym:
+                        conflict = "其他任务已预占账户资金"
+                    elif r_sym == sym:
+                        conflict = f"币种 {sym} 已被任务 {r['owner']} 预占"
+                filtered.append(r)
+            deduped = _dedup_reservation_rows(filtered)
+            notional = imr = mmr = cash = fees = legacy_notional = zero
+            for r in deduped:
+                amt = Decimal(str(r["reserved_usd"] or "0"))
+                notional += amt
+                raw_imr = str(r["reserved_imr_usd"] or "").strip()
+                raw_mmr = str(r["reserved_mmr_usd"] or "").strip()
+                if raw_imr or raw_mmr:
+                    imr += Decimal(raw_imr or "0")
+                    mmr += Decimal(raw_mmr or "0")
+                    cash += Decimal(str(r["reserved_cash_usd"] or "0"))
+                    fees += Decimal(str(r["reserved_fees_usd"] or "0"))
+                else:
+                    legacy_notional += amt
+            marginal = {
+                "notional_usd": notional,
+                "imr_usd": imr,
+                "mmr_usd": mmr,
+                "cash_usd": cash,
+                "fees_usd": fees,
+                "legacy_notional_usd": legacy_notional,
+            }
+        return {
+            "policy": policy,
+            "revision": int(st["revision"]),
+            "released": int(st["released"]),
+            "conflict": conflict,
+            "other_marginal": marginal,
+        }
+
+    def fast_watermark(self) -> tuple[int, int]:
+        """Read (revision, released) using a lock-free snapshot query in WAL mode."""
+        db = sqlite3.connect(self.path, timeout=5)
+        try:
+            row = db.execute("SELECT revision, released FROM risk_state").fetchone()
+            return (int(row[0]), int(row[1])) if row else (0, 0)
+        finally:
+            db.close()
 
     def has_owner(self, owner: str) -> bool:
         with self.transaction() as db:
@@ -390,7 +500,7 @@ class RiskLedger:
                 (primary_owner, str(total_res)),
             )
 
-    def release(self, owner, reconciled_ts):
+    def release(self, owner, reconciled_ts, *, positions_changed: bool = True):
         with self.transaction() as db:
             deleted = db.execute("DELETE FROM task_reservations WHERE owner=?", (owner,)).rowcount
             db.execute("DELETE FROM task_reservation_margins WHERE owner=?", (owner,))
@@ -399,23 +509,40 @@ class RiskLedger:
             ).fetchall()
             if remaining:
                 total_res = _dedup_reserved_total(remaining)
-                db.execute(
-                    """UPDATE risk_state SET owner=?, reserved_usd=?, released=?,
-                           revision=revision+1""",
-                    (remaining[0]["owner"], str(total_res), reconciled_ts),
-                )
+                if positions_changed:
+                    db.execute(
+                        """UPDATE risk_state SET owner=?, reserved_usd=?, released=?,
+                               revision=revision+1""",
+                        (remaining[0]["owner"], str(total_res), reconciled_ts),
+                    )
+                else:
+                    db.execute(
+                        """UPDATE risk_state SET owner=?, reserved_usd=?""",
+                        (remaining[0]["owner"], str(total_res)),
+                    )
             elif deleted:
-                db.execute(
-                    """UPDATE risk_state SET owner=NULL, reserved_usd=NULL, released=?,
-                           revision=revision+1""",
-                    (reconciled_ts,),
-                )
+                if positions_changed:
+                    db.execute(
+                        """UPDATE risk_state SET owner=NULL, reserved_usd=NULL, released=?,
+                               revision=revision+1""",
+                        (reconciled_ts,),
+                    )
+                else:
+                    db.execute(
+                        """UPDATE risk_state SET owner=NULL, reserved_usd=NULL""",
+                    )
             else:
-                db.execute(
-                    """UPDATE risk_state SET owner=NULL, reserved_usd=NULL, released=?,
-                           revision=revision+1 WHERE owner=?""",
-                    (reconciled_ts, owner),
-                )
+                if positions_changed:
+                    db.execute(
+                        """UPDATE risk_state SET owner=NULL, reserved_usd=NULL, released=?,
+                               revision=revision+1 WHERE owner=?""",
+                        (reconciled_ts, owner),
+                    )
+                else:
+                    db.execute(
+                        """UPDATE risk_state SET owner=NULL, reserved_usd=NULL WHERE owner=?""",
+                        (owner,),
+                    )
 
     def sample_coin(self, symbol, apr, funding, price, ts):
         with self.transaction() as db:

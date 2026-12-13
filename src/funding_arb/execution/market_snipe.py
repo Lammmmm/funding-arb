@@ -1455,15 +1455,44 @@ class MarketSnipeEngine:
                     t.changed.wait(), timeout=min(0.1, max(0.001, (deadline - now_ms()) / 1000))
                 )
 
-    async def _release_inflight_if_settled(self, t):
+    async def _release_inflight_if_settled(self, t, *, positions_changed: bool = True):
         release_fn = getattr(self.risk, "release_inflight", None)
         if callable(release_fn):
-            await release_fn(t)
+            try:
+                await release_fn(t, positions_changed=positions_changed)
+            except TypeError:
+                await release_fn(t)
+
+    async def _settle_and_release_before_wait(self, t):
+        has_fills = (
+            callable(getattr(self.risk, "has_unsettled_burst_fills", None))
+            and self.risk.has_unsettled_burst_fills(t)
+        ) or bool(t.pending or t.acc.in_flight_hedge_qty_base)
+        if not has_fills:
+            unfilled_fn = getattr(self.risk, "release_unfilled_inflight", None)
+            if callable(unfilled_fn):
+                await unfilled_fn(t)
+                return
+            await self._release_inflight_if_settled(t, positions_changed=False)
+            return
+        await self._drain(t)
+        await self._release_inflight_if_settled(t, positions_changed=True)
 
     async def _wait_depth(self, t, exc):
         if t.control != "run" or t.hedge_failed:
             return
-        await self._release_inflight_if_settled(t)
+        had_burst_fills = (
+            callable(getattr(self.risk, "has_unsettled_burst_fills", None))
+            and self.risk.has_unsettled_burst_fills(t)
+        )
+        if not had_burst_fills and not t.pending and not t.acc.in_flight_hedge_qty_base:
+            unfilled_fn = getattr(self.risk, "release_unfilled_inflight", None)
+            if callable(unfilled_fn):
+                await unfilled_fn(t)
+            else:
+                await self._release_inflight_if_settled(t, positions_changed=False)
+        else:
+            await self._release_inflight_if_settled(t, positions_changed=had_burst_fills)
         changed = t.status != "waiting_depth"
         t.status, t.error = "waiting_depth", str(exc)
         t.depth_wait_count += 1
@@ -1480,7 +1509,18 @@ class MarketSnipeEngine:
     async def _wait_reconciliation(self, t, exc):
         if t.control != "run" or t.hedge_failed:
             return
-        await self._release_inflight_if_settled(t)
+        had_burst_fills = (
+            callable(getattr(self.risk, "has_unsettled_burst_fills", None))
+            and self.risk.has_unsettled_burst_fills(t)
+        )
+        if not had_burst_fills and not t.pending and not t.acc.in_flight_hedge_qty_base:
+            unfilled_fn = getattr(self.risk, "release_unfilled_inflight", None)
+            if callable(unfilled_fn):
+                await unfilled_fn(t)
+            else:
+                await self._release_inflight_if_settled(t, positions_changed=False)
+        else:
+            await self._release_inflight_if_settled(t, positions_changed=had_burst_fills)
         t.status, t.error = "waiting_reconcile", str(exc)
         t.next_retry_ts_ms = now_ms() + t.request.retry_interval_ms
         self._notify(t)
@@ -1671,14 +1711,14 @@ class MarketSnipeEngine:
                         continue
                     if inventory_exhausted(exc):
                         t.next_batch = INITIAL_BATCH
-                        await self._release_inflight_if_settled(t)
+                        await self._settle_and_release_before_wait(t)
                         if t.control != "run" or t.hedge_failed:
                             break
                         t.status, t.error = "waiting_inventory", str(exc)
                         self._queue("tasks", t, t.payload())
                         await self._wait(t, t.request.retry_interval_ms)
                         continue
-                    await self._release_inflight_if_settled(t)
+                    await self._settle_and_release_before_wait(t)
                     raise
                 t.last_capture_ms = now_ms() - started
                 if (
@@ -1689,9 +1729,8 @@ class MarketSnipeEngine:
                     raise RuntimeError("现货市价单未完整成交；已成交部分继续对冲，不自动重下")
                 if t.spot_notional > t.request.target_notional_usdt + self._quote_rounding_tolerance(t):
                     raise RuntimeError("实际成交名义本金超出目标，停止新增订单并保留成交证据")
-                if callable(getattr(self.risk, "release_inflight", None)):
-                    await self._drain(t)
-                    await self._release_inflight_if_settled(t)
+                # Keep warm burst frame & cumulative reservation active; background _hedger(t)
+                # hedges in parallel while we immediately escalate t.next_batch *= 2.
                 t.next_batch *= 2
                 self._queue("tasks", t, t.payload())
                 self._notify(t)
