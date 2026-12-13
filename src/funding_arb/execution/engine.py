@@ -1763,7 +1763,7 @@ class ArbitrageExecutionEngine:
         if (self._admission_renewing and not job.cancelled()
                 and (job.exception() is not None or self._clock_ms() >= self._admitted_until + 5000)):
             # A denial must cancel even if the main loop is awaiting slow reconciliation.
-            self._admission_cancel_job = asyncio.create_task(self._cancel_active_maker_order())
+            self._admission_cancel_job = asyncio.create_task(self._best_effort_cancel_active_maker_unlocked())
 
     def _online_admission_valid(self, now: int) -> bool:
         ledger = self._risk_ledger
@@ -2390,6 +2390,11 @@ class ArbitrageExecutionEngine:
                 return
             if remaining < active.remaining_qty_base:
                 new_qty_base = active.filled_qty_base + remaining
+
+        if desired_price == active.price and new_qty_base is None:
+            self._post_only_rejections = 0
+            self._post_only_retry_at = 0
+            return
 
         if self.gateway.capabilities.supports_native_amend:
             amend_req = AmendOrderRequest(
@@ -3035,7 +3040,7 @@ class ArbitrageExecutionEngine:
                     else:
                         order.status = OrderStatus.CANCELING
             except Exception as exc:
-                logger.warning("Hard-cap Maker cancel failed for {}: {}", cid, exc)
+                logger.warning("Maker bypass cancel failed for {}: {}", cid, exc)
             finally:
                 self._maker_cancel_pending.discard(cid)
 

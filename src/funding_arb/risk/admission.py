@@ -154,6 +154,8 @@ async def assess(
     renewal_budget_usdt=None,
 ):
     state = ledger.snapshot()
+    if renewal_orders and (not owner or not ledger.has_owner(owner)):
+        raise AdmissionDenied("续期必须持有本任务已有预占")
     if frame_snapshot is None and sampled_revision is None:
         sampled_revision = state["revision"]
     if owner or preview_owner:
@@ -173,6 +175,8 @@ async def assess(
                                   **({"renewal_orders": renewal_orders} if renewal_orders else {}))
     else:
         f, usd = frame_snapshot
+    if not renewal_orders and any((f.renewal_cash_credit_usd, f.renewal_borrow_credit_usd, f.renewal_imr_credit_usd)):
+        raise AdmissionDenied("冻结额度回补仅适用于在线 Maker 续期")
     reasons = list(f.issues)
     reducing = bool(state["reducing"])
     if f.mm is not None:
@@ -255,6 +259,9 @@ async def assess(
         debt_base=target.debt,
         reserved_usd=state["total_reserved_usd"],
         reducing=bool(reducing),
+        renewal_cash_credit_usd=f.renewal_cash_credit_usd,
+        renewal_borrow_credit_usd=f.renewal_borrow_credit_usd,
+        renewal_imr_credit_usd=f.renewal_imr_credit_usd,
     )
     r["max_open_usdt"] = (r["max_open"] / usd).quantize(CENT, rounding=ROUND_DOWN)
     r["complete_pairs"] = int(r["max_open_usdt"] / 1000)

@@ -728,3 +728,60 @@ def test_ws_becoming_unavailable_while_waiting_for_quota_uses_rest(okx_btc_spot_
         gw.http.post.assert_awaited_once()
         gw.ws._private_ws.send.assert_not_awaited()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("live_ledger", [False, True])
+def test_rejected_chase_retreating_to_existing_price_preserves_fifo(engine, live_ledger):
+    async def run():
+        await engine._place_maker_order(D("60000"), D("0.03"), now_ms())
+        if live_ledger:
+            admit(engine)
+        engine.gateway.amend_order = AsyncMock(side_effect=PostOnlyRejectedError("price moved"))
+        ts = now_ms()
+        await engine._amend_or_replace_maker_order(D("60001"), ts)
+        assert engine._post_only_rejections == 1
+        await engine._amend_or_replace_maker_order(D("60000"), ts + 40)
+        engine.gateway.amend_order.assert_awaited_once()
+        assert engine._post_only_rejections == 0 and engine._post_only_retry_at == 0
+        assert not engine.gateway.canceled_ids
+    asyncio.run(run())
+
+
+def test_same_price_retry_still_amends_quantity_when_budget_requires_shrinking(engine):
+    async def run():
+        await engine._place_maker_order(D("60000"), D("0.03"), now_ms())
+        admit(engine, budget="1000")
+        engine._post_only_rejections = 1
+        engine.gateway.amend_order = AsyncMock(side_effect=lambda req: replace(
+            engine._active_maker_order, price=req.new_price, qty_base=req.new_qty_base,
+        ))
+        await engine._amend_or_replace_maker_order(D("60000"), now_ms())
+        request = engine.gateway.amend_order.await_args.args[0]
+        assert request.new_price == D("60000") and request.new_qty_base == D("0.0166")
+        assert not engine.gateway.canceled_ids
+    asyncio.run(run())
+
+
+def test_renewal_denial_bypass_cancel_error_never_claims_quote_lock_ownership(engine):
+    async def run():
+        await engine._place_maker_order(D("60000"), D("0.03"), now_ms())
+        admit(engine)
+        engine._admission_renewing = True
+        engine._handle_api_error = AsyncMock(side_effect=AssertionError("bypass must not claim quote lock"))
+        engine.gateway.cancel_order = AsyncMock(side_effect=GatewayError("cancel unavailable"))
+        engine.gateway.get_open_orders = AsyncMock(side_effect=AssertionError("bypass must not discover via REST"))
+
+        async def denied():
+            raise AdmissionDenied("MM < 500%")
+
+        engine._admission_job = asyncio.create_task(denied())
+        await asyncio.gather(engine._admission_job, return_exceptions=True)
+        async with engine._step_lock, engine._quote_lock:
+            engine._on_admission_completed(engine._admission_job)
+            await asyncio.wait_for(engine._admission_cancel_job, timeout=1)
+            assert engine._quote_lock.locked() and engine._step_lock.locked()
+        engine.gateway.cancel_order.assert_awaited_once()
+        engine._handle_api_error.assert_not_awaited()
+        engine.gateway.get_open_orders.assert_not_awaited()
+        assert not engine._maker_cancel_pending
+    asyncio.run(run())

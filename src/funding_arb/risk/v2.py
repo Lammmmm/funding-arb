@@ -217,6 +217,10 @@ class Frame:
     spot_max_size_usd: Decimal | None = None
     swap_max_size_usd: Decimal | None = None
     pending_order_symbols: tuple[str, ...] = ()
+    # Renewal-only reuse of exchange-reported reservations, never fresh opening capacity.
+    renewal_cash_credit_usd: Decimal = ZERO
+    renewal_borrow_credit_usd: Decimal = ZERO
+    renewal_imr_credit_usd: Decimal = ZERO
 
 
 def with_inflight_reservations(

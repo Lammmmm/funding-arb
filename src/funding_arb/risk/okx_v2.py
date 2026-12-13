@@ -11,7 +11,7 @@ from funding_arb.core.enums import ArbDirection, InstrumentType
 from funding_arb.core.exceptions import RateLimitError
 from funding_arb.core.precision import exchange_size_to_base_qty, paired_order_increment
 from funding_arb.core.types import now_ms
-from funding_arb.gateways.okx.mapper import parse_okx_funding_snapshot
+from funding_arb.gateways.okx.mapper import parse_okx_funding_snapshot, parse_okx_order_state
 from funding_arb.risk.v2 import ONE, ZERO, Coin, Frame, Tier
 
 D = Decimal
@@ -65,6 +65,132 @@ def ladder(rows, meta=None):
     if not result:
         raise ValueError("缺少该币种官方保证金阶梯")
     return tuple(result)
+
+
+def _owned_renewal_order(order, renewal_orders):
+    return any(
+        bool((cid and order.get("clOrdId") == cid) or (oid and order.get("ordId") == oid))
+        and (not cid or not order.get("clOrdId") or order["clOrdId"] == cid)
+        and (not oid or not order.get("ordId") or order["ordId"] == oid)
+        for cid, oid in renewal_orders
+    )
+
+
+async def _reuse_maker_reservation(gw, frame, usd, symbol, direction, renewal_orders,
+                                  start_orders, end_orders, start_balance, end_balance):
+    """Reuse one unchanged-identity Maker's proved frozen resources for renewal only.
+
+    Two REST snapshots bound the remaining amount; credits never include filled
+    quantities, other tasks' orders, or account-wide freezes inferred without proof.
+    Official MM/equity/MMR and every published instrument limit remain unchanged.
+    """
+    starts = [o for o in start_orders if _owned_renewal_order(o, renewal_orders)]
+    ends = [o for o in end_orders if _owned_renewal_order(o, renewal_orders)]
+    # The engine renews a single active Maker. Ambiguous/missing snapshots get no credit.
+    if len(renewal_orders) != 1 or len(starts) != 1 or len(ends) != 1:
+        return frame
+    before, after = starts[0], ends[0]
+    if any(before.get(k) != after.get(k) for k in ("ordId", "clOrdId", "instId", "instType", "side", "tdMode")):
+        return frame
+    pair = symbol + "-USDT"
+    negative = direction == ArbDirection.NEGATIVE
+    kind, side, mode = before.get("instType"), before.get("side"), before.get("tdMode")
+    spot_buy = kind in {"SPOT", "MARGIN"} and side == "buy" and mode in {"cash", "cross"} and not negative
+    margin_sell = kind in {"SPOT", "MARGIN"} and side == "sell" and mode == "cross" and negative
+    perp = kind == "SWAP" and mode == "cross" and side == ("buy" if negative else "sell")
+    if not (spot_buy or margin_sell or perp):
+        return frame
+    if before.get("instId") != (pair + "-SWAP" if perp else pair):
+        return frame
+    for order in (before, after):
+        if (order.get("state") not in {"live", "partially_filled"}
+                or order.get("ordType") not in {"limit", "post_only"}
+                or str(order.get("reduceOnly") or "false").lower() != "false"
+                or any(order.get(k) in (None, "") for k in ("sz", "accFillSz", "px"))):
+            return frame
+        qty, filled, price = (number(order, k) for k in ("sz", "accFillSz", "px"))
+        if filled > qty or price <= ZERO:
+            raise ValueError("续期在线 Maker 数量或价格无效")
+    inst_type = InstrumentType.PERP if perp else InstrumentType.SPOT
+    meta = await gw.get_instrument_meta(before["instId"], inst_type)
+    if meta.base_ccy != symbol or meta.quote_ccy != "USDT":
+        raise ValueError("续期在线 Maker 币种与合约元数据不一致")
+    # Contract conversion remains in the gateway mapper.
+    orders = [parse_okx_order_state(raw, meta) for raw in (before, after)]
+    remaining = min(o.remaining_qty_base for o in orders)
+    target = next(c for c in frame.coins if c.symbol == symbol)
+    notional = remaining * min(o.price for o in orders) * usd
+    cash_credit = borrow_credit = imr_credit = spot_credit = perp_credit = ZERO
+
+    def optional(row, key):
+        return number(row, key) if row.get(key) not in (None, "") else ZERO
+
+    balances = (start_balance, end_balance)
+    details = [{r["ccy"]: r for r in balance["details"]} for balance in balances]
+    if spot_buy:
+        # ordFrozen is in USDT here, not USD; exclude unrelated freezes/filled cash.
+        cash_credit = notional
+        for ds in details:
+            detail = ds["USDT"]
+            cash = max(ZERO, number(detail, "cashBal", signed=True))
+            available = number(detail, "availBal")
+            frozen = optional(detail, "ordFrozen")
+            total_frozen = max(frozen, optional(detail, "frozenBal"), cash - available)
+            # Removing our order must actually free cash. Other coins' orders
+            # can already consume the entire USDT wallet; do not reclaim theirs.
+            marginal = max(ZERO, cash - max(ZERO, total_frozen - notional / usd)) - max(ZERO, cash - total_frozen)
+            if optional(detail, "borrowFroz") > ZERO:
+                return frame  # Positive openings must remain fully cash funded.
+            cash_credit = min(cash_credit, frozen * usd, max(ZERO, cash - available) * usd, marginal * usd)
+        spot_credit = min(remaining * target.px, cash_credit)
+    elif margin_sell:
+        loan_qty = remaining
+        for balance, ds in zip(balances, details, strict=True):
+            detail = ds.get(symbol)
+            if detail is None or detail.get("eq") in (None, ""):
+                return frame
+            frozen = optional(detail, "ordFrozen")  # base currency
+            eq = number(detail, "eq", signed=True)
+            # Only borrowing created by this order; held coins and existing debt
+            # are not reusable loan-pool reservations.
+            attributable = max(ZERO, frozen - eq) - max(ZERO, frozen - remaining - eq)
+            frozen_imr = optional(detail, "borrowFroz")  # USD, NOT base quantity
+            if balance.get("borrowFroz") not in (None, ""):
+                frozen_imr = min(frozen_imr, number(balance, "borrowFroz"))
+            loan_qty = min(loan_qty, frozen, attributable,
+                           frozen_imr * target.spot_lever / target.px,
+                           number(balance, "imr") * target.spot_lever / target.px)
+        borrow_credit = max(ZERO, loan_qty) * target.px
+        imr_credit = borrow_credit / target.spot_lever
+        spot_credit = min(borrow_credit, notional)
+    else:
+        imr_credit = min(remaining * target.mark, notional) / target.perp_lever
+        imr_credit = min(imr_credit, *(min(optional(b, "ordFroz"), number(b, "imr")) for b in balances))
+        perp_credit = min(remaining * target.px, imr_credit * target.perp_lever)
+    imr_credit = min(frame.imr, imr_credit)
+    spot_cap = frame.spot_max_size_usd
+    swap_cap = frame.swap_max_size_usd
+    if spot_cap is not None:
+        spot_cap += spot_credit
+    if swap_cap is not None:
+        swap_cap += perp_credit
+    cap = min((v for v in (spot_cap, swap_cap, frame.order_size_cap_usd) if v is not None),
+              default=frame.exchange_cap)
+    return replace(
+        frame,
+        available=frame.available + imr_credit,
+        imr=frame.imr - imr_credit,
+        free_cash=frame.free_cash + cash_credit,
+        borrow_cap=frame.borrow_cap + borrow_credit,
+        borrow_surplus_usd=(frame.borrow_surplus_usd + borrow_credit
+                            if frame.borrow_surplus_usd is not None else None),
+        exchange_cap=cap,
+        spot_max_size_usd=spot_cap,
+        swap_max_size_usd=swap_cap,
+        renewal_cash_credit_usd=cash_credit,
+        renewal_borrow_credit_usd=borrow_credit,
+        renewal_imr_credit_usd=imr_credit,
+    )
 
 
 async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, market_snipe=False,
@@ -157,6 +283,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         get("trade/orders-pending"),
         one("market/index-tickers", instId="USDT-USD"),
     )
+    start_balance, start_orders = balance, pending
     usd = number(fx, "idxPx")
     coin_stamp: int | None = None
 
@@ -514,16 +641,9 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         else False
     )
     issues = []
-    def owned_renewal_order(order):
-        return any(
-            bool((cid and order.get("clOrdId") == cid) or (oid and order.get("ordId") == oid))
-            and (not cid or not order.get("clOrdId") or order["clOrdId"] == cid)
-            and (not oid or not order.get("ordId") or order["ordId"] == oid)
-            for cid, oid in renewal_orders
-        )
 
     target_pending = [o for o in pending if str(o.get("instId", "")).split("-")[0] == symbol]
-    owned_pending = bool(target_pending) and all(owned_renewal_order(o) for o in target_pending)
+    owned_pending = bool(target_pending) and all(_owned_renewal_order(o, renewal_orders) for o in target_pending)
     if (target_pending and not owned_pending) or (target_ord_frozen and not owned_pending):
         issues.append(f"{symbol} 存在未终结委托，等待对账后放行")
     if neg and not closing and config.get("autoLoan") is not True:
@@ -544,7 +664,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
             borrow_limit_source = "account_margin"
         else:
             borrow_limit_source = "pool_liquidity"
-    return Frame(
+    frame = Frame(
         e,
         avail_eq,
         im,
@@ -555,7 +675,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         borrow,
         depth,
         cap,
-        number(usdt, "availBal") * usd,
+        number(end_details["USDT"], "availBal") * usd,
         tuple(issues),
         end_u_time,
         step_usd,
@@ -567,4 +687,10 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         spot_max_size_usd,
         swap_max_size_usd,
         pending_order_symbols,
-    ), usd
+    )
+    if owned_pending and not issues and not closing and not market_snipe:
+        frame = await _reuse_maker_reservation(
+            gw, frame, usd, symbol, direction, renewal_orders,
+            start_orders, end_orders, start_balance, balance,
+        )
+    return frame, usd
