@@ -137,7 +137,7 @@ def test_levels(mm, level):
 @pytest.mark.parametrize(
     "params",
     [
-        {"reduce": "2.99"},
+        {"reduce": "1.09"},
         {"stress_floor": "2.99"},
         {"emergency": 3},
         {"enforced": ["extreme_up"]},

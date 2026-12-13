@@ -943,3 +943,319 @@ def test_server_leverage_preview_optimize_and_simulate_endpoints(tmp_path, monke
             assert "leverage_plan" in tr_data
         finally:
             rt.market_snipe.tasks.pop("snipe-api-check", None)
+
+
+@pytest.mark.asyncio
+async def test_okx_v2_read_frame_concurrent_market_snipe_no_coin_overwrite():
+    from funding_arb.core.enums import InstrumentType
+    from funding_arb.core.types import InstrumentMeta, OrderBookSnapshot, PriceLevel
+    from funding_arb.risk.okx_v2 import read_frame
+
+    ts = now_ms()
+    symbols = ["APE", "BABY", "BERA", "WLFI"]
+    px_map = {"APE": "2", "BABY": "1", "BERA": "5", "WLFI": "0.5"}
+
+    async def http_get(path: str, params=None, auth=False):
+        params = dict(params or {})
+        if path == "/api/v5/account/config":
+            return [{"acctLv": "3", "posMode": "net_mode", "autoLoan": True}]
+        if path == "/api/v5/market/index-tickers":
+            inst = params["instId"]
+            if inst == "USDT-USD":
+                return [{"instId": inst, "idxPx": "1", "ts": str(ts)}]
+            sym = inst.split("-")[0]
+            return [{"instId": inst, "idxPx": px_map[sym], "ts": str(ts)}]
+        if path == "/api/v5/public/mark-price":
+            sym = params["instId"].split("-")[0]
+            return [{"instId": params["instId"], "markPx": px_map[sym], "ts": str(ts)}]
+        if path == "/api/v5/public/instruments":
+            inst_type = params.get("instType")
+            if inst_type == "MARGIN" and "instId" not in params:
+                return [
+                    {"baseCcy": sym, "quoteCcy": "USDT", "state": "live", "lever": "10"}
+                    for sym in symbols
+                ]
+            if inst_type == "SWAP":
+                inst_id = params["instId"]
+                sym = inst_id.split("-")[0]
+                if sym == "BABY":
+                    await asyncio.sleep(0.05)
+                lever_val = "50" if sym == "BABY" else "20"
+                return [
+                    {
+                        "instId": inst_id,
+                        "ctType": "linear",
+                        "ctValCcy": sym,
+                        "state": "live",
+                        "lever": lever_val,
+                        "maxMktSz": "100000",
+                        "maxLmtSz": "100000",
+                    }
+                ]
+            if inst_type == "SPOT":
+                return [
+                    {
+                        "instId": params["instId"],
+                        "state": "live",
+                        "maxLmtSz": "100000",
+                        "maxMktSz": "100000",
+                    }
+                ]
+        if path == "/api/v5/public/discount-rate-interest-free-quota":
+            return [
+                {"ccy": sym, "details": [{"tier": "1", "minAmt": "0", "maxAmt": "", "discountRate": "1"}]}
+                for sym in symbols
+            ]
+        if path == "/api/v5/account/trade-fee":
+            return [{"taker": "-0.0005", "takerU": "-0.0005"}]
+        if path == "/api/v5/account/balance":
+            return [
+                {
+                    "adjEq": "50000",
+                    "availEq": "40000",
+                    "imr": "2000",
+                    "mmr": "400",
+                    "mgnRatio": "125",
+                    "ordFroz": "0",
+                    "uTime": str(ts),
+                    "details": [
+                        {
+                            "ccy": "USDT",
+                            "eq": "40000",
+                            "cashBal": "40000",
+                            "availBal": "40000",
+                            "liab": "0",
+                            "interest": "0",
+                            "ordFrozen": "0",
+                        },
+                        *[
+                            {
+                                "ccy": sym,
+                                "eq": "100" if sym != "BABY" else "0",
+                                "cashBal": "0",
+                                "availBal": "0",
+                                "liab": "100" if sym != "BABY" else "0",
+                                "interest": "0",
+                                "ordFrozen": "0",
+                                "collateralEnabled": True,
+                            }
+                            for sym in symbols
+                        ],
+                    ],
+                }
+            ]
+        if path == "/api/v5/account/positions":
+            return [
+                {
+                    "instId": f"{sym}-USDT-SWAP",
+                    "mgnMode": "cross",
+                    "posSide": "net",
+                    "pos": "100",
+                }
+                for sym in symbols
+                if sym != "BABY"
+            ]
+        if path in ("/api/v5/trade/orders-pending", "/api/v5/trade/orders-algo-pending"):
+            return []
+        if path == "/api/v5/public/position-tiers":
+            return [
+                {"tier": "1", "minSz": "0", "maxSz": "100000", "mmr": "0.02", "imr": "0.10", "maxLever": "20" if params.get("instType") == "SWAP" else "10"}
+            ]
+        if path == "/api/v5/account/leverage-info":
+            return [{"lever": "10", "mgnMode": "cross"}]
+        if path == "/api/v5/public/funding-rate":
+            return [
+                {
+                    "instId": params["instId"],
+                    "fundingRate": "-0.001",
+                    "ts": str(ts),
+                    "fundingTime": str(ts + 3_600_000),
+                    "nextFundingTime": str(ts + 7_200_000),
+                }
+            ]
+        if path == "/api/v5/account/interest-limits":
+            return [{"records": [{"ccy": params["ccy"], "rate": "0.0001", "surplusLmt": "50000", "loanQuota": "50000", "usedLmt": "0"}]}]
+        if path == "/api/v5/account/max-size":
+            if params["instId"].startswith("BABY"):
+                await asyncio.sleep(0.05)
+            return [{"maxBuy": "10000", "maxSell": "10000"}]
+        raise AssertionError(f"unexpected GET {path} params={params}")
+
+    async def get_instrument_meta(inst_id: str, inst_type: InstrumentType):
+        sym = inst_id.split("-")[0]
+        return InstrumentMeta(
+            venue=VenueId.OKX,
+            symbol=inst_id,
+            inst_type=inst_type,
+            base_ccy=sym,
+            quote_ccy="USDT",
+            tick_size=D("0.0001"),
+            lot_size=D("1"),
+            min_size=D("1"),
+            min_notional=D("1"),
+            is_contract=(inst_type == InstrumentType.PERP),
+            contract_val=D("1"),
+        )
+
+    async def get_orderbook(inst_id: str, inst_type: InstrumentType, depth: int = 20):
+        if inst_id.startswith("BABY"):
+            await asyncio.sleep(0.05)
+        p = D(px_map[inst_id.split("-")[0]])
+        return OrderBookSnapshot(
+            venue=VenueId.OKX,
+            symbol=inst_id,
+            bids=(PriceLevel(p, D("10000")),),
+            asks=(PriceLevel(p, D("10000")),),
+            ts_ms=ts,
+            inst_type=inst_type,
+        )
+
+    fake_gw = SimpleNamespace(
+        http=SimpleNamespace(get=http_get),
+        get_instrument_meta=get_instrument_meta,
+        get_orderbook=get_orderbook,
+    )
+    frame, usd = await read_frame(fake_gw, "BABY", ArbDirection.NEGATIVE, D("20"), market_snipe=True)
+    assert usd == D("1")
+    assert [c.symbol for c in frame.coins] == ["APE", "BABY", "BERA", "WLFI"]
+    baby = next(c for c in frame.coins if c.symbol == "BABY")
+    assert baby.inst_perp_max_lever == D("50")
+
+    # Verify projection adds single marginal IMR for BABY (1000 * (1/10 + 1/10) = 200 USD), never 2x!
+    ev = Evaluator(frame, "BABY", ArbDirection.NEGATIVE, RiskPolicy())
+    proj0 = ev.project(D("0"))
+    proj1 = ev.project(D("1000"))
+    assert proj1.initial - proj0.initial == D("200.0000")
+
+
+def test_legacy_policy_save_normalizes_caps_and_allows_low_post_open(tmp_path, monkeypatch):
+    db_path = tmp_path / "legacy-save.sqlite3"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE risk_state (id INTEGER PRIMARY KEY, policy TEXT NOT NULL, revision INTEGER NOT NULL, "
+        "reducing INTEGER NOT NULL, observed INTEGER NOT NULL, owner TEXT, reserved_usd TEXT, "
+        "level TEXT, released INTEGER NOT NULL)"
+    )
+    legacy_json = (
+        '{"normal":"4","post_open":"3.4","reduce":"3","emergency":"2","recovery":"4",'
+        '"max_imr_pct":"92","reserve_pct":"8","stress_hard_gate":true,'
+        '"concentration_pct":"35","cautious_pct":"50","single_coin_equity_mult":"1.2","single_coin_mm_budget_pct":"30"}'
+    )
+    conn.execute("INSERT INTO risk_state VALUES (1, ?, 1, 0, 1000, NULL, NULL, 'normal', 0)", (legacy_json,))
+    conn.commit()
+    conn.close()
+    monkeypatch.setenv("FUNDING_ARB_OKX_RISK_DB", str(db_path))
+
+    app = create_app(
+        venues=[VenueId.OKX],
+        server_envs={VenueId.OKX: Environment.LIVE},
+        credentials_provider=lambda: ExchangeCredentials("k", "s", "p", simulated=False),
+        db_path=tmp_path / "state.sqlite3",
+        dashboard_token="test-token",
+    )
+    auth = {"X-Dashboard-Token": "test-token"}
+
+    with TestClient(app) as client:
+        cur = client.get("/api/risk/v2/policy?venue=okx", headers=auth).json()["policy"]
+        assert cur["max_imr_pct"] == "92" and cur["reserve_pct"] == "8"
+
+        # Normalized payload matching updated app.js v2-mm-floor-form behavior at 500%
+        norm_500 = {
+            **cur,
+            "post_open": "5",
+            "reduce": "3",
+            "emergency": "2",
+            "normal": "5",
+            "recovery": "5",
+            "max_imr_pct": "100",
+            "reserve_pct": "0",
+            "stress_hard_gate": False,
+            "concentration_pct": "100",
+            "cautious_pct": "100",
+            "single_coin_equity_mult": None,
+            "single_coin_mm_budget_pct": None,
+        }
+        r1 = client.put("/api/risk/v2/policy?venue=okx", json=norm_500, headers=auth)
+        assert r1.status_code == 200, r1.text
+        saved_500 = client.get("/api/risk/v2/policy?venue=okx", headers=auth).json()["policy"]
+        assert D(saved_500["post_open"]) == D("5.0")
+        assert D(saved_500["max_imr_pct"]) == D("100")
+        assert D(saved_500["reserve_pct"]) == D("0")
+        assert saved_500["stress_hard_gate"] is False
+        assert D(saved_500["concentration_pct"]) == D("100")
+        assert D(saved_500["cautious_pct"]) == D("100")
+        assert saved_500["single_coin_equity_mult"] is None
+        assert saved_500["single_coin_mm_budget_pct"] is None
+
+        # Low post_open (e.g. 150% and 250%) succeeds with relaxed reduce >= 1.1
+        for low_po, red, emg in (("1.5", "1.2", "1.1"), ("2.5", "2.0", "1.5")):
+            r_low = client.put(
+                "/api/risk/v2/policy?venue=okx",
+                json={
+                    **saved_500,
+                    "post_open": low_po,
+                    "reduce": red,
+                    "emergency": emg,
+                },
+                headers=auth,
+            )
+            assert r_low.status_code == 200, r_low.text
+
+
+@pytest.mark.asyncio
+async def test_maker_assess_zero_borrow_and_zero_depth_wait_messages(tmp_path):
+    gw = SimpleNamespace(list_usdt_margin_markets=AsyncMock(return_value={"SOL-USDT"}))
+    sol = _coin(
+        "SOL",
+        perp_tiers=(Tier(D("500"), D("0.01"), D("0.05"), D("20")),),
+        margin_tiers=(Tier(D("500"), D("0.02"), D("0.10"), D("10")),),
+    )
+
+    # Zero momentary borrow pool while account max_open > minimum_usd
+    ledger_borrow = RiskLedger(tmp_path / "mk-borrow.sqlite3")
+    f_no_borrow = _frame(
+        equity="10000",
+        available="9000",
+        imr="500",
+        mmr="100",
+        borrow_cap="0",
+        book_cap="5000",
+        coins=(sol,),
+    )
+    with pytest.raises(AdmissionDenied) as exc_borrow:
+        await assess(
+            gw,
+            ledger_borrow,
+            Simulation(symbol="SOL", direction="negative", amount_usdt=D("1000")),
+            D("20"),
+            owner="mk-1",
+            slice_base=D("2"),
+            frame_snapshot=(f_no_borrow, D("1")),
+            market_snipe=False,
+        )
+    assert "交易所借币池瞬时可借余量不足，等待借币额度释放" in str(exc_borrow.value)
+    assert "不支持借币" not in str(exc_borrow.value)
+
+    # Zero momentary book depth while account max_open > minimum_usd
+    ledger_depth = RiskLedger(tmp_path / "mk-depth.sqlite3")
+    f_no_depth = _frame(
+        equity="10000",
+        available="9000",
+        imr="500",
+        mmr="100",
+        borrow_cap="5000",
+        book_cap="0",
+        coins=(sol,),
+    )
+    with pytest.raises(AdmissionDenied) as exc_depth:
+        await assess(
+            gw,
+            ledger_depth,
+            Simulation(symbol="SOL", direction="negative", amount_usdt=D("1000")),
+            D("20"),
+            owner="mk-2",
+            slice_base=D("2"),
+            frame_snapshot=(f_no_depth, D("1")),
+            market_snipe=False,
+        )
+    assert "当前盘口滑点内深度不足，等待盘口流动性恢复" in str(exc_depth.value)

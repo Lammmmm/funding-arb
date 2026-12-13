@@ -38,7 +38,7 @@ def test_api_policy_persists_rejects_unsafe_thresholds_and_fails_closed(tmp_path
     conservative = data["presets"]["conservative"]
     assert c.put(url, json=conservative).status_code == 200
     assert c.get(url).json()["policy"] == conservative
-    assert c.put(url, json={**conservative, "reduce": "2.9"}).status_code == 422
+    assert c.put(url, json={**conservative, "reduce": "1.09"}).status_code == 422
     assert c.get("/api/risk/v2/policy?venue=binance").status_code == 409
     r = c.post(
         "/api/risk/v2/simulate?venue=okx", json={"symbol": "BTC", "direction": "negative"}

@@ -28,7 +28,7 @@ class RiskPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
     normal: Decimal = D("5.0")
     post_open: Decimal = Field(default=D("5.0"), gt=D("1"))
-    reduce: Decimal = Field(default=D("3.0"), ge=3)
+    reduce: Decimal = Field(default=D("3.0"), ge=D("1.1"))
     emergency: Decimal = Field(default=D("2.0"), gt=0)
     recovery: Decimal = D("5.0")
     max_imr_pct: Decimal = Field(default=D("100"), gt=0, le=100)

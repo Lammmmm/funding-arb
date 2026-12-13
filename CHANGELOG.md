@@ -11,6 +11,10 @@
 - **在途边际预占与四口径容量/杠杆面板**：
   - `RiskLedger` 新增 `task_reservation_margins` 与 `sampled_revision` 新鲜度校验；`MarketSnipeRisk` 让等待库存任务持有 `0` 额度预占，仅对当前实发批切片扣除边际 IMR/MMR/手续费；`borrow`/`depth`/`order_size_cap` 仅拆批/等待而不拒总单。
   - 服务端新增 `/api/risk/v2/leverage/preview` 与 `/api/risk/v2/leverage/optimize`，控制台展示 MM 500% 底线、全仓杠杆梯度分析及四口径容量拆解；补全 `tests/test_risk_leverage_refactor.py` 验收测试。
+- **审计问题修复（P0 / P1 / P2）**：
+  - 修复 `src/funding_arb/risk/okx_v2.py` 在 `market_snipe=True` 多币并发采样时 `coins[-1]` 覆盖其他存量币种的竞态，改用 `coins_by_sym` 字典与 `dataclasses.replace` 更新并校验采样币种完整性。
+  - 修复前端 `v2-mm-floor-form`（`src/funding_arb/server/static/app.js`）保存 MM 底线时残留旧库 `max_imr_pct="92"`/`reserve_pct="8"` 的问题，并放宽 `RiskPolicy.reduce` 下界至 `ge=Decimal("1.1")`（同时在低 `post_open` 时联动缩放 `reduce`/`emergency` 避免 `422`）。
+  - 细化 `src/funding_arb/risk/admission.py` 普通 Maker 任务借币池/盘口流动性瞬时不足等待文案（确保触发 `ledger.retry()` 退避而非误切 `TAIL_SWEEPING`），并补充 3 项回归单测。
 
 ## 2026-12-10 · 恢复能否借币筛选
 

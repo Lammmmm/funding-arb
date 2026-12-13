@@ -85,5 +85,26 @@
 - **门禁执行结果**：
   - `./scripts/pre_commit_check.sh`：通过（exit code `0`）。
   - `.venv/bin/ruff check --select F821,F822,F823,F811,F402,F601,F602,F632,B023 src tests scripts`：通过（`All checks passed!`，exit code `0`）。
-  - `src/funding_arb/server/static/app.js`：当前容器环境未安装 `node`（`command -v node` 为空），已通过 Python 语法扫描确认 `4662` 行 / `209067` 字节 JS 文件括号、引号与模板字符串配对无误。
-  - `.venv/bin/python -m pytest -v`：**`644 passed, 1 skipped`**（跳过项为 Windows 专属测试 `tests/test_windows_launcher.py`），无任何失败用例。
+  - `src/funding_arb/server/static/app.js`：当前容器环境未安装 `node`（`command -v node` 为空），已通过 Python 语法扫描确认 `4691` 行 / `210571` 字节 JS 文件括号、引号与模板字符串配对无误。
+  - `.venv/bin/python -m pytest -v`：**`647 passed, 1 skipped`**（含 `tests/test_risk_leverage_refactor.py` 13/13 通过；跳过项为 Windows 专属测试 `tests/test_windows_launcher.py`），无任何失败用例。
+
+---
+
+## 四、审计问题修复记录（P0 / P1 / P2）
+
+1. **【P0】修复 `okx_v2.read_frame` 并发采样 `coins[-1]` 覆盖竞态（`src/funding_arb/risk/okx_v2.py`）**：
+   - 将 `coins = []` 重构为按币种索引的字典 `coins_by_sym: dict[str, Coin] = {}`；在 `read_coin(base)` 内写入 `coins_by_sym[base] = coin`，目标币异步取回 `public/instruments` 最高杠杆后通过 `dataclasses.replace(coin, inst_perp_max_lever=...)` 精确更新 `coins_by_sym[base]`，彻底移除 `coins[-1]` 下标覆盖。
+   - 并发采样汇总时按 `coins = [coins_by_sym[s] for s in sorted(coins_by_sym)]` 生成列表，并校验 `len(coins) == len(symbols)`，杜绝存量持仓币种丢失或目标币被重复双算。
+   - 新增并发乱序回归测试 `test_okx_v2_read_frame_concurrent_market_snipe_no_coin_overwrite`。
+
+2. **【P1】修复前端保存 MM 底线残留旧库限额及低阈值 `422` 冲突（`src/funding_arb/server/static/app.js`、`src/funding_arb/risk/v2.py`）**：
+   - 前端 `v2-mm-floor-form` 提交 `PUT /api/risk/v2/policy` 时显式将旧库可能残留的人为限额字段归一为新架构标准口径：`max_imr_pct="100"`、`reserve_pct="0"`、`stress_hard_gate=false`、`concentration_pct="100"`、`cautious_pct="100"`、`single_coin_equity_mult=null`、`single_coin_mm_budget_pct=null`。
+   - `RiskPolicy.reduce` 下界由 `ge=3` 放宽至 `ge=D("1.1")`（默认仍为 `reduce=D("3.0")`, `post_open=D("5.0")`）；前端在用户输入低于 `310%`（例如 `150%~300%`）的合法 MM 底线且 `post_open <= cur.reduce` 时，自动按比例下调 `reduce` 与 `emergency` 保持 `1 < emergency < reduce < post_open` 与 `reduce < normal <= recovery`，避免后端返回 `422`。
+   - 新增旧库策略保存归一与低阈值回归测试 `test_legacy_policy_save_normalizes_caps_and_allows_low_post_open`（并同步 `test_policy_rejects_invalid` / `test_api_policy_persists_rejects_unsafe_thresholds_and_fails_closed` 的下界测试样本为 `1.09`）。
+
+3. **【P2】细化普通 Maker 任务瞬时借币池/盘口深度不足等待提示（`src/funding_arb/risk/admission.py`）**：
+   - 当普通 Maker 任务（`slice_base is not None` 且 `not market_snipe`）总可用额度足够（`admitted_usd >= f.minimum_usd`）但因 `immediate_cap` 截断导致单批不足最小下单量时：
+     - 若 `r["constraints"].get("borrow") < f.minimum_usd`，明确抛出 `AdmissionDenied("交易所借币池瞬时可借余量不足，等待借币额度释放")`（不包含 `"不支持借币"` 子串，确保 `ArbitrageExecutionEngine` 走 `ledger.retry()` 退避等待而不误进 `TAIL_SWEEPING`）；
+     - 否则若 `r["constraints"].get("depth") < f.minimum_usd`，抛出 `AdmissionDenied("当前盘口滑点内深度不足，等待盘口流动性恢复")`；
+     - 其余情况维持 `"单批双腿数量无法满足最小下单量"`。
+   - 新增回归测试 `test_maker_assess_zero_borrow_and_zero_depth_wait_messages`。

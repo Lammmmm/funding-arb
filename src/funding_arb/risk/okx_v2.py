@@ -1,6 +1,7 @@
 """Read-only OKX acctLv=3 adapter. All endpoints used here are GET requests."""
 
 import asyncio
+from dataclasses import replace
 from decimal import Decimal
 
 from funding_arb.core.enums import ArbDirection, InstrumentType
@@ -145,7 +146,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
     # Existing paths stay sequential. Market sniping shares the gateway limiter
     # while collecting independent currencies concurrently to keep the coherent
     # account/price frame inside the unchanged 20-second freshness window.
-    coins = []
+    coins_by_sym: dict[str, Coin] = {}
     cap = borrow = depth = ZERO
     target_surplus_usd = None
     order_size_cap = None
@@ -296,7 +297,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
             number(markets[base], "lever") if base in markets else number(loan_lever, "lever"),
             inst_perp_max_lever,
         )
-        coins.append(coin)
+        coins_by_sym[base] = coin
         if base != symbol:
             return
         spot_meta = await gw.get_instrument_meta(pair, InstrumentType.SPOT)
@@ -324,24 +325,8 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         if any(inst.get("state") != "live" for inst in (raw_inst, raw_spot)):
             raise ValueError("交易对暂停交易")
         if raw_inst.get("lever") not in (None, ""):
-            coins[-1] = Coin(
-                coin.symbol,
-                coin.spot,
-                coin.debt,
-                coin.perp,
-                coin.px,
-                coin.mark,
-                coin.discounts,
-                coin.margin_tiers,
-                coin.perp_tiers,
-                coin.perp_lever,
-                coin.spot_lever,
-                coin.fee,
-                coin.accrued_interest,
-                coin.borrow_apr,
-                coin.funding_apr,
-                coin.market_borrow_lever,
-                number(raw_inst, "lever"),
+            coins_by_sym[base] = replace(
+                coin, inst_perp_max_lever=number(raw_inst, "lever")
             )
         stamp = min(stamp, spot_book.ts_ms, perp_book.ts_ms)
 
@@ -408,7 +393,9 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
     else:
         for base in symbols:
             await read_coin(base)
-    coins.sort(key=lambda c:c.symbol)
+    coins = [coins_by_sym[s] for s in sorted(coins_by_sym)]
+    if len(coins) != len(symbols):
+        raise ValueError(f"币种并发采样数量不一致 ({len(coins)} != {len(symbols)})")
     # Holdings must have remained stable across the tier/book collection window.
     end_balance, end_positions, end_orders = await asyncio.gather(
         one("account/balance"), get("account/positions"), get("trade/orders-pending")

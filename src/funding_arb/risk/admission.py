@@ -282,6 +282,13 @@ async def assess(
             if step:
                 qty = truncate_to_step(qty, step)
             if qty <= ZERO or qty * target.px < f.minimum_usd:
+                if not market_snipe and admitted_usd >= f.minimum_usd:
+                    borrow_lim = r["constraints"].get("borrow")
+                    depth_lim = r["constraints"].get("depth")
+                    if borrow_lim is not None and borrow_lim < f.minimum_usd:
+                        raise AdmissionDenied("交易所借币池瞬时可借余量不足，等待借币额度释放")
+                    if depth_lim is not None and depth_lim < f.minimum_usd:
+                        raise AdmissionDenied("当前盘口滑点内深度不足，等待盘口流动性恢复")
                 raise AdmissionDenied("单批双腿数量无法满足最小下单量")
             admitted_usd = qty * price
             if market_snipe:

@@ -4491,23 +4491,52 @@
       e.preventDefault();
       const pctRaw = document.getElementById("v2-policy-post-open-pct")?.value.trim();
       const pctNum = Number(pctRaw);
-      if (!Number.isFinite(pctNum) || pctNum <= 100) {
-        showToast("MM 底线必须大于 100%", "error");
+      if (!Number.isFinite(pctNum) || pctNum < 120) {
+        showToast("MM 底线必须不低于 120%", "error");
         return;
       }
-      const ratioStr = (pctNum / 100).toFixed(4).replace(/\.?0+$/, "");
+      const fmtRatio = (num) => Number(num).toFixed(4).replace(/\.?0+$/, "");
+      const postOpen = Number((pctNum / 100).toFixed(4));
+      const ratioStr = fmtRatio(postOpen);
       try {
         const curRes = await apiFetch("/api/risk/v2/policy?venue=okx");
         const cur = curRes.policy || {};
+        const curReduce = Number(cur.reduce);
+        const curEmergency = Number(cur.emergency);
+        let reduceNum;
+        let emergencyNum;
+        if (postOpen >= 3.1) {
+          reduceNum = (Number.isFinite(curReduce) && curReduce >= 3.0 && curReduce < postOpen) ? curReduce : 3.0;
+          emergencyNum = (Number.isFinite(curEmergency) && curEmergency > 1 && curEmergency < reduceNum) ? curEmergency : 2.0;
+        } else if (!Number.isFinite(curReduce) || postOpen <= curReduce) {
+          reduceNum = Math.max(1.1, Math.min(Number((postOpen - 0.1).toFixed(2)), Number((postOpen * 0.8).toFixed(2))));
+          emergencyNum = Math.min(Number((reduceNum - 0.05).toFixed(2)), Number((reduceNum * 0.75).toFixed(2)));
+          if (!Number.isFinite(emergencyNum) || emergencyNum <= 1.0) {
+            emergencyNum = Number(((1 + reduceNum) / 2).toFixed(2));
+          }
+        } else {
+          reduceNum = curReduce;
+          emergencyNum = (Number.isFinite(curEmergency) && curEmergency > 1 && curEmergency < reduceNum)
+            ? curEmergency
+            : Number(((1 + reduceNum) / 2).toFixed(2));
+        }
+        const normalNum = Math.max(Number(cur.normal) || 0, postOpen);
+        const recoveryNum = Math.max(Number(cur.recovery) || 0, normalNum);
         const payload = {
           ...cur,
           post_open: ratioStr,
-          normal: Number(cur.normal) < Number(ratioStr) ? ratioStr : cur.normal,
-          recovery: Number(cur.recovery) < Number(ratioStr) ? ratioStr : cur.recovery,
+          reduce: fmtRatio(reduceNum),
+          emergency: fmtRatio(emergencyNum),
+          normal: fmtRatio(normalNum),
+          recovery: fmtRatio(recoveryNum),
+          max_imr_pct: "100",
+          reserve_pct: "0",
+          stress_hard_gate: false,
+          concentration_pct: "100",
+          cautious_pct: "100",
+          single_coin_equity_mult: null,
+          single_coin_mm_budget_pct: null,
         };
-        if (Number(payload.recovery) < Number(payload.normal)) {
-          payload.recovery = payload.normal;
-        }
         await apiFetch("/api/risk/v2/policy?venue=okx", {
           method: "PUT",
           body: JSON.stringify(payload),
