@@ -11,7 +11,6 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from funding_arb.core.enums import AccountMode, ArbDirection, VenueId
 from funding_arb.core.types import AccountHealth, PerpPositionSnapshot, SpotBalanceSnapshot
-from funding_arb.risk.capital import CapitalSizingParams, analyze_account_capital
 
 _ZERO = Decimal("0")
 _ONE = Decimal("1")
@@ -54,18 +53,19 @@ class GlobalRiskConfig(BaseModel):
 
     Safety invariants:
     - `auto_live_execution_enabled`, `auto_emergency_reduce_enabled`, `auto_exit_on_signal_enabled` default to `False`.
-    - `auto_increase_leverage`, `allow_cross_exchange`, `allow_onchain_wallet` are strictly forbidden (`False`).
+    - `allow_cross_exchange`, `allow_onchain_wallet` are strictly forbidden (`False`).
+    - `auto_increase_leverage` defaults to `True` (tier-aware bidirectional leverage engine).
     - `allow_auto_transfer` defaults to `False`.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    # Section IX global risk limits (aligned with V2 paired-notional model)
+    # Legacy compatibility fields (retained for config deserialization; no longer cap/reject opens)
     single_coin_cap_enabled: bool = False
-    single_coin_max_equity_pct: Decimal = Field(default=Decimal("120"), gt=Decimal("0"), le=Decimal("500"))
-    total_strategy_max_equity_pct: Decimal = Field(default=Decimal("350"), gt=Decimal("0"), le=Decimal("1000"))
+    single_coin_max_equity_pct: Decimal = Field(default=Decimal("120"), gt=Decimal("0"), le=Decimal("10000"))
+    total_strategy_max_equity_pct: Decimal = Field(default=Decimal("350"), gt=Decimal("0"), le=Decimal("10000"))
     single_exec_max_usdt: Decimal = Field(default=Decimal("500"), gt=Decimal("0"))
-    max_active_open_tasks: int = Field(default=3, ge=1, le=20)
+    max_active_open_tasks: int = Field(default=20, ge=1, le=50)
     min_conservative_net_apr_pct: Decimal = Field(default=Decimal("30"))
     exit_conservative_net_apr_pct: Decimal = Field(default=Decimal("10"))
     min_24h_consistency_pct: Decimal = Field(default=Decimal("80"), ge=Decimal("0"), le=Decimal("100"))
@@ -76,10 +76,10 @@ class GlobalRiskConfig(BaseModel):
     max_borrow_apr_enabled: bool = False
     max_borrow_apr_pct: Decimal = Field(default=Decimal("80"), gt=Decimal("0"))
     margin_ratio_gate_enabled: bool = False
-    min_margin_ratio: Decimal = Field(default=Decimal("3.00"), ge=Decimal("1.15"), le=Decimal("100"))
+    min_margin_ratio: Decimal = Field(default=Decimal("5.00"), ge=Decimal("1.15"), le=Decimal("100"))
     min_depth_coverage_ratio: Decimal = Field(default=Decimal("1.0"), ge=Decimal("0.1"))
-    planned_perp_leverage: Decimal = Field(default=Decimal("10"), ge=Decimal("1"), le=Decimal("20"))
-    planned_margin_leverage: Decimal = Field(default=Decimal("10"), ge=Decimal("1"), le=Decimal("10"))
+    planned_perp_leverage: Decimal = Field(default=Decimal("10"), ge=Decimal("1"), le=Decimal("50"))
+    planned_margin_leverage: Decimal = Field(default=Decimal("10"), ge=Decimal("1"), le=Decimal("20"))
 
     # Data freshness thresholds (seconds)
     max_orderbook_age_sec: float = Field(default=10.0, ge=1.0, le=120.0)
@@ -87,8 +87,8 @@ class GlobalRiskConfig(BaseModel):
     max_funding_age_sec: float = Field(default=60.0, ge=5.0, le=600.0)
     position_risk_poll_sec: float = Field(default=10.0, ge=2.0, le=300.0)
 
-    # Hard safety bans
-    auto_increase_leverage: bool = False
+    # Hard safety bans & leverage automation
+    auto_increase_leverage: bool = True
     allow_cross_exchange: bool = False
     allow_onchain_wallet: bool = False
     allow_auto_transfer: bool = False
@@ -122,16 +122,10 @@ class GlobalRiskConfig(BaseModel):
 
     @model_validator(mode="after")
     def _enforce_hard_bans(self) -> "GlobalRiskConfig":
-        if self.auto_increase_leverage:
-            raise ValueError("auto_increase_leverage is strictly forbidden.")
         if self.allow_cross_exchange:
             raise ValueError("allow_cross_exchange is strictly forbidden (OKX single-venue only).")
         if self.allow_onchain_wallet:
             raise ValueError("allow_onchain_wallet is strictly forbidden.")
-        if self.total_strategy_max_equity_pct < self.single_coin_max_equity_pct:
-            raise ValueError(
-                "total_strategy_max_equity_pct must be >= single_coin_max_equity_pct."
-            )
         if not self.rate_limit_backoff_seq_sec:
             self.rate_limit_backoff_seq_sec = [5.0, 10.0, 30.0, 60.0]
         return self
@@ -203,6 +197,32 @@ class CapitalReservationManager:
             if amt > Decimal("0"):
                 self._reserved_usdt_by_task[task_id] = amt
 
+    async def hold_coin_lock(self, task_id: str, ccy: str) -> tuple[bool, str]:
+        """Acquire per-coin exclusivity without locking global notional capacity."""
+        ccy_u = ccy.strip().upper()
+        async with self._lock:
+            owner = self._coin_owner.get(ccy_u)
+            if owner is not None and owner != task_id:
+                return False, f"币种 {ccy_u} 已被任务 {owner} 锁定，禁止重复抢币"
+            self._coin_owner[ccy_u] = task_id
+            self._task_ccy[task_id] = ccy_u
+            self._reserved_usdt_by_task.setdefault(task_id, Decimal("0"))
+            return True, "ok"
+
+    async def set_inflight_notional(self, task_id: str, ccy: str, amount_usdt: Decimal) -> None:
+        """Update only the live in-flight batch notional while preserving the coin lock."""
+        ccy_u = ccy.strip().upper()
+        amt = max(Decimal("0"), amount_usdt)
+        async with self._lock:
+            owner = self._coin_owner.get(ccy_u)
+            if owner is None or owner == task_id:
+                self._coin_owner[ccy_u] = task_id
+            self._task_ccy[task_id] = ccy_u
+            if amt > Decimal("0"):
+                self._reserved_usdt_by_task[task_id] = amt
+            else:
+                self._reserved_usdt_by_task.pop(task_id, None)
+
     async def try_reserve(
         self,
         *,
@@ -216,9 +236,10 @@ class CapitalReservationManager:
         active_open_count: int,
     ) -> tuple[bool, Decimal, str]:
         """
-        Attempt to acquire coin-level exclusivity and reserve account-level notional capacity.
+        Acquire coin-level exclusivity and slot admission without artificial equity/single-coin caps.
         Returns `(granted, granted_usdt, reason)`.
         """
+        del existing_coin_notional_usdt, existing_total_notional_usdt
         ccy_u = ccy.strip().upper()
         async with self._lock:
             if risk_cfg.pause_new_tasks:
@@ -230,9 +251,8 @@ class CapitalReservationManager:
             if owner is not None and owner != task_id:
                 return False, Decimal("0"), f"币种 {ccy_u} 已被任务 {owner} 锁定，禁止重复抢币"
 
-            # Parallel coins may all observe the same pre-launch active count. Count
-            # reservations under this lock as well, so they cannot overbook slots.
-            effective_active = max(active_open_count, len(self._reserved_usdt_by_task))
+            active_with_amount = sum(1 for v in self._reserved_usdt_by_task.values() if v > Decimal("0"))
+            effective_active = max(active_open_count, active_with_amount)
             if task_id not in self._reserved_usdt_by_task and effective_active >= risk_cfg.max_active_open_tasks:
                 return (
                     False,
@@ -243,33 +263,9 @@ class CapitalReservationManager:
             if account_equity_usd <= Decimal("0"):
                 return False, Decimal("0"), "账户净权益 <= 0，无法分配开仓额度"
 
-            single_coin_cap = account_equity_usd * (
-                risk_cfg.single_coin_max_equity_pct / Decimal("100")
-            )
-            total_cap = account_equity_usd * (
-                risk_cfg.total_strategy_max_equity_pct / Decimal("100")
-            )
-            already_reserved_other = sum(
-                (v for k, v in self._reserved_usdt_by_task.items() if k != task_id),
-                Decimal("0"),
-            )
-
-            coin_room = single_coin_cap - existing_coin_notional_usdt
-            total_room = total_cap - existing_total_notional_usdt - already_reserved_other
-            cap_candidates = [
-                requested_usdt,
-                risk_cfg.single_exec_max_usdt,
-                total_room,
-            ]
-            if risk_cfg.single_coin_cap_enabled:
-                cap_candidates.append(coin_room)
-            allowed = min(cap_candidates)
+            allowed = max(Decimal("0"), requested_usdt)
             if allowed <= Decimal("0"):
-                return (
-                    False,
-                    Decimal("0"),
-                    f"受全局权益上限限制 (coin_room={coin_room:.2f}, total_room={total_room:.2f})",
-                )
+                return False, Decimal("0"), "计划预占额度必须大于 0"
 
             self._coin_owner[ccy_u] = task_id
             self._task_ccy[task_id] = ccy_u
@@ -376,6 +372,7 @@ class GlobalCapitalRiskGate:
         confirmed_margin_leverage: Decimal | None = None,
         prefer_official_simulation: bool = True,
     ) -> MarginRiskCheckResult:
+        del single_slice_usdt, external_active_open_usdt
         risk_cfg = self.current_risk_config()
         margin_gate_active = risk_cfg.margin_ratio_gate_enabled
         eff_min_mr = max(
@@ -435,21 +432,6 @@ class GlobalCapitalRiskGate:
                 concurrent_reserved_usdt=_ZERO,
                 max_allowed_notional_usdt=_ZERO,
             )
-        if self.v2_risk_ledger is not None and str(self.venue).lower() == VenueId.OKX.value:
-            v2_state = self.v2_risk_ledger.snapshot()
-            if v2_state.get("reducing"):
-                return MarginRiskCheckResult(
-                    allowed=False,
-                    reason="V2 账户风控处于减仓恢复期 (reducing=True)，暂停新增开仓",
-                    current_margin_ratio=None,
-                    projected_dual_leg_margin_ratio=None,
-                    projected_single_leg_margin_ratio=None,
-                    min_margin_ratio=eff_min_mr,
-                    simulation_mode="blocked",
-                    model_limitations="",
-                    concurrent_reserved_usdt=_ZERO,
-                    max_allowed_notional_usdt=_ZERO,
-                )
 
         if planned_notional_usdt <= _ZERO:
             return MarginRiskCheckResult(
@@ -559,63 +541,36 @@ class GlobalCapitalRiskGate:
                         max_allowed_notional_usdt=_ZERO,
                     )
         else:
-            eff_perp_lev = confirmed_perp_leverage or perp_leverage or risk_cfg.planned_perp_leverage
-            eff_mgn_lev = confirmed_margin_leverage or margin_leverage or risk_cfg.planned_margin_leverage
+            del perp_leverage, margin_leverage, confirmed_perp_leverage, confirmed_margin_leverage
 
         concurrent_res = await self.reservations.reserved_usdt_excluding(
             excluding_task_id, also_exclude=also_exclude_task_ids
         )
-        total_concurrent_reserved = concurrent_res + max(_ZERO, external_active_open_usdt)
+        cur_mr = eff_health.margin_ratio
 
-        cap = analyze_account_capital(
-            venue=self.venue,
-            account_mode=self.account_mode,
-            health=eff_health,
-            balances=eff_balances,
-            swap_positions=eff_positions,
-            params=CapitalSizingParams(
-                target_margin_ratio=eff_min_mr,
-                planned_perp_leverage=eff_perp_lev,
-                planned_margin_leverage=eff_mgn_lev,
-            ),
-            active_open_tasks_remaining_usdt=total_concurrent_reserved,
-        )
-
-        # Conservative per-USDT IMR & MMR increments including open-order frozen margin already in health
-        e_adj = cap.adjusted_equity_usd
-        cur_mmr = cap.maintenance_margin_usd
-        cur_mr = cap.margin_ratio
-        frozen_usd = cap.order_frozen_margin_usd
-
-        if direction == ArbDirection.NEGATIVE:
-            per_u_mmr = (cap.effective_perp_mmr_pct + cap.effective_margin_mmr_pct) / _PCT
-            per_u_imr = (_ONE / eff_perp_lev) + (_ONE / eff_mgn_lev)
-            per_u_haircut = _ZERO
-        else:
-            per_u_mmr = cap.effective_perp_mmr_pct / _PCT
-            per_u_haircut = _ONE - Decimal("0.85")
-            per_u_imr = per_u_haircut + (_ONE / eff_perp_lev)
-
-        total_incremental_usdt = total_concurrent_reserved + planned_notional_usdt
-        proj_eq_analytical = max(_ZERO, e_adj - per_u_haircut * total_incremental_usdt)
-        proj_mmr_analytical = cur_mmr + per_u_mmr * total_incremental_usdt
-        proj_mr_analytical = (
-            proj_eq_analytical / proj_mmr_analytical if proj_mmr_analytical > _ZERO else None
-        )
-
-        # Attempt official OKX position-builder simulation when available and margin gate is enabled
-        if margin_gate_active:
-            sim_mode = "conservative_analytical_fallback"
-            model_note = (
-                "保守解析模型局限：按组合经验或默认MMR(永续>=1.5%、杠杆借币>=5.0%)、现货0.85质押折算及5%单腿插针缓冲估算，"
-                "未覆盖交易所阶梯档位突发跃迁及极端流动性枯竭，结果仅作下界安全约束。"
+        # Authoritative OKX live projection is handled by V2 Evaluator (`risk/v2.py`).
+        if str(self.venue).lower() == VenueId.OKX.value and self.v2_risk_ledger is not None:
+            return MarginRiskCheckResult(
+                allowed=True,
+                reason="ok",
+                current_margin_ratio=cur_mr,
+                projected_dual_leg_margin_ratio=cur_mr,
+                projected_single_leg_margin_ratio=None,
+                min_margin_ratio=eff_min_mr,
+                simulation_mode="v2_authoritative_okx",
+                model_limitations="由 V2 权威引擎 (projected_mm >= post_open 及交易所阶梯/availEq) 统一裁决。",
+                concurrent_reserved_usdt=concurrent_res,
+                max_allowed_notional_usdt=planned_notional_usdt,
             )
-        else:
-            sim_mode = "margin_ratio_gate_disabled"
-            model_note = (
-                "账户维持保证金率下单限制已禁用（由用户手动控制），跳过维持保证金率拦截与 position-builder 模拟。"
-            )
-        proj_dual_mr = proj_mr_analytical
+
+        # Non-V2 / demo / non-OKX gate: check only real MM & optional official position-builder.
+        proj_dual_mr = cur_mr
+        sim_mode = "margin_ratio_gate_disabled" if not margin_gate_active else "official_account_mm"
+        model_note = (
+            "账户维持保证金率下单限制已禁用（由用户手动控制）。"
+            if not margin_gate_active
+            else "已废除经验 6.5% MMR 与人为总权益上限，仅核验真实维持保证金率底线与官方模拟。"
+        )
         sim_fn = getattr(gateway, "simulate_position_margin", None) if gateway is not None else None
         if (
             margin_gate_active
@@ -636,164 +591,29 @@ class GlobalCapitalRiskGate:
                     base_ccy=ccy,
                     quote_usdt_delta=quote_d,
                 )
-                if isinstance(sim_res, dict) and sim_res.get("available") and sim_res.get("projected_margin_ratio") is not None:
-                    official_mr = Decimal(str(sim_res["projected_margin_ratio"]))
-                    # Include concurrent reservations drag conservatively on top of official sim
-                    if total_concurrent_reserved > _ZERO:
-                        off_mmr = Decimal(str(sim_res.get("projected_mmr_usd") or proj_mmr_analytical or "0"))
-                        off_eq = Decimal(str(sim_res.get("projected_equity_usd") or proj_eq_analytical))
-                        adj_mmr = off_mmr + per_u_mmr * total_concurrent_reserved
-                        if adj_mmr > _ZERO:
-                            official_mr = off_eq / adj_mmr
-                    proj_dual_mr = (
-                        min(official_mr, proj_mr_analytical)
-                        if proj_mr_analytical is not None
-                        else official_mr
-                    )
-                    sim_mode = "okx_position_builder_with_conservative_floor"
-                    model_note = (
-                        "已结合 OKX 官方 /api/v5/account/position-builder 模拟与本地保守解析模型下界"
-                        "（并额外计入并发任务已预留预算）。"
-                    )
+                if (
+                    isinstance(sim_res, dict)
+                    and sim_res.get("available")
+                    and sim_res.get("projected_margin_ratio") is not None
+                ):
+                    proj_dual_mr = Decimal(str(sim_res["projected_margin_ratio"]))
+                    sim_mode = "okx_position_builder"
 
-        # Single-leg intermediate fill margin risk: Maker slice fills first + 5% adverse unhedged shock
-        slice_u = min(
-            planned_notional_usdt,
-            single_slice_usdt if single_slice_usdt is not None and single_slice_usdt > _ZERO else planned_notional_usdt,
-        )
-        single_leg_shock_loss = slice_u * Decimal("0.05")
-        single_leg_mmr_add = max(
-            cap.effective_perp_mmr_pct, cap.effective_margin_mmr_pct
-        ) / _PCT * (total_concurrent_reserved + planned_notional_usdt)
-        proj_single_eq = max(_ZERO, e_adj - single_leg_shock_loss - per_u_haircut * total_incremental_usdt)
-        proj_single_mmr = cur_mmr + single_leg_mmr_add
-        proj_single_mr = (
-            proj_single_eq / proj_single_mmr if proj_single_mmr > _ZERO else None
-        )
-
-        # Compute max allowed notional under all constraints
-        ccy_u = ccy.strip().upper()
-        existing_coin_notional = _ZERO
-        for pos in eff_positions:
-            if pos.base_ccy.upper() == ccy_u:
-                px = pos.mark_price if pos.mark_price > _ZERO else (ref_price or _ZERO)
-                existing_coin_notional += abs(pos.position_base) * px
-        bal_ccy = eff_balances.get(ccy_u)
-        if bal_ccy is not None and bal_ccy.liability_base > _ZERO:
-            px = (ref_price or _ZERO)
-            liab_u = bal_ccy.liability_base * px if px > _ZERO else abs(bal_ccy.equity_usd)
-            existing_coin_notional = max(existing_coin_notional, liab_u)
-
-        eq_total = eff_health.total_equity_usd
-        single_coin_cap = eq_total * (risk_cfg.single_coin_max_equity_pct / _PCT)
-        total_cap = eq_total * (risk_cfg.total_strategy_max_equity_pct / _PCT)
-        coin_room = single_coin_cap - existing_coin_notional
-        total_room = total_cap - cap.total_arb_notional_usd - total_concurrent_reserved
-
-        imr_need_total = per_u_imr * total_incremental_usdt
-        avail_after_freeze = max(_ZERO, eff_health.available_margin_usd)
-        margin_room = (
-            max(_ZERO, avail_after_freeze / per_u_imr - total_concurrent_reserved)
-            if per_u_imr > _ZERO
-            else planned_notional_usdt
-        )
-        ratio_room = (
-            max(_ZERO, (e_adj - eff_min_mr * cur_mmr) / (eff_min_mr * per_u_mmr + per_u_haircut) - total_concurrent_reserved)
-            if (eff_min_mr * per_u_mmr + per_u_haircut) > _ZERO
-            else planned_notional_usdt
-        )
-        cap_parts = [total_room, margin_room]
-        if risk_cfg.single_coin_cap_enabled:
-            cap_parts.append(coin_room)
-        if margin_gate_active:
-            cap_parts.append(ratio_room)
-        max_allowed = max(_ZERO, min(cap_parts))
-
-        # Check all hard rejection conditions
         if margin_gate_active and proj_dual_mr is not None and proj_dual_mr < eff_min_mr:
             return MarginRiskCheckResult(
                 allowed=False,
                 reason=(
-                    f"双腿建仓后预计维持保证金率 {proj_dual_mr:.2f}x ({proj_dual_mr * _PCT:.0f}%) "
-                    f"< 最低安全目标 {eff_min_mr:.2f}x ({eff_min_mr * _PCT:.0f}%) "
-                    f"[并发预留={total_concurrent_reserved:.2f}U, 冻结={frozen_usd:.2f}U]"
-                ),
-                current_margin_ratio=cur_mr,
-                projected_dual_leg_margin_ratio=proj_dual_mr,
-                projected_single_leg_margin_ratio=proj_single_mr,
-                min_margin_ratio=eff_min_mr,
-                simulation_mode=sim_mode,
-                model_limitations=model_note,
-                concurrent_reserved_usdt=total_concurrent_reserved,
-                max_allowed_notional_usdt=max_allowed,
-            )
-
-        if margin_gate_active and proj_single_mr is not None and proj_single_mr < eff_min_mr:
-            return MarginRiskCheckResult(
-                allowed=False,
-                reason=(
-                    f"单腿成交未对冲期间(含5%反向冲击)预计维持保证金率 {proj_single_mr:.2f}x ({proj_single_mr * _PCT:.0f}%) "
+                    f"建仓后预计维持保证金率 {proj_dual_mr:.2f}x ({proj_dual_mr * _PCT:.0f}%) "
                     f"< 最低安全目标 {eff_min_mr:.2f}x ({eff_min_mr * _PCT:.0f}%)"
                 ),
                 current_margin_ratio=cur_mr,
                 projected_dual_leg_margin_ratio=proj_dual_mr,
-                projected_single_leg_margin_ratio=proj_single_mr,
+                projected_single_leg_margin_ratio=None,
                 min_margin_ratio=eff_min_mr,
                 simulation_mode=sim_mode,
                 model_limitations=model_note,
-                concurrent_reserved_usdt=total_concurrent_reserved,
-                max_allowed_notional_usdt=max_allowed,
-            )
-
-        if avail_after_freeze < imr_need_total:
-            return MarginRiskCheckResult(
-                allowed=False,
-                reason=(
-                    f"可用保证金 {avail_after_freeze:.2f} USD 不足以覆盖预计新增双腿保证金需求 {imr_need_total:.2f} USD "
-                    f"(含并发预留 {total_concurrent_reserved:.2f}U)"
-                ),
-                current_margin_ratio=cur_mr,
-                projected_dual_leg_margin_ratio=proj_dual_mr,
-                projected_single_leg_margin_ratio=proj_single_mr,
-                min_margin_ratio=eff_min_mr,
-                simulation_mode=sim_mode,
-                model_limitations=model_note,
-                concurrent_reserved_usdt=total_concurrent_reserved,
-                max_allowed_notional_usdt=max_allowed,
-            )
-
-        if risk_cfg.single_coin_cap_enabled and planned_notional_usdt > coin_room + Decimal("0.01"):
-            return MarginRiskCheckResult(
-                allowed=False,
-                reason=(
-                    f"{ccy_u} 计划规模 {planned_notional_usdt:.2f} U 超出单币种上限剩余空间 {max(_ZERO, coin_room):.2f} U "
-                    f"(上限 {risk_cfg.single_coin_max_equity_pct}% 权益)"
-                ),
-                current_margin_ratio=cur_mr,
-                projected_dual_leg_margin_ratio=proj_dual_mr,
-                projected_single_leg_margin_ratio=proj_single_mr,
-                min_margin_ratio=eff_min_mr,
-                simulation_mode=sim_mode,
-                model_limitations=model_note,
-                concurrent_reserved_usdt=total_concurrent_reserved,
-                max_allowed_notional_usdt=max_allowed,
-            )
-
-        if planned_notional_usdt > total_room + Decimal("0.01"):
-            return MarginRiskCheckResult(
-                allowed=False,
-                reason=(
-                    f"计划规模 {planned_notional_usdt:.2f} U 超出全局总策略敞口上限剩余空间 {max(_ZERO, total_room):.2f} U "
-                    f"(已计入并发预留 {total_concurrent_reserved:.2f} U)"
-                ),
-                current_margin_ratio=cur_mr,
-                projected_dual_leg_margin_ratio=proj_dual_mr,
-                projected_single_leg_margin_ratio=proj_single_mr,
-                min_margin_ratio=eff_min_mr,
-                simulation_mode=sim_mode,
-                model_limitations=model_note,
-                concurrent_reserved_usdt=total_concurrent_reserved,
-                max_allowed_notional_usdt=max_allowed,
+                concurrent_reserved_usdt=concurrent_res,
+                max_allowed_notional_usdt=_ZERO,
             )
 
         return MarginRiskCheckResult(
@@ -801,10 +621,10 @@ class GlobalCapitalRiskGate:
             reason="ok",
             current_margin_ratio=cur_mr,
             projected_dual_leg_margin_ratio=proj_dual_mr,
-            projected_single_leg_margin_ratio=proj_single_mr,
+            projected_single_leg_margin_ratio=None,
             min_margin_ratio=eff_min_mr,
             simulation_mode=sim_mode,
             model_limitations=model_note,
-            concurrent_reserved_usdt=total_concurrent_reserved,
-            max_allowed_notional_usdt=max_allowed,
+            concurrent_reserved_usdt=concurrent_res,
+            max_allowed_notional_usdt=planned_notional_usdt,
         )

@@ -1,6 +1,6 @@
 """Account-level policy and OKX cross-currency projections. Monetary inputs are Decimal."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import ROUND_CEILING, ROUND_DOWN, Decimal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -26,17 +26,17 @@ _EXTREME_SCENARIOS = frozenset({"extreme_up", "tail_up", "extreme_down"})
 
 class RiskPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
-    normal: Decimal = D("4")
-    post_open: Decimal = D("3.4")
-    reduce: Decimal = Field(default=D("3"), ge=3)
-    emergency: Decimal = Field(default=D("2"), gt=0)
-    recovery: Decimal = D("4")
-    max_imr_pct: Decimal = Field(default=D("92"), gt=0, le=100)
-    reserve_pct: Decimal = Field(default=D("8"), ge=0, lt=100)
-    stress_hard_gate: bool = True
+    normal: Decimal = D("5.0")
+    post_open: Decimal = Field(default=D("5.0"), gt=D("1"))
+    reduce: Decimal = Field(default=D("3.0"), ge=3)
+    emergency: Decimal = Field(default=D("2.0"), gt=0)
+    recovery: Decimal = D("5.0")
+    max_imr_pct: Decimal = Field(default=D("100"), gt=0, le=100)
+    reserve_pct: Decimal = Field(default=D("0"), ge=0, lt=100)
+    stress_hard_gate: bool = False
     stress_floor: Decimal = Field(default=D("3"), ge=3)
     extreme_stress_floor: Decimal = Field(default=D("3"), ge=D("1.2"), le=D("10"))
-    concentration_pct: Decimal = Field(default=D("35"), gt=0, le=100)
+    concentration_pct: Decimal = Field(default=D("100"), gt=0, le=100)
     cautious_pct: Decimal = Field(default=D("100"), gt=0, le=100)
     single_coin_equity_mult: Decimal | None = Field(default=None, gt=0)
     single_coin_mm_budget_pct: Decimal | None = Field(default=None, gt=0, le=100)
@@ -50,8 +50,13 @@ class RiskPolicy(BaseModel):
 
     @model_validator(mode="after")
     def check_thresholds(self):
-        if not self.emergency < self.reduce < self.post_open <= self.normal <= self.recovery:
-            raise ValueError("Require emergency < reduce < post_open <= normal <= recovery")
+        if not (
+            self.emergency < self.reduce < self.post_open
+            and self.reduce < self.normal <= self.recovery
+        ):
+            raise ValueError(
+                "Require emergency < reduce < post_open and reduce < normal <= recovery"
+            )
         if "standard" not in self.enforced or set(self.enforced) - SCENARIOS.keys():
             raise ValueError("Standard stress is mandatory; unknown scenario")
         return self
@@ -63,8 +68,9 @@ class RiskPolicy(BaseModel):
         return self.stress_floor
 
     def level(self, mm: Decimal) -> str:
+        top = max(self.normal, self.post_open)
         for floor, label in (
-            (self.normal, "normal"),
+            (top, "normal"),
             (self.post_open, "cautious"),
             (self.reduce, "warning"),
             (self.emergency, "reduce"),
@@ -77,32 +83,34 @@ class RiskPolicy(BaseModel):
 PRESETS = {
     "balanced": RiskPolicy(),
     "conservative": RiskPolicy(
-        normal=D("6"),
-        post_open=D("4.5"),
+        normal=D("6.0"),
+        post_open=D("6.0"),
         reduce=D("3.5"),
         emergency=D("2.5"),
-        recovery=D("6"),
-        max_imr_pct=D("80"),
-        reserve_pct=D("15"),
+        recovery=D("6.0"),
+        max_imr_pct=D("100"),
+        reserve_pct=D("0"),
+        stress_hard_gate=False,
         stress_floor=D("3.5"),
         extreme_stress_floor=D("3.5"),
-        concentration_pct=D("30"),
-        cautious_pct=D("75"),
-        single_coin_equity_mult=D("1.0"),
-        single_coin_mm_budget_pct=D("35"),
+        concentration_pct=D("100"),
+        cautious_pct=D("100"),
+        single_coin_equity_mult=None,
+        single_coin_mm_budget_pct=None,
         bootstrap_notional_mult=D("2.0"),
         enforced=("standard", "medium", "extreme_up"),
     ),
     "aggressive": RiskPolicy(
-        normal=D("3.5"),
-        post_open=D("3.2"),
-        reduce=D("3"),
-        emergency=D("2"),
-        recovery=D("3.5"),
-        max_imr_pct=D("94"),
-        reserve_pct=D("6"),
-        stress_floor=D("3"),
-        extreme_stress_floor=D("3"),
+        normal=D("5.0"),
+        post_open=D("5.0"),
+        reduce=D("3.0"),
+        emergency=D("2.0"),
+        recovery=D("5.0"),
+        max_imr_pct=D("100"),
+        reserve_pct=D("0"),
+        stress_hard_gate=False,
+        stress_floor=D("3.0"),
+        extreme_stress_floor=D("3.0"),
         concentration_pct=D("100"),
         cautious_pct=D("100"),
         single_coin_equity_mult=None,
@@ -147,6 +155,20 @@ class Coin:
     borrow_apr: Decimal = ZERO
     funding_apr: Decimal = ZERO
     market_borrow_lever: Decimal | None = None
+    inst_perp_max_lever: Decimal | None = None
+
+    @property
+    def effective_perp_max_lever(self) -> Decimal:
+        """Maximum cross leverage supported by the perp instrument before tier clamping."""
+        return self.inst_perp_max_lever or self.perp_tiers[0].max_leverage
+
+    @property
+    def effective_margin_max_lever(self) -> Decimal:
+        """Maximum cross leverage supported by the margin market before tier clamping."""
+        return min(
+            self.margin_tiers[0].max_leverage,
+            self.market_borrow_lever or self.margin_tiers[0].max_leverage,
+        )
 
     def discounted(self, qty: Decimal) -> Decimal:
         if qty <= 0:
@@ -193,6 +215,41 @@ class Frame:
     order_size_cap_usd: Decimal | None = None
     spot_max_size_usd: Decimal | None = None
     swap_max_size_usd: Decimal | None = None
+    pending_order_symbols: tuple[str, ...] = ()
+
+
+def with_inflight_reservations(
+    frame: Frame,
+    *,
+    imr_usd: Decimal,
+    mmr_usd: Decimal,
+    cash_usd: Decimal = ZERO,
+    fees_usd: Decimal = ZERO,
+) -> Frame:
+    """Apply marginal IMR, MMR, spot cash, and fee burdens of concurrent in-flight batches."""
+    imr_add = max(ZERO, imr_usd)
+    mmr_add = max(ZERO, mmr_usd)
+    cash_use = max(ZERO, cash_usd)
+    fee_use = max(ZERO, fees_usd)
+    if imr_add == ZERO and mmr_add == ZERO and cash_use == ZERO and fee_use == ZERO:
+        return frame
+    eff_eq = max(ZERO, frame.equity - fee_use)
+    orig_liq = max(ZERO, frame.equity / frame.mm - frame.mmr) if frame.mm else ZERO
+    eff_imr = max(ZERO, frame.imr + imr_add)
+    eff_mmr = max(ZERO, frame.mmr + mmr_add)
+    eff_avail = max(ZERO, frame.available - imr_add - cash_use - fee_use)
+    eff_free_cash = max(ZERO, frame.free_cash - cash_use - fee_use)
+    denom = eff_mmr + orig_liq
+    eff_mm = (eff_eq / denom) if denom > ZERO else frame.mm
+    return replace(
+        frame,
+        equity=eff_eq,
+        available=eff_avail,
+        imr=eff_imr,
+        mmr=eff_mmr,
+        mm=eff_mm,
+        free_cash=eff_free_cash,
+    )
 
 
 @dataclass(frozen=True)
@@ -341,39 +398,45 @@ class Evaluator:
         return None
 
     def opening_margin_budget(self, amount, *, slice_usd=None, paired_hedge_buffer=False):
-        f, c, p = self.f, self.target, self.p
+        del slice_usd, paired_hedge_buffer
+        f, p = self.f, self.p
         projected = self.project(amount)
         initial = max(ZERO, projected.initial - f.imr)
         cash = amount if self.sign > ZERO else ZERO
         base_reserve = max(ZERO, f.equity * p.reserve_pct / HUNDRED)
-        included = hedge_total = extra = ZERO
-        if slice_usd is not None and slice_usd > ZERO and amount > ZERO:
-            part = min(amount, slice_usd)
-            if paired_hedge_buffer:
-                before = tier_at(c.perp_tiers, abs(c.perp))
-                next_perp = c.perp - self.sign * part / c.px
-                after = tier_at(c.perp_tiers, abs(next_perp))
-                old_im = abs(c.perp) * c.mark * max(before.im, ONE / c.perp_lever)
-                new_im = abs(next_perp) * c.mark * max(after.im, ONE / c.perp_lever)
-                included = max(ZERO, new_im - old_im)
-                hedge_total = included * D("1.5")
-                extra = hedge_total - included
-            else:
-                tier = tier_at(c.perp_tiers, abs(c.perp) + part / c.px)
-                extra = hedge_total = part * max(tier.im, ONE / c.perp_lever) * D("1.5")
-        reserve = max(base_reserve, extra)
+        effective_available = max(ZERO, f.available * D("0.995"))
         return dict(
             paired_initial_usd=initial,
             fees_usd=projected.fees,
             cash_usd=cash,
-            hedge_initial_already_included_usd=included,
-            hedge_total_buffer_usd=hedge_total,
-            additional_hedge_buffer_usd=extra,
+            hedge_initial_already_included_usd=ZERO,
+            hedge_total_buffer_usd=ZERO,
+            additional_hedge_buffer_usd=ZERO,
             base_reserve_usd=base_reserve,
-            effective_reserve_usd=reserve,
-            required_usd=initial + cash + projected.fees + reserve,
+            effective_reserve_usd=base_reserve,
+            required_usd=initial + cash + projected.fees + base_reserve,
             available_usd=f.available,
+            effective_available_usd=effective_available,
         )
+
+    def check_single_batch_liquidation_safety(
+        self, batch_usd: Decimal, floor: Decimal = D("1.5")
+    ) -> tuple[bool, Decimal | None]:
+        """Verify an actual single-batch fill survives +-5% single-leg shock above liquidation danger."""
+        if batch_usd <= ZERO:
+            return True, self.f.mm
+        worst_mm: Decimal | None = None
+        for leg in ("spot", "perp"):
+            for shock in (D("-.05"), D(".05")):
+                first = self.project(batch_usd, shock, D(".015"), self.symbol, first_leg=leg)
+                if first.equity <= ZERO:
+                    return False, ZERO
+                if first.mm is not None:
+                    if worst_mm is None or first.mm < worst_mm:
+                        worst_mm = first.mm
+                    if first.mm < floor:
+                        return False, worst_mm
+        return True, worst_mm
 
     def _compute_limits_with_details(self, *, slice_usd: Decimal | None = None,
                                      paired_hedge_buffer: bool = False):
@@ -446,12 +509,15 @@ class Evaluator:
             if kind == "available_raw":
                 cash_cost = x if sign > 0 else ZERO
                 needed = max(ZERO, v.initial - f.imr) + cash_cost + v.fees
-                return needed <= f.available and cash_cost <= f.free_cash
+                return needed <= max(ZERO, f.available * D("0.995")) and cash_cost <= f.free_cash
             if kind == "available":
                 budget = self.opening_margin_budget(
                     x, slice_usd=slice_usd, paired_hedge_buffer=paired_hedge_buffer
                 )
-                return budget['required_usd'] <= f.available and budget['cash_usd'] <= f.free_cash
+                return (
+                    budget["required_usd"] <= budget["effective_available_usd"]
+                    and budget["cash_usd"] <= f.free_cash
+                )
             if kind == "concentration":
                 if x > room:
                     return False
@@ -465,13 +531,6 @@ class Evaluator:
                         <= p.coin_stress_loss_cap
                         for shock in SCENARIOS["standard"][0]
                     )
-                return True
-            if kind == "single_leg":
-                for leg in ("spot", "perp"):
-                    for shock in (D("-.05"), D(".05")):
-                        first = self.project(x, shock, D(".015"), self.symbol, first_leg=leg)
-                        if first.equity <= 0 or (first.mm is not None and first.mm < p.reduce):
-                            return False
                 return True
             if kind == "stress_standard":
                 return all(
@@ -503,17 +562,32 @@ class Evaluator:
                     hi = mid - 1
             return D(lo) / 100
 
-        limits = {k: bound(k) for k in ("MM", "IMR", "available", "stress", "single_leg")}
+        limits: dict[str, Decimal | None] = {
+            "MM": bound("MM"),
+            "IMR": bound("IMR") if p.max_imr_pct < HUNDRED else None,
+            "available": bound("available"),
+            "stress": bound("stress"),
+            "single_leg": None,
+        }
         stress_reference_capacity = limits["stress"]
         if not p.stress_hard_gate:
-            limits["stress"] = None  # Still evaluated and reported; no portfolio-stress admission cap.
+            limits["stress"] = None  # Read-only diagnostic; never gates opening capacity.
         limits["concentration"] = bound("concentration") if single_coin_cap_active else None
         mm_reduce = bound("MM_reduce")
         avail_raw = bound("available_raw")
         stress_standard = bound("stress_standard")
         stress_extreme = bound("stress_extreme")
 
-        tier_cap = cap
+        published_tier_cap = cap
+        if sign < 0:
+            published_tier_cap = min(
+                published_tier_cap,
+                max(ZERO, (c.margin_tiers[-1].end - c.debt) * c.px),
+            )
+            if f.borrow_surplus_usd is not None:
+                published_tier_cap = min(published_tier_cap, max(ZERO, f.borrow_surplus_usd))
+
+        tier_cap = published_tier_cap
         if (
             self.target.perp_lever > c.perp_tiers[0].max_leverage
             or sign < 0
@@ -527,10 +601,20 @@ class Evaluator:
                 loan_end = max(t.end for t in c.margin_tiers if t.max_leverage >= c.spot_lever)
                 tier_cap = min(tier_cap, max(ZERO, loan_end - c.debt) * c.px)
 
+        # Preserve synthetic Frame(..., exchange_cap=0) unit-test overrides while
+        # ensuring live OKX single-order limits (`order_size_cap_usd`) never clip total capacity.
+        if f.order_size_cap_usd is None and f.exchange_cap < tier_cap:
+            exchange_total_cap = min(published_tier_cap, tier_cap, max(ZERO, f.exchange_cap))
+        else:
+            exchange_total_cap = min(published_tier_cap, tier_cap)
+
         limits.update(
             borrow=f.borrow_cap if sign < 0 else None,
             depth=f.book_cap,
-            exchange=min(f.exchange_cap, tier_cap),
+            exchange=exchange_total_cap,
+            published_tier=published_tier_cap,
+            current_tier=tier_cap,
+            order_size_cap=f.order_size_cap_usd,
         )
         details = dict(
             mm_theoretical_usdt=mm_reduce,
@@ -540,6 +624,7 @@ class Evaluator:
             mm_stress_usdt=stress_reference_capacity,
             avail_raw_exchange_usdt=avail_raw,
             tier_cap_usdt=tier_cap,
+            published_tier_cap_usdt=published_tier_cap,
             in_bootstrap=in_bootstrap,
             abs_notional_room_usd=abs_room,
             rel_notional_room_usd=rel_room,
@@ -611,7 +696,7 @@ class Evaluator:
         for coin_item in f.coins:
             try:
                 p_tier = tier_at(coin_item.perp_tiers, abs(coin_item.perp))
-                rec_perp = min(int(p_tier.max_leverage), 10)
+                rec_perp = int(min(p_tier.max_leverage, coin_item.effective_perp_max_lever))
                 if coin_item.perp_lever < rec_perp and (abs(coin_item.perp) > 0 or coin_item.symbol == self.symbol):
                     leverage_candidates.append(
                         f"{coin_item.symbol} 永续 {coin_item.perp_lever}x->{rec_perp}x"
@@ -620,22 +705,14 @@ class Evaluator:
                 pass
             if coin_item.debt > 0 or (coin_item.symbol == self.symbol and self.sign < 0):
                 try:
-                    m_idx, m_tier = next(
-                        (idx, t)
-                        for idx, t in enumerate(coin_item.margin_tiers, start=1)
-                        if coin_item.debt <= t.end
-                    )
-                    max_m = int(m_tier.max_leverage)
-                    if m_idx > 1 and max_m > 1 and (m_tier.max_leverage - max_m) < D("0.5"):
-                        rec_spot = max_m - 1
-                    else:
-                        rec_spot = min(max_m, 10)
-                    rec_spot = min(rec_spot, 10, int(coin_item.market_borrow_lever or m_tier.max_leverage))
+                    buf_debt = min(coin_item.debt * D("1.03"), coin_item.margin_tiers[-1].end)
+                    m_tier = tier_at(coin_item.margin_tiers, buf_debt)
+                    rec_spot = int(min(m_tier.max_leverage, coin_item.effective_margin_max_lever))
                     if coin_item.spot_lever < rec_spot:
                         leverage_candidates.append(
                             f"{coin_item.symbol} 借币 {coin_item.spot_lever}x->{rec_spot}x"
                         )
-                except (ValueError, StopIteration):
+                except ValueError:
                     pass
 
         if bottleneck in ("exchange", "available", "IMR"):
@@ -674,11 +751,49 @@ class Evaluator:
         slice_usd: Decimal | None = None,
         symbol_reserved_usd: Decimal | None = None,
         paired_hedge_buffer: bool = False,
+        other_inflight_imr_usd: Decimal | None = None,
+        other_inflight_mmr_usd: Decimal | None = None,
+        other_inflight_cash_usd: Decimal = ZERO,
+        other_inflight_fees_usd: Decimal = ZERO,
+        actual_batch_usd: Decimal | None = None,
     ):
+        del symbol_reserved_usd
         f, p = self.f, self.p
-        reasons = list(f.issues)
-        level = p.level(f.mm) if f.mm is not None else "normal"
-        snapshot_age_ms = now_ms - f.ts_ms
+        if f.equity <= 0:
+            raise ValueError("账户有效权益必须为正")
+
+        has_marginal = other_inflight_imr_usd is not None or other_inflight_mmr_usd is not None
+        if has_marginal:
+            res_imr = max(ZERO, other_inflight_imr_usd or ZERO)
+            res_mmr = max(ZERO, other_inflight_mmr_usd or ZERO)
+            res_cash = max(ZERO, other_inflight_cash_usd)
+            res_fees = max(ZERO, other_inflight_fees_usd)
+        elif other_reserved_usd > ZERO:
+            base_proj = self.project(ZERO)
+            res_proj = self.project(other_reserved_usd)
+            res_imr = max(ZERO, res_proj.initial - base_proj.initial)
+            res_mmr = max(ZERO, res_proj.maintenance - base_proj.maintenance)
+            res_cash = other_reserved_usd if self.sign > ZERO else ZERO
+            res_fees = max(ZERO, res_proj.fees)
+        else:
+            res_imr = res_mmr = res_cash = res_fees = ZERO
+
+        has_other_inflight = (
+            res_imr > ZERO or res_mmr > ZERO or res_cash > ZERO or res_fees > ZERO
+        )
+        if has_other_inflight:
+            adj_frame = with_inflight_reservations(
+                f, imr_usd=res_imr, mmr_usd=res_mmr, cash_usd=res_cash, fees_usd=res_fees
+            )
+            eff_ev = Evaluator(adj_frame, self.symbol, self.direction, p)
+        else:
+            adj_frame = f
+            eff_ev = self
+
+        eff_f = eff_ev.f
+        reasons = list(eff_f.issues)
+        level = p.level(eff_f.mm) if eff_f.mm is not None else "normal"
+        snapshot_age_ms = now_ms - eff_f.ts_ms
         if snapshot_age_ms > 20_000:
             reasons.append(
                 f"风控快照已过期（最旧数据距今 {snapshot_age_ms} 毫秒，上限 20000 毫秒），等待重新采样"
@@ -687,79 +802,113 @@ class Evaluator:
             reasons.append(
                 f"风控快照时间领先本机 {-snapshot_age_ms} 毫秒，请检查交易所校时"
             )
-        if f.equity <= 0 or f.mm is None and f.mmr > 0:
+        if eff_f.equity <= 0 or (eff_f.mm is None and eff_f.mmr > 0):
             reasons.append("有效权益或官方 MM 缺失")
-        if f.mm is not None and f.mm < p.post_open:
-            reasons.append("实时 MM 低于开仓线")
-        if f.imr * HUNDRED >= p.max_imr_pct * f.equity:
+        if eff_f.mm is not None and eff_f.mm < p.post_open:
+            reasons.append(
+                f"实时 MM {eff_f.mm * HUNDRED:.1f}% 低于开仓底线 {p.post_open * HUNDRED:.0f}%"
+            )
+        if p.max_imr_pct < HUNDRED and eff_f.imr * HUNDRED >= p.max_imr_pct * eff_f.equity:
             reasons.append("IMR 达到占用上限")
-        if f.equity <= 0:
-            raise ValueError("账户有效权益必须为正")
-        limits, details = self._compute_limits_with_details(
+
+        limits, details = eff_ev._compute_limits_with_details(
             slice_usd=slice_usd, paired_hedge_buffer=paired_hedge_buffer
         )
-        valid = {k: v for k, v in limits.items() if v is not None}
-        sorted_limits = sorted(valid.items(), key=lambda kv: (kv[1], kv[0]))
-        # Margin and portfolio risk share an account. An unrelated symbol does
-        # not consume this symbol's order-size limit, depth or loan quota.
-        # None retains the historical conservative deduction for every limit.
-        local_limits = {"borrow", "depth", "exchange", "concentration"}
-        reserved = {
-            k: max(ZERO, symbol_reserved_usd)
-            if symbol_reserved_usd is not None and k in local_limits
-            else max(ZERO, other_reserved_usd)
-            for k in valid
-        }
-        remaining_limits = {k: v - reserved[k] for k, v in valid.items()}
-        bottleneck = min(reversed(valid), key=remaining_limits.get)
+        total_keys = ("MM", "available", "exchange", "IMR", "concentration", "stress")
+        total_valid = {k: limits[k] for k in total_keys if limits.get(k) is not None}
+        sorted_limits = sorted(total_valid.items(), key=lambda kv: (kv[1], kv[0]))
+        bottleneck = min(reversed(total_valid), key=total_valid.get)
         limiting_constraint = bottleneck
-        capacity = max(ZERO, remaining_limits[bottleneck])
+        capacity = max(ZERO, total_valid[bottleneck])
         if level == "cautious":
             capacity *= p.cautious_pct / HUNDRED
         capacity = ZERO if reasons else capacity.quantize(CENT, rounding=ROUND_DOWN)
-        if f.step_usd:
-            capacity = truncate_to_step(capacity, f.step_usd)
-        minimum = f.minimum_usd
+        if eff_f.step_usd:
+            capacity = truncate_to_step(capacity, eff_f.step_usd)
+
+        unreserved_capacity = capacity
+        if has_other_inflight:
+            unres_limits, _ = self._compute_limits_with_details(
+                slice_usd=slice_usd, paired_hedge_buffer=paired_hedge_buffer
+            )
+            unres_valid = {k: unres_limits[k] for k in total_keys if unres_limits.get(k) is not None}
+            unreserved_capacity = max(ZERO, min(unres_valid.values()))
+            if eff_f.step_usd:
+                unreserved_capacity = truncate_to_step(unreserved_capacity, eff_f.step_usd)
+
+        minimum = eff_f.minimum_usd
         if capacity < minimum:
             if 0 < capacity < minimum:
                 reasons.append("剩余额度不足以满足双腿最小委托数量")
-            if valid[bottleneck] >= minimum and reserved[bottleneck] > ZERO:
+            if has_other_inflight and unreserved_capacity >= minimum:
                 bottleneck = "reserved"
             elif ZERO < capacity < minimum:
                 bottleneck = "exchange"
             capacity = ZERO
-        before_stress = self.stress(ZERO, SCENARIOS)
-        if limits["stress"] == ZERO:
-            failing = [(s["mm"], name, s) for name, s in before_stress.items()
-                       if s["mm"] is not None and s["mm"] < (p.scenario_floor(name) if name in p.enforced else p.reduce)]
+
+        if actual_batch_usd is not None and actual_batch_usd > ZERO:
+            batch_safe, worst_batch_mm = eff_ev.check_single_batch_liquidation_safety(
+                actual_batch_usd, D("1.5")
+            )
+            if not batch_safe:
+                reasons.append(
+                    f"单批成交瞬时 5% 反向冲击预计 MM={worst_batch_mm * HUNDRED:.1f}% < 150%，禁止发出本批"
+                )
+                capacity = ZERO
+                bottleneck = "single_batch_liquidation"
+
+        before_stress = eff_ev.stress(ZERO, SCENARIOS)
+        if p.stress_hard_gate and limits.get("stress") == ZERO:
+            failing = [
+                (s["mm"], name, s)
+                for name, s in before_stress.items()
+                if s["mm"] is not None
+                and s["mm"] < (p.scenario_floor(name) if name in p.enforced else p.reduce)
+            ]
             if failing:
                 ratio, name, state = min(failing, key=lambda item: item[0])
-                reasons.append(f"现仓压力 MM {ratio*HUNDRED:.1f}%（{state['scope']}，价格冲击 {state['move']*HUNDRED:+.0f}%），低于安全线")
+                reasons.append(
+                    f"现仓压力 MM {ratio * HUNDRED:.1f}%（{state['scope']}，价格冲击 {state['move'] * HUNDRED:+.0f}%），低于安全线"
+                )
             else:
                 reasons.append("新增仓位未通过组合压力测试")
-        if limits["single_leg"] == ZERO:
-            reasons.append("单腿先成交压力测试未达到减仓安全线")
+
         if capacity == 0 and not reasons:
             if bottleneck == "reserved":
                 reasons.append(
-                    f"在途任务预占 {reserved[limiting_constraint]:.2f} USD，"
-                    f"{limiting_constraint} 约束容量 {valid[limiting_constraint]:.2f} USD，"
-                    "扣除预占后不足双腿最小委托数量，等待对账或额度恢复"
+                    f"其他在途批次占用保证金 (IMR+{res_imr:.2f}U / MMR+{res_mmr:.2f}U)，"
+                    f"{limiting_constraint} 剩余容量不足双腿最小委托数量，等待对账或额度释放"
                 )
             else:
                 reasons.append(f"{bottleneck} 约束下可新增规模为零")
 
+        immediate_batch_cap = min(
+            [
+                v
+                for v in (
+                    capacity,
+                    limits.get("borrow"),
+                    limits.get("depth"),
+                    eff_f.order_size_cap_usd,
+                )
+                if v is not None
+            ],
+            default=capacity,
+        )
+        if eff_f.step_usd:
+            immediate_batch_cap = truncate_to_step(immediate_batch_cap, eff_f.step_usd)
+
         origin_map = {
-            "MM": ("internal", "系统风控 (核心安全线)"),
+            "MM": ("internal", f"开仓底线 (MM >= {p.post_open * HUNDRED:.0f}%)"),
             "stress": ("internal", "系统风控 (极端压力测试)"),
-            "IMR": ("internal", "系统风控 (对冲缓冲)"),
-            "available": ("mixed", "交易所强制 + 系统缓冲"),
-            "exchange": ("exchange", "交易所强制"),
-            "borrow": ("exchange", "交易所强制 (借币池/保证金)"),
+            "IMR": ("internal", "系统风控 (IMR 上限)"),
+            "available": ("exchange", "物理可用保证金 (availEq)"),
+            "exchange": ("exchange", "交易所梯度上限"),
+            "borrow": ("exchange", "交易所借币池瞬时余量"),
             "concentration": ("internal", "系统风控 (组合分散)"),
             "depth": ("mixed", "盘口深度"),
-            "reserved": ("internal", "在途任务预占"),
-            "single_leg": ("internal", "单腿成交压力"),
+            "reserved": ("internal", "在途批次预占"),
+            "single_batch_liquidation": ("internal", "单批瞬时强平保护"),
         }
         limit_origin, limit_origin_label = origin_map.get(bottleneck, ("internal", "系统风控"))
         secondary_bottlenecks = [
@@ -768,15 +917,15 @@ class Evaluator:
             if k != bottleneck
         ]
         required_usd = max(amount, slice_usd or ZERO)
-        remediation = self._build_remediation(bottleneck, limits, details, required_usd)
+        remediation = eff_ev._build_remediation(bottleneck, limits, details, required_usd)
 
         capacity_breakdown = [
             dict(
-                key="mm_capacity",
-                label="MM 约束理论最大容量",
+                key="mm_floor_capacity",
+                label=f"MM {p.post_open * HUNDRED:.0f}% 底线允许最大新增规模",
                 origin="internal",
-                origin_label="系统风控 (核心安全线)",
-                usd=details["mm_theoretical_usdt"],
+                origin_label=f"唯一开仓红线 (MM >= {p.post_open * HUNDRED:.0f}%)",
+                usd=limits["MM"],
                 mm_theoretical_usdt=details["mm_theoretical_usdt"],
                 mm_post_open_usdt=details["mm_post_open_usdt"],
                 mm_stress_standard_usdt=details["mm_stress_standard_usdt"],
@@ -784,72 +933,50 @@ class Evaluator:
                 mm_stress_usdt=details["mm_stress_usdt"],
             ),
             dict(
-                key="imr_cap",
-                label="IMR 上限约束最大容量",
-                origin="internal",
-                origin_label="系统风控 (对冲缓冲)",
-                usd=limits["IMR"],
-            ),
-            dict(
                 key="avail_margin",
-                label="可用保证金约束最大容量",
-                origin="mixed",
-                origin_label="交易所强制 + 系统缓冲",
+                label="梯度对齐后物理可用保证金允许规模",
+                origin="exchange",
+                origin_label="交易所可用保证金 (availEq × 99.5%)",
                 usd=limits["available"],
                 avail_raw_exchange_usdt=details["avail_raw_exchange_usdt"],
             ),
             dict(
-                key="exchange_allowed",
-                label="交易所允许最大容量",
+                key="published_tier_cap",
+                label="交易所最高公开梯度总上限",
                 origin="exchange",
-                origin_label="交易所强制",
-                usd=limits["exchange"],
+                origin_label="交易所最高公开梯度",
+                usd=details["published_tier_cap_usdt"],
+                current_tier_cap_usdt=details["tier_cap_usdt"],
                 tier_cap_usdt=details["tier_cap_usdt"],
-                order_size_cap_usd=f.order_size_cap_usd,
+                order_size_cap_usd=eff_f.order_size_cap_usd,
                 avail_raw_exchange_usdt=details["avail_raw_exchange_usdt"],
             ),
             dict(
-                key="borrow_quota",
-                label="实际可借币额度",
-                origin="exchange",
-                origin_label="交易所强制 (借币池/保证金)",
-                usd=limits["borrow"],
-                borrow_limit_source=f.borrow_limit_source,
-                borrow_surplus_usd=f.borrow_surplus_usd,
-            ),
-            dict(
-                key="concentration",
-                label="集中度约束容量",
-                origin="internal",
-                origin_label="系统风控 (组合分散)",
-                usd=limits["concentration"],
-                in_bootstrap=details["in_bootstrap"],
-                abs_notional_room_usd=details["abs_notional_room_usd"],
-                single_coin_mm_budget_usd=details["single_coin_mm_budget_usd"],
-            ),
-            dict(
-                key="depth_executable",
-                label="盘口深度与最终实际可执行容量",
+                key="immediate_batch_liquidity",
+                label="当前单批盘口/借币池即时可吃规模",
                 origin="mixed",
-                origin_label="综合可执行结果",
-                usd=limits["depth"],
+                origin_label="单批瞬时流动性（仅决定切片，不拒总目标）",
+                usd=immediate_batch_cap,
+                borrow_quota_usd=limits["borrow"],
+                depth_usd=limits["depth"],
+                order_size_cap_usd=eff_f.order_size_cap_usd,
                 executable_usdt=capacity,
                 other_reserved_usd=other_reserved_usd,
             ),
         ]
 
-        before = self.project(ZERO)
-        after = self.project(amount)
-        values = self.paired_values()
+        before = eff_ev.project(ZERO)
+        after = eff_ev.project(amount)
+        values = eff_ev.paired_values()
         paired = sum(values.values(), ZERO)
-        change = amount * self.sign / self.target.px
-        spot, perp = self.target.spot + change, self.target.perp - change
+        change = amount * eff_ev.sign / eff_ev.target.px
+        spot, perp = eff_ev.target.spot + change, eff_ev.target.perp - change
         projected_paired = (
             paired
             - values[self.symbol]
-            + (min(abs(spot), abs(perp)) * self.target.px if spot * perp < 0 else ZERO)
+            + (min(abs(spot), abs(perp)) * eff_ev.target.px if spot * perp < 0 else ZERO)
         )
-        forecast_stress = self.stress(amount, SCENARIOS)
+        forecast_stress = eff_ev.stress(amount, SCENARIOS)
         stress_alerts = []
         for name, result in forecast_stress.items():
             floor = p.scenario_floor(name) if name in p.enforced else p.reduce
@@ -861,25 +988,26 @@ class Evaluator:
         return dict(
             max_open=capacity,
             minimum_open=minimum,
+            immediate_batch_cap_usd=immediate_batch_cap,
             complete_pairs=int(capacity / 1000),
             constraints=limits,
             capacity_breakdown=capacity_breakdown,
-            account_bound=self.account_capacity_bound(),
+            account_bound=eff_ev.account_capacity_bound(),
             static_reference=static_reference(
-                f.equity,
-                f.imr,
-                f.available,
-                f.mm,
+                eff_f.equity,
+                eff_f.imr,
+                eff_f.available,
+                eff_f.mm,
                 before.gross,
-                self.target.perp_lever,
-                self.target.spot_lever,
+                eff_ev.target.perp_lever,
+                eff_ev.target.spot_lever,
                 p,
             ),
-            set_leverage={"perp": self.target.perp_lever, "spot": self.target.spot_lever},
+            set_leverage={"perp": eff_ev.target.perp_lever, "spot": eff_ev.target.spot_lever},
             current_delta=before.delta,
-            gross_leverage=before.gross / f.equity,
-            paired_leverage=paired / f.equity,
-            net_delta_leverage=abs(before.delta) / f.equity,
+            gross_leverage=before.gross / eff_f.equity,
+            paired_leverage=paired / eff_f.equity,
+            net_delta_leverage=abs(before.delta) / eff_f.equity,
             projected_initial=after.initial,
             current_standard_stress_mm=before_stress["standard"]["mm"],
             projected_paired_leverage=projected_paired / after.equity if after.equity > 0 else None,
@@ -891,18 +1019,20 @@ class Evaluator:
             limit_origin=limit_origin,
             limit_origin_label=limit_origin_label,
             actionable_remediation=remediation,
-            exchange_tier_limits=self.leverage_tier_diagnostics(required_usd),
+            exchange_tier_limits=eff_ev.leverage_tier_diagnostics(required_usd),
             other_reserved_usd=other_reserved_usd,
-            borrow_limit_source=f.borrow_limit_source,
-            borrow_surplus_usd=f.borrow_surplus_usd,
+            other_inflight_imr_usd=res_imr,
+            other_inflight_mmr_usd=res_mmr,
+            borrow_limit_source=eff_f.borrow_limit_source,
+            borrow_surplus_usd=eff_f.borrow_surplus_usd,
             level=level,
-            current_mm=f.mm,
-            equity=f.equity,
-            available=f.available,
-            imr_pct=f.imr * HUNDRED / f.equity,
-            current_initial=f.imr,
-            reserve=f.equity * p.reserve_pct / HUNDRED,
-            opening_margin_budget=self.opening_margin_budget(
+            current_mm=eff_f.mm,
+            equity=eff_f.equity,
+            available=eff_f.available,
+            imr_pct=eff_f.imr * HUNDRED / eff_f.equity,
+            current_initial=eff_f.imr,
+            reserve=eff_f.equity * p.reserve_pct / HUNDRED,
+            opening_margin_budget=eff_ev.opening_margin_budget(
                 amount, slice_usd=slice_usd, paired_hedge_buffer=paired_hedge_buffer
             ),
             projected_mm=after.mm,
@@ -913,5 +1043,5 @@ class Evaluator:
             stress_hard_gate=p.stress_hard_gate,
             stress_reference_capacity_usd=details["mm_stress_usdt"],
             stress_alerts=stress_alerts,
-            ts_ms=f.ts_ms,
+            ts_ms=eff_f.ts_ms,
         )

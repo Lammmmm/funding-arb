@@ -525,19 +525,30 @@ class OkxExchangeGateway(BaseExchangeGateway):
         perp_lev = self._parse_leverage_dec(perp_rows[0].get("lever"), f"{perp_u} 永续杠杆")
         return {"perp": perp_lev}
 
-    async def reduce_cross_leverage(
-        self, *, base_ccy: str, perp_symbol: str, leg: str,
-        leverage: Decimal, expected_current: Decimal,
+    async def set_cross_leverage(
+        self,
+        *,
+        base_ccy: str,
+        perp_symbol: str,
+        leg: str,
+        leverage: Decimal,
+        expected_current: Decimal | None = None,
+        allow_increase: bool = True,
+        allow_decrease: bool = True,
     ) -> Decimal:
-        """Fit a larger quantity tier by lowering and verifying just one leg."""
-        if leg not in {"borrow", "perp"} or not leverage.is_finite() or leverage < 1:
+        """Set and read-back confirm OKX cross-margin leverage for a single leg."""
+        norm_leg = "borrow" if leg == "margin" else leg
+        if norm_leg not in {"borrow", "perp"} or not leverage.is_finite() or leverage < 1:
             raise LeverageSetupError("无效的目标杠杆或交易腿")
+        target_int = int(leverage)
+        if Decimal(target_int) != leverage:
+            raise LeverageSetupError(f"OKX 全仓杠杆必须为正整数: {leverage}")
         params = {"mgnMode": "cross"}
-        params["ccy" if leg == "borrow" else "instId"] = (
-            base_ccy.upper() if leg == "borrow" else perp_symbol.upper()
+        params["ccy" if norm_leg == "borrow" else "instId"] = (
+            base_ccy.upper() if norm_leg == "borrow" else perp_symbol.upper()
         )
 
-        async def confirmed():
+        async def confirmed() -> Decimal:
             rows = await self.http.get("/api/v5/account/leverage-info", params=params, auth=True)
             if len(rows) != 1:
                 raise LeverageSetupError("自动匹配杠杆时无法唯一确认当前设置")
@@ -546,15 +557,36 @@ class OkxExchangeGateway(BaseExchangeGateway):
         current = await confirmed()
         if current == leverage:
             return current
-        if current != expected_current or leverage > current:
+        if expected_current is not None and current != expected_current:
             raise LeverageSetupError("杠杆已被其他操作修改，停止自动调整并等待重新评估")
+        if leverage > current and not allow_increase:
+            raise LeverageSetupError("当前模式禁止上调杠杆")
+        if leverage < current and not allow_decrease:
+            raise LeverageSetupError("当前模式禁止下调杠杆")
         await self.http.post(
-            "/api/v5/account/set-leverage", body={**params, "lever": str(leverage)}, auth=True,
+            "/api/v5/account/set-leverage",
+            body={**params, "lever": str(target_int)},
+            auth=True,
         )
         actual = await confirmed()
         if actual != leverage:
             raise LeverageSetupError(f"杠杆调整未确认：期望 {leverage}x，实际 {actual}x")
         return actual
+
+    async def reduce_cross_leverage(
+        self, *, base_ccy: str, perp_symbol: str, leg: str,
+        leverage: Decimal, expected_current: Decimal,
+    ) -> Decimal:
+        """Fit a larger quantity tier by lowering and verifying just one leg."""
+        return await self.set_cross_leverage(
+            base_ccy=base_ccy,
+            perp_symbol=perp_symbol,
+            leg=leg,
+            leverage=leverage,
+            expected_current=expected_current,
+            allow_increase=False,
+            allow_decrease=True,
+        )
 
     async def ensure_open_cross_leverage(
         self,
@@ -749,24 +781,21 @@ class OkxExchangeGateway(BaseExchangeGateway):
                             raise LeverageSetupError(f"{ccy_u}: 无效负债字段 {liab_raw!r}") from exc
                     break
 
-        def _safe_margin_from_tier(idx: int, tier_row: dict[str, Any]) -> int:
+        def _safe_margin_from_tier(tier_row: dict[str, Any]) -> int:
             m_max_dec = self._parse_leverage_dec(
                 tier_row.get("maxLever"), f"{ccy_u} 借币阶梯 maxLever"
             )
-            m_max_int = max(1, int(m_max_dec))
-            if idx > 1 and (m_max_dec - Decimal(m_max_int)) < Decimal("0.5") and m_max_int > 1:
-                return m_max_int - 1
-            return m_max_int
+            return max(1, int(m_max_dec))
 
         projected_debt_base = current_debt_base + planned_add
-        cur_m_idx, cur_m_tier = _pick_tier(margin_tiers, current_debt_base, f"{ccy_u}-MARGIN")
-        proj_m_idx, proj_m_tier = _pick_tier(margin_tiers, projected_debt_base, f"{ccy_u}-MARGIN")
+        _, cur_m_tier = _pick_tier(margin_tiers, current_debt_base, f"{ccy_u}-MARGIN")
+        _, proj_m_tier = _pick_tier(margin_tiers, projected_debt_base, f"{ccy_u}-MARGIN")
         tier_safe_m = min(
-            _safe_margin_from_tier(cur_m_idx, cur_m_tier),
-            _safe_margin_from_tier(proj_m_idx, proj_m_tier),
+            _safe_margin_from_tier(cur_m_tier),
+            _safe_margin_from_tier(proj_m_tier),
         )
         safe_margin = min(
-            max(1, min(10, int(target_margin_leverage))),
+            max(1, int(target_margin_leverage)),
             tier_safe_m,
             max(1, int(inst_margin_max_lever)),
         )

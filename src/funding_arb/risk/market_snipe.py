@@ -1,20 +1,25 @@
-"""V2 startup admission with the entire remaining target reserved for this run.
+"""V2 dynamic per-batch in-flight risk admission and tier-aware leverage fitting.
 
-The capture loop checks its local allowance and live books, without polling the
-account again. A resume/restart requires a new startup admission; exchange order
-failures, hedge failures and global stop controls remain authoritative.
+Waiting tasks (`waiting_inventory` / `waiting_depth`) hold a coin mutex without
+freezing global account margin. Each live batch claims only its in-flight
+marginal IMR/MMR/fees under the global admission lock and releases it once the
+batch's spot and perp legs settle.
 """
 
 import asyncio
-from dataclasses import replace
 from decimal import Decimal
+from typing import Any
 
-from funding_arb.core.enums import ArbDirection, InstrumentType, VenueId
+from funding_arb.core.enums import ArbDirection, InstrumentType
 from funding_arb.core.exceptions import ReconciliationPendingError, StaleMarketDataError
-from funding_arb.core.precision import base_qty_to_exchange_size
-from funding_arb.core.types import AccountHealth, PerpPositionSnapshot, SpotBalanceSnapshot, now_ms
+from funding_arb.core.precision import base_qty_to_exchange_size, truncate_to_step
+from funding_arb.core.types import now_ms
 from funding_arb.risk.admission import Simulation, assess
 from funding_arb.risk.ledger import AdmissionDenied
+from funding_arb.risk.leverage_engine import (
+    apply_portfolio_leverage_plan,
+    plan_portfolio_leverage,
+)
 from funding_arb.risk.okx_v2 import read_frame
 from funding_arb.risk.v2 import Evaluator
 
@@ -22,30 +27,22 @@ D = Decimal
 ZERO = D("0")
 
 
-def startup_plan(frame, usd, ccy, amount, slippage_bps, exposure_usdt=ZERO):
-    """The dashboard and executor use the same complete-target risk envelope."""
-    target = next(c for c in frame.coins if c.symbol == ccy)
-    slip = 1 - slippage_bps / D("10000")
-    unhedged = amount / (slip * slip) * (1 + max(ZERO, target.fee)) + exposure_usdt
-    return replace(
-        frame,
-        # This is a cumulative quote budget, not one quantity-rounded order.
-        # Actual batches still have mandatory physical depth checks. Allow one
-        # lot of rounding room in this synthetic aggregate depth envelope.
-        book_cap=max(frame.book_cap, amount * usd + frame.step_usd + D("0.01")),
-        exchange_cap=frame.swap_max_size_usd
-        if frame.swap_max_size_usd is not None
-        else frame.exchange_cap,
-    ), unhedged
-
-
 class MarketSnipeRisk:
-    def __init__(self, *, gate, reservations, risk_config_provider, blocked_provider=None):
+    def __init__(
+        self,
+        *,
+        gate,
+        reservations,
+        risk_config_provider,
+        blocked_provider=None,
+        pending_targets_provider=None,
+    ):
         self.gate = gate
         self.ledger = gate.v2_risk_ledger
         self.reservations = reservations
         self.risk_config_provider = risk_config_provider
         self.blocked_provider = blocked_provider
+        self.pending_targets_provider = pending_targets_provider
         self._frames = {}
         self._approvals = {}
         self._admission_lock = asyncio.Lock()
@@ -55,6 +52,50 @@ class MarketSnipeRisk:
 
     def _cfg(self):
         return self.risk_config_provider()
+
+    def _pending_target_base_by_ccy(
+        self, frame, *, excluding_task_id: str | None = None
+    ) -> dict[str, Decimal]:
+        out: dict[str, Decimal] = {}
+        if callable(self.pending_targets_provider):
+            try:
+                provided = self.pending_targets_provider(frame) or {}
+                for k, v in provided.items():
+                    sym = str(k).strip().upper()
+                    val = max(ZERO, D(str(v)))
+                    if val > ZERO:
+                        out[sym] = max(out.get(sym, ZERO), val)
+            except Exception:
+                pass
+        px_by_sym = {c.symbol.upper(): c.px for c in frame.coins}
+        for other in self._tasks.values():
+            if other.task_id == excluding_task_id:
+                continue
+            if getattr(other, "status", "") in {"completed", "stopped"}:
+                continue
+            rem_u = max(ZERO, other.request.target_notional_usdt - other.spot_notional)
+            px = px_by_sym.get(other.ccy.upper(), ZERO)
+            if rem_u > ZERO and px > ZERO:
+                rem_base = rem_u / px
+                out[other.ccy.upper()] = max(out.get(other.ccy.upper(), ZERO), rem_base)
+        return out
+
+    def order_size_cap_usdt(self, t) -> Decimal | None:
+        """Return single-order exchange notional cap in USDT so oversized batches auto-split."""
+        cached = self._frames.get(t.task_id)
+        if not cached:
+            return None
+        f, usd = cached[0], cached[1]
+        cap_usd = f.order_size_cap_usd
+        if cap_usd is None or cap_usd <= ZERO or usd <= ZERO:
+            return None
+        cap_usdt = cap_usd / usd
+        if f.step_usd and f.step_usd > ZERO:
+            step_usdt = f.step_usd / usd
+            floored = truncate_to_step(cap_usdt, step_usdt)
+            if floored > ZERO:
+                return floored
+        return cap_usdt
 
     def acquire_task(self, t):
         if self.ledger is None:
@@ -66,26 +107,11 @@ class MarketSnipeRisk:
         self._approvals.pop(t.task_id, None)
         self._frames.pop(t.task_id, None)
 
-    def _allowance(self, t, batch_usdt=ZERO):
-        approval = self._approvals.get(t.task_id)
-        if approval is None:
-            raise AdmissionDenied("尚未完成启动额度预占")
-        consumed = t.spot_notional - approval["baseline"]
-        if consumed < ZERO or consumed + batch_usdt > approval["amount"] + D("0.00000001"):
-            raise AdmissionDenied("本批超过启动时批准的剩余目标金额")
-        if batch_usdt * approval["usd"] > approval["order_limit"]:
-            raise AdmissionDenied("本批超过交易所单笔交易限额；不缩量")
-        state = self.ledger.snapshot()
-        own = next((r for r in state["reservations"] if r["owner"] == t.task_id), None)
-        if own is None or D(own["reserved_usd"]) < approval["amount"] * approval["usd"]:
-            raise AdmissionDenied("启动时预占额度已失效，停止新增抢币")
-        return approval["report"]
-
     def validate_entry(self, t, spot, perp):
         if self._sampling_owner not in (None, t.task_id):
             raise StaleMarketDataError("其他循环任务正在启动采样，等待采样完成后自动继续")
         cfg = self._cfg()
-        if cfg.pause_new_tasks or cfg.reduce_only_mode or self.ledger.snapshot()["reducing"]:
+        if cfg.pause_new_tasks or cfg.reduce_only_mode:
             raise AdmissionDenied("风控状态已变化，停止新增抢币")
         if self.blocked_provider and self.blocked_provider(t.task_id):
             raise ReconciliationPendingError("存在待核对订单或敞口，等待核对通过后自动继续")
@@ -95,10 +121,10 @@ class MarketSnipeRisk:
         if any(not 0 <= now_ms() - b.ts_ms <= 1500 for b in (spot, perp)):
             raise StaleMarketDataError("下单前双腿盘口已过期，等待新鲜行情")
         cached = self._frames.get(t.task_id)
-        if t.task_id in self._approvals:
-            self._allowance(t)
-        elif cached is None or not 0 <= now_ms() - cached[0].ts_ms <= 20000:
+        if cached is None or not 0 <= now_ms() - cached[0].ts_ms <= 20000:
             raise AdmissionDenied("下单前 V2 账户快照已过期，未发送订单")
+        if not self.ledger.has_owner(t.task_id):
+            raise AdmissionDenied("本批在途风控预占尚未生效或已释放，未发送订单")
 
     def validate_execution_basis(self, t, spot_average, perp_ask):
         # Startup may reserve capacity while books are thin. Recheck the actual
@@ -108,80 +134,107 @@ class MarketSnipeRisk:
             raise AdmissionDenied("实际可执行跨腿基差超过不利基差限制")
 
     async def prepare(self, t):
-        if t.task_id in self._approvals:
-            self._allowance(t)
-            return
         # Collect the relatively slow account/tier data and the official fee
         # before capturing the books used for this batch's admission.
         t.set_phase("读取 V2 账户、借币利率和官方仓位规则")
         f, usd, _ = await self._frame(t)
         if getattr(t.request, "auto_fit_leverage", True):
             f = await self._fit_leverage(t, f, usd)
+        if self.reservations is not None:
+            ok, reason = await self.reservations.hold_coin_lock(t.task_id, t.ccy)
+            if not ok:
+                raise AdmissionDenied(reason)
         target = next(c for c in f.coins if c.symbol == t.ccy)
         t.entry_fee_rate = max(ZERO, target.fee)
 
-    async def _fit_leverage(self, t, frame, usd):
-        """User-authorized tier fitting; never bypass shared risk or raise leverage."""
-        amount = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
-        planned, shock = startup_plan(
-            frame, usd, t.ccy, amount, t.request.max_slippage_bps,
-            abs(t.acc.confirmed_net_exposure_base) * next(c for c in frame.coins if c.symbol == t.ccy).px / usd,
-        )
-        policy = self.ledger.snapshot()["policy"]
-        plans = Evaluator(planned, t.ccy, ArbDirection.NEGATIVE, policy).leverage_tier_diagnostics(
-            max(amount, shock) * usd,
-        )
-        setter = getattr(t.gw, "reduce_cross_leverage", None)
-        if not plans or setter is None or any(p["recommended_leverage"] is None for p in plans):
+    async def _fit_leverage(self, t, frame, usd, *, spot_price: Decimal | None = None):
+        """Bidirectional tier-aware leverage fitting with read-back confirm and account re-sampling."""
+        amount_usdt = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
+        c = next(c for c in frame.coins if c.symbol == t.ccy)
+        ref_px = max(c.px, (spot_price * usd) if spot_price and spot_price > ZERO else ZERO)
+        remaining_base = (amount_usdt * usd / ref_px) if ref_px > ZERO else ZERO
+        if remaining_base <= ZERO:
             return frame
+
+        policy = self.ledger.snapshot()["policy"]
+        pending_map = self._pending_target_base_by_ccy(frame, excluding_task_id=t.task_id)
+        other_marginal = self.ledger.other_reserved_marginal(owner=t.task_id)
+        other_imr = other_marginal["imr_usd"]
+        other_mmr = other_marginal["mmr_usd"]
+        other_cash = other_marginal["cash_usd"]
+        other_fees = other_marginal["fees_usd"]
+        if other_marginal["legacy_notional_usd"] > ZERO:
+            ev_tmp = Evaluator(frame, t.ccy, ArbDirection.NEGATIVE, policy)
+            base_p = ev_tmp.project(ZERO)
+            leg_p = ev_tmp.project(other_marginal["legacy_notional_usd"])
+            other_imr += max(ZERO, leg_p.initial - base_p.initial)
+            other_mmr += max(ZERO, leg_p.maintenance - base_p.maintenance)
+            other_fees += max(ZERO, leg_p.fees)
+
+        plan = plan_portfolio_leverage(
+            frame=frame,
+            policy=policy,
+            target_symbol=t.ccy,
+            target_direction=ArbDirection.NEGATIVE,
+            planned_remaining_base=remaining_base,
+            planned_remaining_usd=amount_usdt * usd,
+            pending_target_base_by_ccy=pending_map,
+            other_inflight_imr_usd=other_imr,
+            other_inflight_mmr_usd=other_mmr,
+            other_inflight_cash_usd=other_cash,
+            other_inflight_fees_usd=other_fees,
+        )
+        if not plan.step_up_actions and not plan.step_down_actions:
+            return frame
+
+        has_target_step_down = any(act.is_target for act in plan.step_down_actions)
+        setter_bi = getattr(t.gw, "set_cross_leverage", None)
+        setter_down = getattr(t.gw, "reduce_cross_leverage", None)
+        if not callable(setter_bi) and not (has_target_step_down and callable(setter_down)):
+            return frame
+
         async with self._admission_lock:
             cfg = self._cfg()
-            if (t.control != "run" or cfg.pause_new_tasks or cfg.reduce_only_mode
-                    or self.ledger.snapshot()["reducing"]):
+            if t.control != "run" or cfg.pause_new_tasks or cfg.reduce_only_mode:
                 raise AdmissionDenied("已暂停开仓，未自动调整杠杆")
             if self.blocked_provider and self.blocked_provider(t.task_id):
                 raise AdmissionDenied("存在待核对订单，未自动调整杠杆")
-            c = next(c for c in frame.coins if c.symbol == t.ccy)
-            changes = {"spot_lever" if p["leg"] == "borrow" else "perp_lever": p["recommended_leverage"]
-                       for p in plans}
-            changed = replace(c, **changes)
-            delta = changed.margins(c.debt, c.perp, c.px, c.mark)[1] - c.margins(c.debt, c.perp, c.px, c.mark)[1]
-            simulated = replace(
-                frame, coins=tuple(changed if coin.symbol == t.ccy else coin for coin in frame.coins),
-                imr=frame.imr + delta, available=frame.available - delta,
-            )
-            if "perp_lever" in changes:
-                simulated = replace(simulated, swap_max_size_usd=max(frame.swap_max_size_usd or ZERO, shock * usd))
-            simulated, _ = startup_plan(simulated, usd, t.ccy, amount, t.request.max_slippage_bps)
-            t.set_phase("模拟目标仓位的杠杆档位与保证金")
-            report = await assess(
-                t.gw, self.ledger, Simulation(symbol=t.ccy, direction=ArbDirection.NEGATIVE, amount_usdt=amount),
-                t.request.max_slippage_bps, preview_owner=t.task_id, frame_snapshot=(simulated, usd),
-                market_snipe=True, slice_base=shock * usd / c.px,
-                min_apr=cfg.min_conservative_net_apr_pct,
-                max_borrow_apr=cfg.max_borrow_apr_pct if cfg.max_borrow_apr_enabled else None,
-            )
-            if report["reasons"] or report["max_open_usdt"] < amount:
-                raise AdmissionDenied(
-                    "自动匹配杠杆前的保证金/仓位复核未通过：" + (
-                        "；".join(report["reasons"]) or f"最多可批 {report['max_open_usdt']} USDT"
+            if has_target_step_down:
+                if plan.target_exceeds_published_tiers:
+                    raise AdmissionDenied("完整目标超过交易所公开最高梯度档位，未自动调整杠杆")
+                if not plan.admissible_after_plan:
+                    mm_pct = (
+                        f"{plan.projected_mm_after_plan * D('100'):.1f}%"
+                        if plan.projected_mm_after_plan is not None
+                        else "N/A"
                     )
+                    raise AdmissionDenied(
+                        f"自动匹配杠杆前的保证金/MM(500%)复核未通过（预计 MM={mm_pct}，"
+                        f"优化后 availEq 允许={plan.avail_margin_max_open_after_plan_usd:.2f} USD）"
+                    )
+            t.set_phase(f"智能匹配全仓杠杆 ({t.ccy})")
+            result = await apply_portfolio_leverage_plan(
+                t.gw,
+                plan,
+                allow_increase=callable(setter_bi),
+                allow_decrease=True,
+                require_target_step_down=True,
+            )
+            if result["applied"]:
+                existing_changes = list(
+                    (t.rates.get("leverage_adjustment") or {}).get("changes") or []
                 )
-            applied = []
-            for plan in plans:
-                if (t.control != "run" or self._cfg().pause_new_tasks or self._cfg().reduce_only_mode
-                        or self.ledger.snapshot()["reducing"]):
-                    raise AdmissionDenied("任务已暂停，未继续调整杠杆")
-                t.set_phase(f"自动匹配 {t.ccy} {plan['leg']} 杠杆档位")
-                actual = await setter(
-                    base_ccy=t.ccy, perp_symbol=t.perp_symbol, leg=plan["leg"],
-                    leverage=plan["recommended_leverage"], expected_current=plan["current_leverage"],
-                )
-                applied.append(dict(leg=plan["leg"], previous=str(plan["current_leverage"]), confirmed=str(actual)))
+                existing_changes.extend(result["applied"])
                 t.rates["leverage_adjustment"] = dict(
-                    changes=applied, additional_existing_initial_usd=str(delta), checked_ts_ms=now_ms(),
+                    changes=existing_changes,
+                    net_estimated_imr_delta_usd=result["net_estimated_imr_delta_usd"],
+                    total_releasable_imr_usd=result["total_releasable_imr_usd"],
+                    used_tight_fallback=result["used_tight_fallback"],
+                    checked_ts_ms=now_ms(),
                 )
-            self._frames.pop(t.task_id, None)
+                self._frames.pop(t.task_id, None)
+            else:
+                return frame
         # Never approve orders from the simulated frame. Re-read the real
         # account, actual leverage and exchange caps after confirmed settings.
         actual_frame, _, _ = await self._frame(t)
@@ -193,7 +246,7 @@ class MarketSnipeRisk:
                 return
             await asyncio.sleep(0.02)
 
-    async def _frame(self, t):
+    async def _frame(self, t, *, force: bool = False):
         # Briefly fence new entries while collecting an account-wide frame.
         # Independent hedgers keep running so already filled legs can settle.
         async with self._sample_lock:
@@ -211,7 +264,7 @@ class MarketSnipeRisk:
                 for _ in range(2):
                     released = self.ledger.snapshot()["released"] if self.ledger is not None else 0
                     previous = self._frames.get(t.task_id)
-                    if previous is not None and previous[0].ts_ms <= released:
+                    if force or (previous is not None and previous[0].ts_ms <= released):
                         self._frames.pop(t.task_id, None)
                     frame = await self._collect_frame(t)
                     if self.ledger is None or released == self.ledger.snapshot()["released"]:
@@ -225,7 +278,12 @@ class MarketSnipeRisk:
         previous = self._frames.get(t.task_id)
         if previous is not None:
             collected = previous[3] if len(previous) > 3 else previous[0].ts_ms
-            if 0 <= now_ms() - collected <= 10000 and 0 <= now_ms() - previous[0].ts_ms <= 20000:
+            prev_ver = previous[4] if len(previous) > 4 else t.activity_version
+            if (
+                prev_ver == t.activity_version
+                and 0 <= now_ms() - collected <= 10000
+                and 0 <= now_ms() - previous[0].ts_ms <= 20000
+            ):
                 return previous[:3]
         # Refresh only after accepted orders settle. A hedge in progress is never
         # cancelled merely to obtain a prettier account snapshot.
@@ -236,6 +294,7 @@ class MarketSnipeRisk:
             await asyncio.sleep(0.02)
         version = t.activity_version
         committed = t.spot_notional
+        pre_rev = self.ledger.snapshot()["revision"] if self.ledger is not None else None
         (f, usd), funding = await asyncio.gather(
             read_frame(
                 t.gw, t.ccy, ArbDirection.NEGATIVE, t.request.max_slippage_bps, market_snipe=True
@@ -246,12 +305,34 @@ class MarketSnipeRisk:
             raise AdmissionDenied("采样期间本任务成交已变化，暂停等待重新评估")
         if not 0 <= now_ms() - f.ts_ms <= 20000:
             raise AdmissionDenied("V2 账户资料采集耗时过长，快照已过期，未发送订单")
-        self._frames[t.task_id] = (f, usd, committed, now_ms())
+        self._frames[t.task_id] = (f, usd, committed, now_ms(), version, pre_rev)
         t.rates.update(
             funding_rate_pct=str(funding.funding_rate * 100),
             funding_interval_hours=str(funding.interval_hours),
         )
         return f, usd, committed
+
+    async def release_inflight(self, t) -> None:
+        """Release settled in-flight batch reservation while preserving coin & executor locks."""
+        if t.pending or t.acc.in_flight_hedge_qty_base or t.hedge_failed:
+            return
+        if t.perp_meta is not None:
+            residual = abs(t.acc.confirmed_net_exposure_base)
+            if residual > ZERO:
+                _, executable = base_qty_to_exchange_size(
+                    residual,
+                    t.perp_meta,
+                    strict_min_check=False,
+                    ref_price=t.ref_price if t.ref_price > ZERO else None,
+                )
+                if executable > ZERO:
+                    return
+        async with self._admission_lock:
+            self._frames.clear()
+            if self.reservations is not None:
+                await self.reservations.set_inflight_notional(t.task_id, t.ccy, ZERO)
+            if self.ledger is not None and self.ledger.has_owner(t.task_id):
+                await asyncio.to_thread(self.ledger.release, t.task_id, now_ms())
 
     async def authorize(self, t, batch_usdt, unhedged_usdt, spot_price, perp_price):
         if self.ledger is None:
@@ -261,34 +342,52 @@ class MarketSnipeRisk:
             raise AdmissionDenied("全局已暂停开仓或处于仅减仓模式")
         if self.blocked_provider and self.blocked_provider(t.task_id):
             raise ReconciliationPendingError("其他任务尚有订单或敞口待核对，等待核对通过后自动继续")
-        if t.task_id in self._approvals:
-            return self._allowance(t, batch_usdt)
-        f, usd, _ = await self._frame(t)
+
         amount = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
         if batch_usdt > amount or amount <= ZERO:
             raise AdmissionDenied("本批超过剩余目标金额")
-        order_limit = f.order_size_cap_usd if f.order_size_cap_usd is not None else f.exchange_cap
-        if batch_usdt * usd > order_limit:
-            raise AdmissionDenied("本批超过交易所单笔交易限额；不缩量")
-        t.entry_fee_rate = max(ZERO, next(c for c in f.coins if c.symbol == t.ccy).fee)
-        # Admit all remaining paired principal once. Single-order and physical
-        # depth limits apply to each actual batch, not the sum of future batches.
-        # With the independent exposure cap disabled, all remaining spot could
-        # fill ahead of the hedger: assess that full single-leg shock upfront.
-        frame, startup_unhedged = startup_plan(
-            f,
-            usd,
-            t.ccy,
-            amount,
-            t.request.max_slippage_bps,
-            abs(t.acc.confirmed_net_exposure_base) * spot_price,
-        )
-        startup_unhedged = max(startup_unhedged, unhedged_usdt)
         net_basis = (spot_price - perp_price) / spot_price * D("10000")
         if net_basis < -cfg.basis_alert_adverse_pct * D("100"):
             raise AdmissionDenied("跨腿基差超过全局不利基差限制")
-        ev = Evaluator(frame, t.ccy, ArbDirection.NEGATIVE, self.ledger.snapshot()["policy"])
-        target = ev.target
+
+        f, usd, _ = await self._frame(t)
+        order_limit = f.order_size_cap_usd if f.order_size_cap_usd is not None else f.exchange_cap
+        if batch_usdt * usd > order_limit:
+            raise AdmissionDenied("本批超过交易所单笔交易限额")
+
+        policy = self.ledger.snapshot()["policy"]
+        target = next(c for c in f.coins if c.symbol == t.ccy)
+        batch_usd = batch_usdt * usd
+        batch_base_live = (batch_usdt / spot_price) if spot_price > ZERO else (batch_usd / target.px)
+        rem_base_live = (amount / spot_price) if spot_price > ZERO else (amount * usd / target.px)
+
+        # Mid-run dynamic tier step-down: if price drop or edited target pushes remaining/batch
+        # past the current leverage's tier ceiling (while still <= highest published tier),
+        # auto-step-down and re-read real account state before authorizing this batch.
+        ev_pre = Evaluator(f, t.ccy, ArbDirection.NEGATIVE, policy)
+        _, pre_details = ev_pre._compute_limits_with_details()
+        tier_cap_usd = pre_details["tier_cap_usdt"]
+        published_cap_usd = pre_details["published_tier_cap_usdt"]
+        within_published = (
+            abs(target.perp) + batch_base_live <= target.perp_tiers[-1].end
+            and target.debt + batch_base_live <= target.margin_tiers[-1].end
+        )
+        need_tier_step_down = (
+            batch_usd > tier_cap_usd
+            or (
+                getattr(t.request, "auto_fit_leverage", True)
+                and rem_base_live * target.px > tier_cap_usd
+                and rem_base_live * target.px <= published_cap_usd
+            )
+        )
+        if (
+            need_tier_step_down
+            and within_published
+            and getattr(t.request, "auto_fit_leverage", True)
+        ):
+            f = await self._fit_leverage(t, f, usd, spot_price=spot_price)
+            target = next(c for c in f.coins if c.symbol == t.ccy)
+
         t.entry_fee_rate = max(ZERO, target.fee)
         t.rates.update(
             funding_apr_pct=str(target.funding_apr),
@@ -301,106 +400,105 @@ class MarketSnipeRisk:
             basis_bps=str(net_basis),
             snapshot_ts_ms=f.ts_ms,
         )
+
         async with self._admission_lock:
-            t.set_phase("检查本批次保证金和仓位预算")
-            balances = {
-                c.symbol: SpotBalanceSnapshot(
-                    VenueId.OKX, c.symbol, c.spot, c.spot, c.debt, equity_usd=c.spot * c.px
+            t.set_phase("检查本批 MM(>=500%)、梯度与在途保证金预算")
+            state = self.ledger.snapshot()
+            conflict = self.ledger.symbol_conflict(t.ccy, owner=t.task_id)
+            if conflict:
+                raise AdmissionDenied(conflict)
+
+            ev = Evaluator(f, t.ccy, ArbDirection.NEGATIVE, state["policy"])
+            other_marginal = self.ledger.other_reserved_marginal(owner=t.task_id)
+            other_imr = other_marginal["imr_usd"]
+            other_mmr = other_marginal["mmr_usd"]
+            other_cash = other_marginal["cash_usd"]
+            other_fees = other_marginal["fees_usd"]
+            if other_marginal["legacy_notional_usd"] > ZERO:
+                bp = ev.project(ZERO)
+                lp = ev.project(other_marginal["legacy_notional_usd"])
+                other_imr += max(ZERO, lp.initial - bp.initial)
+                other_mmr += max(ZERO, lp.maintenance - bp.maintenance)
+                other_fees += max(ZERO, lp.fees)
+
+            report = await asyncio.to_thread(
+                ev.report,
+                batch_usd,
+                now_ms(),
+                other_reserved_usd=other_marginal["notional_usd"],
+                other_inflight_imr_usd=other_imr,
+                other_inflight_mmr_usd=other_mmr,
+                other_inflight_cash_usd=other_cash,
+                other_inflight_fees_usd=other_fees,
+                actual_batch_usd=batch_usd,
+            )
+            if report["reasons"] or report["max_open"] < batch_usd:
+                max_usdt = (report["max_open"] / usd).quantize(D("0.01"))
+                detail = "；".join(report["reasons"]) or (
+                    f"{report['bottleneck']}：本批 {batch_usdt:.2f} USDT 超出可用额度 {max_usdt:.2f} USDT"
                 )
-                for c in f.coins
-            }
-            positions = [
-                PerpPositionSnapshot(
-                    VenueId.OKX,
-                    c.symbol + "-USDT-SWAP",
-                    c.symbol,
-                    "USDT",
-                    c.perp,
-                    mark_price=c.mark / usd,
-                    leverage=c.perp_lever,
-                )
-                for c in f.coins
-                if c.perp
-            ]
-            health = AccountHealth(
-                VenueId.OKX,
-                f.equity,
-                f.available,
-                f.mmr,
-                f.mm,
-                ts_ms=f.ts_ms,
-                adjusted_equity_usd=f.equity,
-                initial_margin_usd=f.imr,
-            )
-            verdict = await self.gate.evaluate_open_risk(
-                ccy=t.ccy,
-                spot_symbol=t.spot_symbol,
-                perp_symbol=t.perp_symbol,
-                direction=ArbDirection.NEGATIVE,
-                planned_notional_usdt=amount,
-                single_slice_usdt=startup_unhedged,
-                ref_price=spot_price,
-                gateway=t.gw,
-                health=health,
-                balances=balances,
-                swap_positions=positions,
-                excluding_task_id=t.task_id,
-                confirmed_perp_leverage=target.perp_lever,
-                confirmed_margin_leverage=target.spot_lever,
-                prefer_official_simulation=False,
-            )
-            if not verdict.allowed or verdict.max_allowed_notional_usdt < amount:
-                raise AdmissionDenied(verdict.reason)
-            request = Simulation(symbol=t.ccy, direction=ArbDirection.NEGATIVE, amount_usdt=amount)
-            t.set_phase("启动时计算全部剩余目标的 V2 风险")
-            report = await assess(
-                t.gw,
-                self.ledger,
-                request,
-                t.request.max_slippage_bps,
-                owner=t.task_id,
-                frame_snapshot=(frame, usd),
-                market_snipe=True,
-                slice_base=startup_unhedged / spot_price,
-                min_apr=cfg.min_conservative_net_apr_pct,
-                max_borrow_apr=cfg.max_borrow_apr_pct if cfg.max_borrow_apr_enabled else None,
-            )
-            t.rates["net_apr_pct"] = str(report["net_carry_apr_pct"])
-            # Dynamic allowance is local to this invocation. The shared config's
-            # 500-USDT cap is unchanged for every existing execution path.
-            scoped_cfg = cfg.model_copy(update={"single_exec_max_usdt": amount})
-            values = ev.paired_values()
-            t.set_phase("启动时预占全部剩余目标额度")
-            allowed, reserved, reason = await self.reservations.try_reserve(
-                task_id=t.task_id,
-                ccy=t.ccy,
-                requested_usdt=amount,
-                account_equity_usd=f.equity / usd,
-                existing_coin_notional_usdt=values.get(t.ccy, ZERO) / usd,
-                existing_total_notional_usdt=sum(values.values(), ZERO) / usd,
-                risk_cfg=scoped_cfg,
-                active_open_count=0,
-            )
-            if not allowed or reserved < amount:
+                if report["bottleneck"] == "exchange" and report.get("exchange_tier_limits"):
+                    detail += "；" + "；".join(d["message"] for d in report["exchange_tier_limits"])
+                raise AdmissionDenied(detail)
+
+            if report["projected_mm"] is not None and report["projected_mm"] < state["policy"].post_open:
                 raise AdmissionDenied(
-                    reason if not allowed else "下一完整批次超出全局仓位预算，不缩量"
+                    f"本批成交后预计 MM {report['projected_mm'] * D('100'):.1f}% "
+                    f"< 最低开仓线 {state['policy'].post_open * D('100'):.0f}%"
                 )
-            # Re-read mutable switches after asynchronous risk work, immediately
-            # before handing the entry back to the trading producer.
+
+            base_p = ev.project(ZERO)
+            batch_p = ev.project(batch_usd)
+            batch_imr = max(ZERO, batch_p.initial - base_p.initial)
+            batch_mmr = max(ZERO, batch_p.maintenance - base_p.maintenance)
+            batch_fees = max(ZERO, batch_p.fees)
+
+            cached_entry = self._frames.get(t.task_id)
+            sampled_rev = (
+                cached_entry[5] if cached_entry is not None and len(cached_entry) > 5 else None
+            )
+            self.ledger.claim(
+                t.task_id,
+                batch_usd,
+                state["revision"],
+                f.ts_ms,
+                now_ms(),
+                symbol=t.ccy,
+                expected_other_reserved=other_marginal["notional_usd"],
+                imr_usd=batch_imr,
+                mmr_usd=batch_mmr,
+                cash_usd=ZERO,
+                fees_usd=batch_fees,
+                sampled_revision=sampled_rev,
+            )
+            if self.reservations is not None:
+                await self.reservations.set_inflight_notional(t.task_id, t.ccy, batch_usdt)
+
             cfg = self._cfg()
-            if cfg.pause_new_tasks or cfg.reduce_only_mode or self.ledger.snapshot()["reducing"]:
+            if cfg.pause_new_tasks or cfg.reduce_only_mode:
+                await self.reservations.set_inflight_notional(t.task_id, t.ccy, ZERO)
+                self.ledger.release(t.task_id, now_ms())
                 raise AdmissionDenied("风控状态已变化，停止新增抢币")
-            self._approvals[t.task_id] = dict(
-                amount=amount,
-                baseline=t.spot_notional,
-                usd=usd,
-                order_limit=order_limit,
-                report=report,
+
+            report.update(
+                symbol=t.ccy,
+                direction=ArbDirection.NEGATIVE,
+                currency="USD",
+                usd_per_usdt=usd,
+                valid=True,
+                max_open_usdt=(report["max_open"] / usd).quantize(D("0.01")),
+                admitted_open_usd=batch_usd,
+                admitted_open_usdt=batch_usdt,
+                reserved_usdt=batch_usdt,
+                revision=state["revision"],
+                borrow_leverage=target.spot_lever,
+                perp_leverage=target.perp_lever,
+                net_carry_apr_pct=D(t.rates["net_apr_pct"]),
             )
             t.rates.update(
-                account_check_mode="startup_only",
-                startup_reserved_usdt=str(amount),
-                startup_checked_ts_ms=now_ms(),
+                account_check_mode="inflight_batch",
+                inflight_reserved_usdt=str(batch_usdt),
+                inflight_checked_ts_ms=now_ms(),
             )
             return report
 
@@ -412,83 +510,58 @@ class MarketSnipeRisk:
             gateway, t.ccy, ArbDirection.NEGATIVE, t.request.max_slippage_bps, market_snipe=True
         )
         c = next(c for c in f.coins if c.symbol == t.ccy)
-        frame, startup_unhedged = startup_plan(
-            f,
-            usd,
-            t.ccy,
-            amount,
-            t.request.max_slippage_bps,
-            abs(t.acc.confirmed_net_exposure_base) * c.px / usd,
-        )
         cfg = self._cfg()
+        state = self.ledger.snapshot()
+        policy = state["policy"]
+
         report = await assess(
             gateway,
             self.ledger,
             Simulation(symbol=t.ccy, direction=ArbDirection.NEGATIVE, amount_usdt=amount),
             t.request.max_slippage_bps,
             preview_owner=t.task_id,
-            frame_snapshot=(frame, usd),
+            frame_snapshot=(f, usd),
             market_snipe=True,
-            slice_base=startup_unhedged * usd / c.px,
-            min_apr=cfg.min_conservative_net_apr_pct,
-            max_borrow_apr=cfg.max_borrow_apr_pct if cfg.max_borrow_apr_enabled else None,
         )
-        # The same global gate is also part of execution admission.
-        verdict = await self.gate.evaluate_open_risk(
-            ccy=t.ccy,
-            spot_symbol=t.spot_symbol,
-            perp_symbol=t.perp_symbol,
-            direction=ArbDirection.NEGATIVE,
-            planned_notional_usdt=amount,
-            single_slice_usdt=startup_unhedged,
-            ref_price=c.px / usd,
-            gateway=gateway,
-            health=AccountHealth(
-                VenueId.OKX,
-                f.equity,
-                f.available,
-                f.mmr,
-                f.mm,
-                ts_ms=f.ts_ms,
-                adjusted_equity_usd=f.equity,
-                initial_margin_usd=f.imr,
+        remaining_base = (amount * usd / c.px) if c.px > ZERO else ZERO
+        other_marginal = self.ledger.other_reserved_marginal(owner=t.task_id)
+        lev_plan = plan_portfolio_leverage(
+            frame=f,
+            policy=policy,
+            target_symbol=t.ccy,
+            target_direction=ArbDirection.NEGATIVE,
+            planned_remaining_base=remaining_base,
+            planned_remaining_usd=amount * usd,
+            pending_target_base_by_ccy=self._pending_target_base_by_ccy(
+                f, excluding_task_id=t.task_id
             ),
-            balances={
-                c.symbol: SpotBalanceSnapshot(
-                    VenueId.OKX, c.symbol, c.spot, c.spot, c.debt, equity_usd=c.spot * c.px
-                )
-                for c in f.coins
-            },
-            swap_positions=[
-                PerpPositionSnapshot(
-                    VenueId.OKX,
-                    c.symbol + "-USDT-SWAP",
-                    c.symbol,
-                    "USDT",
-                    c.perp,
-                    mark_price=c.mark / usd,
-                    leverage=c.perp_lever,
-                )
-                for c in f.coins
-                if c.perp
-            ],
-            excluding_task_id=t.task_id,
-            confirmed_perp_leverage=c.perp_lever,
-            confirmed_margin_leverage=c.spot_lever,
-            prefer_official_simulation=False,
+            other_inflight_imr_usd=other_marginal["imr_usd"],
+            other_inflight_mmr_usd=other_marginal["mmr_usd"],
+            other_inflight_cash_usd=other_marginal["cash_usd"],
+            other_inflight_fees_usd=other_marginal["fees_usd"],
         )
-        reasons = report["reasons"]
-        if not verdict.allowed or verdict.max_allowed_notional_usdt < amount:
-            reasons.append(verdict.reason)
-        if cfg.pause_new_tasks or cfg.reduce_only_mode or self.ledger.snapshot()["reducing"]:
+
+        reasons = list(report["reasons"])
+        if cfg.pause_new_tasks or cfg.reduce_only_mode:
             reasons.append("全局已暂停开仓或处于仅减仓模式")
+        if callable(getattr(self.gate, "_emergency_closing_provider", None)) and self.gate._emergency_closing_provider():
+            reasons.append("系统正在执行紧急平仓/减仓流程")
         if self.blocked_provider and self.blocked_provider(t.task_id):
             reasons.append("存在待处理订单或敞口")
         if version != t.activity_version or not 0 <= now_ms() - f.ts_ms <= 20000:
             raise AdmissionDenied("评估期间成交或账户快照发生变化，请刷新")
-        maximum = min(report["max_open_usdt"], verdict.max_allowed_notional_usdt)
-        if not verdict.allowed:
+
+        maximum = report["max_open_usdt"]
+        if any(
+            cfg_flag
+            for cfg_flag in (
+                cfg.pause_new_tasks,
+                cfg.reduce_only_mode,
+                bool(self.blocked_provider and self.blocked_provider(t.task_id)),
+            )
+        ):
             maximum = ZERO
+
         report.update(
             task_id=t.task_id,
             execution_mode="market_snipe",
@@ -496,17 +569,54 @@ class MarketSnipeRisk:
             target_usdt=t.request.target_notional_usdt,
             max_open_usdt=maximum,
             allowed=not reasons and ZERO < amount <= maximum,
-            startup_single_leg_usdt=startup_unhedged,
             max_slippage_bps=t.request.max_slippage_bps,
-            policy=self.ledger.snapshot()["policy"].model_dump(mode="json"),
-            reservations=self.ledger.snapshot()["reservations"],
+            policy=policy.model_dump(mode="json"),
+            reservations=state["reservations"],
             auto_enabled=cfg.auto_live_execution_enabled,
-            global_total_pct=cfg.total_strategy_max_equity_pct,
+            leverage_plan=dict(
+                summary=lev_plan.summary,
+                buffer_multiplier=str(lev_plan.buffer_multiplier),
+                used_tight_fallback=lev_plan.used_tight_fallback,
+                total_releasable_imr_usd=lev_plan.total_releasable_imr_usd,
+                net_imr_delta_usd=lev_plan.net_imr_delta_usd,
+                avail_margin_max_open_after_plan_usd=(
+                    lev_plan.avail_margin_max_open_after_plan_usd / usd
+                ).quantize(D("0.01")),
+                projected_mm_after_plan=lev_plan.projected_mm_after_plan,
+                admissible_after_plan=lev_plan.admissible_after_plan,
+                legs=[
+                    dict(
+                        symbol=lp.symbol,
+                        leg=lp.leg,
+                        is_target=lp.is_target,
+                        current_qty_base=lp.current_qty_base,
+                        pending_target_base=lp.pending_target_base,
+                        buffered_qty_base=lp.buffered_qty_base,
+                        current_tier_index=lp.current_tier_index,
+                        projected_tier_index=lp.projected_tier_index,
+                        tier_end_base=lp.tier_end_base,
+                        tier_end_usd=lp.tier_end_usd,
+                        next_tier_headroom_base=lp.next_tier_headroom_base,
+                        next_tier_headroom_usd=lp.next_tier_headroom_usd,
+                        current_lever_headroom_base=lp.current_lever_headroom_base,
+                        current_lever_headroom_usd=lp.current_lever_headroom_usd,
+                        current_leverage=lp.current_leverage,
+                        tier_max_leverage=lp.tier_max_leverage,
+                        optimal_leverage=lp.optimal_leverage,
+                        action=lp.action,
+                        protected_by_pending_task=lp.protected_by_pending_task,
+                        interest_buffer_applied=lp.interest_buffer_applied,
+                        reason=lp.reason,
+                    )
+                    for lp in lev_plan.legs
+                ],
+            ),
         )
         return report
 
     async def finish(self, t):
         if t.baseline_spot is None:
+            await self.release_inflight(t)
             self._approvals.pop(t.task_id, None)
             self._frames.pop(t.task_id, None)
             if self.ledger:
@@ -566,7 +676,8 @@ class MarketSnipeRisk:
         # cached account frame that could otherwise miss its new positions.
         async with self._admission_lock:
             self._frames.clear()
-            await self.reservations.release(t.task_id, t.ccy)
+            if self.reservations is not None:
+                await self.reservations.release(t.task_id, t.ccy)
             if self.ledger:
                 await asyncio.to_thread(self.ledger.release, t.task_id, now_ms())
                 self.ledger.unlock_executor(t.task_id)

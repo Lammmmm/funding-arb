@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-13 · 全仓风控统一与梯度感知双向杠杆引擎重构
+
+- **统一全仓开仓风控底线为 `MM >= 500%`（`post_open = Decimal("5.0")`）**：
+  - 将 `src/funding_arb/risk/v2.py` 设为 OKX 跨币种全仓开仓唯一权威评估引擎，默认将 `stress_hard_gate=False`、`concentration_pct=100`、`max_imr_pct=100`、`reserve_pct=0`、`cautious_pct=100`，取消 `opening_margin_budget` 中 `150%` 额外对冲冗余与整单 `single_leg` 截断，并保持 `ArbAction.CLOSE` 在任意 MM 下无条件放行。
+  - 在 `GlobalCapitalRiskGate` (`src/funding_arb/risk/global_risk.py`)、`src/funding_arb/risk/admission.py`、`src/funding_arb/execution/engine.py` 与 `src/funding_arb/server/supervisor.py` 中废除 `350%`/`120%` 人为名义上限、`6.5%` 经验 MMR 截断、`min_apr`/`max_borrow_apr` 硬拒单及 `reducing` 历史标志死锁；默认 `max_active_open_tasks=20`、`min_margin_ratio=5.00`。
+- **新增梯度感知全仓双向智能杠杆引擎（`src/funding_arb/risk/leverage_engine.py`）**：
+  - 默认开启 `auto_increase_leverage=True`、`auto_apply_open_leverage=True` 与 `auto_fit_leverage=True`，解除 `10x` 硬编码上限；OKX 网关新增双向 `set_cross_leverage()` 并强制通过 `leverage-info` 写后读回确认与真实账户重采样。
+  - 目标币按 `1.10` 安全数量缓冲匹配 OKX `position-tiers`（跨档卡 `availEq` 时智能回退至 `1.02`），存量借币自动叠加 `3%` 滚息缓冲并联动保护活跃/`waiting_inventory`/`paused` 加仓任务、跳过挂单币种，先升后降释放闲置 IMR；支持运行中撞梯度自动动态降档续跑。
+- **在途边际预占与四口径容量/杠杆面板**：
+  - `RiskLedger` 新增 `task_reservation_margins` 与 `sampled_revision` 新鲜度校验；`MarketSnipeRisk` 让等待库存任务持有 `0` 额度预占，仅对当前实发批切片扣除边际 IMR/MMR/手续费；`borrow`/`depth`/`order_size_cap` 仅拆批/等待而不拒总单。
+  - 服务端新增 `/api/risk/v2/leverage/preview` 与 `/api/risk/v2/leverage/optimize`，控制台展示 MM 500% 底线、全仓杠杆梯度分析及四口径容量拆解；补全 `tests/test_risk_leverage_refactor.py` 验收测试。
+
 ## 2026-12-10 · 恢复能否借币筛选
 
 - OKX 公开扫描新增“能否借币”下拉筛选，支持全部、支持借币（含可借为0）、当前可借、支持但可借为0、不支持、未核实；按币种同时作用于正反套，先筛选再取 Top N。

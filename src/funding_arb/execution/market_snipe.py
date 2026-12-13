@@ -41,7 +41,7 @@ D = Decimal
 ZERO = D("0")
 INITIAL_BATCH = D("500")
 PROGRESS_ALERT_USDT = D("500")
-MAX_CONCURRENT_MARKET_TASKS = 3
+MAX_CONCURRENT_MARKET_TASKS = 20
 
 
 class InsufficientDepth(ValueError):
@@ -550,9 +550,14 @@ class MarketSnipeEngine:
                     raise ValueError("正在只读核对原订单，请等待对账完成")
                 active = [other for other in self.tasks.values()
                           if other.runner is not None and not other.runner.done()]
-                if len(active) >= MAX_CONCURRENT_MARKET_TASKS:
+                cfg_fn = getattr(self.risk, "_cfg", None)
+                risk_cfg = cfg_fn() if callable(cfg_fn) else None
+                max_concurrent = (
+                    getattr(risk_cfg, "max_active_open_tasks", None) or MAX_CONCURRENT_MARKET_TASKS
+                )
+                if len(active) >= max_concurrent:
                     raise ValueError(
-                        f"最多同时运行 {MAX_CONCURRENT_MARKET_TASKS} 个循环任务；"
+                        f"最多同时运行 {max_concurrent} 个循环任务；"
                         f"当前运行：{'、'.join(other.ccy for other in active)}"
                     )
                 t.control, t.hedge_failed = "run", False
@@ -1450,9 +1455,15 @@ class MarketSnipeEngine:
                     t.changed.wait(), timeout=min(0.1, max(0.001, (deadline - now_ms()) / 1000))
                 )
 
+    async def _release_inflight_if_settled(self, t):
+        release_fn = getattr(self.risk, "release_inflight", None)
+        if callable(release_fn):
+            await release_fn(t)
+
     async def _wait_depth(self, t, exc):
         if t.control != "run" or t.hedge_failed:
             return
+        await self._release_inflight_if_settled(t)
         changed = t.status != "waiting_depth"
         t.status, t.error = "waiting_depth", str(exc)
         t.depth_wait_count += 1
@@ -1469,6 +1480,7 @@ class MarketSnipeEngine:
     async def _wait_reconciliation(self, t, exc):
         if t.control != "run" or t.hedge_failed:
             return
+        await self._release_inflight_if_settled(t)
         t.status, t.error = "waiting_reconcile", str(exc)
         t.next_retry_ts_ms = now_ms() + t.request.retry_interval_ms
         self._notify(t)
@@ -1620,6 +1632,11 @@ class MarketSnipeEngine:
                 if remaining <= ZERO:
                     break
                 budget = min(t.next_batch, remaining)
+                cap_fn = getattr(self.risk, "order_size_cap_usdt", None)
+                if callable(cap_fn):
+                    order_cap = cap_fn(t)
+                    if order_cap is not None and order_cap > ZERO:
+                        budget = min(budget, order_cap)
                 tail_batch = budget == remaining
                 t.current_batch = budget
                 try:
@@ -1654,12 +1671,14 @@ class MarketSnipeEngine:
                         continue
                     if inventory_exhausted(exc):
                         t.next_batch = INITIAL_BATCH
+                        await self._release_inflight_if_settled(t)
                         if t.control != "run" or t.hedge_failed:
                             break
                         t.status, t.error = "waiting_inventory", str(exc)
                         self._queue("tasks", t, t.payload())
                         await self._wait(t, t.request.retry_interval_ms)
                         continue
+                    await self._release_inflight_if_settled(t)
                     raise
                 t.last_capture_ms = now_ms() - started
                 if (
@@ -1670,6 +1689,9 @@ class MarketSnipeEngine:
                     raise RuntimeError("现货市价单未完整成交；已成交部分继续对冲，不自动重下")
                 if t.spot_notional > t.request.target_notional_usdt + self._quote_rounding_tolerance(t):
                     raise RuntimeError("实际成交名义本金超出目标，停止新增订单并保留成交证据")
+                if callable(getattr(self.risk, "release_inflight", None)):
+                    await self._drain(t)
+                    await self._release_inflight_if_settled(t)
                 t.next_batch *= 2
                 self._queue("tasks", t, t.payload())
                 self._notify(t)

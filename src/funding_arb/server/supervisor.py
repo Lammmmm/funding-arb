@@ -808,9 +808,6 @@ class TaskSupervisor:
                 )
 
             self._last_errors.pop(task_id, None)
-            if cfg.exchange.venue == VenueId.OKX and not creds.simulated:
-                # Persisted tasks may contain the old default True. Recovery grants no new authority.
-                cfg = cfg.model_copy(update={"exchange": cfg.exchange.model_copy(update={"auto_apply_open_leverage": False})})
             src_open = rec.source_open_task_id or self._source_open_task_ids.get(task_id)
             if src_open:
                 self._source_open_task_ids[task_id] = src_open
@@ -1058,15 +1055,11 @@ class TaskSupervisor:
             )
             confirmed_perp: Decimal | None = None
             confirmed_margin: Decimal | None = None
-            v2_reducing = False
-            if self.capital_risk_gate.v2_risk_ledger is not None:
-                v2_reducing = bool(self.capital_risk_gate.v2_risk_ledger.snapshot().get("reducing"))
             no_global_block = (
                 not global_cfg.pause_new_tasks
                 and not global_cfg.reduce_only_mode
                 and not (callable(self._emergency_closing_provider) and self._emergency_closing_provider())
                 and not (callable(self._reconcile_blocked_provider) and self._reconcile_blocked_provider())
-                and not v2_reducing
             )
             if (
                 is_live_okx

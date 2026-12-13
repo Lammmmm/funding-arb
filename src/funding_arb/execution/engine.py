@@ -76,6 +76,11 @@ from funding_arb.gateways.base import BaseExchangeGateway
 from funding_arb.monitor.notifier import AlertSeverity, BaseNotifier, NoopNotifier
 from funding_arb.risk.admission import Simulation, assess
 from funding_arb.risk.ledger import AdmissionDenied, RiskLedger
+from funding_arb.risk.leverage_engine import (
+    apply_portfolio_leverage_plan,
+    plan_portfolio_leverage,
+)
+from funding_arb.risk.okx_v2 import read_frame
 from funding_arb.risk.guards import RuntimeRiskGuard
 from funding_arb.risk.pre_trade import PreTradeChecker
 from funding_arb.risk.unwind import EmergencyUnwinder, compute_safe_unwind_delta
@@ -1686,7 +1691,6 @@ class ArbitrageExecutionEngine:
             state = ledger.snapshot()
             return (
                 now < self._admitted_until
-                and not state["reducing"]
                 and self._admission_revision == state["revision"]
                 and ledger.has_owner(owner)
             )
@@ -1743,7 +1747,6 @@ class ArbitrageExecutionEngine:
             admitted_usdt = r.get("admitted_open_usdt", r["reserved_usdt"])
             if (
                 self._admitted_until <= now
-                or state["reducing"]
                 or state["revision"] != r["revision"]
                 or admitted_usdt <= Decimal("0")
                 or not ledger.has_owner(owner)
@@ -1763,13 +1766,66 @@ class ArbitrageExecutionEngine:
             return True
         except (AdmissionDenied, ValueError) as exc:
             reason = str(exc)
+            if (
+                "杠杆阶梯受限" in reason
+                and cfg.exchange.auto_apply_open_leverage
+                and not self._unresolved_maker_cids()
+                and not self._unresolved_taker_cids()
+                and self.accumulator.in_flight_hedge_qty_base <= Decimal("0")
+            ):
+                try:
+                    f, usd = await read_frame(
+                        self.gateway,
+                        cfg.task.symbol_base,
+                        cfg.task.direction,
+                        cfg.hedging.max_slippage_bps,
+                    )
+                    rem_base = self._remaining_maker_base_qty(price)
+                    plan = plan_portfolio_leverage(
+                        frame=f,
+                        policy=ledger.snapshot()["policy"],
+                        target_symbol=cfg.task.symbol_base,
+                        target_direction=cfg.task.direction,
+                        planned_remaining_base=rem_base,
+                        planned_remaining_usd=rem_base * price * usd,
+                    )
+                    if (plan.step_up_actions or plan.step_down_actions) and not plan.target_exceeds_published_tiers and plan.admissible_after_plan:
+                        res = await apply_portfolio_leverage_plan(
+                            self.gateway,
+                            plan,
+                            allow_increase=callable(getattr(self.gateway, "set_cross_leverage", None)),
+                            allow_decrease=True,
+                            require_target_step_down=True,
+                        )
+                        if res["applied"]:
+                            confirmed = await self.gateway.get_confirmed_cross_leverage(
+                                base_ccy=cfg.task.symbol_base,
+                                perp_symbol=cfg.task.perp_symbol,
+                                include_margin=(cfg.task.direction == ArbDirection.NEGATIVE),
+                            )
+                            self._confirmed_perp_leverage = Decimal(str(confirmed["perp"]))
+                            self._confirmed_margin_leverage = (
+                                Decimal(str(confirmed["margin"]))
+                                if cfg.task.direction == ArbDirection.NEGATIVE
+                                else None
+                            )
+                            self._admission_next = 0
+                            ledger.clear_wait(owner)
+                            self._record_event(
+                                "info",
+                                "leverage_tier_fit",
+                                f"盘中自动调整 {cfg.task.symbol_base} 杠杆以适配梯度: {res['applied']}",
+                            )
+                            return False
+                except Exception as fit_exc:
+                    reason = f"{reason}（自动适配杠杆未完成: {fit_exc}）"
             self._last_quote_reason = reason
             self._last_quote_allowed = False
             self._record_event("warning", "risk_admission", reason)
             await self._persist_admission_reason(reason)
             if ledger.event("admission-"+cfg.task.symbol_base, reason, now):
                 await self._notify("V2 暂停新增 Maker", cfg.task.symbol_base+" "+reason, AlertSeverity.WARNING)
-            if "收益不足" in reason or "不支持借币" in reason:
+            if "不支持借币" in reason:
                 await self._transition_to(TaskState.TAIL_SWEEPING, reason)
             else:
                 self._admission_next = ledger.retry(owner, cfg.task.spot_symbol, reason, now)
@@ -1819,8 +1875,7 @@ class ArbitrageExecutionEngine:
                     )
                     return
             if self._risk_ledger and self._active_maker_order and (
-                    not self.gateway.ws.trading_streams_ready or now_ts >= self._admitted_until or
-                    self._risk_ledger.snapshot()["reducing"]):
+                    not self.gateway.ws.trading_streams_ready or now_ts >= self._admitted_until):
                 await self._cancel_owned_orders(purpose=OrderPurpose.MAKER)
                 return
             if self._has_unknown_orders() or self._has_stale_in_flight_orders(now_ts):
@@ -1942,7 +1997,7 @@ class ArbitrageExecutionEngine:
                 return
         if self._risk_ledger:
             state = self._risk_ledger.snapshot()
-            if (self._clock_ms() >= self._admitted_until or state["reducing"]
+            if (self._clock_ms() >= self._admitted_until
                     or state["revision"] != self._admission_revision
                     or not self._risk_ledger.has_owner(self.config.task.task_id)
                     or not self.gateway.ws.trading_streams_ready):

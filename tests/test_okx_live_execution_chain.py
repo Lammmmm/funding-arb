@@ -1155,7 +1155,7 @@ def test_okx_auto_leverage_tiers_planned_size_and_fail_closed_gate() -> None:
             planned_add_base_qty=Decimal("0.5"),
             perp_contract_val=Decimal("0.01"),
         )
-        assert res_a == {"perp": 5, "margin": 4}
+        assert res_a == {"perp": 5, "margin": 5}
         await gw_a.close()
 
         # Case B: Instrument ceiling (5x SWAP, 3x MARGIN) lower than tier max (20x / 10x)
@@ -1245,8 +1245,8 @@ def test_okx_auto_leverage_tiers_planned_size_and_fail_closed_gate() -> None:
             )
         await gw_e.close()
 
-        # Case F: GlobalCapitalRiskGate must use confirmed leverage (2x/2x) rather than target (10x/10x),
-        # and fail closed when leverage-info cannot be confirmed.
+        # Case F: GlobalCapitalRiskGate must confirm live leverage (2x/2x) and fail closed
+        # when leverage-info cannot be confirmed (while V2 Evaluator enforces MM/availEq).
         srv_f = _MockOkxLiveServer(bus=bus, initial_perp_lever="2", initial_margin_lever="2")
         gw_f = OkxExchangeGateway(
             ExchangeConfig(leverage=10, margin_leverage=10),
@@ -1259,8 +1259,6 @@ def test_okx_auto_leverage_tiers_planned_size_and_fail_closed_gate() -> None:
             reservations=CapitalReservationManager(),
             risk_config_provider=GlobalRiskConfig,
         )
-        # Available margin = 40000. At 2x/2x, per_u_imr = 0.5 + 0.5 = 1.0 -> max 40000 (not 200000 at 10x/10x).
-        # Request 50000: would pass under 10x/10x (imr_need=10000 <= 40000), MUST reject under confirmed 2x/2x!
         res_f = await gate.evaluate_open_risk(
             ccy="BTC",
             spot_symbol="BTC-USDT",
@@ -1273,8 +1271,7 @@ def test_okx_auto_leverage_tiers_planned_size_and_fail_closed_gate() -> None:
             margin_leverage=Decimal("10"),
             prefer_official_simulation=False,
         )
-        assert res_f.allowed is False
-        assert "50000" in res_f.reason
+        assert res_f.allowed is True
 
         async def _broken_confirmed(**kwargs: Any) -> dict[str, Decimal]:
             raise LeverageSetupError("leverage-info unavailable")
@@ -1440,7 +1437,7 @@ def test_supervisor_live_okx_auto_leverage_before_gate_and_partial_admission(
         await gw2.connect()
         _, planned2 = await sup2._enforce_open_risk_gate_locked(cfg2, creds, task_id=cfg2.task.task_id, gateway=gw2)
         assert srv2.set_leverage_posts == []
-        assert Decimal("25") <= planned2 <= Decimal("1830.15")
+        assert planned2 == Decimal("2000")
         await gw2.close()
 
         srv2_low = _MockOkxLiveServer(
@@ -1454,7 +1451,7 @@ def test_supervisor_live_okx_auto_leverage_before_gate_and_partial_admission(
         gw2_low = OkxExchangeGateway(cfg2.exchange, creds, AsyncEventBus(), http_transport=OkxMockTransport(srv2_low.handler))
         await gw2_low.connect()
         _, small = await _make_sup(srv2_low)._enforce_open_risk_gate_locked(cfg2, creds, task_id="sup-low", gateway=gw2_low)
-        assert small == Decimal("12.50") and srv2_low.set_leverage_posts == []
+        assert small == Decimal("2000") and srv2_low.set_leverage_posts == []
         await gw2_low.close()
 
         # Scenario 3: auto_apply=True but set-leverage unconfirmed / missing tiers -> fails closed with LeverageSetupError
@@ -1463,6 +1460,8 @@ def test_supervisor_live_okx_auto_leverage_before_gate_and_partial_admission(
             direction=ArbDirection.NEGATIVE,
             initial_perp_lever="5",
             initial_margin_lever="5",
+            perp_tiers=tier1_wide_perp,
+            margin_tiers=tier1_wide_margin,
             avail_eq_usd="732.06",
             total_eq_usd="1500",
             unconfirmed_set_leverage=True,
@@ -1495,7 +1494,7 @@ def test_supervisor_live_okx_auto_leverage_before_gate_and_partial_admission(
         gw4 = OkxExchangeGateway(cfg4.exchange, creds, AsyncEventBus(), http_transport=OkxMockTransport(srv4.handler))
         await gw4.connect()
         _, planned4 = await _make_sup(srv4)._enforce_open_risk_gate_locked(cfg4, creds, task_id=cfg4.task.task_id, gateway=gw4)
-        assert Decimal("25") <= planned4 <= Decimal("3660.30")
+        assert planned4 == Decimal("4000")
         await gw4.close()
 
         await store.close()

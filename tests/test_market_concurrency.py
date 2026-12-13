@@ -50,8 +50,11 @@ async def test_three_loops_run_together_fourth_waits_and_slot_is_reused(tmp_path
     gw.get_instrument_meta = metadata
     miss = GatewayError("platform's loan quota is insufficient", code='51008')
     gw.fail_spot_at = {i: miss for i in range(1, 1000)}
+    cfg = GlobalRiskConfig(max_active_open_tasks=3)
+    risk = FakeRisk()
+    risk._cfg = lambda: cfg
     engine = MarketSnipeEngine(store=MarketSnipeStore(tmp_path/'loops.sqlite'),
-        gateway_provider=AsyncMock(return_value=gw), risk=FakeRisk())
+        gateway_provider=AsyncMock(return_value=gw), risk=risk)
     await engine.initialize()
     try:
         tasks = []
@@ -97,12 +100,13 @@ async def test_three_risk_owners_share_budget_and_do_not_share_symbol_caps(tmp_p
             minimum_usd=D(3),step_usd=D(3),swap_max_size_usd=D(1000000),order_size_cap_usd=D(1000))
         for t in tasks:risk._frames[t.task_id]=(f,D(1),D(0))
         await asyncio.gather(*(risk.authorize(t,D(500),D(520),D(100),D(100)) for t in tasks))
-        assert ledger.other_reserved_usd() == 5400
-        assert await reservations.total_reserved_usdt() == 5400
+        # Per-batch dynamic in-flight reservation: only active 500U batches are reserved (3 * 500 = 1500),
+        # not the full 1800U targets.
+        assert ledger.other_reserved_usd() == 1500
+        assert await reservations.total_reserved_usdt() == 1500
         assert len(ledger.snapshot()['reservations']) == 3
         for t in tasks:
-            assert await reservations.reserved_for_task(t.task_id) == 1800
-            assert t.task_id in risk._approvals
+            assert await reservations.reserved_for_task(t.task_id) == 500
         cfg.pause_new_tasks=True
         for t in tasks:
             with pytest.raises(AdmissionDenied,match='暂停'):

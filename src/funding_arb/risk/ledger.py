@@ -31,14 +31,19 @@ def _is_family_linked(
     return False
 
 
-def _dedup_reserved_total(rows) -> Decimal:
-    groups: dict[str, Decimal] = {}
+def _dedup_reservation_rows(rows) -> list:
+    groups: dict[str, tuple[Decimal, object]] = {}
     for r in rows:
         grp = r["parent_snipe_task_id"] or r["owner"]
         amt = Decimal(str(r["reserved_usd"] or "0"))
-        if grp not in groups or amt > groups[grp]:
-            groups[grp] = amt
-    return sum(groups.values(), Decimal("0"))
+        prev = groups.get(grp)
+        if prev is None or amt > prev[0]:
+            groups[grp] = (amt, r)
+    return [pair[1] for pair in groups.values()]
+
+
+def _dedup_reserved_total(rows) -> Decimal:
+    return sum((Decimal(str(r["reserved_usd"] or "0")) for r in _dedup_reservation_rows(rows)), Decimal("0"))
 
 
 class RiskLedger:
@@ -63,6 +68,12 @@ class RiskLedger:
                 owner TEXT PRIMARY KEY, parent_snipe_task_id TEXT,
                 symbol TEXT NOT NULL DEFAULT '', reserved_usd TEXT NOT NULL,
                 updated_ts INTEGER NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS task_reservation_margins (
+                owner TEXT PRIMARY KEY,
+                imr_usd TEXT NOT NULL,
+                mmr_usd TEXT NOT NULL,
+                cash_usd TEXT NOT NULL,
+                fees_usd TEXT NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS currency_observation (
                 symbol TEXT PRIMARY KEY, apr TEXT NOT NULL, funding TEXT NOT NULL,
                 price TEXT NOT NULL, ts INTEGER NOT NULL)""")
@@ -118,7 +129,14 @@ class RiskLedger:
             res_rows = [
                 dict(r)
                 for r in db.execute(
-                    "SELECT owner, parent_snipe_task_id, symbol, reserved_usd, updated_ts FROM task_reservations ORDER BY updated_ts"
+                    "SELECT r.owner, r.parent_snipe_task_id, r.symbol, r.reserved_usd, r.updated_ts, "
+                    "COALESCE(m.imr_usd, '') AS reserved_imr_usd, "
+                    "COALESCE(m.mmr_usd, '') AS reserved_mmr_usd, "
+                    "COALESCE(m.cash_usd, '') AS reserved_cash_usd, "
+                    "COALESCE(m.fees_usd, '') AS reserved_fees_usd "
+                    "FROM task_reservations r "
+                    "LEFT JOIN task_reservation_margins m ON r.owner = m.owner "
+                    "ORDER BY r.updated_ts"
                 ).fetchall()
             ]
         row["policy"] = RiskPolicy.model_validate_json(row["policy"])
@@ -214,6 +232,84 @@ class RiskLedger:
             )
             return reducing
 
+    def other_reserved_marginal(
+        self, *, owner: str | None = None, parent_snipe_task_id: str | None = None
+    ) -> dict[str, Decimal]:
+        """Return deduplicated marginal IMR/MMR/cash/fees and legacy notional for other active owners."""
+        zero = Decimal("0")
+        with self.transaction() as db:
+            rows = db.execute(
+                "SELECT r.owner, r.parent_snipe_task_id, r.reserved_usd, "
+                "COALESCE(m.imr_usd, '') AS reserved_imr_usd, "
+                "COALESCE(m.mmr_usd, '') AS reserved_mmr_usd, "
+                "COALESCE(m.cash_usd, '') AS reserved_cash_usd, "
+                "COALESCE(m.fees_usd, '') AS reserved_fees_usd "
+                "FROM task_reservations r "
+                "LEFT JOIN task_reservation_margins m ON r.owner = m.owner"
+            ).fetchall()
+            if not rows:
+                st = db.execute("SELECT owner, reserved_usd FROM risk_state").fetchone()
+                if (
+                    st
+                    and st["owner"]
+                    and st["owner"] not in (owner, parent_snipe_task_id)
+                    and st["reserved_usd"]
+                ):
+                    legacy = Decimal(str(st["reserved_usd"]))
+                    return {
+                        "notional_usd": legacy,
+                        "imr_usd": zero,
+                        "mmr_usd": zero,
+                        "cash_usd": zero,
+                        "fees_usd": zero,
+                        "legacy_notional_usd": legacy,
+                    }
+                return {
+                    "notional_usd": zero,
+                    "imr_usd": zero,
+                    "mmr_usd": zero,
+                    "cash_usd": zero,
+                    "fees_usd": zero,
+                    "legacy_notional_usd": zero,
+                }
+        filtered = [
+            r
+            for r in rows
+            if not _is_family_linked(
+                r["owner"],
+                r["parent_snipe_task_id"],
+                owner=owner,
+                parent_snipe_task_id=parent_snipe_task_id,
+            )
+        ]
+        deduped = _dedup_reservation_rows(filtered)
+        notional = zero
+        imr = zero
+        mmr = zero
+        cash = zero
+        fees = zero
+        legacy_notional = zero
+        for r in deduped:
+            amt = Decimal(str(r["reserved_usd"] or "0"))
+            notional += amt
+            raw_imr = str(r["reserved_imr_usd"] or "").strip()
+            raw_mmr = str(r["reserved_mmr_usd"] or "").strip()
+            if raw_imr or raw_mmr:
+                imr += Decimal(raw_imr or "0")
+                mmr += Decimal(raw_mmr or "0")
+                cash += Decimal(str(r["reserved_cash_usd"] or "0"))
+                fees += Decimal(str(r["reserved_fees_usd"] or "0"))
+            else:
+                legacy_notional += amt
+        return {
+            "notional_usd": notional,
+            "imr_usd": imr,
+            "mmr_usd": mmr,
+            "cash_usd": cash,
+            "fees_usd": fees,
+            "legacy_notional_usd": legacy_notional,
+        }
+
     def claim(
         self,
         owner,
@@ -225,15 +321,21 @@ class RiskLedger:
         symbol: str = "",
         expected_other_reserved: Decimal | None = None,
         parent_snipe_task_id: str | None = None,
+        imr_usd: Decimal | None = None,
+        mmr_usd: Decimal | None = None,
+        cash_usd: Decimal = Decimal("0"),
+        fees_usd: Decimal = Decimal("0"),
+        sampled_revision: int | None = None,
     ):
         sym = symbol.strip().upper()
         with self.transaction() as db:
             row = db.execute("SELECT * FROM risk_state").fetchone()
+            same_ms_fresh = sampled_revision is not None and sampled_revision == row["revision"]
+            stale_release = (stamp < row["released"]) if same_ms_fresh else (stamp <= row["released"])
             if (
                 row["revision"] != revision
-                or row["reducing"]
                 or db.execute("SELECT 1 FROM reduction_batch").fetchone()
-                or stamp <= row["released"]
+                or stale_release
                 or not 0 <= now - stamp <= 20_000
             ):
                 raise AdmissionDenied("账户风控状态已变化，请重新评估")
@@ -265,6 +367,19 @@ class RiskLedger:
                 "INSERT OR REPLACE INTO task_reservations VALUES (?,?,?,?,?)",
                 (owner, parent_snipe_task_id, sym, str(amount), now),
             )
+            if imr_usd is not None or mmr_usd is not None:
+                db.execute(
+                    "INSERT OR REPLACE INTO task_reservation_margins VALUES (?,?,?,?,?)",
+                    (
+                        owner,
+                        str(imr_usd or Decimal("0")),
+                        str(mmr_usd or Decimal("0")),
+                        str(cash_usd),
+                        str(fees_usd),
+                    ),
+                )
+            else:
+                db.execute("DELETE FROM task_reservation_margins WHERE owner=?", (owner,))
             all_rows = db.execute(
                 "SELECT owner, parent_snipe_task_id, reserved_usd FROM task_reservations ORDER BY updated_ts"
             ).fetchall()
@@ -278,6 +393,7 @@ class RiskLedger:
     def release(self, owner, reconciled_ts):
         with self.transaction() as db:
             deleted = db.execute("DELETE FROM task_reservations WHERE owner=?", (owner,)).rowcount
+            db.execute("DELETE FROM task_reservation_margins WHERE owner=?", (owner,))
             remaining = db.execute(
                 "SELECT owner, parent_snipe_task_id, reserved_usd FROM task_reservations ORDER BY updated_ts"
             ).fetchall()

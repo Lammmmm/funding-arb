@@ -11,6 +11,7 @@ from funding_arb.core.enums import ArbDirection
 from funding_arb.core.types import now_ms
 from funding_arb.core.precision import truncate_to_step
 from funding_arb.risk.ledger import AdmissionDenied
+from funding_arb.risk.leverage_engine import plan_portfolio_leverage
 from funding_arb.risk.okx_v2 import read_frame
 from funding_arb.risk.v2 import CENT, HUNDRED, ZERO, Evaluator, tier_at
 
@@ -148,8 +149,11 @@ async def assess(
     parent_snipe_task_id=None,
     frame_snapshot=None,
     market_snipe=False,
+    sampled_revision=None,
 ):
     state = ledger.snapshot()
+    if frame_snapshot is None and sampled_revision is None:
+        sampled_revision = state["revision"]
     if owner or preview_owner:
         conflict = ledger.symbol_conflict(
             request.symbol, owner=owner or preview_owner, parent_snipe_task_id=parent_snipe_task_id
@@ -172,11 +176,9 @@ async def assess(
         if owner and frame_snapshot is None:
             reducing = ledger.observe(f.mm, f.balance_ts or f.ts_ms, now_ms())
         else:
-            reducing = f.mm < state["policy"].reduce or reducing and f.mm < state["policy"].recovery
+            reducing = f.mm < state["policy"].reduce
     if ledger.batch():
         reasons.append("上个双边减仓批次尚未通过实盘复核")
-    if reducing:
-        reasons.append("减仓期间暂停开仓，等待达到恢复目标")
     if owner:
         conflict = ledger.symbol_conflict(
             request.symbol, owner=owner, parent_snipe_task_id=parent_snipe_task_id
@@ -189,31 +191,44 @@ async def assess(
     actual_net = target.funding_apr * (-1 if negative else 1) - (
         target.borrow_apr if negative else ZERO
     )
-    # Amortise entry and exit on both legs over the scanner's seven-day holding assumption.
+    # Net APR is informational only; never hard-reject user-initiated tasks in risk admission.
     round_trip_apr = 4 * target.fee * HUNDRED * 365 / 7
     actual_net -= round_trip_apr
-    if min_apr is not None and actual_net <= max(ZERO, min_apr):
-        reasons.append("扣除借币成本后资金费收益不足")
-    if negative and max_borrow_apr is not None and target.borrow_apr > max_borrow_apr:
-        reasons.append("借币利率超过任务上限")
+    del min_apr, max_borrow_apr
     f = replace(f, issues=tuple(reasons))
     ev = Evaluator(f, request.symbol, request.direction, state["policy"])
     amount = request.amount_usdt * usd
     if remaining_base is not None:
         amount = max(amount, remaining_base * max(target.mark, target.px))
-    other_reserved = ledger.other_reserved_usd(
+    other_marginal = ledger.other_reserved_marginal(
         owner=owner or preview_owner, parent_snipe_task_id=parent_snipe_task_id
     )
+    other_reserved = other_marginal["notional_usd"]
+    other_imr = other_marginal["imr_usd"]
+    other_mmr = other_marginal["mmr_usd"]
+    other_cash = other_marginal["cash_usd"]
+    other_fees = other_marginal["fees_usd"]
+    legacy_notional = other_marginal["legacy_notional_usd"]
+    if legacy_notional > ZERO:
+        base_proj = ev.project(ZERO)
+        leg_proj = ev.project(legacy_notional)
+        other_imr += max(ZERO, leg_proj.initial - base_proj.initial)
+        other_mmr += max(ZERO, leg_proj.maintenance - base_proj.maintenance)
+        if not negative:
+            other_cash += legacy_notional
+        other_fees += max(ZERO, leg_proj.fees)
     slice_usd = slice_base * target.px if slice_base is not None else None
     r = await asyncio.to_thread(
         ev.report,
         ZERO if owner and slice_base is not None else amount,
         now_ms(),
         other_reserved_usd=other_reserved,
+        other_inflight_imr_usd=other_imr,
+        other_inflight_mmr_usd=other_mmr,
+        other_inflight_cash_usd=other_cash,
+        other_inflight_fees_usd=other_fees,
         slice_usd=slice_usd,
-        # symbol_conflict above and claim below enforce one owner per coin.
-        # All other owners still consume shared account risk/margin capacity.
-        **({"symbol_reserved_usd": ZERO, "paired_hedge_buffer": True} if market_snipe else {}),
+        actual_batch_usd=(slice_usd if (slice_usd is not None and not market_snipe) else None),
     )
     policy = state["policy"]
     r.update(
@@ -260,7 +275,9 @@ async def assess(
             price = max(target.px, target.mark)
             if remaining_base and remaining_base > ZERO:
                 price = max(price, request.amount_usdt * usd / remaining_base)
-            qty = min(slice_base, admitted_usd / price)
+            immediate_cap = r.get("immediate_batch_cap_usd", admitted_usd)
+            batch_budget_usd = admitted_usd if market_snipe else min(admitted_usd, immediate_cap)
+            qty = min(slice_base, batch_budget_usd / price)
             step = f.step_usd / target.px
             if step:
                 qty = truncate_to_step(qty, step)
@@ -268,11 +285,14 @@ async def assess(
                 raise AdmissionDenied("单批双腿数量无法满足最小下单量")
             admitted_usd = qty * price
             if market_snipe:
-                # The slice describes the worst simultaneous single-leg shock;
-                # this pipeline's durable budget must cover all its entries
-                # since the cached account frame, including paired fills.
                 admitted_usd = amount
             r.update(approved_base=qty, step_base=step, minimum_base=f.minimum_usd/target.px)
+        claim_base_proj = ev.project(ZERO)
+        claim_after_proj = ev.project(admitted_usd)
+        claim_imr = max(ZERO, claim_after_proj.initial - claim_base_proj.initial)
+        claim_mmr = max(ZERO, claim_after_proj.maintenance - claim_base_proj.maintenance)
+        claim_cash = admitted_usd if not negative else ZERO
+        claim_fees = max(ZERO, claim_after_proj.fees)
         ledger.lock_executor(owner)
         try:
             ledger.claim(
@@ -284,6 +304,11 @@ async def assess(
                 symbol=request.symbol,
                 expected_other_reserved=other_reserved,
                 parent_snipe_task_id=parent_snipe_task_id,
+                imr_usd=claim_imr,
+                mmr_usd=claim_mmr,
+                cash_usd=claim_cash,
+                fees_usd=claim_fees,
+                sampled_revision=sampled_revision,
             )
         except Exception:
             if not ledger.has_owner(owner):
@@ -304,6 +329,59 @@ async def assess(
             admitted_open_usd=admitted_usd,
             admitted_open_usdt=admitted_usdt,
             partial_admitted=bool(amount > r["max_open"] > ZERO),
+        )
+    if compare:
+        rem_base = (amount / target.px) if target.px > ZERO else ZERO
+        lev_plan = await asyncio.to_thread(
+            plan_portfolio_leverage,
+            frame=f,
+            policy=policy,
+            target_symbol=request.symbol,
+            target_direction=request.direction,
+            planned_remaining_base=rem_base,
+            planned_remaining_usd=amount,
+            other_inflight_imr_usd=other_imr,
+            other_inflight_mmr_usd=other_mmr,
+            other_inflight_cash_usd=other_cash,
+            other_inflight_fees_usd=other_fees,
+        )
+        r["leverage_plan"] = dict(
+            summary=lev_plan.summary,
+            buffer_multiplier=str(lev_plan.buffer_multiplier),
+            used_tight_fallback=lev_plan.used_tight_fallback,
+            total_releasable_imr_usd=lev_plan.total_releasable_imr_usd,
+            net_imr_delta_usd=lev_plan.net_imr_delta_usd,
+            avail_margin_max_open_after_plan_usd=(
+                lev_plan.avail_margin_max_open_after_plan_usd / usd
+            ).quantize(CENT, rounding=ROUND_DOWN),
+            projected_mm_after_plan=lev_plan.projected_mm_after_plan,
+            admissible_after_plan=lev_plan.admissible_after_plan,
+            legs=[
+                dict(
+                    symbol=lp.symbol,
+                    leg=lp.leg,
+                    is_target=lp.is_target,
+                    current_qty_base=lp.current_qty_base,
+                    pending_target_base=lp.pending_target_base,
+                    buffered_qty_base=lp.buffered_qty_base,
+                    current_tier_index=lp.current_tier_index,
+                    projected_tier_index=lp.projected_tier_index,
+                    tier_end_base=lp.tier_end_base,
+                    tier_end_usd=lp.tier_end_usd,
+                    next_tier_headroom_base=lp.next_tier_headroom_base,
+                    next_tier_headroom_usd=lp.next_tier_headroom_usd,
+                    current_lever_headroom_base=lp.current_lever_headroom_base,
+                    current_lever_headroom_usd=lp.current_lever_headroom_usd,
+                    current_leverage=lp.current_leverage,
+                    tier_max_leverage=lp.tier_max_leverage,
+                    optimal_leverage=lp.optimal_leverage,
+                    action=lp.action,
+                    protected_by_pending_task=lp.protected_by_pending_task,
+                    interest_buffer_applied=lp.interest_buffer_applied,
+                    reason=lp.reason,
+                )
+                for lp in lev_plan.legs
+            ],
         )
     if compare:
         combos = [(3, 3), (5, 3), (5, 5), (10, 5), (10, 10)]

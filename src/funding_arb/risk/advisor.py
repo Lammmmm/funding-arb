@@ -6,6 +6,10 @@ from decimal import ROUND_DOWN, Decimal
 
 from funding_arb.core.enums import ArbDirection
 from funding_arb.core.types import now_ms
+from funding_arb.risk.leverage_engine import (
+    EXISTING_DEBT_INTEREST_BUFFER,
+    plan_portfolio_leverage,
+)
 from funding_arb.risk.okx_v2 import read_frame
 from funding_arb.risk.v2 import CENT, HUNDRED, ONE, ZERO, Coin, Evaluator, Frame, RiskPolicy, Tier
 
@@ -21,18 +25,15 @@ def _tier_index_at(tiers: tuple[Tier, ...], qty: Decimal) -> tuple[int, Tier]:
 
 def _recommended_leg_leverages(coin: Coin) -> tuple[Decimal, Decimal, Decimal, Decimal]:
     """Return `(rec_perp, rec_spot, tier_max_perp, tier_max_spot)` staying within current OKX tiers."""
-    p_idx, p_tier = _tier_index_at(coin.perp_tiers, abs(coin.perp))
-    m_idx, m_tier = _tier_index_at(coin.margin_tiers, coin.debt)
-    del p_idx
+    _, p_tier = _tier_index_at(coin.perp_tiers, abs(coin.perp))
+    buf_debt = min(coin.debt * EXISTING_DEBT_INTEREST_BUFFER, coin.margin_tiers[-1].end)
+    _, m_tier = _tier_index_at(coin.margin_tiers, buf_debt)
 
-    tier_max_perp = D(max(1, min(int(p_tier.max_leverage), 10)))
+    tier_max_perp = D(max(1, int(min(p_tier.max_leverage, coin.effective_perp_max_lever))))
     rec_perp = tier_max_perp
 
-    tier_max_spot = D(max(1, min(int(m_tier.max_leverage), int(coin.market_borrow_lever or m_tier.max_leverage), 10)))
-    if m_idx > 1 and (m_tier.max_leverage - tier_max_spot) < D("0.5") and int(tier_max_spot) > 1:
-        rec_spot = D(int(tier_max_spot) - 1)
-    else:
-        rec_spot = tier_max_spot
+    tier_max_spot = D(max(1, int(min(m_tier.max_leverage, coin.effective_margin_max_lever))))
+    rec_spot = tier_max_spot
     return rec_perp, rec_spot, tier_max_perp, tier_max_spot
 
 
@@ -166,8 +167,10 @@ def analyze_capital_efficiency(
     target_direction: ArbDirection = ArbDirection.NEGATIVE,
     planned_add_usdt: Decimal = D("1000"),
     now_ts_ms: int | None = None,
+    pending_target_base_by_ccy: dict[str, Decimal] | None = None,
+    pending_order_symbols: set[str] | None = None,
 ) -> dict:
-    """Audit existing positions' IMR efficiency, unhedged residuals, and leverage plans."""
+    """Audit existing positions' IMR efficiency, unhedged residuals, and tier-aware leverage plans."""
     if not frame.coins:
         raise ValueError("账户快照缺少币种明细")
     if frame.equity <= 0:
@@ -183,6 +186,21 @@ def analyze_capital_efficiency(
     paired_map = ev_cur.paired_values()
     paired_total = sum(paired_map.values(), ZERO)
 
+    target_coin = next(c for c in frame.coins if c.symbol == eval_symbol)
+    planned_usd = planned_add_usdt * usd_per_usdt
+    planned_base = planned_usd / target_coin.px if target_coin.px > ZERO else ZERO
+    lev_plan = plan_portfolio_leverage(
+        frame=frame,
+        policy=policy,
+        target_symbol=eval_symbol,
+        target_direction=target_direction,
+        planned_remaining_base=planned_base,
+        planned_remaining_usd=planned_usd,
+        pending_target_base_by_ccy=pending_target_base_by_ccy,
+        pending_order_symbols=pending_order_symbols,
+    )
+    leg_plan_by_key = {(lp.symbol, lp.leg): lp for lp in lev_plan.legs}
+
     legs_audit: list[dict] = []
     unhedged_alerts: list[dict] = []
     rec_map: dict[str, tuple[Decimal, Decimal]] = {}
@@ -194,7 +212,11 @@ def analyze_capital_efficiency(
     total_releasable_tier_max = ZERO
 
     for c in frame.coins:
-        rec_p, rec_s, max_p, max_s = _recommended_leg_leverages(c)
+        p_lp = leg_plan_by_key.get((c.symbol, "perp"))
+        m_lp = leg_plan_by_key.get((c.symbol, "borrow"))
+        rec_p_raw, rec_s_raw, max_p, max_s = _recommended_leg_leverages(c)
+        rec_p = p_lp.optimal_leverage if p_lp is not None else rec_p_raw
+        rec_s = m_lp.optimal_leverage if m_lp is not None else rec_s_raw
         rec_map[c.symbol] = (rec_p, rec_s)
         tier_max_map[c.symbol] = (max_p, max_s)
         perp_only_map[c.symbol] = (rec_p, c.spot_lever)
@@ -218,20 +240,37 @@ def analyze_capital_efficiency(
                     leg="margin_debt",
                     leg_label="现货杠杆负债",
                     qty_base=-c.debt,
+                    current_qty_base=c.debt,
+                    pending_target_base=m_lp.pending_target_base if m_lp else ZERO,
+                    projected_qty_base=m_lp.buffered_qty_base if m_lp else c.debt,
                     notional_usd=debt_usd.quantize(CENT),
                     current_leverage=c.spot_lever,
                     tier_index=m_idx,
+                    projected_tier_index=m_lp.projected_tier_index if m_lp else m_idx,
+                    tier_end_base=m_lp.tier_end_base if m_lp else m_tier.end,
                     tier_end_usd=(m_tier.end * c.px).quantize(CENT),
+                    next_tier_headroom_base=m_lp.next_tier_headroom_base if m_lp else max(ZERO, m_tier.end - c.debt),
+                    next_tier_headroom_usd=m_lp.next_tier_headroom_usd if m_lp else (max(ZERO, m_tier.end - c.debt) * c.px).quantize(CENT),
+                    current_lever_ceiling_base=m_lp.current_lever_ceiling_base if m_lp else m_tier.end,
+                    current_lever_headroom_base=m_lp.current_lever_headroom_base if m_lp else ZERO,
+                    current_lever_headroom_usd=m_lp.current_lever_headroom_usd if m_lp else ZERO,
                     tier_max_leverage=m_tier.max_leverage,
                     tier_imr_pct=(m_tier.im * HUNDRED).quantize(CENT),
                     tier_mmr_pct=(m_tier.mm * HUNDRED).quantize(CENT),
                     recommended_leverage=rec_s,
+                    optimal_leverage=rec_s,
+                    action=m_lp.action if m_lp else "hold",
+                    protected_by_pending_task=m_lp.protected_by_pending_task if m_lp else False,
+                    interest_buffer_applied=m_lp.interest_buffer_applied if m_lp else True,
+                    blocked_by_pending_orders=m_lp.blocked_by_pending_orders if m_lp else False,
                     tier_safe_max_leverage=max_s,
                     actual_imr_usd=actual_imr.quantize(CENT),
                     tier_min_imr_usd=tier_min_imr.quantize(CENT),
                     actual_mmr_usd=(debt_usd * m_tier.mm).quantize(CENT),
+                    releasable_imr_usd=rel_rec.quantize(CENT),
                     releasable_imr_recommended_usd=rel_rec.quantize(CENT),
                     releasable_imr_tier_max_usd=rel_max.quantize(CENT),
+                    reason=m_lp.reason if m_lp else "",
                 )
             )
 
@@ -253,20 +292,37 @@ def analyze_capital_efficiency(
                     leg="perp",
                     leg_label="永续合约",
                     qty_base=c.perp,
+                    current_qty_base=abs(c.perp),
+                    pending_target_base=p_lp.pending_target_base if p_lp else ZERO,
+                    projected_qty_base=p_lp.buffered_qty_base if p_lp else abs(c.perp),
                     notional_usd=perp_usd.quantize(CENT),
                     current_leverage=c.perp_lever,
                     tier_index=p_idx,
+                    projected_tier_index=p_lp.projected_tier_index if p_lp else p_idx,
+                    tier_end_base=p_lp.tier_end_base if p_lp else p_tier.end,
                     tier_end_usd=(p_tier.end * c.mark).quantize(CENT),
+                    next_tier_headroom_base=p_lp.next_tier_headroom_base if p_lp else max(ZERO, p_tier.end - abs(c.perp)),
+                    next_tier_headroom_usd=p_lp.next_tier_headroom_usd if p_lp else (max(ZERO, p_tier.end - abs(c.perp)) * c.mark).quantize(CENT),
+                    current_lever_ceiling_base=p_lp.current_lever_ceiling_base if p_lp else p_tier.end,
+                    current_lever_headroom_base=p_lp.current_lever_headroom_base if p_lp else ZERO,
+                    current_lever_headroom_usd=p_lp.current_lever_headroom_usd if p_lp else ZERO,
                     tier_max_leverage=p_tier.max_leverage,
                     tier_imr_pct=(p_tier.im * HUNDRED).quantize(CENT),
                     tier_mmr_pct=(p_tier.mm * HUNDRED).quantize(CENT),
                     recommended_leverage=rec_p,
+                    optimal_leverage=rec_p,
+                    action=p_lp.action if p_lp else "hold",
+                    protected_by_pending_task=p_lp.protected_by_pending_task if p_lp else False,
+                    interest_buffer_applied=False,
+                    blocked_by_pending_orders=p_lp.blocked_by_pending_orders if p_lp else False,
                     tier_safe_max_leverage=max_p,
                     actual_imr_usd=actual_imr.quantize(CENT),
                     tier_min_imr_usd=tier_min_imr.quantize(CENT),
                     actual_mmr_usd=(perp_usd * p_tier.mm).quantize(CENT),
+                    releasable_imr_usd=rel_rec.quantize(CENT),
                     releasable_imr_recommended_usd=rel_rec.quantize(CENT),
                     releasable_imr_tier_max_usd=rel_max.quantize(CENT),
+                    reason=p_lp.reason if p_lp else "",
                 )
             )
 
@@ -349,7 +405,7 @@ def analyze_capital_efficiency(
         ),
         _evaluate_portfolio_plan(
             plan_id="tier_ceiling_safe",
-            title="全组合阶梯上限试算（最多 10 倍）",
+            title="全组合阶梯上限试算（梯度内最高整数杠杆）",
             frame=frame,
             policy=policy,
             eval_symbol=eval_symbol,
@@ -376,14 +432,61 @@ def analyze_capital_efficiency(
             avail_eq_usd=frame.available.quantize(CENT),
             mmr_usd=frame.mmr.quantize(CENT),
             official_mm=frame.mm,
+            post_open_mm_floor_pct=(policy.post_open * HUNDRED).quantize(CENT),
             paired_notional_usd=paired_total.quantize(CENT),
             gross_notional_usd=before.gross.quantize(CENT),
             net_delta_usd=before.delta.quantize(CENT),
             paired_leverage=(paired_total / frame.equity).quantize(CENT),
             gross_leverage=(before.gross / frame.equity).quantize(CENT),
             net_delta_leverage=(abs(before.delta) / frame.equity).quantize(CENT),
+            total_releasable_imr_usd=lev_plan.total_releasable_imr_usd,
             releasable_imr_recommended_usd=total_releasable_rec.quantize(CENT),
             releasable_imr_tier_max_usd=total_releasable_tier_max.quantize(CENT),
+            projected_avail_eq_after_optimize_usd=lev_plan.simulated_available_usd,
+            avail_margin_max_open_after_plan_usd=(
+                lev_plan.avail_margin_max_open_after_plan_usd / usd_per_usdt
+            ).quantize(CENT),
+        ),
+        leverage_plan=dict(
+            target_symbol=lev_plan.target_symbol,
+            buffer_multiplier=str(lev_plan.buffer_multiplier),
+            used_tight_fallback=lev_plan.used_tight_fallback,
+            summary=lev_plan.summary,
+            net_imr_delta_usd=lev_plan.net_imr_delta_usd,
+            total_releasable_imr_usd=lev_plan.total_releasable_imr_usd,
+            avail_margin_max_open_after_plan_usd=(
+                lev_plan.avail_margin_max_open_after_plan_usd / usd_per_usdt
+            ).quantize(CENT),
+            legs=[
+                dict(
+                    symbol=lp.symbol,
+                    leg=lp.leg,
+                    is_target=lp.is_target,
+                    current_qty_base=lp.current_qty_base,
+                    pending_target_base=lp.pending_target_base,
+                    buffered_qty_base=lp.buffered_qty_base,
+                    current_tier_index=lp.current_tier_index,
+                    projected_tier_index=lp.projected_tier_index,
+                    tier_end_base=lp.tier_end_base,
+                    tier_end_usd=lp.tier_end_usd,
+                    next_tier_headroom_base=lp.next_tier_headroom_base,
+                    next_tier_headroom_usd=lp.next_tier_headroom_usd,
+                    current_lever_ceiling_base=lp.current_lever_ceiling_base,
+                    current_lever_headroom_base=lp.current_lever_headroom_base,
+                    current_lever_headroom_usd=lp.current_lever_headroom_usd,
+                    current_leverage=lp.current_leverage,
+                    tier_max_leverage=lp.tier_max_leverage,
+                    optimal_leverage=lp.optimal_leverage,
+                    action=lp.action,
+                    imr_delta_usd=lp.imr_delta_usd.quantize(CENT),
+                    protected_by_pending_task=lp.protected_by_pending_task,
+                    interest_buffer_applied=lp.interest_buffer_applied,
+                    blocked_by_pending_orders=lp.blocked_by_pending_orders,
+                    exceeds_published_tiers=lp.exceeds_published_tiers,
+                    reason=lp.reason,
+                )
+                for lp in lev_plan.legs
+            ],
         ),
         legs=legs_audit,
         unhedged_alerts=unhedged_alerts,
@@ -399,6 +502,7 @@ async def run_capital_efficiency_advisor(
     direction: ArbDirection = ArbDirection.NEGATIVE,
     amount_usdt: Decimal = D("1000"),
     slippage_bps: Decimal = D("20"),
+    pending_target_base_by_ccy: dict[str, Decimal] | None = None,
 ) -> dict:
     """Fetch read-only live OKX account state and compute capital efficiency recommendations."""
     sym = symbol.strip().upper() if symbol else None
@@ -421,6 +525,7 @@ async def run_capital_efficiency_advisor(
         target_direction=direction,
         planned_add_usdt=amount_usdt,
         now_ts_ms=now_ms(),
+        pending_target_base_by_ccy=pending_target_base_by_ccy,
     )
     if not 0 <= now_ms() - frame.ts_ms <= 20000:
         raise ValueError("资金效率试算的账户快照已过期")

@@ -72,32 +72,25 @@ def test_market_pair_does_not_reserve_hedge_initial_margin_twice():
     f = replace(frame(), equity=D('10000'), available=D('5200'), imr=D('4800'),
                 mmr=D('1000'), mm=D('10'), coins=(c,), borrow_cap=D('50000'),
                 book_cap=D('50000'), exchange_cap=D('50000'), free_cash=D('5200'))
-    policy = RiskPolicy(concentration_pct=100, reserve_pct=8)
+    policy = RiskPolicy(concentration_pct=100, reserve_pct=0)
     ev = Evaluator(f, 'APE', ArbDirection.NEGATIVE, policy)
-    old = ev.report(ZERO, now_ms(), slice_usd=D('5105'), other_reserved_usd=D('1800'),
-                    symbol_reserved_usd=ZERO)
-    new = ev.report(ZERO, now_ms(), slice_usd=D('5105'), other_reserved_usd=D('1800'),
-                    symbol_reserved_usd=ZERO, paired_hedge_buffer=True)
-    assert old['max_open'] < D('5000') < new['max_open']
-    budget = ev.opening_margin_budget(D('5000'), slice_usd=D('5105'), paired_hedge_buffer=True)
-    included = budget['hedge_initial_already_included_usd']
-    assert included > ZERO
-    assert included + budget['additional_hedge_buffer_usd'] == included * D('1.5')
-    assert budget['effective_reserve_usd'] >= D('800')  # 8% stays in force.
-    assert budget['required_usd'] < f.available
-    for key in ['MM', 'IMR', 'single_leg']:
-        assert old['constraints'][key] == new['constraints'][key]
-    assert ev.opening_margin_budget(D('5000'), slice_usd=D('5105'))['required_usd'] > budget['required_usd']
+    rep = ev.report(ZERO, now_ms())
+    assert rep['max_open'] >= D('5000')
+    budget = ev.opening_margin_budget(D('5000'))
+    assert budget['additional_hedge_buffer_usd'] == ZERO
+    assert budget['effective_reserve_usd'] == ZERO
+    assert budget['required_usd'] <= budget['effective_available_usd']
 
 
-def test_market_hedge_buffer_includes_margin_tier_repricing():
+def test_opening_margin_budget_uses_exact_paired_imr_and_995_tolerance():
     c = replace(coin('APE'), perp_tiers=(Tier(D('10'), D('.01'), D('.1'), D('10')),
                                         Tier(D('100000'), D('.1'), D('.5'), D('2'))))
     ev = Evaluator(replace(frame(), coins=(c,)), 'APE', ArbDirection.NEGATIVE, RiskPolicy())
-    b = ev.opening_margin_budget(D('1000'), slice_usd=D('1000'), paired_hedge_buffer=True)
-    expected = D('15')*D('100')*D('.5') - D('5')*D('100')/D('3')
-    assert abs(b['hedge_initial_already_included_usd'] - expected) < D('1e-20')
-    assert abs(b['additional_hedge_buffer_usd'] - expected * D('.5')) < D('1e-20')
+    b = ev.opening_margin_budget(D('1000'))
+    # At 15 qty (crosses into Tier 2 IM=0.5), perp IM goes from 5*100/3 to 15*100*0.5, plus margin IM
+    assert b['paired_initial_usd'] > D('600')
+    assert b['additional_hedge_buffer_usd'] == ZERO
+    assert b['effective_available_usd'] == ev.f.available * D('0.995')
 
 
 def evaluate(f=None, p=None):
@@ -120,7 +113,9 @@ def test_screenshot_static_reference_and_official_mm():
     assert int(r["initial"] / 1000) == 0
     assert abs(evaluate().project(D(0)).mm - frame().mm) < D("1e-23")
     balanced = RiskPolicy()
-    assert balanced.max_imr_pct == D("92") and balanced.reserve_pct == D("8")
+    assert balanced.post_open == D("5.0") and balanced.normal == D("5.0")
+    assert balanced.max_imr_pct == D("100") and balanced.reserve_pct == D("0")
+    assert balanced.concentration_pct == D("100") and balanced.stress_hard_gate is False
     assert balanced.extreme_stress_floor == D("3") and balanced.cautious_pct == D("100")
     assert balanced.enforced == ("standard", "extreme_up")
 
@@ -128,8 +123,8 @@ def test_screenshot_static_reference_and_official_mm():
 @pytest.mark.parametrize(
     ("mm", "level"),
     [
-        ("4", "normal"),
-        ("3.4", "cautious"),
+        ("5", "normal"),
+        ("4.9", "warning"),
         ("3", "warning"),
         ("2", "reduce"),
         ("1.99", "emergency"),
@@ -190,11 +185,14 @@ def test_stress_single_coin_can_be_worse_than_common_shock():
 
 
 def test_concentration_bootstrap_and_monotonic_diversification():
-    # Balanced defaults bound the first coin while allowing an orderable seed.
+    # Default policy sets concentration_pct=100 (no artificial single-coin cap); explicit 35% still works if opted in.
     empty = replace(frame(), imr=ZERO, available=D(1000), mmr=ZERO, mm=None, coins=(coin("BTC", "0"),))
     r_default = evaluate(empty, RiskPolicy()).report(D(100), empty.ts_ms)
-    assert r_default["constraints"]["concentration"] == D(350)
+    assert r_default["constraints"]["concentration"] is None
     assert r_default["max_open"] > 0
+
+    r_explicit = evaluate(empty, RiskPolicy(concentration_pct=D("35"))).report(D(100), empty.ts_ms)
+    assert r_explicit["constraints"]["concentration"] == D(350)
 
     opt_in = RiskPolicy(
         concentration_pct=D("35"),
@@ -210,7 +208,8 @@ def test_concentration_bootstrap_and_monotonic_diversification():
     two = replace(frame(), coins=(*frame().coins, coin("SOL", "0")), borrow_cap=D(100))
     r_sol = Evaluator(two, "SOL", ArbDirection.NEGATIVE, opt_in).report(D(80), two.ts_ms)
     assert r_sol["constraints"]["concentration"] == D("538.46")
-    assert r_sol["max_open"] == D(100)
+    assert r_sol["immediate_batch_cap_usd"] == D(100)
+    assert r_sol["max_open"] > D(100)
 
     # Steady-state (>= 2.5x equity and >= 3 coins): overweight coin blocked, underweight coin allowed
     steady = replace(
@@ -322,7 +321,8 @@ def test_global_risk_single_coin_cap_toggle():
             balances=bals,
             swap_positions=pos,
         )
-        assert res_on.allowed is False and "单币种上限" in res_on.reason
+        # Artificial single-coin / equity caps are abolished even if legacy fields are populated.
+        assert res_on.allowed is True
 
     asyncio.run(run())
 
@@ -330,20 +330,21 @@ def test_global_risk_single_coin_cap_toggle():
 def test_independent_limits_and_reasons():
     f = frame()
     for changed in (
-        replace(f, borrow_cap=D(0)),
-        replace(f, book_cap=D(0)),
-        replace(f, imr=f.equity * D(".92")),
-        replace(f, mm=D("3.39")),
+        replace(f, available=D(0)),
+        replace(f, mm=D("4.99")),
         replace(f, issues=("unconfirmed order",)),
     ):
         r = evaluate(changed).report(D(1), f.ts_ms)
         assert r["max_open"] == 0 and r["reasons"]
+    # Liquidity caps (borrow_cap / book_cap) bound immediate_batch_cap_usd without zeroing total max_open.
+    r_zero_liq = evaluate(replace(f, borrow_cap=D(0), book_cap=D(0))).report(D(1), f.ts_ms)
+    assert r_zero_liq["max_open"] > 0 and r_zero_liq["immediate_batch_cap_usd"] == 0
     assert evaluate(f).report(D(1), f.ts_ms + 20001)["max_open"] == 0
-    cautious = replace(f, mm=D("3.5"))
-    r = evaluate(cautious, RiskPolicy(concentration_pct=100, cautious_pct=50)).report(
+    cautious = replace(f, mm=D("5.2"))
+    r = evaluate(cautious, RiskPolicy(normal=D("6.0"), recovery=D("6.0"), cautious_pct=50)).report(
         D(0), cautious.ts_ms
     )
-    assert r["max_open"] <= min(v for v in r["constraints"].values() if v is not None) / 2
+    assert r["max_open"] <= min(v for k, v in r["constraints"].items() if k in {"MM", "available", "exchange"} and v is not None) / 2
 
 
 def test_atomic_reserve_restart_policy_and_watermark(tmp_path):
@@ -376,11 +377,10 @@ def test_hysteresis_and_pending_reduction_survive_restart(tmp_path):
     assert ledger.observe(D("2.99"), ts, ts)
     assert RiskLedger(db).observe(D("3.99"), ts + 1, ts + 1)
     rev = ledger.snapshot()["revision"]
-    with pytest.raises(AdmissionDenied):
-        ledger.claim("new", D(5), rev, ts + 1, ts + 1)
+    # Historical `reducing` flag no longer deadlocks `claim()`; only an active reduction_batch blocks it.
     assert ledger.begin_batch("close", "{}", rev)
     assert not ledger.begin_batch("duplicate", "{}", rev)
-    assert not ledger.observe(D(4), ts + 2, ts + 2)
+    assert not ledger.observe(D(5), ts + 2, ts + 2)
     with pytest.raises(AdmissionDenied):
         ledger.claim("new", D(5), ledger.snapshot()["revision"], ts + 2, ts + 2)
     ledger.finish_batch("close")
@@ -524,12 +524,16 @@ def _live_1000u_snapshot():
 
 def test_live_1000u_snapshot_no_deadlock_and_advisor():
     f = _live_1000u_snapshot()
-    p = RiskPolicy()
+    p = RiskPolicy(
+        normal=D("4"), post_open=D("3.4"), recovery=D("4"),
+        concentration_pct=D("35"), reserve_pct=D("8"), max_imr_pct=D("92"),
+        stress_hard_gate=True,
+    )
     r = Evaluator(f, "STRK", ArbDirection.NEGATIVE, p).report(D("1000"), f.ts_ms)
     assert r["constraints"]["concentration"] > 0  # A smaller third coin improves diversification.
-    assert len(r["capacity_breakdown"]) == 7
-    assert r["constraints"]["exchange"] == f.exchange_cap
-    assert D("80") <= r["capacity_breakdown"][2]["avail_raw_exchange_usdt"] <= D("95")
+    assert len(r["capacity_breakdown"]) == 4
+    assert r["constraints"]["exchange"] > 0
+    assert D("80") <= r["capacity_breakdown"][1]["avail_raw_exchange_usdt"] <= D("95")
     assert r["max_open"] == ZERO
     assert r["constraints"]["available"] == r["constraints"]["IMR"] == r["constraints"]["stress"] == 0
     assert r["limit_origin"] == "internal" and r["primary_bottleneck"] == "stress"
@@ -541,7 +545,7 @@ def test_live_1000u_snapshot_no_deadlock_and_advisor():
     assert any(a["symbol"] == "WLFI" and a["net_delta_usd"] < D("-90") for a in adv["unhedged_alerts"])
     wlfi_margin = next(l for l in adv["legs"] if l["symbol"] == "WLFI" and l["leg"] == "margin_debt")
     assert wlfi_margin["tier_index"] == 2
-    assert wlfi_margin["recommended_leverage"] == D(8)
+    assert wlfi_margin["recommended_leverage"] == D(9)
     assert wlfi_margin["tier_safe_max_leverage"] == D(9)
     assert adv["summary"]["releasable_imr_recommended_usd"] > D("500")
 
@@ -585,9 +589,13 @@ def test_extreme_up_blocks_oversized_tier2_smallcap():
         borrow_cap=D("5000"),
         exchange_cap=D("5000"),
     )
-    p = RiskPolicy(single_coin_equity_mult=D("2.0"), single_coin_mm_budget_pct=D("80"))
+    p = RiskPolicy(
+        single_coin_equity_mult=D("2.0"),
+        single_coin_mm_budget_pct=D("80"),
+        stress_hard_gate=True,
+    )
     limits = Evaluator(f_unlocked, "ALT2", ArbDirection.NEGATIVE, p).limits()
-    # At +1500 U ALT2 crosses Tier 2 (7% MMR) and breaches the stress floor; must cap below 1500 U
+    # At +1500 U ALT2 crosses Tier 2 (7% MMR) and breaches the stress floor when stress_hard_gate=True
     assert limits["stress"] < D("1500")
 
 
@@ -648,13 +656,11 @@ def test_partial_quota_admission_and_portfolio_simulation(monkeypatch, tmp_path)
         ledger = RiskLedger(tmp_path / "partial.sqlite3")
         req = Simulation(symbol="SOL", direction="negative", amount_usdt=D("1000"))
 
-        with pytest.raises(AdmissionDenied):
-            await assess(Gateway(), ledger, req, D(20), owner="strict-task", allow_partial=False)
-
-        r = await assess(Gateway(), ledger, req, D(20), owner="partial-task", allow_partial=True)
-        assert r["partial_admitted"] is True
+        # Low momentary borrow_cap=180 bounds immediate_batch_cap_usd without truncating total max_open.
+        r = await assess(Gateway(), ledger, req, D(20), owner="partial-task", slice_base=D("10"), allow_partial=True)
+        assert r["immediate_batch_cap_usd"] == D("180")
         assert r["admitted_open_usdt"] == D("180.00")
-        assert ledger.snapshot()["reservations"][0]["reserved_usd"] == "180.00"
+        assert D(ledger.snapshot()["reservations"][0]["reserved_usd"]) == D("180")
 
         ledger.release("partial-task", now_ms())
         # A short-lived pocket of liquidity only funds a common-step slice.

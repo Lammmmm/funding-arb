@@ -1,5 +1,27 @@
 # V2 账户风控与验收记录
 
+## 2026-12-13 全仓风控统一与梯度感知双向杠杆引擎重构
+
+> 详细设计思路、逐模块改动清单与验收记录见 [2026-12-13 全仓风控统一与梯度感知双向杠杆引擎重构方案](./2026-12-13-risk-leverage-refactor.md)。
+
+1. **开仓唯一风控硬底线（`projected_mm >= 5.0` / `500%`）**：
+   - 将 `src/funding_arb/risk/v2.py` 确立为 OKX 跨币种全仓开仓的唯一权威风险计算引擎；`RiskPolicy` 默认开仓底线 `post_open = Decimal("5.0")`（500%），`stress_hard_gate = False`（极端行情压测仅作只读面板诊断，不再拦截或截断开仓），`concentration_pct = Decimal("100")`，`max_imr_pct = Decimal("100")`，`reserve_pct = Decimal("0")`，`cautious_pct = Decimal("100")`，`single_coin_equity_mult = None`，`single_coin_mm_budget_pct = None`。
+   - `Evaluator` 移除 `opening_margin_budget` 中 `150%` 额外永续对冲保证金冗余及整单假设裸露 `single_leg` 截断（保留单批实际切片防强平底线 `MM >= 1.5` 及同币种反向对开 `opposite_side_block` 防呆）；`available` 仅校验物理成交所需 `新增配对实际 IMR + 预估双腿手续费 + 正套现货购币款 <= availEq * Decimal("0.995")`（正套同时受 `free_cash` 约束）及不超过 OKX 最高公开仓位阶梯 `tiers[-1].end`。
+   - `ArbAction.CLOSE` 在任何 MM 水平下无条件放行；`admission.assess()` 移除 `min_apr` 与 `max_borrow_apr` 硬拒单限制；兼容旧 SQLite `risk_state` JSON 反序列化并解除历史 `reducing` 状态机对新开仓的死锁。
+
+2. **废除叠加人为配额限制**：
+   - `GlobalCapitalRiskGate` (`src/funding_arb/risk/global_risk.py`) 与 `CapitalReservationManager` 移除 `350%` 总权益上限（`total_strategy_max_equity_pct`）、`120%` 单币权益上限（`single_coin_max_equity_pct`）、`single_exec_max_usdt` 截断及 `capital.py` 经验 `6.5%` MMR 拦截，仅保留 `pause_new_tasks`、`reduce_only_mode`、紧急平仓与对账门禁；默认开启 `auto_increase_leverage = True`，`max_active_open_tasks = 20`，`min_margin_ratio = Decimal("5.00")`。
+
+3. **梯度感知全仓双向智能杠杆引擎（`src/funding_arb/risk/leverage_engine.py`）**：
+   - 默认启用 `auto_apply_open_leverage = True`（Maker）与 `auto_fit_leverage = True`（市价抢币），取消 `advisor.py` / `gateway.py` 中硬编码的 `10x` 封顶。
+   - **目标币优先装入梯度 + 档内最大化杠杆**：按 `planned_remaining_base * Decimal("1.10")` 计算含缓冲预期数量并从高到低匹配 OKX `position-tiers` 与 `effective_{perp,margin}_max_lever`；若 `1.10` 缓冲恰好跨入低杠杆档位导致 `availEq` 不足而按 `Decimal("1.02")` 仍留高一档杠杆且满足 `availEq` 与 `maxSz` 时智能回退 `1.02` 档，否则保持 `1.10`。
+   - **存量币闲置 IMR 释放与保护**：扫描已有永续持仓或借币负债币种，叠加所有活跃 / `waiting_inventory` / `paused` 开仓任务的未完成数量 `pending_target_base_by_ccy`（严禁把待加仓币种提至仅够当前存量的小档位）；对纯存量借币按 `current_debt_base * Decimal("1.03")` 预留 `3%` 滚息缓冲；跳过当前存在未决挂单的币种；执行顺序**先升后降**，辅助币升档遇交易所限制仅记告警不阻断整体流程。
+   - **盘中撞梯度动态降档与严格读回重采样**：市价抢币与 Maker 执行期因币价下跌或调大目标撞当前杠杆梯度墙（但未超 `tiers[-1].end`）时，结清在途订单/对冲后自动下调至新梯度档位；每次 `set_cross_leverage` 写入后必须经 `GET /api/v5/account/leverage-info` 读回确认，随后丢弃模拟帧并重采样真实 `account/balance` 与 `account/max-size`。
+
+4. **并发在途边缘预占与四口径容量诊断**：
+   - 处于 `waiting_inventory` / `waiting_depth` 的任务仅持有同币种互斥锁且在途预占为 `0`，不死锁其他币种额度；`authorize` 仅原子预占当前实际批切片对应的边际 `(imr_usd, mmr_usd, cash_usd, fees_usd)`（通过 `RiskLedger.task_reservation_margins` 与 `sampled_revision` 校验持久化与并发一致性），并在双腿终结后滚动释放。
+   - `borrow`、`depth` 与 `order_size_cap` 仅决定单批切片或触发等待，不截断总目标；新增 `/api/risk/v2/leverage/preview`、`/api/risk/v2/leverage/optimize` 及控制台四口径分解面板与一键优化入口。
+
 ## 2026-12-10 可选组合压力告警模式
 
 新增显式策略项 `stress_hard_gate`。默认 true 保留下述历史验收的硬约束口径；false 仅将组合压力容量移出开仓额度的取小值集合，仍报告所有压力场景和严格模式参考容量，继续保留单腿成交压力及全部常态门禁。默认值不等于实盘已启用告警模式。实盘切换需要明确确认并登记策略变更，见 `2026-12-10-mm-admission-mode.md`。

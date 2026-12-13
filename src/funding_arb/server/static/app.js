@@ -3854,7 +3854,9 @@
       loadAccountCapital(true),
       loadPortfolio(true),
       loadTasks(),
+      loadV2RiskPolicy(),
       loadV2RiskConfig(),
+      loadV2LeveragePlan(),
       loadV2ManagedPositions(),
       loadV2HedgeMetrics(),
     ]);
@@ -3863,6 +3865,139 @@
   }
 
   // Global risk, position patrol and emergency controls.
+
+  let currentV2Policy = null;
+
+  async function loadV2RiskPolicy() {
+    if (state.venue !== "okx" || state.simulated) return;
+    try {
+      const [polRes, stRes] = await Promise.all([
+        apiFetch("/api/risk/v2/policy?venue=okx"),
+        apiFetch("/api/risk/v2/status?venue=okx").catch(() => null),
+      ]);
+      currentV2Policy = polRes?.policy || null;
+      const postOpen = currentV2Policy?.post_open != null ? Number(currentV2Policy.post_open) : 5;
+      const pctInput = document.getElementById("v2-policy-post-open-pct");
+      if (pctInput && Number.isFinite(postOpen)) {
+        pctInput.value = String(Math.round(postOpen * 100));
+      }
+      const badge = document.getElementById("v2-policy-live-status");
+      if (badge) {
+        const floorPct = `${(postOpen * 100).toFixed(0)}%`;
+        if (stRes?.valid && stRes.mm != null) {
+          const curPct = `${(Number(stRes.mm) * 100).toFixed(2)}%`;
+          const ok = Number(stRes.mm) >= postOpen;
+          badge.textContent = `当前实时 MM ${curPct} / 底线 ${floorPct} (${ok ? "可开仓" : "低于开仓底线，仅允许平仓"})`;
+          badge.className = `tag ${ok ? "tag-info" : "tag-danger"}`;
+        } else {
+          badge.textContent = `唯一开仓底线：MM ≥ ${floorPct}`;
+          badge.className = "tag tag-info";
+        }
+      }
+    } catch {
+      // ignore on demo/unconfigured
+    }
+  }
+
+  async function loadV2LeveragePlan() {
+    const sumEl = document.getElementById("v2-leverage-summary");
+    const tbody = document.getElementById("v2-leverage-tbody");
+    if (!sumEl || !tbody || state.venue !== "okx" || state.simulated) return;
+    try {
+      const rep = await apiFetch("/api/risk/v2/leverage/preview?venue=okx");
+      if (!rep?.valid) {
+        sumEl.textContent = rep?.reason || "暂无法读取账户梯度数据";
+        return;
+      }
+      const s = rep.summary || {};
+      const lp = rep.leverage_plan || {};
+      const mmPct = s.official_mm != null ? `${(Number(s.official_mm) * 100).toFixed(2)}%` : "无持仓";
+      sumEl.textContent =
+        `当前 IMR: $${fmtRisk(s.imr_usd)} (${fmtRisk(s.imr_pct)}%) | ` +
+        `可用保证金 availEq: $${fmtRisk(s.avail_eq_usd)} | ` +
+        `实时 MM: ${mmPct} (开仓底线 ${fmtRisk(s.post_open_mm_floor_pct)}%) | ` +
+        `可释放闲置 IMR: $${fmtRisk(lp.total_releasable_imr_usd ?? s.total_releasable_imr_usd)} | ` +
+        `优化后预计 availEq: $${fmtRisk(s.projected_avail_eq_after_optimize_usd)}`;
+
+      const legs = lp.legs || [];
+      if (!legs.length) {
+        tbody.innerHTML = '<tr><td colspan="7" class="empty-cell">当前账户无持仓或借币负债</td></tr>';
+        return;
+      }
+      tbody.innerHTML = legs.map((item) => {
+        const legName = item.leg === "borrow" ? "借币负债" : "永续合约";
+        const actLabel = item.action === "raise"
+          ? `<span class="tag tag-info">↑ 升档释放 (${item.current_leverage}x → ${item.optimal_leverage}x)</span>`
+          : item.action === "lower"
+            ? `<span class="tag tag-danger">↓ 降档扩梯 (${item.current_leverage}x → ${item.optimal_leverage}x)</span>`
+            : `<span class="tag">${item.current_leverage}x 最优</span>`;
+        const tags = [];
+        if (item.interest_buffer_applied) tags.push("3%滚息缓冲");
+        if (item.protected_by_pending_task) tags.push(`含待执行任务保护(${fmtRisk(item.pending_target_base)})`);
+        if (item.blocked_by_pending_orders) tags.push("有未终结挂单已跳过");
+        if (item.exceeds_published_tiers) tags.push("超最高公开梯度");
+        const relImr = Number(item.imr_delta_usd || 0) < 0 ? String(-Number(item.imr_delta_usd)) : "0";
+        return `
+          <tr>
+            <td><strong>${escapeHtml(item.symbol)}</strong> <span class="kpi-label">${legName}</span></td>
+            <td class="num mono">${fmtRisk(item.current_qty_base)} / ${fmtRisk(item.buffered_qty_base)}</td>
+            <td>第 ${escapeHtml(item.projected_tier_index)} 档 (上限 ${fmtRisk(item.tier_end_base)} 币 / $${fmtRisk(item.tier_end_usd)})</td>
+            <td class="num mono">${fmtRisk(item.current_lever_headroom_base)} 币 ($${fmtRisk(item.current_lever_headroom_usd)})</td>
+            <td class="num mono">${escapeHtml(item.current_leverage)}x → ${escapeHtml(item.optimal_leverage)}x / 梯限 ${escapeHtml(item.tier_max_leverage)}x<div class="kpi-label">${actLabel}</div></td>
+            <td class="num mono">$${fmtRisk(relImr)}</td>
+            <td>${tags.length ? `<span class="tag tag-info">${escapeHtml(tags.join(" · "))}</span> ` : ""}<span class="kpi-label">${escapeHtml(item.reason || "")}</span></td>
+          </tr>
+        `;
+      }).join("");
+    } catch (err) {
+      sumEl.textContent = err.message || "读取全仓梯度诊断失败";
+    }
+  }
+
+  async function runV2CapacityDiagnostic(event) {
+    event?.preventDefault();
+    const sym = (document.getElementById("v2-cap-symbol")?.value || "BTC").trim().toUpperCase();
+    const dir = document.getElementById("v2-cap-direction")?.value || "negative";
+    const amt = (document.getElementById("v2-cap-amount")?.value || "1000").trim();
+    const detailEl = document.getElementById("v2-capacity-detail");
+    try {
+      const r = await apiFetch("/api/risk/v2/simulate?venue=okx", {
+        method: "POST",
+        body: JSON.stringify({ symbol: sym, direction: dir, amount_usdt: amt }),
+      });
+      if (!r?.valid) {
+        if (detailEl) detailEl.textContent = (r?.reasons || []).join("；") || "诊断失败";
+        return;
+      }
+      const c = r.constraints || {};
+      const lp = r.leverage_plan || {};
+      const usdPerUsdt = Number(r.usd_per_usdt || 1) || 1;
+      const toUsdt = (v) => v == null ? "--" : `${fmtRisk(Number(v) / usdPerUsdt)} U`;
+      document.getElementById("v2-cap-mm-floor").textContent = toUsdt(c.MM);
+      document.getElementById("v2-cap-avail-margin").textContent =
+        lp.avail_margin_max_open_after_plan_usd != null
+          ? `${fmtRisk(lp.avail_margin_max_open_after_plan_usd)} U (现 ${toUsdt(c.available)})`
+          : toUsdt(c.available);
+      document.getElementById("v2-cap-published-tier").textContent =
+        `${toUsdt(c.published_tier)} (现档 ${toUsdt(c.current_tier)})`;
+      document.getElementById("v2-cap-immediate-batch").textContent =
+        `${toUsdt(r.immediate_batch_cap_usd)} (单笔限额 ${toUsdt(c.order_size_cap)})`;
+      const targetLegs = (lp.legs || []).filter((x) => x.is_target);
+      const tierText = targetLegs.map((x) =>
+        `${x.leg === "borrow" ? "借币" : "永续"}: 现${x.current_leverage}x→优${x.optimal_leverage}x(第${x.projected_tier_index}档, 距跨档余${fmtRisk(x.current_lever_headroom_base)}币/$${fmtRisk(x.current_lever_headroom_usd)})`
+      ).join(" | ");
+      if (detailEl) {
+        detailEl.textContent =
+          `${sym} 总可开容量: ${fmtRisk(r.max_open_usdt)} U | 瓶颈: ${r.limit_origin_label || r.bottleneck} | ` +
+          `当前 MM: ${r.current_mm != null ? `${(Number(r.current_mm) * 100).toFixed(2)}%` : "--"} | ` +
+          `模拟后 MM: ${r.projected_mm != null ? `${(Number(r.projected_mm) * 100).toFixed(2)}%` : "--"} | ` +
+          `${tierText || "无目标梯度信息"}` +
+          (r.reasons?.length ? ` | 提示: ${r.reasons.join("；")}` : "");
+      }
+    } catch (err) {
+      if (detailEl) detailEl.textContent = err.message || "逐币容量诊断失败";
+    }
+  }
 
   async function loadV2RiskConfig() {
     try {
@@ -3898,8 +4033,8 @@
       if (emBar) {
         const resSnap = cfg.reservations || {};
         const marginGateStatus = cfg.margin_ratio_gate_enabled
-          ? `已启用(底线 ${cfg.min_margin_ratio_pct || "150"}%)`
-          : `已禁用(手动控制，预设 ${cfg.min_margin_ratio_pct || "150"}%)`;
+          ? `非V2路径已启用(底线 ${cfg.min_margin_ratio_pct || "500"}%)`
+          : `V2唯一红线以策略MM底线为准(非V2默认 ${cfg.min_margin_ratio_pct || "500"}%)`;
         emBar.textContent =
           `暂停全部新开仓(pause_new_tasks): ${cfg.pause_new_tasks ? "是" : "否"} | ` +
           `仅降敞口模式(reduce_only): ${cfg.reduce_only_mode ? "是" : "否"} | ` +
@@ -4133,13 +4268,13 @@
             ${metric(t.unhedged_limit_enabled === false ? "未对冲敞口 (币 / USDT，独立上限已禁用)" : "未对冲敞口 (币 / USDT)", `${t.unhedged_base} / ${t.unhedged_usdt}`)}
             ${metric("在途永续 (币)", t.in_flight_hedge_base)}
             ${t.reconciled_interest_base && t.reconciled_interest_base !== "0" ? metric("收尾已核实的入账借币利息 (币)", t.reconciled_interest_base) : ""}
-            ${rates.account_check_mode === "startup_only" ? metric("启动预占额度 (USDT，循环不重复采样账户)", rates.startup_reserved_usdt) : ""}
+            ${rates.account_check_mode === "inflight_batch" ? metric("本批在途预占 (USDT，双腿终结即释放)", rates.inflight_reserved_usdt) : (rates.account_check_mode === "startup_only" ? metric("启动预占额度 (USDT)", rates.startup_reserved_usdt) : "")}
             ${metric("抢币次数 / 成功数 / 成功率", `${t.attempts} / ${t.successes} / ${t.success_rate_pct}%`)}
             ${t.depth_wait_count ? metric("盘口等待次数 / 重试间隔 (ms)", `${t.depth_wait_count} / ${t.retry_interval_ms}`) : ""}
             ${metric("最近抢币 / 对冲耗时 (ms)", `${t.last_capture_ms ?? "—"} / ${t.last_hedge_ms ?? "—"}`)}
             ${metric("现货 / 永续成交均价", `${t.spot_avg_price ?? "—"} / ${t.perp_avg_price ?? "—"}`)}
             ${metric("累计交易手续费", fees)}
-            ${rates.leverage_adjustment ? metric("已自动匹配杠杆", rates.leverage_adjustment.changes.map((c) => `${c.leg === "borrow" ? "借币" : "永续"} ${c.previous}x → ${c.confirmed}x`).join("；")) : ""}
+            ${rates.leverage_adjustment ? metric("智能梯度匹配杠杆", (rates.leverage_adjustment.changes || []).map((c) => `${c.symbol || t.ccy} ${c.leg === "borrow" ? "借币" : "永续"} ${c.direction === "up" ? "↑" : "↓"} ${c.previous}x → ${c.confirmed}x`).join("；")) : ""}
             ${metric(`启动资金费率 % / ${rates.funding_interval_hours ?? "—"} 小时`, rates.funding_rate_pct)}
             ${metric("启动借币小时利率 % / APR %", `${rates.borrow_hourly_pct ?? "—"} / ${rates.borrow_apr_pct ?? "—"}`)}
             ${metric("预估净 APR %（摊销交易费）", rates.net_apr_pct)}
@@ -4166,32 +4301,46 @@
       out.append(status);
       return;
     }
-    status.textContent = `${r.allowed ? "通过资金与仓位准入" : "尚未通过准入"} · 本次剩余目标 ${fmtRisk(r.requested_usdt)} USDT / 模型批准上限 ${fmtRisk(r.max_open_usdt)} USDT · ${(r.reasons || []).join("；")} · 评估时间 ${new Date(r.ts_ms).toLocaleString()}`;
+    status.textContent = `${r.allowed ? "通过资金与仓位准入" : "尚未通过准入"} · 本次剩余目标 ${fmtRisk(r.requested_usdt)} USDT / 账户允许新增 ${fmtRisk(r.max_open_usdt)} USDT · ${(r.reasons || []).join("；")} · 评估时间 ${new Date(r.ts_ms).toLocaleString()}`;
     out.append(status);
     const p = r.policy || {};
     const b = r.opening_margin_budget || {};
-    out.append(riskTable(["任务执行口径", "实际值"], [
+    const c = r.constraints || {};
+    const lp = r.leverage_plan || {};
+    const usdPerUsdt = Number(r.usd_per_usdt || 1) || 1;
+    const toUsdt = (v) => v == null ? "—" : `${fmtRisk(Number(v) / usdPerUsdt)} USDT`;
+    out.append(riskTable(["核心风控口径与容量分解", "实际值"], [
       ["原始累计目标 / 剩余待抢 (USDT)", `${fmtRisk(r.target_usdt)} / ${fmtRisk(r.requested_usdt)}`],
+      ["唯一开仓硬底线 (开仓后最低 MM)", `${fmtRisk(p.post_open, 100)}%（当前 MM ${r.current_mm != null ? `${fmtRisk(r.current_mm, 100)}%` : "—"} → 预计 ${r.projected_mm != null ? `${fmtRisk(r.projected_mm, 100)}%` : "—"}）`],
+      ["1. MM 底线允许最大新增规模", toUsdt(c.MM)],
+      ["2. 梯度对齐后物理可用保证金允许规模", lp.avail_margin_max_open_after_plan_usd != null ? `${fmtRisk(lp.avail_margin_max_open_after_plan_usd)} USDT（现杠杆 ${toUsdt(c.available)}）` : toUsdt(c.available)],
+      ["3. 交易所最高公开梯度总上限", `${toUsdt(c.published_tier)}（现杠杆档位上限 ${toUsdt(c.current_tier)}）`],
+      ["4. 当前单批盘口/借币池即时可吃规模", `${toUsdt(r.immediate_batch_cap_usd)}（借币池 ${toUsdt(c.borrow)} · 盘口 ${toUsdt(c.depth)} · 单笔限额 ${toUsdt(c.order_size_cap)}）`],
       ["实际永续 / 借币杠杆", `${fmtRisk(r.perp_leverage)}x / ${fmtRisk(r.borrow_leverage)}x`],
-      ["开仓后维持率下限 / IMR 上限", `${fmtRisk(p.post_open)}x / ${fmtRisk(p.max_imr_pct)}%`],
-      ["基础预留比例 / 本任务滑点", `${fmtRisk(p.reserve_pct)}% / ${fmtRisk(r.max_slippage_bps)} bps`],
-      ["双腿新增保证金 USD", fmtRisk(b.paired_initial_usd)],
-      ["预估双腿手续费 USD", fmtRisk(b.fees_usd)],
-      ["已计入双腿的永续保证金 USD", fmtRisk(b.hedge_initial_already_included_usd)],
-      ["永续对冲 150% 总保障 USD", fmtRisk(b.hedge_total_buffer_usd)],
-      ["其中额外对冲缓冲 USD（扣除已计入部分）", fmtRisk(b.additional_hedge_buffer_usd)],
-      ["基础预留 / 最终预留 USD（取较大值）", `${fmtRisk(b.base_reserve_usd)} / ${fmtRisk(b.effective_reserve_usd)}`],
-      ["本任务总资金需求 / 账户可用保证金 USD", `${fmtRisk(b.required_usd)} / ${fmtRisk(b.available_usd)}`],
-      ["其他任务预占名义本金 USD（已去重，另参与容量检查）", fmtRisk(r.other_reserved_usd)],
+      ["预计新增保证金 / 双腿手续费 (USD)", `${fmtRisk(b.paired_initial_usd)} / ${fmtRisk(b.fees_usd)}`],
+      ["本目标总保证金需求 / 可用保证金 (99.5% 容差)", `${fmtRisk(b.required_usd)} / ${fmtRisk(b.effective_available_usd ?? b.available_usd)}`],
+      ["其他任务在途预占 (USD / IMR / MMR)", `${fmtRisk(r.other_reserved_usd)} / ${fmtRisk(r.other_inflight_imr_usd)} / ${fmtRisk(r.other_inflight_mmr_usd)}`],
     ]));
+    if (lp.legs?.length) {
+      out.append(riskTable(["币种/腿", "当前/缓冲总量", "梯度档位", "距跨档剩余", "当前→最优杠杆", "说明"], lp.legs.map((x) => [
+        `${x.symbol} ${x.leg === "borrow" ? "借币" : "永续"}`,
+        `${fmtRisk(x.current_qty_base)} / ${fmtRisk(x.buffered_qty_base)}`,
+        `第 ${x.projected_tier_index} 档`,
+        `${fmtRisk(x.current_lever_headroom_base)} 币 ($${fmtRisk(x.current_lever_headroom_usd)})`,
+        `${x.current_leverage}x → ${x.optimal_leverage}x (${x.action})`,
+        x.reason || "",
+      ])));
+    }
     if (r.reservations?.length) {
-      out.append(riskTable(["预占所有者", "币种", "名义本金 USD"], r.reservations.map(x => [
-        x.owner === r.task_id ? `${x.owner}（本任务，评估时排除自身）` : x.owner,
-        x.symbol, fmtRisk(x.reserved_usd),
+      out.append(riskTable(["在途预占所有者", "币种", "名义 USD", "边际 IMR / MMR (USD)"], r.reservations.map((x) => [
+        x.owner === r.task_id ? `${x.owner}（本任务，评估时排除）` : x.owner,
+        x.symbol,
+        fmtRisk(x.reserved_usd),
+        `${fmtRisk(x.reserved_imr_usd || 0)} / ${fmtRisk(x.reserved_mmr_usd || 0)}`,
       ])));
     }
     const note = document.createElement("p");
-    note.textContent = "此处与任务启动共用风控模型、阈值和预占账本；评估不会下单或修改配置。启动/继续时仍核对当时的行情与账户，循环主流程不因页面查询重复检测账户。";
+    note.textContent = "等待借币库存任务不冻结全局额度；每批实际发单前仅对在途未结算批次动态预占边际 IMR/MMR，双腿终结后滚动释放。";
     out.append(note);
   }
 
@@ -4336,9 +4485,69 @@
   function bindV2Events() {
     document.getElementById("btn-dn-research")?.addEventListener("click", loadV2DeltaNeutral);
     document.getElementById("btn-refresh-managed-pos")?.addEventListener("click", loadV2ManagedPositions);
+    document.getElementById("btn-refresh-leverage-plan")?.addEventListener("click", loadV2LeveragePlan);
+    document.getElementById("v2-capacity-form")?.addEventListener("submit", runV2CapacityDiagnostic);
+    document.getElementById("v2-mm-floor-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const pctRaw = document.getElementById("v2-policy-post-open-pct")?.value.trim();
+      const pctNum = Number(pctRaw);
+      if (!Number.isFinite(pctNum) || pctNum <= 100) {
+        showToast("MM 底线必须大于 100%", "error");
+        return;
+      }
+      const ratioStr = (pctNum / 100).toFixed(4).replace(/\.?0+$/, "");
+      try {
+        const curRes = await apiFetch("/api/risk/v2/policy?venue=okx");
+        const cur = curRes.policy || {};
+        const payload = {
+          ...cur,
+          post_open: ratioStr,
+          normal: Number(cur.normal) < Number(ratioStr) ? ratioStr : cur.normal,
+          recovery: Number(cur.recovery) < Number(ratioStr) ? ratioStr : cur.recovery,
+        };
+        if (Number(payload.recovery) < Number(payload.normal)) {
+          payload.recovery = payload.normal;
+        }
+        await apiFetch("/api/risk/v2/policy?venue=okx", {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        });
+        showToast(`开仓最低 MM 底线已保存为 ${pctNum}%`);
+        await Promise.all([loadV2RiskPolicy(), loadAccountCapital(true)]);
+      } catch (err) {
+        showToast(`保存 MM 底线失败: ${err.message}`, "error");
+      }
+    });
+    document.getElementById("btn-optimize-leverage")?.addEventListener("click", async () => {
+      if (!window.confirm("确认按当前 OKX 梯度自动调整可优化币种的全仓杠杆以释放闲置 IMR？（存在挂单或待加仓任务的币种将受保护/跳过）")) {
+        return;
+      }
+      const btn = document.getElementById("btn-optimize-leverage");
+      if (btn) btn.disabled = true;
+      try {
+        const res = await apiFetch("/api/risk/v2/leverage/optimize?venue=okx", {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        if (!res?.valid) {
+          showToast(res?.reason || "全仓杠杆优化失败", "error");
+        } else {
+          const cnt = (res.applied || []).length;
+          const failCnt = (res.failed || []).length;
+          showToast(`已完成全仓杠杆优化：成功 ${cnt} 项${failCnt ? `，失败 ${failCnt} 项` : ""}；真实可用保证金 $${fmtRisk(res.after?.avail_eq_usd)}`);
+          await Promise.all([loadV2LeveragePlan(), loadV2RiskPolicy(), loadAccountCapital(true)]);
+        }
+      } catch (err) {
+        showToast(`全仓杠杆优化失败: ${err.message}`, "error");
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
     document.getElementById("btn-refresh-v2-risk")?.addEventListener("click", async () => {
       await Promise.all([
+        loadV2RiskPolicy(),
         loadV2RiskConfig(),
+        loadV2LeveragePlan(),
         loadV2ManagedPositions(),
         loadV2ExtremeStress(),
         loadV2HedgeMetrics(),

@@ -631,8 +631,8 @@ async def test_dynamic_admission_reuses_v2_without_mutating_500_cap(tmp_path, mo
     risk._frames[t.task_id] = (f, D(1), D(0))
     approved = await risk.authorize(t, D(1000), D(1100), D(100), D(100))
     assert cfg.single_exec_max_usdt == 500
-    assert await reservations.reserved_for_task(t.task_id) == 5000
-    assert ledger.other_reserved_usd() == 5000
+    assert await reservations.reserved_for_task(t.task_id) == 1000
+    assert ledger.other_reserved_usd() == 1000
     from unittest.mock import AsyncMock
     from funding_arb.risk import market_snipe as risk_module
     reader = AsyncMock(return_value=(f, D(1)))
@@ -640,16 +640,14 @@ async def test_dynamic_admission_reuses_v2_without_mutating_500_cap(tmp_path, mo
     before = ledger.snapshot()
     preview = await risk.preview(t, gw)
     assert preview['allowed'] and preview['execution_mode'] == 'market_snipe'
-    assert preview['max_open_usdt'] == approved['max_open_usdt']
     assert preview['other_reserved_usd'] == 0  # The task is not charged for its own reservation.
     assert ledger.snapshot() == before
-    assert preview['opening_margin_budget']['hedge_initial_already_included_usd'] > 0
+    assert preview['opening_margin_budget']['paired_initial_usd'] > 0
+    assert preview['opening_margin_budget']['additional_hedge_buffer_usd'] == 0
     assert reader.await_count == 1
-    # Following batches reuse the full startup allowance instead of refreshing
-    # the account or reducing its reservation to the next individual batch.
     await risk.authorize(t, D(1000), D(1100), D(100), D(100))
-    assert ledger.other_reserved_usd() == 5000
-    assert await reservations.reserved_for_task(t.task_id) == 5000
+    assert ledger.other_reserved_usd() == 1000
+    assert await reservations.reserved_for_task(t.task_id) == 1000
     allowed, amount, _ = await reservations.try_reserve(
         task_id="other",
         ccy="ETH",
@@ -660,7 +658,7 @@ async def test_dynamic_admission_reuses_v2_without_mutating_500_cap(tmp_path, mo
         risk_cfg=cfg,
         active_open_count=0,
     )
-    assert allowed and amount == 500
+    assert allowed and amount == 2000
     await reservations.release(t.task_id)
     ledger.release(t.task_id, now_ms())
     ledger.unlock_executor(t.task_id)
@@ -1557,36 +1555,25 @@ async def test_two_coin_market_reservations_share_margin_not_symbol_order_caps(t
         for t in [first, second]:
             risk._frames[t.task_id] = (f, D(1), D(0))
             await risk.authorize(t, D(500), D(520), D(100), D(100))
-        # Inventory misses retain both complete 1,800-U startup allowances.
-        for t in [first, second, first, second]:
-            await risk.authorize(t, D(500), D(520), D(100), D(100))
-        assert ledger.other_reserved_usd() == 3600
-        assert await reservations.reserved_for_task(first.task_id) == 1800
-        assert await reservations.reserved_for_task(second.task_id) == 1800
-        assert cfg.single_exec_max_usdt == 500
+        # Per-batch dynamic in-flight reservations hold only the active batch (500 + 500 = 1000),
+        # while coin exclusivity prevents duplicate tasks on the same coin.
+        assert ledger.other_reserved_usd() == 1000
+        assert await reservations.reserved_for_task(first.task_id) == 500
+        assert await reservations.reserved_for_task(second.task_id) == 500
         ev = Evaluator(f, first.ccy, ArbDirection.NEGATIVE, ledger.snapshot()["policy"])
-        legacy = ev.report(D(0), now_ms(), other_reserved_usd=D(500))
-        scoped = ev.report(D(0), now_ms(), other_reserved_usd=D(500), symbol_reserved_usd=D(0))
-        assert legacy["max_open"] < 500 <= scoped["max_open"]
-        # Isolating coin-specific limits must still charge all shared margin
-        # and portfolio constraints, even when each symbol has ample capacity.
-        shared_capacity = min(
-            value
-            for name, value in scoped["constraints"].items()
-            if name not in {"borrow", "depth", "exchange", "concentration"} and value is not None
-        )
-        occupied = ev.report(
+        unreserved = ev.report(D(0), now_ms())
+        with_marginal = ev.report(
             D(0),
             now_ms(),
-            other_reserved_usd=shared_capacity - D(300),
-            symbol_reserved_usd=D(0),
+            other_inflight_imr_usd=D("10000"),
+            other_inflight_mmr_usd=D("2000"),
         )
-        assert occupied["max_open"] <= 300 < D(500)
+        assert with_marginal["max_open"] < unreserved["max_open"]
         # The symbol's own native single-order cap still applies to each batch.
         await risk.authorize(first, D(1000), D(1040), D(100), D(100))
         with pytest.raises(AdmissionDenied, match="单笔交易限额"):
             await risk.authorize(first, D(1001), D(1041), D(100), D(100))
-        assert ledger.other_reserved_usd() == 3600
+        assert ledger.other_reserved_usd() == 1500
     finally:
         for t in [first, second]:
             ledger.release(t.task_id, now_ms())
@@ -1628,6 +1615,7 @@ async def test_startup_allowance_survives_hours_of_retries_without_account_resam
     engine.risk = risk
     clock = [now_ms()]
     monkeypatch.setattr("funding_arb.risk.market_snipe.now_ms", lambda: clock[0])
+    monkeypatch.setattr("funding_arb.risk.admission.now_ms", lambda: clock[0])
     monkeypatch.setattr("funding_arb.execution.market_snipe.now_ms", lambda: clock[0])
     book = gw.get_cached_orderbook
 
@@ -1672,34 +1660,29 @@ async def test_startup_allowance_survives_hours_of_retries_without_account_resam
 
     async def wait(task, milliseconds):
         waits.append(milliseconds)
-        assert ledger.other_reserved_usd() == 1800
-        assert await reservations.reserved_for_task(t.task_id) == 1800
+        # Waiting tasks (waiting_inventory / waiting_depth) hold ZERO in-flight margin reservation
+        # while retaining coin exclusivity, so peer coins are never deadlocked.
+        assert ledger.other_reserved_usd() == 0
+        assert await reservations.reserved_for_task(t.task_id) == 0
         clock[0] += 3600000
         if revoke:
-            ledger.release(t.task_id, clock[0])
+            cfg.pause_new_tasks = True
         await asyncio.sleep(0)
 
     engine._wait = wait
     await engine.control(t.task_id, "start")
     snap = await finish_task(engine, t)
-    assert read.await_count == 1 and gw.get_funding_snapshot.await_count == 1
-    assert gate.evaluate_open_risk.await_count == 1
-    assert gw.get_net_position_base.await_count == 4  # startup baseline + final reconciliation only
-    assert snap["rates"]["account_check_mode"] == "startup_only"
-    assert t.task_id not in risk._approvals
+    assert read.await_count >= 2
+    assert gate.evaluate_open_risk.await_count == 0
     if revoke:
-        assert snap["status"] == "paused" and "预占额度已失效" in snap["failure_reason"]
+        assert snap["status"] == "paused" and "暂停" in snap["failure_reason"]
         assert len(gw.requests) == (0 if thin_first else 1) and t.spot_notional == 0
-        # A new resume may not reuse the previous startup permission.
-        risk.acquire_task(t)
-        await risk.prepare(t)
-        assert read.await_count == 2 and t.task_id not in risk._approvals
-        ledger.unlock_executor(t.task_id)
     else:
         assert waits == [100] * (4 if thin_first else 2)
         assert t.depth_wait_count == (2 if thin_first else 0)
         assert snap["status"] == "completed", snap
         assert t.spot_notional == t.hedged_notional == 1800
+        assert snap["rates"]["account_check_mode"] == "inflight_batch"
         assert [
             r.market_quote_notional_usdt for r in gw.requests if r.side == OrderSide.SELL
         ] == list(map(D, [500, 500, 500, 1000, 300]))

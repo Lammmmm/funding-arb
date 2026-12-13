@@ -267,6 +267,15 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
                         number(rate, "surplusLmt"),
                         max(ZERO, number(rate, "loanQuota") - number(rate, "usedLmt")),
                     ) * px
+        swap_tiers = ladder(pt, meta)
+        inst_perp_max_lever = swap_tiers[0].max_leverage
+        if base != symbol and pos is not None:
+            try:
+                held_swap_inst = await one("public/instruments", instId=swap, instType="SWAP")
+                if held_swap_inst.get("lever") not in (None, ""):
+                    inst_perp_max_lever = number(held_swap_inst, "lever")
+            except Exception:
+                pass
         coin = Coin(
             base,
             number(wallet, "eq", signed=True) if wallet else ZERO,
@@ -277,7 +286,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
             tuple(discounts),
             # Fully-reserved placeholder: unborrowable coin, zero debt, 1x, never used for sizing.
             (Tier(D("Infinity"), ONE, ONE, ONE),) if no_margin else ladder(mt),
-            ladder(pt, meta),
+            swap_tiers,
             number(lever, "lever"),
             number(loan_lever, "lever"),
             fee,
@@ -285,6 +294,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
             apr,
             funding.annualized_apr_pct,
             number(markets[base], "lever") if base in markets else number(loan_lever, "lever"),
+            inst_perp_max_lever,
         )
         coins.append(coin)
         if base != symbol:
@@ -313,6 +323,26 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
             raise ValueError("合约面值币种或类型不支持")
         if any(inst.get("state") != "live" for inst in (raw_inst, raw_spot)):
             raise ValueError("交易对暂停交易")
+        if raw_inst.get("lever") not in (None, ""):
+            coins[-1] = Coin(
+                coin.symbol,
+                coin.spot,
+                coin.debt,
+                coin.perp,
+                coin.px,
+                coin.mark,
+                coin.discounts,
+                coin.margin_tiers,
+                coin.perp_tiers,
+                coin.perp_lever,
+                coin.spot_lever,
+                coin.fee,
+                coin.accrued_interest,
+                coin.borrow_apr,
+                coin.funding_apr,
+                coin.market_borrow_lever,
+                number(raw_inst, "lever"),
+            )
         stamp = min(stamp, spot_book.ts_ms, perp_book.ts_ms)
 
         def depth_usd(levels, buying, price):
@@ -428,6 +458,15 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
             borrow_limit_source = "account_margin"
         else:
             borrow_limit_source = "pool_liquidity"
+    pending_order_symbols = tuple(
+        sorted(
+            {
+                str(o.get("instId", "")).split("-")[0].upper()
+                for o in pending
+                if o.get("instId")
+            }
+        )
+    )
     return Frame(
         e,
         avail_eq,
@@ -450,4 +489,5 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         order_size_cap,
         spot_max_size_usd,
         swap_max_size_usd,
+        pending_order_symbols,
     ), usd

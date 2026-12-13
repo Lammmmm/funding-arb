@@ -354,7 +354,7 @@ def test_ensure_open_cross_leverage_tier_clamping_and_noop():
         assert posted[0][1] == {"instId": "ALGO-USDT-SWAP", "lever": "10", "mgnMode": "cross"}
         assert posted[1][1] == {"ccy": "ALGO", "lever": "10", "mgnMode": "cross"}
 
-        # Case 2: Tier 2 (WLFI margin 9.09x) -> clamps margin to 8x, skips POST if already 10x/8x
+        # Case 2: Tier 2 (WLFI margin 9.09x) -> maximizes integer leverage inside tier to 9x, and perp 3x -> 10x
         posted.clear()
         state["perp"] = "3"
         state["margin"] = "8"
@@ -385,8 +385,9 @@ def test_ensure_open_cross_leverage_tier_clamping_and_noop():
         res2 = await gw.ensure_open_cross_leverage(
             base_ccy="WLFI", perp_symbol="WLFI-USDT-SWAP", target_perp_leverage=10, target_margin_leverage=10
         )
-        assert res2 == {"perp": 10, "margin": 8}
-        assert len(posted) == 1
+        assert res2 == {"perp": 10, "margin": 9}
+        assert len(posted) == 2
         assert posted[0][1] == {"instId": "WLFI-USDT-SWAP", "lever": "10", "mgnMode": "cross"}
+        assert posted[1][1] == {"ccy": "WLFI", "lever": "9", "mgnMode": "cross"}
 
     asyncio.run(run())

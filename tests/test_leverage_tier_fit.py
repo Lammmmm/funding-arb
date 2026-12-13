@@ -93,7 +93,16 @@ async def test_fit_verifies_target_and_rereads_actual_account_before_any_approva
     assert risk._frame.await_count==2
     assert t.task_id not in risk._approvals
     assert risk.ledger.other_reserved_usd()==4000
-    assert t.rates['leverage_adjustment']['changes']==[{'leg':'borrow','previous':'5','confirmed':'3'}]
+    assert t.rates['leverage_adjustment']['changes'] == [
+        {
+            'symbol': 'BERA',
+            'leg': 'borrow',
+            'direction': 'down',
+            'previous': '5',
+            'confirmed': '3',
+            'imr_delta_usd': '328.77',
+        }
+    ]
 
 
 @pytest.mark.asyncio

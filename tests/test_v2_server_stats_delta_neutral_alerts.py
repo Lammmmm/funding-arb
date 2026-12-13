@@ -191,9 +191,10 @@ def test_v2_fastapi_routes_and_emergency_controls(tmp_path: Path) -> None:
         assert client.post(f"/api/v2/snipe/tasks/{tid}/resume").json()["state"] == "validating"
         assert client.post(f"/api/v2/snipe/tasks/{tid}/cancel").json()["state"] == "closed"
 
-        # 3. Risk config rejects forbidden auto_increase_leverage
+        # 3. Risk config accepts auto_increase_leverage=True and updates parameters
         r_bad = client.put("/api/v2/risk/config", json={"auto_increase_leverage": True})
-        assert r_bad.status_code == 400
+        assert r_bad.status_code == 200
+        assert r_bad.json()["auto_increase_leverage"] is True
 
         r_ok = client.put("/api/v2/risk/config", json={"single_exec_max_usdt": "400"})
         assert r_ok.status_code == 200

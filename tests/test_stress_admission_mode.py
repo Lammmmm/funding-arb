@@ -36,10 +36,11 @@ def report(frame, hard_gate, amount=D(100), **kwargs):
 
 
 def test_existing_policy_keeps_hard_stress_limits_by_default():
-    old = RiskPolicy().model_dump(mode="json")
-    old.pop("stress_hard_gate")
-    assert RiskPolicy.model_validate(old).stress_hard_gate
-    assert all(p.stress_hard_gate for p in PRESETS.values())
+    default_policy = RiskPolicy()
+    assert default_policy.stress_hard_gate is False
+    assert all(not p.stress_hard_gate for p in PRESETS.values())
+    explicit = RiskPolicy(stress_hard_gate=True).model_dump(mode="json")
+    assert RiskPolicy.model_validate(explicit).stress_hard_gate is True
 
 
 def test_high_current_mm_does_not_hide_advisory_stress_losses():
@@ -58,20 +59,25 @@ def test_high_current_mm_does_not_hide_advisory_stress_losses():
 
 
 @pytest.mark.parametrize("change", [
-    {"mm": D("2.9")}, {"imr": D(950)}, {"available": D(0)},
-    {"exchange_cap": D(0)}, {"book_cap": D(0)}, {"free_cash": D(0)},
+    {"mm": D("4.9")}, {"available": D(0)},
+    {"exchange_cap": D(0)}, {"free_cash": D(0)},
 ])
 def test_ordinary_safeguards_still_block_advisory_mode(change):
     r = report(replace(high_mm_frame(), **change), False)
     assert r["max_open"] == 0
 
 
-def test_advisory_mode_keeps_concurrent_reservations_and_single_leg_limit():
+def test_zero_book_cap_bounds_immediate_batch_not_total_capacity():
+    r = report(replace(high_mm_frame(), book_cap=D(0)), False)
+    assert r["max_open"] > 0
+    assert r["immediate_batch_cap_usd"] == 0
+
+
+def test_advisory_mode_keeps_concurrent_reservations_and_disables_single_leg_total_cap():
     f = high_mm_frame()
     r = report(f, False, other_reserved_usd=D(5000))
     assert r["max_open"] == 0 and r["bottleneck"] == "reserved"
-    assert r["constraints"]["single_leg"] > 0
-    assert r["constraints"]["single_leg"] == report(f, True)["constraints"]["single_leg"]
+    assert r["constraints"]["single_leg"] is None
 
 
 def test_live_admission_uses_saved_mode_and_retains_snapshot_lock(monkeypatch, tmp_path):
@@ -79,7 +85,7 @@ def test_live_admission_uses_saved_mode_and_retains_snapshot_lock(monkeypatch, t
         f = high_mm_frame()
         monkeypatch.setattr("funding_arb.risk.admission.read_frame", AsyncMock(return_value=(f, D(1))))
         ledger = RiskLedger(tmp_path / "risk.sqlite3")
-        ledger.save(RiskPolicy(concentration_pct=D(100)))
+        ledger.save(RiskPolicy(concentration_pct=D(100), stress_hard_gate=True))
         request = Simulation(symbol="VVV", direction="positive", amount_usdt=D(100))
         with pytest.raises(AdmissionDenied):
             await assess(object(), ledger, request, D(20), owner="live-vvv", slice_base=D(1))
@@ -106,8 +112,8 @@ def test_policy_api_round_trips_explicit_boolean_mode(tmp_path):
     client.headers["X-Dashboard-Token"] = "test"
     path = "/api/risk/v2/policy?venue=okx"
     original = client.get(path).json()["policy"]
-    assert original["stress_hard_gate"] is True
-    proposed = {**original, "stress_hard_gate": False}
+    assert original["stress_hard_gate"] is False
+    proposed = {**original, "stress_hard_gate": True}
     assert client.put(path, json=proposed).status_code == 200
     saved = client.get(path).json()["policy"]
     assert saved == proposed

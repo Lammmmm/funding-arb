@@ -768,10 +768,10 @@ def test_capital_active_open_tasks_deduction_via_api(tmp_path: Path, live) -> No
                 await rt.reservation_manager.restore_reservation('t-open-1', 'BTC', Decimal('600'))
             client.portal.call(seed)
             capital = client.get('/api/account/capital?refresh=false&target_margin_ratio=1.5&reserve_margin_pct=5').json()
-            assert Decimal(capital['params']['target_margin_ratio']) == Decimal('3.4')
-            assert Decimal(capital['params']['reserve_margin_pct']) == Decimal('8')
+            assert Decimal(capital['params']['target_margin_ratio']) == Decimal('5.0')
+            assert Decimal(capital['params']['reserve_margin_pct']) == Decimal('0')
             assert Decimal(capital['active_open_tasks_remaining_usdt']) == Decimal('2400')
-            assert capital['execution_policy']['post_open'] == '3.4'
+            assert capital['execution_policy']['post_open'] == '5.0'
             # The task and its manager reservation are counted together once.
             assert Decimal(capital['negative_capacity']['gross_max_new_usdt']) - Decimal(capital['negative_capacity']['net_max_new_usdt']) == Decimal('2400')
             rt.market_snipe.tasks['mstestuma'].control = 'pause'

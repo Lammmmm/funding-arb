@@ -61,9 +61,11 @@ from funding_arb.monitor.alerts_v2 import ArbitrageAlertDispatcher
 from funding_arb.monitor.notifier import AlertSeverity, BaseNotifier, TelegramNotifier, build_notifier_from_env
 from pydantic import TypeAdapter
 from funding_arb.risk.admission import Simulation, assess
-from funding_arb.risk.advisor import run_capital_efficiency_advisor
+from funding_arb.risk.advisor import analyze_capital_efficiency, run_capital_efficiency_advisor
 from funding_arb.risk.ledger import RiskLedger
+from funding_arb.risk.leverage_engine import apply_portfolio_leverage_plan, plan_portfolio_leverage
 from funding_arb.risk.market_snipe import MarketSnipeRisk
+from funding_arb.risk.okx_v2 import read_frame
 from funding_arb.storage.market_snipe import MarketSnipeStore
 from funding_arb.risk.v2 import PRESETS, RiskPolicy
 from funding_arb.risk.capital import CapitalSizingParams
@@ -632,6 +634,32 @@ def create_app(
                     )
                 )
 
+            def _pending_targets_for_leverage(frame, _rt=rt_obj):
+                out: dict[str, Decimal] = {}
+                px_map = {c.symbol.upper(): c.px for c in frame.coins}
+                if _rt.market_snipe is not None:
+                    for t in _rt.market_snipe.tasks.values():
+                        if t.status in {"completed", "stopped"}:
+                            continue
+                        rem_u = max(Decimal("0"), t.request.target_notional_usdt - t.spot_notional)
+                        px = px_map.get(t.ccy.upper(), Decimal("0"))
+                        if rem_u > Decimal("0") and px > Decimal("0"):
+                            out[t.ccy.upper()] = max(out.get(t.ccy.upper(), Decimal("0")), rem_u / px)
+                for m in _rt.supervisor._active_tasks.values():
+                    if m.done or m.config.task.action != ArbAction.OPEN:
+                        continue
+                    sym = m.config.task.symbol_base.upper()
+                    px = px_map.get(sym, Decimal("0"))
+                    rem_b = Decimal("0")
+                    if m.config.task.target_base_qty is not None:
+                        rem_b = max(Decimal("0"), m.config.task.target_base_qty - m.engine.accumulator.gross_maker_filled_base)
+                    elif m.config.task.target_notional_usdt is not None and px > Decimal("0"):
+                        rem_u = max(Decimal("0"), m.config.task.target_notional_usdt - m.engine.accumulator.maker_filled_notional_usdt)
+                        rem_b = rem_u / px
+                    if rem_b > Decimal("0"):
+                        out[sym] = max(out.get(sym, Decimal("0")), rem_b)
+                return out
+
             rt_obj.market_snipe = MarketSnipeEngine(
                 store=MarketSnipeStore(ms_path),
                 gateway_provider=v_portfolio._get_gateway,
@@ -640,6 +668,7 @@ def create_app(
                     reservations=v_res_mgr,
                     risk_config_provider=_live_risk_cfg,
                     blocked_provider=_market_entry_blocked,
+                    pending_targets_provider=_pending_targets_for_leverage,
                 ),
                 alert=_snipe_alert_cb,
                 on_change=v_ws_hub.notify_change,
@@ -1150,7 +1179,7 @@ def create_app(
                               global_total_pct=cfg.total_strategy_max_equity_pct)
                 result["admitted_open_usd"] = result["admitted_open_usdt"] * result["usd_per_usdt"]
                 for item in result["capacity_breakdown"]:
-                    if item["key"] == "depth_executable":
+                    if item["key"] in {"depth_executable", "immediate_batch_liquidity"}:
                         item["executable_usdt"] = capacity
                 if not 0 <= now_ms() - result["ts_ms"] <= 20000:
                     raise ValueError("全局风控复核期间市场快照已过期")
@@ -1158,6 +1187,49 @@ def create_app(
         except Exception as exc:
             reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
             return {"valid": False, "max_open_usdt": "0", "complete_pairs": 0, "reasons": [reason]}
+
+    async def _collect_pending_target_base_by_ccy(rt, frame) -> dict[str, Decimal]:
+        out: dict[str, Decimal] = {}
+        px_map = {c.symbol.upper(): c.px for c in frame.coins}
+        if rt.market_snipe is not None:
+            for t in rt.market_snipe.tasks.values():
+                if t.status in {"completed", "stopped"}:
+                    continue
+                rem_u = max(Decimal("0"), t.request.target_notional_usdt - t.spot_notional)
+                px = px_map.get(t.ccy.upper(), Decimal("0"))
+                if rem_u > Decimal("0") and px > Decimal("0"):
+                    out[t.ccy.upper()] = max(out.get(t.ccy.upper(), Decimal("0")), rem_u / px)
+        for m in rt.supervisor._active_tasks.values():
+            if m.done or m.config.task.action != ArbAction.OPEN:
+                continue
+            sym = m.config.task.symbol_base.upper()
+            px = px_map.get(sym, Decimal("0"))
+            rem_b = Decimal("0")
+            if m.config.task.target_base_qty is not None:
+                rem_b = max(
+                    Decimal("0"),
+                    m.config.task.target_base_qty - m.engine.accumulator.gross_maker_filled_base,
+                )
+            elif m.config.task.target_notional_usdt is not None and px > Decimal("0"):
+                rem_u = max(
+                    Decimal("0"),
+                    m.config.task.target_notional_usdt - m.engine.accumulator.maker_filled_notional_usdt,
+                )
+                rem_b = rem_u / px
+            if rem_b > Decimal("0"):
+                out[sym] = max(out.get(sym, Decimal("0")), rem_b)
+        if rt.snipe_engine is not None:
+            for rec in await rt.snipe_engine.list_tasks():
+                if rec.state.value in {"completed", "canceled", "closed", "failed"}:
+                    continue
+                sym = rec.ccy.upper()
+                px = px_map.get(sym, Decimal("0"))
+                if rec.remaining_notional_usdt > Decimal("0") and px > Decimal("0"):
+                    out[sym] = max(
+                        out.get(sym, Decimal("0")),
+                        rec.remaining_notional_usdt / px,
+                    )
+        return out
 
     @app.get("/api/risk/v2/advisor", dependencies=[Depends(require_auth)])
     async def get_risk_advisor(
@@ -1172,14 +1244,131 @@ def create_app(
                 raise ValueError("未配置只读账户访问")
             async with rt.portfolio._gateway_lock:
                 gateway = await rt.portfolio._get_gateway()
-                result = await run_capital_efficiency_advisor(
-                    gateway,
-                    RiskLedger(),
-                    symbol=symbol,
-                    direction=direction,
-                    amount_usdt=amount_usdt,
+                sym = symbol.strip().upper() if symbol and symbol.strip() else None
+                if not sym:
+                    positions = await gateway.get_all_swap_positions()
+                    active = next((p for p in positions if p.position_base != 0), None)
+                    sym = active.base_ccy.strip().upper() if active else "BTC"
+                frame, usd = await read_frame(gateway, sym, direction, Decimal("20"))
+                pending_map = await _collect_pending_target_base_by_ccy(rt, frame)
+                policy = RiskLedger().snapshot()["policy"]
+                result = await asyncio.to_thread(
+                    analyze_capital_efficiency,
+                    frame,
+                    policy,
+                    usd_per_usdt=usd,
+                    target_symbol=sym,
+                    target_direction=direction,
+                    planned_add_usdt=amount_usdt,
+                    now_ts_ms=now_ms(),
+                    pending_target_base_by_ccy=pending_map,
                 )
             return TypeAdapter(dict).dump_python(result, mode="json")
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+            return {"valid": False, "reason": reason}
+
+    @app.get("/api/risk/v2/leverage/preview", dependencies=[Depends(require_auth)])
+    async def preview_portfolio_leverage(
+        venue: str | None = None,
+        symbol: str | None = Query(default=None),
+        direction: ArbDirection = Query(default=ArbDirection.NEGATIVE),
+        amount_usdt: Decimal = Query(default=Decimal("0"), ge=0),
+    ):
+        rt = okx_risk_runtime(venue)
+        try:
+            if not rt.portfolio._has_credentials():
+                raise ValueError("未配置只读账户访问")
+            async with rt.portfolio._gateway_lock:
+                gateway = await rt.portfolio._get_gateway()
+                sym = symbol.strip().upper() if symbol and symbol.strip() else None
+                if not sym:
+                    positions = await gateway.get_all_swap_positions()
+                    active = next((p for p in positions if p.position_base != 0), None)
+                    sym = active.base_ccy.strip().upper() if active else "BTC"
+                frame, usd = await read_frame(gateway, sym, direction, Decimal("20"))
+                pending_map = await _collect_pending_target_base_by_ccy(rt, frame)
+                policy = RiskLedger().snapshot()["policy"]
+                report = await asyncio.to_thread(
+                    analyze_capital_efficiency,
+                    frame,
+                    policy,
+                    usd_per_usdt=usd,
+                    target_symbol=sym,
+                    target_direction=direction,
+                    planned_add_usdt=amount_usdt,
+                    now_ts_ms=now_ms(),
+                    pending_target_base_by_ccy=pending_map,
+                )
+            return TypeAdapter(dict).dump_python(report, mode="json")
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+            return {"valid": False, "reason": reason}
+
+    @app.post("/api/risk/v2/leverage/optimize", dependencies=[Depends(require_auth)])
+    async def optimize_portfolio_leverage(
+        payload: dict[str, Any] | None = None,
+        venue: str | None = None,
+    ):
+        rt = okx_risk_runtime(venue)
+        body = payload or {}
+        raw_sym = body.get("symbol")
+        sym_input = str(raw_sym).strip().upper() if raw_sym else None
+        direction = ArbDirection(str(body.get("direction") or "negative"))
+        amount_usdt = Decimal(str(body.get("amount_usdt") or "0"))
+        try:
+            if not rt.portfolio._has_credentials():
+                raise ValueError("未配置交易凭据")
+            async with rt.portfolio._gateway_lock:
+                gateway = await rt.portfolio._get_gateway()
+                sym = sym_input
+                if not sym:
+                    positions = await gateway.get_all_swap_positions()
+                    active = next((p for p in positions if p.position_base != 0), None)
+                    sym = active.base_ccy.strip().upper() if active else "BTC"
+                before_frame, usd = await read_frame(gateway, sym, direction, Decimal("20"))
+                pending_map = await _collect_pending_target_base_by_ccy(rt, before_frame)
+                policy = RiskLedger().snapshot()["policy"]
+                target_coin = next(
+                    (c for c in before_frame.coins if c.symbol == sym), before_frame.coins[0]
+                )
+                rem_usd = amount_usdt * usd if sym_input and amount_usdt > 0 else Decimal("0")
+                rem_base = rem_usd / target_coin.px if target_coin.px > 0 else Decimal("0")
+                plan = plan_portfolio_leverage(
+                    frame=before_frame,
+                    policy=policy,
+                    target_symbol=sym if sym_input else None,
+                    target_direction=direction,
+                    planned_remaining_base=rem_base,
+                    planned_remaining_usd=rem_usd,
+                    pending_target_base_by_ccy=pending_map,
+                    allow_increase=True,
+                    allow_decrease=bool(sym_input and amount_usdt > 0),
+                )
+                apply_res = await apply_portfolio_leverage_plan(
+                    gateway,
+                    plan,
+                    allow_increase=True,
+                    allow_decrease=bool(sym_input and amount_usdt > 0),
+                    require_target_step_down=False,
+                )
+                after_frame, _ = await read_frame(gateway, sym, direction, Decimal("20"))
+            out = {
+                "valid": True,
+                "before": {
+                    "imr_usd": before_frame.imr,
+                    "avail_eq_usd": before_frame.available,
+                    "mm": before_frame.mm,
+                },
+                "after": {
+                    "imr_usd": after_frame.imr,
+                    "avail_eq_usd": after_frame.available,
+                    "mm": after_frame.mm,
+                },
+                "summary": plan.summary,
+                **apply_res,
+            }
+            return TypeAdapter(dict).dump_python(out, mode="json")
         except Exception as exc:
             reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
             return {"valid": False, "reason": reason}
