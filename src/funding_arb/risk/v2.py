@@ -551,8 +551,61 @@ class Evaluator:
         limits, _ = self._compute_limits_with_details(slice_usd=slice_usd)
         return limits
 
-    def _build_remediation(self, bottleneck: str, limits: dict, details: dict) -> list[str]:
+    def leverage_tier_diagnostics(self, required_usd: Decimal) -> list[dict]:
+        """Explain quantity ceilings independently of available account margin."""
+        c = self.target
+        if required_usd <= ZERO:
+            return []
+        checks = [("perp", "永续", c.perp_tiers, c.perp_lever, abs(c.perp), c.mark)]
+        if self.sign < 0:
+            checks.append(("borrow", "借币", c.margin_tiers, c.spot_lever, c.debt, c.px))
+        result = []
+        for leg, label, tiers, leverage, current_qty, price in checks:
+            eligible = [t.end for t in tiers if t.max_leverage >= leverage]
+            ceiling = max(eligible, default=ZERO)
+            room = max(ZERO, ceiling - current_qty) * c.px
+            if required_usd <= room:
+                continue
+            projected_qty = current_qty + required_usd / c.px
+            projected_tier = next((t for t in tiers if projected_qty <= t.end), None)
+            recommended = (
+                max(ONE, min(leverage, projected_tier.max_leverage).to_integral_value(rounding=ROUND_DOWN))
+                if projected_tier is not None else None
+            )
+            extra_initial = None
+            if recommended is not None:
+                current_tier = tier_at(tiers, current_qty)
+                extra_initial = current_qty * price * (
+                    max(current_tier.im, ONE / recommended) - max(current_tier.im, ONE / leverage)
+                )
+            message = (
+                f"{c.symbol} {label}杠杆阶梯受限：当前 {leverage}x，"
+                f"已有 {current_qty} 币，当前杠杆最多 {ceiling} 币，新增空间约 {room:.2f} USD"
+            )
+            if recommended is None:
+                message += "；完整目标超过公开最高仓位档位，需减小目标"
+            else:
+                message += (
+                    f"；完整目标需将{label}杠杆降至 {recommended}x 或更低，"
+                    f"存量初始保证金预计增加 {extra_initial:.2f} USD，调整后须重新核验账户容量"
+                )
+            result.append(dict(
+                leg=leg, symbol=c.symbol, current_leverage=leverage,
+                current_qty_base=current_qty, max_qty_base=ceiling, remaining_usd=room,
+                projected_qty_base=projected_qty, recommended_leverage=recommended,
+                additional_existing_initial_usd=extra_initial, message=message,
+            ))
+        return result
+
+    def _build_remediation(
+        self, bottleneck: str, limits: dict, details: dict, required_usd: Decimal = ZERO,
+    ) -> list[str]:
         f = self.f
+        if bottleneck == "exchange" and details["tier_cap_usdt"] <= f.exchange_cap:
+            tier_details = self.leverage_tier_diagnostics(required_usd)
+            return [d["message"] for d in tier_details] or [
+                "当前杠杆对应的币数量档位限制新增仓位；降低对应杠杆可扩大数量上限，调整后需复核保证金"
+            ]
         hints: list[str] = []
         leverage_candidates: list[str] = []
         for coin_item in f.coins:
@@ -714,7 +767,8 @@ class Evaluator:
             for k, v in sorted_limits
             if k != bottleneck
         ]
-        remediation = self._build_remediation(bottleneck, limits, details)
+        required_usd = max(amount, slice_usd or ZERO)
+        remediation = self._build_remediation(bottleneck, limits, details, required_usd)
 
         capacity_breakdown = [
             dict(
@@ -837,6 +891,7 @@ class Evaluator:
             limit_origin=limit_origin,
             limit_origin_label=limit_origin_label,
             actionable_remediation=remediation,
+            exchange_tier_limits=self.leverage_tier_diagnostics(required_usd),
             other_reserved_usd=other_reserved_usd,
             borrow_limit_source=f.borrow_limit_source,
             borrow_surplus_usd=f.borrow_surplus_usd,

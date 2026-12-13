@@ -237,12 +237,15 @@ async def assess(
     )
     r["max_open_usdt"] = (r["max_open"] / usd).quantize(CENT, rounding=ROUND_DOWN)
     r["complete_pairs"] = int(r["max_open_usdt"] / 1000)
+    shortage = (
+        f"{r['bottleneck']}：开仓额度不足；本次需 {request.amount_usdt} USDT，"
+        f"同口径可批 {r['max_open_usdt']} USDT，其他任务预占 {other_reserved} USD"
+    )
+    if r["bottleneck"] == "exchange" and r.get("exchange_tier_limits"):
+        shortage += "；" + "；".join(d["message"] for d in r["exchange_tier_limits"])
     if owner:
         if r["reasons"] or amount <= 0 or r["max_open"] <= 0:
-            raise AdmissionDenied("；".join(r["reasons"]) or (
-                f"{r['bottleneck']}：开仓额度不足；本次需 {request.amount_usdt} USDT，"
-                f"同口径可批 {r['max_open_usdt']} USDT，其他任务预占 {other_reserved} USD"
-            ))
+            raise AdmissionDenied("；".join(r["reasons"]) or shortage)
         if amount <= r["max_open"]:
             if amount < r["minimum_open"]:
                 raise AdmissionDenied("；".join(r["reasons"]) or f"{r['bottleneck']}：低于最小委托数量")
@@ -252,10 +255,7 @@ async def assess(
             admitted_usd = r["max_open"]
             partial_admitted = True
         else:
-            raise AdmissionDenied("；".join(r["reasons"]) or (
-                f"{r['bottleneck']}：开仓额度不足；本次需 {request.amount_usdt} USDT，"
-                f"同口径可批 {r['max_open_usdt']} USDT，其他任务预占 {other_reserved} USD"
-            ))
+            raise AdmissionDenied("；".join(r["reasons"]) or shortage)
         if slice_base is not None:
             price = max(target.px, target.mark)
             if remaining_base and remaining_base > ZERO:

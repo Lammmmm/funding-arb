@@ -525,6 +525,37 @@ class OkxExchangeGateway(BaseExchangeGateway):
         perp_lev = self._parse_leverage_dec(perp_rows[0].get("lever"), f"{perp_u} 永续杠杆")
         return {"perp": perp_lev}
 
+    async def reduce_cross_leverage(
+        self, *, base_ccy: str, perp_symbol: str, leg: str,
+        leverage: Decimal, expected_current: Decimal,
+    ) -> Decimal:
+        """Fit a larger quantity tier by lowering and verifying just one leg."""
+        if leg not in {"borrow", "perp"} or not leverage.is_finite() or leverage < 1:
+            raise LeverageSetupError("无效的目标杠杆或交易腿")
+        params = {"mgnMode": "cross"}
+        params["ccy" if leg == "borrow" else "instId"] = (
+            base_ccy.upper() if leg == "borrow" else perp_symbol.upper()
+        )
+
+        async def confirmed():
+            rows = await self.http.get("/api/v5/account/leverage-info", params=params, auth=True)
+            if len(rows) != 1:
+                raise LeverageSetupError("自动匹配杠杆时无法唯一确认当前设置")
+            return self._parse_leverage_dec(rows[0].get("lever"), "自动匹配杠杆确认")
+
+        current = await confirmed()
+        if current == leverage:
+            return current
+        if current != expected_current or leverage > current:
+            raise LeverageSetupError("杠杆已被其他操作修改，停止自动调整并等待重新评估")
+        await self.http.post(
+            "/api/v5/account/set-leverage", body={**params, "lever": str(leverage)}, auth=True,
+        )
+        actual = await confirmed()
+        if actual != leverage:
+            raise LeverageSetupError(f"杠杆调整未确认：期望 {leverage}x，实际 {actual}x")
+        return actual
+
     async def ensure_open_cross_leverage(
         self,
         *,

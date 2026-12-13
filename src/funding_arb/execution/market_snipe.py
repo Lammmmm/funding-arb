@@ -62,6 +62,7 @@ class MarketSnipeRequest(BaseModel):
     # None disables this task's independent cap. Shared V2 risk and hedge-failure
     # interlocks still apply; existing explicit numeric requests remain valid.
     max_unhedged_usdt: Decimal | None = Field(default=None, ge=1, le=D("1000000"))
+    auto_fit_leverage: bool = True
 
 
 def inventory_exhausted(exc: Exception) -> bool:

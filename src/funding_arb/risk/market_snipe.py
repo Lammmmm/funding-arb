@@ -114,9 +114,78 @@ class MarketSnipeRisk:
         # Collect the relatively slow account/tier data and the official fee
         # before capturing the books used for this batch's admission.
         t.set_phase("读取 V2 账户、借币利率和官方仓位规则")
-        f, _, _ = await self._frame(t)
+        f, usd, _ = await self._frame(t)
+        if getattr(t.request, "auto_fit_leverage", True):
+            f = await self._fit_leverage(t, f, usd)
         target = next(c for c in f.coins if c.symbol == t.ccy)
         t.entry_fee_rate = max(ZERO, target.fee)
+
+    async def _fit_leverage(self, t, frame, usd):
+        """User-authorized tier fitting; never bypass shared risk or raise leverage."""
+        amount = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
+        planned, shock = startup_plan(
+            frame, usd, t.ccy, amount, t.request.max_slippage_bps,
+            abs(t.acc.confirmed_net_exposure_base) * next(c for c in frame.coins if c.symbol == t.ccy).px / usd,
+        )
+        policy = self.ledger.snapshot()["policy"]
+        plans = Evaluator(planned, t.ccy, ArbDirection.NEGATIVE, policy).leverage_tier_diagnostics(
+            max(amount, shock) * usd,
+        )
+        setter = getattr(t.gw, "reduce_cross_leverage", None)
+        if not plans or setter is None or any(p["recommended_leverage"] is None for p in plans):
+            return frame
+        async with self._admission_lock:
+            cfg = self._cfg()
+            if (t.control != "run" or cfg.pause_new_tasks or cfg.reduce_only_mode
+                    or self.ledger.snapshot()["reducing"]):
+                raise AdmissionDenied("已暂停开仓，未自动调整杠杆")
+            if self.blocked_provider and self.blocked_provider(t.task_id):
+                raise AdmissionDenied("存在待核对订单，未自动调整杠杆")
+            c = next(c for c in frame.coins if c.symbol == t.ccy)
+            changes = {"spot_lever" if p["leg"] == "borrow" else "perp_lever": p["recommended_leverage"]
+                       for p in plans}
+            changed = replace(c, **changes)
+            delta = changed.margins(c.debt, c.perp, c.px, c.mark)[1] - c.margins(c.debt, c.perp, c.px, c.mark)[1]
+            simulated = replace(
+                frame, coins=tuple(changed if coin.symbol == t.ccy else coin for coin in frame.coins),
+                imr=frame.imr + delta, available=frame.available - delta,
+            )
+            if "perp_lever" in changes:
+                simulated = replace(simulated, swap_max_size_usd=max(frame.swap_max_size_usd or ZERO, shock * usd))
+            simulated, _ = startup_plan(simulated, usd, t.ccy, amount, t.request.max_slippage_bps)
+            t.set_phase("模拟目标仓位的杠杆档位与保证金")
+            report = await assess(
+                t.gw, self.ledger, Simulation(symbol=t.ccy, direction=ArbDirection.NEGATIVE, amount_usdt=amount),
+                t.request.max_slippage_bps, preview_owner=t.task_id, frame_snapshot=(simulated, usd),
+                market_snipe=True, slice_base=shock * usd / c.px,
+                min_apr=cfg.min_conservative_net_apr_pct,
+                max_borrow_apr=cfg.max_borrow_apr_pct if cfg.max_borrow_apr_enabled else None,
+            )
+            if report["reasons"] or report["max_open_usdt"] < amount:
+                raise AdmissionDenied(
+                    "自动匹配杠杆前的保证金/仓位复核未通过：" + (
+                        "；".join(report["reasons"]) or f"最多可批 {report['max_open_usdt']} USDT"
+                    )
+                )
+            applied = []
+            for plan in plans:
+                if (t.control != "run" or self._cfg().pause_new_tasks or self._cfg().reduce_only_mode
+                        or self.ledger.snapshot()["reducing"]):
+                    raise AdmissionDenied("任务已暂停，未继续调整杠杆")
+                t.set_phase(f"自动匹配 {t.ccy} {plan['leg']} 杠杆档位")
+                actual = await setter(
+                    base_ccy=t.ccy, perp_symbol=t.perp_symbol, leg=plan["leg"],
+                    leverage=plan["recommended_leverage"], expected_current=plan["current_leverage"],
+                )
+                applied.append(dict(leg=plan["leg"], previous=str(plan["current_leverage"]), confirmed=str(actual)))
+                t.rates["leverage_adjustment"] = dict(
+                    changes=applied, additional_existing_initial_usd=str(delta), checked_ts_ms=now_ms(),
+                )
+            self._frames.pop(t.task_id, None)
+        # Never approve orders from the simulated frame. Re-read the real
+        # account, actual leverage and exchange caps after confirmed settings.
+        actual_frame, _, _ = await self._frame(t)
+        return actual_frame
 
     async def wait_entry(self, t):
         while self._sampling_owner not in (None, t.task_id):

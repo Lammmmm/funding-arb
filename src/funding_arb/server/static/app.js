@@ -4713,6 +4713,7 @@
             ${metric("最近抢币 / 对冲耗时 (ms)", `${t.last_capture_ms ?? "—"} / ${t.last_hedge_ms ?? "—"}`)}
             ${metric("现货 / 永续成交均价", `${t.spot_avg_price ?? "—"} / ${t.perp_avg_price ?? "—"}`)}
             ${metric("累计交易手续费", fees)}
+            ${rates.leverage_adjustment ? metric("已自动匹配杠杆", rates.leverage_adjustment.changes.map((c) => `${c.leg === "borrow" ? "借币" : "永续"} ${c.previous}x → ${c.confirmed}x`).join("；")) : ""}
             ${metric(`启动资金费率 % / ${rates.funding_interval_hours ?? "—"} 小时`, rates.funding_rate_pct)}
             ${metric("启动借币小时利率 % / APR %", `${rates.borrow_hourly_pct ?? "—"} / ${rates.borrow_apr_pct ?? "—"}`)}
             ${metric("预估净 APR %（摊销交易费）", rates.net_apr_pct)}
