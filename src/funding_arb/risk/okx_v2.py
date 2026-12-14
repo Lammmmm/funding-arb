@@ -333,6 +333,25 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
             ),
         }
     )
+    batch_inputs = None
+    batch_reader = getattr(gw, "get_account_sample_inputs", None)
+    if market_snipe and len(symbols) > 1 and callable(batch_reader):
+        # Same dynamic fields and per-row exchange timestamps, fewer requests.
+        # Maker and custom gateways retain the individual endpoint contract.
+        margin_currencies = [
+            s for s in symbols if s in markets or (s in details and debt(details[s]))
+        ]
+        borrow_currencies = [s for s in symbols if (
+            s == symbol and direction == ArbDirection.NEGATIVE
+            or s in details and debt(details[s]) > ZERO
+        )]
+        batch_inputs = await batch_reader(symbols, margin_currencies, borrow_currencies)
+
+    async def sample_one(group, key, path, **params):
+        if batch_inputs is not None:
+            return batch_inputs[group][key]
+        return await one(path, **params)
+
     # Every execution mode samples independent currencies concurrently; dynamic
     # balances, positions and prices always bypass the rule cache.
     coins_by_sym: dict[str, Coin] = {}
@@ -367,7 +386,9 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         async def loan_leverage_row(base=base, no_margin=no_margin):
             if no_margin:
                 return {"lever": "1"}
-            return await one("account/leverage-info", ccy=base, mgnMode="cross")
+            return await sample_one(
+                "margin_leverage", base, "account/leverage-info", ccy=base, mgnMode="cross",
+            )
 
         async def discount_row():
             if discount_rows is None:
@@ -378,12 +399,14 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
             return matches[0]
 
         index, mark, mt, pt, discount, lever, loan_lever = await asyncio.gather(
-            one("market/index-tickers", instId=pair),
-            one("public/mark-price", instType="SWAP", instId=swap),
+            sample_one("index", pair, "market/index-tickers", instId=pair),
+            sample_one("mark", swap, "public/mark-price", instType="SWAP", instId=swap),
             margin_tiers_rows(),
             get("public/position-tiers", instType="SWAP", tdMode="cross", instFamily=pair),
             discount_row(),
-            one("account/leverage-info", instId=swap, mgnMode="cross"),
+            sample_one(
+                "swap_leverage", swap, "account/leverage-info", instId=swap, mgnMode="cross",
+            ),
             loan_leverage_row(),
         )
         _track_ts(int(number(index, "ts")))
@@ -444,7 +467,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         )
         apr = ZERO
         if need_borrow:
-            rates = await one("account/interest-limits", ccy=base)
+            rates = await sample_one("interest", base, "account/interest-limits", ccy=base)
             rate = next((r for r in rates.get("records", []) if r.get("ccy") == base), {})
             apr = number(rate, "rate") * 365 * 100
             if base == symbol and rate.get("surplusLmt") not in (None, ""):
@@ -462,7 +485,9 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         inst_perp_max_lever = swap_tiers[0].max_leverage
         if base != symbol and pos is not None:
             try:
-                held_swap_inst = await one("public/instruments", instId=swap, instType="SWAP")
+                held_swap_inst = await sample_one(
+                    "swap_instruments", swap, "public/instruments", instId=swap, instType="SWAP",
+                )
                 if held_swap_inst.get("lever") not in (None, ""):
                     inst_perp_max_lever = number(held_swap_inst, "lever")
             except Exception:
@@ -507,7 +532,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
                 instId=pair,
                 tdMode="cross" if direction == ArbDirection.NEGATIVE else "cash",
             ),
-            one("public/instruments", instId=swap, instType="SWAP"),
+            sample_one("swap_instruments", swap, "public/instruments", instId=swap, instType="SWAP"),
             one("public/instruments", instId=pair, instType="SPOT"),
         )
         if raw_inst.get("ctType") != "linear" or raw_inst.get("ctValCcy") != base:

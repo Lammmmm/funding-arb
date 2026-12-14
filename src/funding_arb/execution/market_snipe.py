@@ -1273,12 +1273,13 @@ class MarketSnipeEngine:
         consistent = [b for b in valid if b is latest or self._book_matches_latest(b, latest)]
         return max(consistent, key=lambda b: (len(b.bids) + len(b.asks), b.ts_ms))
 
-    async def _books(self, t, *, depth=None):
+    async def _books(self, t, *, depth=None, depth_symbols=None):
         started_ns = time.monotonic_ns()
         async def book(symbol, kind):
-            cached = None if depth else self._cached_book(t, symbol, kind)
-            if depth:
-                fetched = t._deep_book_fetches.get((symbol, kind, depth))
+            requested_depth = depth if depth_symbols is None or symbol in depth_symbols else None
+            cached = None if requested_depth else self._cached_book(t, symbol, kind)
+            if requested_depth:
+                fetched = t._deep_book_fetches.get((symbol, kind, requested_depth))
                 if (fetched is not None
                         and time.monotonic_ns() - fetched[0] < 250_000_000):
                     cached = self._cached_book(
@@ -1288,25 +1289,31 @@ class MarketSnipeEngine:
                         raise InsufficientDepth("近期深盘口已失效，等待新鲜行情后重新获取")
             if cached is not None:
                 return cached
-            result = await t.gw.get_orderbook(symbol, kind, depth=depth or 20)
+            result = await t.gw.get_orderbook(symbol, kind, depth=requested_depth or 20)
             t.timings['book_rest_requests'] = int(t.timings.get('book_rest_requests', 0)) + 1
             previous = t.deep_books.get((symbol, kind))
             if previous is None or result.ts_ms >= previous.ts_ms:
                 t.deep_books[(symbol, kind)] = result
-            if depth:
-                t._deep_book_fetches[(symbol, kind, depth)] = (time.monotonic_ns(), result)
+            if requested_depth:
+                t._deep_book_fetches[(symbol, kind, requested_depth)] = (time.monotonic_ns(), result)
             # A WS update can arrive during this REST await. Reconcile against
             # that latest snapshot before returning any older deep response.
             return self._cached_book(
-                t, symbol, kind, result, prefer_depth=bool(depth),
+                t, symbol, kind, result, prefer_depth=bool(requested_depth),
             ) or result
 
         spot, perp = await asyncio.gather(
             book(t.spot_symbol, InstrumentType.MARGIN), book(t.perp_symbol, InstrumentType.PERP)
         )
         # The other leg's REST read may have yielded after this leg completed.
-        spot = self._cached_book(t, t.spot_symbol, InstrumentType.MARGIN, spot, prefer_depth=bool(depth)) or spot
-        perp = self._cached_book(t, t.perp_symbol, InstrumentType.PERP, perp, prefer_depth=bool(depth)) or perp
+        spot = self._cached_book(
+            t, t.spot_symbol, InstrumentType.MARGIN, spot,
+            prefer_depth=bool(depth) and (depth_symbols is None or t.spot_symbol in depth_symbols),
+        ) or spot
+        perp = self._cached_book(
+            t, t.perp_symbol, InstrumentType.PERP, perp,
+            prefer_depth=bool(depth) and (depth_symbols is None or t.perp_symbol in depth_symbols),
+        ) or perp
         t.timings['book_read_ms'] = (time.monotonic_ns() - started_ns) // 1_000_000
         if any(not 0 <= now_ms() - b.ts_ms <= 1500 for b in (spot, perp)):
             # A stale public snapshot is a known pre-send wait, not an account
@@ -1368,6 +1375,23 @@ class MarketSnipeEngine:
             validator(t, avg, perp.best_ask.price)
         return avg
 
+    def _entry_book_gaps(self, t, budget, spot, perp):
+        """Identify legs needing depth without granting risk admission."""
+        missing = set()
+        try:
+            base, _ = self.quote_sell_depth(spot.bids, budget, t.request.max_slippage_bps)
+        except InsufficientDepth:
+            missing.add(t.spot_symbol)
+            # Even without the deeper spot VWAP, an ample perp book can prove
+            # it covers the worst permitted base quantity. Otherwise fetch it.
+            base = budget / (spot.best_bid.price * (1 - t.request.max_slippage_bps / D("10000")))
+        hedge = base * (1 + t.entry_fee_rate) + abs(t.acc.confirmed_net_exposure_base)
+        try:
+            self.check_depth(perp.asks, hedge, t.request.max_slippage_bps, True)
+        except InsufficientDepth:
+            missing.add(t.perp_symbol)
+        return missing
+
     async def _liquid_books(self, t, *, budget=None, hedge_qty=None):
         if hedge_qty is not None:
             # A spot fill has already established the hedge quantity. Only the
@@ -1413,7 +1437,8 @@ class MarketSnipeEngine:
             try:
                 avg = validate(spot, perp)
             except InsufficientDepth:
-                spot, perp = await self._books(t, depth=400)
+                missing = self._entry_book_gaps(t, budget, spot, perp)
+                spot, perp = await self._books(t, depth=400, depth_symbols=missing)
                 latest_spot = self._cached_book(t, t.spot_symbol, InstrumentType.MARGIN, spot) or spot
                 latest_perp = self._cached_book(t, t.perp_symbol, InstrumentType.PERP, perp) or perp
                 try:
@@ -1809,6 +1834,22 @@ class MarketSnipeEngine:
             raise ValueError("V2 账户资料采集超时，本批尚未发送") from exc
         self._require_entry_enabled(t)
         if t.retry_deadline_ns is not None:
+            remaining_ms = max(0, (t.retry_deadline_ns - time.monotonic_ns()) // 1_000_000)
+            # Place necessary book reads inside the already-required inventory
+            # wait. Stay within the existing 250ms depth reuse window; every
+            # normal admission and final send guard still runs after the wait.
+            if remaining_ms > 200:
+                # Start near the deadline to limit intervening WS changes.
+                # Slow reads may delay a send; they never permit an early one.
+                await self._wait(t, remaining_ms - 50)
+                self._require_entry_enabled(t)
+                try:
+                    spot, perp = await self._books(t)
+                    missing = self._entry_book_gaps(t, budget, spot, perp)
+                    if missing:
+                        await self._books(t, depth=400, depth_symbols=missing)
+                except (GatewayError, ValueError):
+                    pass  # Speculative reads never replace post-wait checks.
             # Prepare within the inventory wait without reserving margin or
             # creating an in-flight intent for an order that cannot yet send.
             await self._wait(t, max(0, (t.retry_deadline_ns - time.monotonic_ns() + 999_999) // 1_000_000))

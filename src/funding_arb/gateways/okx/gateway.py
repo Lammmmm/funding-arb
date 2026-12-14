@@ -923,6 +923,67 @@ class OkxExchangeGateway(BaseExchangeGateway):
             total_contracts += pos_val
         return exchange_size_to_base_qty(total_contracts, meta)
 
+    async def get_account_sample_inputs(
+        self, symbols: list[str], margin_currencies: list[str], borrow_currencies: list[str],
+    ) -> dict[str, dict[str, dict[str, Any]]]:
+        """Fresh bulk inputs for a multi-currency sample; never cache account data."""
+        pairs = [f"{s}-USDT" for s in symbols]
+        swaps = [f"{s}-SWAP" for s in pairs]
+
+        def select(rows, key, required):
+            selected = {}
+            for value in required:
+                matches = [row for row in rows if row.get(key) == value]
+                if len(matches) != 1:
+                    raise GatewayError(f"批量账户采样 {value}: {key} 记录缺失或重复")
+                selected[value] = matches[0]
+            return selected
+
+        async def public_rows(path, params, required):
+            rows = await self.http.get(path, params=params, auth=False)
+            return select(rows, "instId", required)
+
+        async def leverage(key, required):
+            result = {}
+            # OKX accepts at most 20 instrument IDs or currencies per request.
+            for offset in range(0, len(required), 20):
+                chunk = required[offset:offset + 20]
+                rows = await self.http.get(
+                    "/api/v5/account/leverage-info",
+                    params={key: ",".join(chunk), "mgnMode": "cross"}, auth=True,
+                )
+                selected = select(rows, key, chunk)
+                if any(row.get("mgnMode") != "cross" for row in selected.values()):
+                    raise GatewayError("批量账户采样杠杆模式冲突")
+                result.update(selected)
+            return result
+
+        async def interest():
+            if not borrow_currencies:
+                return {}
+            params = {"ccy": borrow_currencies[0]} if len(borrow_currencies) == 1 else None
+            rows = await self.http.get("/api/v5/account/interest-limits", params=params, auth=True)
+            if len(rows) != 1:
+                raise GatewayError("批量账户采样借币限额记录不唯一")
+            selected = select(rows[0].get("records", []), "ccy", borrow_currencies)
+            return {ccy: {"records": [row]} for ccy, row in selected.items()}
+
+        jobs = [asyncio.create_task(coro) for coro in (
+            public_rows("/api/v5/market/index-tickers", {"quoteCcy": "USDT"}, pairs),
+            public_rows("/api/v5/public/mark-price", {"instType": "SWAP"}, swaps),
+            leverage("instId", swaps), leverage("ccy", margin_currencies), interest(),
+            public_rows("/api/v5/public/instruments", {"instType": "SWAP"}, swaps),
+        )]
+        try:
+            rows = await asyncio.gather(*jobs)
+        except BaseException:
+            for job in jobs:
+                job.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
+            raise
+        groups = ("index", "mark", "swap_leverage", "margin_leverage", "interest", "swap_instruments")
+        return dict(zip(groups, rows))
+
     async def get_orderbook(
         self, symbol: str, inst_type: InstrumentType, depth: int = 5
     ) -> OrderBookSnapshot:
