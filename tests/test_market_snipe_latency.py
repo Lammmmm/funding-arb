@@ -1068,7 +1068,6 @@ async def test_frequent_thin_book_events_reuse_recent_deep_rest(tmp_path):
         # Fresh sufficient WS depth remains usable immediately, despite the
         # short REST coalescing window for insufficient deep snapshots.
         gw.get_cached_orderbook = original
-        task.deep_books.clear()
         await engine._liquid_books(task, budget=D(500))
         assert len(reads) == 2
     finally:

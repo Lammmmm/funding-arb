@@ -227,6 +227,7 @@ class MarketTask:
         self.next_retry_ts_ms: int | None = None
         self.book_changed = asyncio.Event()
         self.last_wire_ns: int | None = None
+        self.last_inventory_wire_ns: int | None = None
         self.retry_deadline_ns: int | None = None
         self.last_spot_terminal_ns: int | None = None
         self.hedge_ready_ns: int | None = None
@@ -1242,16 +1243,35 @@ class MarketSnipeEngine:
                 raise ValueError("原订单真实成交明细尚未核对完整，未发送新增订单")
         await self.store.put("tasks", t.task_id, t.payload())
 
-    def _cached_book(self, t, symbol, kind, fallback=None):
+    @staticmethod
+    def _book_matches_latest(book, latest):
+        # A deep snapshot may supplement only the levels not visible on WS.
+        # Every currently visible price AND quantity must agree on both sides;
+        # never splice conflicting snapshots or replace a newer best price.
+        return (
+            book.symbol == latest.symbol and book.venue == latest.venue
+            and bool(latest.bids and latest.asks)
+            and book.bids[:len(latest.bids)] == latest.bids
+            and book.asks[:len(latest.asks)] == latest.asks
+        )
+
+    def _cached_book(self, t, symbol, kind, fallback=None, *, prefer_depth=False):
         candidates = [
             t.gw.get_cached_orderbook(symbol, kind, max_age_ms=1000),
             t.deep_books.get((symbol, kind)),
+            t._deep_book_fetches.get((symbol, kind, 400), (None, None))[1],
             fallback,
         ]
         valid = [b for b in candidates if b is not None and 0 <= now_ms() - b.ts_ms <= 1000]
-        # A fresh full snapshot remains usable for its normal freshness window
-        # even if a newer five-level WS update has replaced the gateway cache.
-        return max(valid, key=lambda b: (len(b.bids) + len(b.asks), b.ts_ms)) if valid else None
+        if not valid:
+            return None
+        # WS wins equal timestamps as well. Depth is considered only after the
+        # newest shallow snapshot has proved insufficient for this batch.
+        latest = max(valid, key=lambda b: b.ts_ms)
+        if not prefer_depth:
+            return latest
+        consistent = [b for b in valid if b is latest or self._book_matches_latest(b, latest)]
+        return max(consistent, key=lambda b: (len(b.bids) + len(b.asks), b.ts_ms))
 
     async def _books(self, t, *, depth=None):
         started_ns = time.monotonic_ns()
@@ -1260,21 +1280,33 @@ class MarketSnipeEngine:
             if depth:
                 fetched = t._deep_book_fetches.get((symbol, kind, depth))
                 if (fetched is not None
-                        and time.monotonic_ns() - fetched[0] < 250_000_000
-                        and 0 <= now_ms() - fetched[1].ts_ms <= 1000):
-                    cached = fetched[1]
+                        and time.monotonic_ns() - fetched[0] < 250_000_000):
+                    cached = self._cached_book(
+                        t, symbol, kind, fetched[1], prefer_depth=True,
+                    )
+                    if cached is None:
+                        raise InsufficientDepth("近期深盘口已失效，等待新鲜行情后重新获取")
             if cached is not None:
                 return cached
             result = await t.gw.get_orderbook(symbol, kind, depth=depth or 20)
             t.timings['book_rest_requests'] = int(t.timings.get('book_rest_requests', 0)) + 1
-            t.deep_books[(symbol, kind)] = result
+            previous = t.deep_books.get((symbol, kind))
+            if previous is None or result.ts_ms >= previous.ts_ms:
+                t.deep_books[(symbol, kind)] = result
             if depth:
                 t._deep_book_fetches[(symbol, kind, depth)] = (time.monotonic_ns(), result)
-            return result
+            # A WS update can arrive during this REST await. Reconcile against
+            # that latest snapshot before returning any older deep response.
+            return self._cached_book(
+                t, symbol, kind, result, prefer_depth=bool(depth),
+            ) or result
 
         spot, perp = await asyncio.gather(
             book(t.spot_symbol, InstrumentType.MARGIN), book(t.perp_symbol, InstrumentType.PERP)
         )
+        # The other leg's REST read may have yielded after this leg completed.
+        spot = self._cached_book(t, t.spot_symbol, InstrumentType.MARGIN, spot, prefer_depth=bool(depth)) or spot
+        perp = self._cached_book(t, t.perp_symbol, InstrumentType.PERP, perp, prefer_depth=bool(depth)) or perp
         t.timings['book_read_ms'] = (time.monotonic_ns() - started_ns) // 1_000_000
         if any(not 0 <= now_ms() - b.ts_ms <= 1500 for b in (spot, perp)):
             # A stale public snapshot is a known pre-send wait, not an account
@@ -1348,10 +1380,21 @@ class MarketSnipeEngine:
             try:
                 average = self.check_depth(book.asks, hedge_qty, t.request.max_slippage_bps, True)
             except InsufficientDepth:
-                book = await t.gw.get_orderbook(t.perp_symbol, InstrumentType.PERP, depth=400)
-                if not 0 <= now_ms() - book.ts_ms <= 1500 or not book.best_ask:
-                    raise StaleMarketDataError('永续深度盘口过期或缺失')
-                average = self.check_depth(book.asks, hedge_qty, t.request.max_slippage_bps, True)
+                book = self._cached_book(
+                    t, t.perp_symbol, InstrumentType.PERP, book, prefer_depth=True,
+                ) or book
+                try:
+                    average = self.check_depth(book.asks, hedge_qty, t.request.max_slippage_bps, True)
+                except InsufficientDepth:
+                    # Urgent hedges retain their own REST fallback and never
+                    # wait on the entry producer's 250ms query coalescing.
+                    book = await t.gw.get_orderbook(t.perp_symbol, InstrumentType.PERP, depth=400)
+                    book = self._cached_book(
+                        t, t.perp_symbol, InstrumentType.PERP, book, prefer_depth=True,
+                    ) or book
+                    if not 0 <= now_ms() - book.ts_ms <= 1500 or not book.best_ask:
+                        raise StaleMarketDataError('永续深度盘口过期或缺失')
+                    average = self.check_depth(book.asks, hedge_qty, t.request.max_slippage_bps, True)
             t.deep_books[(t.perp_symbol, InstrumentType.PERP)] = book
             return None, book, average
         def validate(spot, perp):
@@ -1364,9 +1407,20 @@ class MarketSnipeEngine:
             avg = validate(spot, perp)
         except InsufficientDepth:
             # A five-level update cannot establish that the wider permitted
-            # price interval is empty. Only fetch deep books when needed.
-            spot, perp = await self._books(t, depth=400)
-            avg = validate(spot, perp)
+            # price interval is empty. Reuse only coherent deeper evidence.
+            spot = self._cached_book(t, t.spot_symbol, InstrumentType.MARGIN, spot, prefer_depth=True) or spot
+            perp = self._cached_book(t, t.perp_symbol, InstrumentType.PERP, perp, prefer_depth=True) or perp
+            try:
+                avg = validate(spot, perp)
+            except InsufficientDepth:
+                spot, perp = await self._books(t, depth=400)
+                latest_spot = self._cached_book(t, t.spot_symbol, InstrumentType.MARGIN, spot) or spot
+                latest_perp = self._cached_book(t, t.perp_symbol, InstrumentType.PERP, perp) or perp
+                try:
+                    avg = validate(latest_spot, latest_perp)
+                    spot, perp = latest_spot, latest_perp
+                except InsufficientDepth:
+                    avg = validate(spot, perp)
         return spot, perp, avg
 
     async def _confirm(self, t, o):
@@ -1482,7 +1536,12 @@ class MarketSnipeEngine:
                             > t.request.max_unhedged_usdt
                         ):
                             raise ValueError("发送前盘口变化超出已批准数量或敞口，未发送订单")
-                        self._entry_depth(t, budget, sb, pb)
+                        try:
+                            self._entry_depth(t, budget, sb, pb)
+                        except InsufficientDepth:
+                            sb = self._cached_book(t, t.spot_symbol, InstrumentType.MARGIN, sbook, prefer_depth=True) or sb
+                            pb = self._cached_book(t, t.perp_symbol, InstrumentType.PERP, pbook, prefer_depth=True) or pb
+                            self._entry_depth(t, budget, sb, pb)
                         validator = getattr(self.risk, "validate_entry", None)
                         if validator:
                             validator(t, sb, pb)
@@ -1512,8 +1571,9 @@ class MarketSnipeEngine:
             o.timings['pre_wire_wait_ms'] = (sent_ns - submit_started_ns) // 1_000_000
             if spot:
                 o.timings.update(t.request_timings)
-                if t.last_wire_ns is not None:
-                    o.timings['probe_interval_ms'] = (sent_ns - t.last_wire_ns) // 1_000_000
+                if t.last_inventory_wire_ns is not None:
+                    o.timings['probe_interval_ms'] = (sent_ns - t.last_inventory_wire_ns) // 1_000_000
+                    t.last_inventory_wire_ns = None
                 if t.last_spot_terminal_ns is not None:
                     o.timings['burst_gap_ms'] = (sent_ns - t.last_spot_terminal_ns) // 1_000_000
                     t.last_spot_terminal_ns = None
@@ -1934,6 +1994,7 @@ class MarketSnipeEngine:
                         continue
                     if inventory_exhausted(exc):
                         t.next_batch = INITIAL_BATCH
+                        t.last_inventory_wire_ns = t.last_wire_ns
                         t.last_spot_terminal_ns = None
                         await self._settle_and_release_before_wait(t)
                         if t.control != "run" or t.hedge_failed:
