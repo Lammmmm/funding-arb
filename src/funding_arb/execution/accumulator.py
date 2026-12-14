@@ -106,6 +106,9 @@ class ExposureAccumulator:
         self._unwind_signed_base: Decimal = Decimal("0")
         self._gross_maker_filled_base: Decimal = Decimal("0")
         self._maker_filled_notional_usdt: Decimal = Decimal("0")
+        self._gross_taker_filled_base: Decimal = Decimal("0")
+        self._taker_filled_notional_usdt: Decimal = Decimal("0")
+        self._taker_filled_by_client: dict[str, Decimal] = {}
         self._total_fees_by_ccy: dict[str, Decimal] = {}
 
         # client_order_id -> InFlightHedgeLock
@@ -128,26 +131,12 @@ class ExposureAccumulator:
     @property
     def gross_taker_filled_base(self) -> Decimal:
         """Total cumulative gross base quantity filled on the Taker hedge leg."""
-        return sum(
-            (
-                entry.applied_qty_base
-                for entry in self._orders.values()
-                if entry.purpose == OrderPurpose.TAKER
-            ),
-            Decimal("0"),
-        )
+        return self._gross_taker_filled_base
 
     @property
     def taker_filled_notional_usdt(self) -> Decimal:
         """Total cumulative Taker filled notional in quote currency (USDT)."""
-        return sum(
-            (
-                entry.applied_notional_usdt
-                for entry in self._orders.values()
-                if entry.purpose == OrderPurpose.TAKER
-            ),
-            Decimal("0"),
-        )
+        return self._taker_filled_notional_usdt
 
     @property
     def total_fees_by_ccy(self) -> dict[str, Decimal]:
@@ -291,6 +280,7 @@ class ExposureAccumulator:
         client_order_id: str,
         entry: _OrderAccounting,
         *,
+        order_key: OrderKey,
         event_ts_ms: int,
         event_price: Decimal,
     ) -> Decimal:
@@ -300,6 +290,14 @@ class ExposureAccumulator:
         delta_qty = eff_qty - entry.applied_qty_base
         delta_net = eff_net - entry.applied_net_delta_base
         delta_notional = eff_notional - entry.applied_notional_usdt
+        if entry.purpose == OrderPurpose.TAKER:
+            # Use the same effective-order deltas as inventory accounting, so
+            # REST watermarks and duplicate/late native fills never double count.
+            self._gross_taker_filled_base += delta_qty
+            self._taker_filled_notional_usdt += delta_notional
+            self._taker_filled_by_client[order_key[0]] = (
+                self._taker_filled_by_client.get(order_key[0], Decimal("0")) + delta_qty
+            )
 
         for ccy in set(entry.applied_fees_by_ccy) | set(eff_fees):
             diff_fee = eff_fees.get(ccy, Decimal("0")) - entry.applied_fees_by_ccy.get(
@@ -406,6 +404,7 @@ class ExposureAccumulator:
         delta_net = self._apply_order_diff(
             fill.client_order_id,
             entry,
+            order_key=order_key,
             event_ts_ms=fill.ts_ms,
             event_price=fill.fill_price,
         )
@@ -461,6 +460,7 @@ class ExposureAccumulator:
         self._apply_order_diff(
             order.client_order_id,
             entry,
+            order_key=order_key,
             event_ts_ms=order.updated_ts_ms,
             event_price=ref_px,
         )
@@ -479,10 +479,7 @@ class ExposureAccumulator:
         if qty_base <= Decimal("0"):
             return
         locked_ts = ts_ms if ts_ms is not None else now_ms()
-        already_filled = Decimal("0")
-        for (cid, _, _), entry in self._orders.items():
-            if cid == client_order_id and entry.purpose == OrderPurpose.TAKER:
-                already_filled += entry.applied_qty_base
+        already_filled = self._taker_filled_by_client.get(client_order_id, Decimal("0"))
         rem = qty_base - already_filled
         if rem <= Decimal("0"):
             self._in_flight_taker.pop(client_order_id, None)

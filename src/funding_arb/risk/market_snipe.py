@@ -7,6 +7,7 @@ batch's spot and perp legs settle.
 """
 
 import asyncio
+import time
 from decimal import Decimal
 from typing import Any
 
@@ -178,9 +179,26 @@ class MarketSnipeRisk:
         _, _, baseline, _, _ = self._unpack_frame(entry)
         return t.spot_notional > baseline
 
+    async def prepare_retry(self, t, remaining_ms: int):
+        """Refresh an idle frame before it crosses its TTL during a known wait.
+
+        No validity window is extended. Sampling still uses the same account
+        fence, revision/watermark checks and unsettled-order protection.
+        """
+        ok, unpacked = self._is_hot_frame_valid(t, allow_stale_collected_idle=True)
+        if not ok or t.task_id not in self._fitted_tasks:
+            return
+        f, _, baseline, collected, _ = unpacked
+        if t.spot_notional > baseline or t.pending or t.acc.in_flight_hedge_qty_base:
+            return
+        horizon = now_ms() + max(0, remaining_ms) + 50
+        if horizon > min(collected + IDLE_REFRESH_MS, f.ts_ms + 20000):
+            f, _, _ = await self._frame(t, force=True)
+            t.entry_fee_rate = max(ZERO, next(c for c in f.coins if c.symbol == t.ccy).fee)
+
     async def prepare(self, t):
         # Fast path: task already completed initial leverage fitting and holds a warm frame.
-        # Refresh only if idle (>10s since last sample) with no open orders or burst fills.
+        # Refresh only if idle past IDLE_REFRESH_MS, without open orders or burst fills.
         ok, unpacked = self._is_hot_frame_valid(t, allow_stale_collected_idle=True)
         if ok and t.task_id in self._fitted_tasks:
             f, usd, baseline, collected, _ = unpacked
@@ -348,6 +366,7 @@ class MarketSnipeRisk:
         if ok:
             f, usd, baseline, _, _ = unpacked
             return f, usd, baseline
+        sample_started_ns = time.monotonic_ns()
         # Refresh only after accepted orders settle. A hedge in progress is never
         # cancelled merely to obtain a prettier account snapshot.
         deadline = now_ms() + 15000
@@ -381,6 +400,8 @@ class MarketSnipeRisk:
         if not 0 <= now_ms() - f.ts_ms <= 20000:
             raise AdmissionDenied("V2 账户资料采集耗时过长，快照已过期，未发送订单")
         self._frames[t.task_id] = (f, usd, committed, now_ms(), pre_rev)
+        if hasattr(t, 'timings'):
+            t.timings['account_sample_ms'] = (time.monotonic_ns() - sample_started_ns) // 1_000_000
         t.rates.update(
             funding_rate_pct=str(funding.funding_rate * 100),
             funding_interval_hours=str(funding.interval_hours),

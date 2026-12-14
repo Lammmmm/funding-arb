@@ -1672,13 +1672,16 @@ async def test_startup_allowance_survives_hours_of_retries_without_account_resam
     engine._wait = wait
     await engine.control(t.task_id, "start")
     snap = await finish_task(engine, t)
-    assert read.await_count >= 2
+    # A pause received during the inventory wait aborts before another account
+    # read. Otherwise the hour-old frame must be refreshed before admission.
+    assert read.await_count >= (1 if revoke else 2)
     assert gate.evaluate_open_risk.await_count == 0
     if revoke:
         assert snap["status"] == "paused" and "暂停" in snap["failure_reason"]
         assert len(gw.requests) == (0 if thin_first else 1) and t.spot_notional == 0
     else:
-        assert waits == [100] * (4 if thin_first else 2)
+        assert len(waits) == (4 if thin_first else 2)
+        assert all(0 <= wait <= 100 for wait in waits)
         assert t.depth_wait_count == (2 if thin_first else 0)
         assert snap["status"] == "completed", snap
         assert t.spot_notional == t.hedged_notional == 1800

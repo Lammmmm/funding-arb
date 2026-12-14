@@ -699,3 +699,410 @@ async def test_release_unfilled_and_settled_inflight_resets_ui_reserved_usdt(tmp
     assert task.rates['inflight_reserved_usdt'] == '0'
     assert ledger.other_reserved_usd() == D('0')
     ledger.unlock_executor(task.task_id)
+
+
+async def real_pipeline(tmp_path, monkeypatch, target='7500'):
+    """Actual app blocked-provider closures, V2 adapter and two real SQLite stores.
+
+    Only the exchange is simulated: read_frame parses full endpoint fixtures;
+    OrderState/FillEvent carry native IDs and update both exchange positions.
+    """
+    from types import SimpleNamespace
+    from test_market_snipe import FakeGateway
+    from test_okx_v2_non_margin_coin import _gateway
+    from funding_arb.config.loader import ExchangeCredentials
+    from funding_arb.core.enums import Environment, VenueId
+    from funding_arb.core.types import now_ms
+    from funding_arb.execution.market_snipe import MarketSnipeRequest
+    from funding_arb.risk.v2 import RiskPolicy
+    from funding_arb.server.app import create_app
+
+    app = create_app(
+        venues=[VenueId.OKX], server_envs={VenueId.OKX: Environment.LIVE},
+        db_path=tmp_path / 'app.sqlite', dashboard_token='offline-test',
+        credentials_provider=lambda: ExchangeCredentials('', '', '', simulated=False),
+    )
+    rt = app.state.runtimes[VenueId.OKX]
+    engine = rt.market_snipe
+    engine.alert = engine.on_change = None
+    engine.confirmation_timeout_ms = 2000
+    engine.risk.ledger.save(RiskPolicy(concentration_pct=100))
+    gw = FakeGateway()
+    calls = []
+    # The wrapper records each request exactly once; the reused raw fixture
+    # has its own internal call list.
+    raw = _gateway(['SOL'], []).http.get
+
+    async def get(path, params=None, auth=False):
+        params = params or {}
+        p = path.removeprefix('/api/v5/')
+        calls.append((p, dict(params)))
+        if p == 'account/interest-limits':
+            return [{'records': [{'ccy': 'SOL', 'rate': '0.000001',
+                                  'loanQuota': '100000', 'usedLmt': '0',
+                                  'surplusLmt': '100000'}]}]
+        if p == 'account/leverage-info':
+            return [{'lever': '10'}]
+        if p == 'public/position-tiers':
+            return [{'tier': '1', 'minSz': '0', 'maxSz': '1000000',
+                     'mmr': '0.02', 'imr': '0.1', 'maxLever': '10'}]
+        rows = await raw(path, params, auth)
+        for row in rows:
+            if 'ts' in row:
+                row['ts'] = str(now_ms())
+            if p == 'account/balance':
+                row.update(uTime=str(now_ms()), adjEq='100000', availEq='100000')
+                row['details'][0].update(cashBal='100000', availBal='100000')
+            if p == 'market/index-tickers' and params['instId'] != 'USDT-USD':
+                row['idxPx'] = '100'
+            if p == 'public/mark-price':
+                row['markPx'] = '100'
+            if p == 'public/discount-rate-interest-free-quota':
+                row['ccy'] = 'SOL'
+            if p == 'public/instruments' and params.get('instType') == 'SWAP':
+                row['ctValCcy'] = 'SOL'
+            if p == 'public/funding-rate':
+                row['fundingRate'] = '-0.001'
+        return rows
+
+    gw.http = SimpleNamespace(get=get)
+
+    async def funding(*args):
+        return SimpleNamespace(funding_rate=D('-0.001'), interval_hours=D('8'))
+
+    gw.get_funding_snapshot = funding
+
+    async def provider():
+        return gw
+
+    engine.gateway_provider = provider
+    await engine.initialize()
+    snap = await engine.create(MarketSnipeRequest(
+        ccy='SOL', target_notional_usdt=D(target), auto_fit_leverage=False,
+    ))
+    return engine, gw, engine.tasks[snap['task_id']], calls
+
+
+def add_rejected_history(task, count):
+    import hashlib
+    from dataclasses import replace
+    from funding_arb.core.enums import OrderType, VenueId
+    from funding_arb.core.types import OrderRequest
+    from funding_arb.execution.market_snipe import MarketOrder
+    req = OrderRequest('old', VenueId.OKX, task.spot_symbol, InstrumentType.MARGIN,
+                       OrderSide.SELL, OrderType.MARKET, D('5'))
+    prefix = 'ms' + hashlib.sha256(task.task_id.encode()).hexdigest()[:18] + 's'
+    for n in range(count):
+        order = MarketOrder(task.task_id, replace(req, client_order_id=f'{prefix}{n + 1:x}'),
+                            D('500'), unknown=False, rejected=True)
+        task.orders[order.request.client_order_id] = order
+    task.sequence = max(task.sequence, count)
+    if hasattr(task, 'rebuild_order_indexes'):
+        task.rebuild_order_indexes()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('history_count', [0, 150000, 500000])
+async def test_production_blocked_chain_large_history_burst(tmp_path, monkeypatch, history_count):
+    import gc
+    import time
+    from funding_arb.execution.market_snipe import MarketTask, MarketSnipeRequest
+    gc.collect()
+    engine, gw, task, calls = await real_pipeline(tmp_path, monkeypatch)
+    old = MarketTask(MarketSnipeRequest(ccy='ETH', target_notional_usdt=D('500')))
+    old.status = 'stopped'
+    # Total history spans an inactive and a running task; avoid duplicating a
+    # million heavyweight order objects on small CI/VPS machines.
+    add_rejected_history(old, history_count // 2)
+    engine.tasks[old.task_id] = old
+    add_rejected_history(task, history_count - history_count // 2)
+    if history_count == 150000:
+        # Include the production-sized SQLite table and its real primary-key
+        # index, not just an in-memory historical dictionary.
+        for historical in (old, task):
+            await engine.store.put('tasks', historical.task_id, historical.payload())
+            rows = []
+            for cid, order in historical.orders.items():
+                rows.append(('orders', historical.task_id, order.payload(), cid))
+                if len(rows) == 512:
+                    await engine.store.put_many(rows)
+                    rows.clear()
+            if rows:
+                await engine.store.put_many(rows)
+    original_place = gw.place_order
+    first_reads = None
+    wire = []
+
+    async def place(req, **kwargs):
+        nonlocal first_reads
+        if req.side == OrderSide.SELL:
+            if first_reads is None:
+                first_reads = len(calls)
+            wire.append(time.monotonic_ns())
+        return await original_place(req, **kwargs)
+
+    gw.place_order = place
+    try:
+        await engine.control(task.task_id, 'start')
+        snap = await finish_task(engine, task)
+        assert snap['status'] == 'completed', snap
+        assert [r.market_quote_notional_usdt for r in gw.requests if r.side == OrderSide.SELL] == list(map(D, [500, 1000, 2000, 4000]))
+        # Complete real read_frame runs only before the burst, not per batch.
+        assert len(calls) == first_reads
+        assert any(path.endswith('account/balance') for path, _ in calls)
+        assert wire[-1] - wire[0] < 1_000_000_000
+        entries = [o for o in task.orders.values() if not o.rejected and o.request.side == OrderSide.SELL]
+        assert max(o.timings['burst_gap_ms'] for o in entries[1:]) < 50
+        assert all(o.audited for o in entries)
+        assert gw.spot + gw.perp == 0
+        assert not engine.reconcile_blocked and not task.pending
+        assert task.successes == 4
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('interval_ms, misses', [(100, 100), (1000, 100)])
+async def test_actual_inventory_deadlines_with_real_risk_and_sqlite(tmp_path, monkeypatch, interval_ms, misses):
+    import time
+    from funding_arb.core.exceptions import GatewayError
+    engine, gw, task, calls = await real_pipeline(tmp_path, monkeypatch, '500')
+    task.request = task.request.model_copy(update={'retry_interval_ms': interval_ms})
+    gw.fail_spot_at = {n: GatewayError("platform's loan quota is insufficient", code='51008')
+                       for n in range(1, misses + 1)}
+    original = gw.place_order
+    wire = []
+
+    async def place(req, **kwargs):
+        if req.side == OrderSide.SELL:
+            wire.append(time.monotonic_ns())
+        return await original(req, **kwargs)
+
+    gw.place_order = place
+    try:
+        await engine.control(task.task_id, 'start')
+        await asyncio.wait_for(task.runner, misses * interval_ms / 1000 + 30)
+        assert task.status == 'completed', task.snapshot()
+        intervals = [(b - a) / 1_000_000 for a, b in zip(wire, wire[1:])]
+        assert len(intervals) == misses
+        assert min(intervals) >= interval_ms - 1
+        assert sorted(intervals)[len(intervals) // 2] < interval_ms + 30
+        assert max(intervals) < interval_ms + 300
+        assert len({r.client_order_id for r in gw.requests}) == len(gw.requests)
+        assert all(r.market_quote_notional_usdt == 500 for r in gw.requests if r.side == OrderSide.SELL)
+        balance_reads = sum(path.endswith('account/balance') for path, _ in calls)
+        assert balance_reads >= (4 if interval_ms == 1000 else 2)
+        assert balance_reads < 30  # Crosses 15s refreshes without a request storm.
+        assert engine.risk.ledger.other_reserved_usd() == 0
+        assert not task.pending and gw.spot + gw.perp == 0
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ws_terminal_during_slow_rest_lookup_advances_immediately(tmp_path):
+    engine, gw, task, _ = await setup(tmp_path, '1500')
+    gw.hold_spot.clear()
+    lookup_started, lookup_cancelled = asyncio.Event(), asyncio.Event()
+
+    async def slow_lookup(*args, **kwargs):
+        lookup_started.set()
+        try:
+            await asyncio.sleep(10)
+        finally:
+            lookup_cancelled.set()
+
+    gw.get_order = slow_lookup
+    try:
+        await engine.control(task.task_id, 'start')
+        await asyncio.wait_for(lookup_started.wait(), 1)
+        gw.hold_spot.set()
+        await asyncio.wait_for(task.runner, .5)
+        assert task.status == 'completed' and lookup_cancelled.is_set()
+        assert task.successes == 2 and not task.pending
+    finally:
+        gw.hold_spot.set()
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_depth_event_resumes_burst_without_inventory_sleep(tmp_path):
+    import time
+    from dataclasses import replace
+    from funding_arb.core.types import OrderBookSnapshot, now_ms
+    engine, gw, task, _ = await setup(tmp_path, '1500')
+    task.request = task.request.model_copy(update={'retry_interval_ms': 1000})
+    cached = gw.get_cached_orderbook
+    ready = False
+
+    def book(*args, **kwargs):
+        b = cached(*args, **kwargs)
+        return replace(b, ts_ms=now_ms() - 5000) if (
+            args[1] == InstrumentType.MARGIN and task.successes and not ready
+        ) else b
+
+    gw.get_cached_orderbook = book
+    try:
+        await engine.control(task.task_id, 'start')
+        async with asyncio.timeout(2):
+            while task.status != 'waiting_depth':
+                await asyncio.sleep(.001)
+        assert task.next_batch == 1000
+        started = time.monotonic_ns()
+        ready = True
+        fresh = cached(task.spot_symbol, InstrumentType.MARGIN)
+        assert isinstance(fresh, OrderBookSnapshot)
+        await gw.event_bus.publish(fresh)
+        await asyncio.wait_for(task.runner, .4)
+        assert (time.monotonic_ns() - started) / 1_000_000 < 250
+        assert task.status == 'completed'
+        assert [r.market_quote_notional_usdt for r in gw.requests if r.side == OrderSide.SELL] == [500, 1000]
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_order_indexes_track_unknown_rejection_audit_and_duplicate_terminal(tmp_path):
+    from dataclasses import replace
+    from funding_arb.core.enums import OrderStatus, OrderType, VenueId
+    from funding_arb.core.types import OrderRequest, OrderState
+    from funding_arb.execution.market_snipe import MarketOrder
+    engine, _, task, _ = await setup(tmp_path)
+    req = OrderRequest('ms' + '0' * 18 + 's1', VenueId.OKX, task.spot_symbol,
+                       InstrumentType.MARGIN, OrderSide.SELL, OrderType.MARKET, D(5))
+    order = MarketOrder(task.task_id, req, D(500))
+    task.track_order(order)
+    task.status = 'stopped'
+    try:
+        assert task.pending == [order] and engine.reconcile_blocked
+        order.unknown, order.rejected = False, True
+        assert not task.pending and not task.unaudited and not engine.reconcile_blocked
+        order.rejected, order.unknown = False, True
+        assert task.pending == [order] and engine.reconcile_blocked
+        state = OrderState(req.client_order_id, 'native1', req.venue, req.symbol,
+                           req.inst_type, req.side, req.order_type, None, D(5),
+                           filled_qty_base=D(5), avg_fill_price=D(100), status=OrderStatus.FILLED)
+        engine._account_order(task, order, state)
+        engine._account_order(task, order, replace(state))
+        assert task.successes == 1 and not task.pending and task.unaudited == [order]
+        order.audited = True
+        assert not task.unaudited
+        task.rebuild_order_indexes()
+        assert task.successes == 1 and not task.pending
+    finally:
+        # No exchange was involved; prevent a fake audit fetch in this unit case.
+        while not engine._audit.empty():
+            engine._audit.get_nowait()
+            engine._audit.task_done()
+        await engine.shutdown()
+
+
+def test_filled_history_snapshot_and_hedge_lock_use_incremental_totals():
+    from funding_arb.core.enums import LegRole, LegType, OrderStatus, OrderType, VenueId
+    from funding_arb.core.types import FillEvent, OrderRequest, OrderState
+    from funding_arb.execution.market_snipe import MarketOrder, MarketTask, MarketSnipeRequest
+
+    class NoScan(dict):
+        def values(self):
+            raise AssertionError('Historical values scanned on live path')
+
+        def items(self):
+            raise AssertionError('Historical items scanned on live path')
+
+    task = MarketTask(MarketSnipeRequest(ccy='SOL', target_notional_usdt=D('50000')))
+    for n in range(2000):
+        cid = f'hedge{n}'
+        state = OrderState(cid, f'ex{n}', VenueId.OKX, task.perp_symbol,
+                           InstrumentType.PERP, OrderSide.BUY, OrderType.MARKET,
+                           None, D('.1'), filled_qty_base=D('.1'),
+                           avg_fill_price=D(100), status=OrderStatus.FILLED)
+        task.acc.apply_order_snapshot(state, leg_type=LegType.PERP, leg_role=LegRole.TAKER)
+        req = OrderRequest(cid, VenueId.OKX, task.perp_symbol, InstrumentType.PERP,
+                           OrderSide.BUY, OrderType.MARKET, D('.1'))
+        task.track_order(MarketOrder(task.task_id, req, D(0), state=state,
+                                     unknown=False, audited=True))
+    task.orders = NoScan(task.orders)
+    task.acc._orders = NoScan(task.acc._orders)
+    assert task.snapshot()['perp_filled_base'] == '200.0'
+    assert task.acc.taker_filled_notional_usdt == D(20000)
+    task.acc.lock_in_flight_hedge('hedge1999', D('.2'))
+    assert task.acc.in_flight_hedge_qty_base == D('.1')
+    fill = FillEvent('native-fill', 'hedge1999', 'ex1999', VenueId.OKX,
+                     task.perp_symbol, InstrumentType.PERP, LegType.PERP, LegRole.TAKER,
+                     OrderSide.BUY, D(99), D('.1'), D('.001'), 'SOL', False)
+    assert task.acc.record_fill(fill)
+    assert not task.acc.record_fill(fill)
+    # Native evidence replaces, rather than adds to, the prior REST watermark.
+    assert task.acc.gross_taker_filled_base == D(200)
+    assert task.acc.taker_filled_notional_usdt == D('19999.9')
+    assert task.acc.total_fees_by_ccy == {'SOL': D('.001')}
+    assert task.acc.confirmed_net_exposure_base == D('199.999')
+
+
+@pytest.mark.asyncio
+async def test_frequent_thin_book_events_reuse_recent_deep_rest(tmp_path):
+    from dataclasses import replace
+    from funding_arb.core.types import PriceLevel
+    from funding_arb.execution.market_snipe import InsufficientDepth
+    engine, gw, task, _ = await setup(tmp_path, '500')
+    await engine._prepare(task)
+    original = gw.get_cached_orderbook
+    reads = []
+
+    def thin(*args, **kwargs):
+        book = original(*args, **kwargs)
+        return replace(book, bids=(PriceLevel(D(100), D('.01')),),
+                       asks=(PriceLevel(D(100), D('.01')),))
+
+    async def deep(*args, **kwargs):
+        reads.append(args[0])
+        return thin(*args, **kwargs)
+
+    gw.get_cached_orderbook, gw.get_orderbook = thin, deep
+    try:
+        for _ in range(30):
+            await gw.event_bus.publish(thin(task.spot_symbol, InstrumentType.MARGIN))
+            with pytest.raises(InsufficientDepth):
+                await engine._liquid_books(task, budget=D(500))
+        assert reads == [task.spot_symbol, task.perp_symbol]
+        # Fresh sufficient WS depth remains usable immediately, despite the
+        # short REST coalescing window for insufficient deep snapshots.
+        gw.get_cached_orderbook = original
+        task.deep_books.clear()
+        await engine._liquid_books(task, budget=D(500))
+        assert len(reads) == 2
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_idle_account_refresh_is_prepared_inside_inventory_window(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from funding_arb.core.types import now_ms
+    engine, gw, task, calls = await real_pipeline(tmp_path, monkeypatch, '500')
+    risk = engine.risk
+    risk.acquire_task(task)
+    try:
+        await engine._prepare(task)
+        await risk.prepare(task)
+        f, usd, baseline, _, rev = risk._frames[task.task_id]
+        old_stamp = now_ms() - 14500
+        risk._frames[task.task_id] = (
+            replace(f, ts_ms=old_stamp, balance_ts=old_stamp),
+            usd, baseline, old_stamp, rev,
+        )
+        reads = len(calls)
+        await risk.prepare_retry(task, 1000)
+        assert len(calls) > reads
+        assert now_ms() - risk._frames[task.task_id][0].ts_ms < 1000
+        assert not gw.requests and not task.pending
+        reads = len(calls)
+        await risk.prepare(task)
+        assert len(calls) == reads
+        # A settled-frame baseline cannot be refreshed across actual burst fills.
+        task.acc._maker_filled_notional_usdt = D(500)
+        await risk.prepare_retry(task, 20000)
+        assert len(calls) == reads
+    finally:
+        risk.ledger.unlock_executor(task.task_id)
+        await engine.shutdown()

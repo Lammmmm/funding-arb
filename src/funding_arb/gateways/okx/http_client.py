@@ -3,6 +3,7 @@
 import base64
 import asyncio
 from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -40,6 +41,10 @@ from funding_arb.gateways.okx.rate_limiter import (
     build_identity_key,
     classify_okx_endpoint_bucket,
 )
+
+# Optional, task-local counters for a market-snipe admission. Other callers pay
+# only the context lookup and never share counters across concurrent tasks.
+request_timings: ContextVar[dict[str, int] | None] = ContextVar('okx_request_timings', default=None)
 
 
 def utc_iso_timestamp() -> str:
@@ -249,6 +254,9 @@ class OkxHttpClient:
         require_data_list: bool = False,
     ) -> list[dict[str, Any]]:
         """Send an HTTP request, sign if `auth=True`, validate OKX response envelope, and return `data`."""
+        metrics = request_timings.get()
+        if metrics is not None and method.upper() == 'GET':
+            metrics['rest_requests'] = metrics.get('rest_requests', 0) + 1
         if self._client is None:
             await self.connect()
         assert self._client is not None
@@ -264,15 +272,22 @@ class OkxHttpClient:
         bucket = classify_okx_endpoint_bucket(method, path)
         uid = (self._main_uid or self._uid) if bucket == "spot_manual_borrow_repay" else self._uid
         identity_key = build_identity_key(auth=auth, api_key=self.credentials.api_key, uid=uid)
+        limiter_started_ns = time.monotonic_ns()
         if self.rate_limiter is not None:
             await self.rate_limiter.acquire(bucket, identity_key)
+        send_timings = getattr(before_send, 'timings', None)
+        if send_timings is not None:
+            send_timings['http_rate_limit_ms'] = (time.monotonic_ns() - limiter_started_ns) // 1_000_000
 
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if self.credentials.simulated:
             headers["x-simulated-trading"] = "1"
 
         if auth:
+            sync_started_ns = time.monotonic_ns()
             await self.sync_time()
+            if send_timings is not None:
+                send_timings['http_time_sync_ms'] = (time.monotonic_ns() - sync_started_ns) // 1_000_000
             ts = self._timestamp_provider()
             headers["OK-ACCESS-KEY"] = self.credentials.api_key
             headers["OK-ACCESS-SIGN"] = sign_okx_request(

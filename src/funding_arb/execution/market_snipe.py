@@ -7,7 +7,10 @@ by its original client ID and is never resubmitted under a new ID.
 
 import asyncio
 import hashlib
+import heapq
 import re
+import time
+from collections import deque
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
@@ -32,9 +35,10 @@ from funding_arb.core.enums import (
 )
 from funding_arb.core.exceptions import GatewayError, ReconciliationPendingError, StaleMarketDataError
 from funding_arb.core.precision import base_qty_to_exchange_size
-from funding_arb.core.types import FillEvent, OrderRequest, OrderState, now_ms
+from funding_arb.core.types import FillEvent, OrderBookSnapshot, OrderRequest, OrderState, now_ms
 from funding_arb.execution.accumulator import ExposureAccumulator
 from funding_arb.gateways.okx.order_evidence import verify_empty_entry
+from funding_arb.gateways.okx.http_client import request_timings
 from funding_arb.storage.market_snipe import MarketSnipeStore
 
 D = Decimal
@@ -135,6 +139,14 @@ class MarketOrder:
     timings: dict[str, int] = field(default_factory=dict)
     reconciliation: dict = field(default_factory=dict)
     terminal_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    _on_change: Any = field(default=None, repr=False, compare=False)
+
+    def __setattr__(self, name, value):
+        object.__setattr__(self, name, value)
+        if name in {'state', 'unknown', 'rejected', 'audited'}:
+            callback = getattr(self, '_on_change', None)
+            if callback is not None:
+                callback(self)
 
     @property
     def pending(self):
@@ -186,8 +198,16 @@ class MarketTask:
         self.ref_price = ZERO
         self.entry_fee_rate = ZERO
         self.deep_books: dict = {}
+        self._deep_book_fetches: dict = {}
         self.rates: dict = {}
         self.orders: dict[str, MarketOrder] = {}
+        self._pending_orders: dict[str, MarketOrder] = {}
+        self._unaudited_orders: dict[str, MarketOrder] = {}
+        self._accepted_ids: set[str] = set()
+        self._successful_ids: set[str] = set()
+        self._entry_prices: dict[str, Decimal] = {}
+        self._entry_price_heap: list = []
+        self._indexed_order_count = 0
         self.acc = ExposureAccumulator(self.ccy, OrderSide.BUY, HedgingConfig())
         self.changed = asyncio.Event()
         self.hedge_ready = asyncio.Event()
@@ -205,6 +225,68 @@ class MarketTask:
         self.depth_wait_count = 0
         self.last_depth_wait_ts_ms: int | None = None
         self.next_retry_ts_ms: int | None = None
+        self.book_changed = asyncio.Event()
+        self.last_wire_ns: int | None = None
+        self.retry_deadline_ns: int | None = None
+        self.last_spot_terminal_ns: int | None = None
+        self.hedge_ready_ns: int | None = None
+        self.wire_history: deque = deque()
+        self.timings: dict[str, int | str] = {}
+        self.request_timings: dict[str, int] = {}
+
+    def track_order(self, order):
+        """Update small live indexes at every order transition; retain all audit history."""
+        self._ensure_order_indexes()
+        cid = order.request.client_order_id
+        self.orders[cid] = order
+        order._on_change = self.track_order
+        for index, keep in (
+            (self._pending_orders, order.pending),
+            (self._unaudited_orders, not order.rejected and not order.audited),
+        ):
+            if keep:
+                index[cid] = order
+            else:
+                index.pop(cid, None)
+        for index, keep in (
+            (self._accepted_ids, not order.rejected),
+            (self._successful_ids, order.request.side == OrderSide.SELL
+             and order.state is not None and order.state.status == OrderStatus.FILLED),
+        ):
+            if keep:
+                index.add(cid)
+            else:
+                index.discard(cid)
+        self.successes = len(self._successful_ids)
+        if (order.request.side == OrderSide.SELL and order.state
+                and order.state.filled_qty_base > ZERO):
+            price = order.state.avg_fill_price
+            if price is not None and self._entry_prices.get(cid) != price:
+                self._entry_prices[cid] = price
+                heapq.heappush(self._entry_price_heap, (-price, cid))
+        self._indexed_order_count = len(self.orders)
+
+    def rebuild_order_indexes(self):
+        self._indexed_order_count = len(self.orders)
+        self._pending_orders.clear()
+        self._unaudited_orders.clear()
+        self._accepted_ids.clear()
+        self._successful_ids.clear()
+        self._entry_prices.clear()
+        self._entry_price_heap.clear()
+        for order in self.orders.values():
+            self.track_order(order)
+        self._indexed_order_count = len(self.orders)
+
+    def _ensure_order_indexes(self):
+        # Compatibility for bulk imports. Production inserts use track_order.
+        if len(self.orders) != self._indexed_order_count:
+            self.rebuild_order_indexes()
+
+    @property
+    def unaudited(self):
+        self._ensure_order_indexes()
+        return [o for o in self._unaudited_orders.values() if not o.rejected and not o.audited]
 
     def set_phase(self, message):
         if self.preparation_stage != message:
@@ -229,14 +311,15 @@ class MarketTask:
 
     @property
     def pending(self):
-        return [o for o in self.orders.values() if o.pending]
+        self._ensure_order_indexes()
+        return [o for o in self._pending_orders.values() if o.pending]
 
     @property
     def can_edit_parameters(self):
         if (self.status not in {"draft", "paused"} or self.control != "pause"
                 or (self.runner is not None and not self.runner.done())
                 or self.pending or self.hedge_failed or self.acc.in_flight_hedge_qty_base
-                or any(not o.rejected and not o.audited for o in self.orders.values())):
+                or self.unaudited):
             return False
         exposure = abs(self.acc.confirmed_net_exposure_base)
         if exposure == ZERO:
@@ -291,6 +374,9 @@ class MarketTask:
             depth_wait_count=self.depth_wait_count,
             last_depth_wait_ts_ms=self.last_depth_wait_ts_ms,
             next_retry_ts_ms=self.next_retry_ts_ms,
+            timings=self.timings.copy(),
+            wire_attempts_last_minute=sum(ns >= time.monotonic_ns() - 60_000_000_000
+                                          for ns in self.wire_history),
             control=self.control,
             can_edit_parameters=self.can_edit_parameters,
             target_notional_usdt=str(self.request.target_notional_usdt),
@@ -381,13 +467,14 @@ class MarketSnipeEngine:
                 or (
                     t.status == "reconciling"
                     and (
-                        any(not o.rejected for o in t.orders.values())
+                        bool(t._accepted_ids)
                         or t.acc.gross_maker_filled_base > ZERO
                         or t.acc.gross_taker_filled_base > ZERO
                     )
                 )
                 or (
                     t.perp_meta is not None
+                    and t.acc.confirmed_net_exposure_base != ZERO
                     and base_qty_to_exchange_size(
                         abs(t.acc.confirmed_net_exposure_base),
                         t.perp_meta,
@@ -456,7 +543,7 @@ class MarketSnipeEngine:
                 timings=row.get('timings', {}),
                 reconciliation=row.get('reconciliation', {}),
             )
-            t.orders[order.request.client_order_id] = order
+            t.track_order(order)
             # Background snapshots can lag a durable order intent. Recover the
             # sequence from every order ID as well, so a restart never reuses it.
             t.sequence = max(t.sequence, int(order.request.client_order_id[21:], 16))
@@ -712,10 +799,8 @@ class MarketSnipeEngine:
             await self._audit.join()
             # Success counts are evidence-derived, including an entry whose runner
             # stopped before incrementing its old loop-local counter.
-            t.successes = sum(
-                o.request.side == OrderSide.SELL and o.state is not None
-                and o.state.status == OrderStatus.FILLED for o in t.orders.values()
-            )
+            t._ensure_order_indexes()
+            t.successes = len(t._successful_ids)
             await self._books(t)
             if t.spot_notional > t.request.target_notional_usdt + self._quote_rounding_tolerance(t):
                 raise ValueError("成交本金超出交易粒度允许的尾差，需核对")
@@ -1022,6 +1107,7 @@ class MarketSnipeEngine:
             return
         if o.state and o.state.status.is_terminal and not state.status.is_terminal:
             return
+        first_terminal = not o.terminal_event.is_set()
         o.state = replace(state, inst_type=o.request.inst_type)
         o.unknown = False
         if self._initialized and state.filled_qty_base > ZERO:
@@ -1030,12 +1116,9 @@ class MarketSnipeEngine:
             if self._initialized:
                 o.timings.setdefault('terminal_seen_ts_ms', now_ms())
             o.terminal_event.set()
-            if o.request.side == OrderSide.SELL:
-                t.successes = sum(
-                    entry.request.side == OrderSide.SELL and entry.state is not None
-                    and entry.state.status == OrderStatus.FILLED
-                    for entry in t.orders.values()
-                )
+            if self._initialized and first_terminal and o.request.side == OrderSide.SELL:
+                if state.status == OrderStatus.FILLED:
+                    t.last_spot_terminal_ns = time.monotonic_ns()
         role = LegRole.MAKER if o.request.side == OrderSide.SELL else LegRole.TAKER
         leg = LegType.SPOT if role == LegRole.MAKER else LegType.PERP
         t.acc.apply_order_snapshot(o.state, leg_type=leg, leg_role=role)
@@ -1050,7 +1133,7 @@ class MarketSnipeEngine:
                 # entries synchronously on that first explicit failure event.
                 self._fail_hedge(t, "永续市价单未完整成交，停止后续抢币")
         t.activity_version += 1
-        t.hedge_ready.set()
+        self._wake_hedger(t)
         self._notify(t)
         if self._initialized and state.status.is_terminal:
             # The runner can drain and cancel the hedge coroutine before its
@@ -1084,13 +1167,25 @@ class MarketSnipeEngine:
                     dict(task_id=t.task_id, fill=asdict(fill)),
                     "|".join(map(str, fill.dedup_key)),
                 )
-            t.hedge_ready.set()
+            self._wake_hedger(t)
             self._notify(t)
+
+    @staticmethod
+    def _wake_hedger(t):
+        need = max(ZERO, -t.acc.projected_unhedged_signed_base)
+        if t.hedge_ready_ns is None and need > ZERO and t.perp_meta is not None:
+            _, executable = base_qty_to_exchange_size(
+                need, t.perp_meta, strict_min_check=False, ref_price=t.ref_price
+            )
+            if executable > ZERO:
+                t.hedge_ready_ns = time.monotonic_ns()
+        t.hedge_ready.set()
 
     def _on_order(self, state):
         for t in self.tasks.values():
             o = t.orders.get(state.client_order_id)
             if o is not None:
+                o.timings['ws_order_age_ms'] = max(0, now_ms() - state.updated_ts_ms)
                 self._account_order(t, o, state)
                 self._queue("orders", t, o.payload(), state.client_order_id)
                 return
@@ -1098,8 +1193,16 @@ class MarketSnipeEngine:
     def _on_fill(self, fill):
         for t in self.tasks.values():
             if fill.client_order_id in t.orders:
+                t.orders[fill.client_order_id].timings['ws_fill_age_ms'] = max(0, now_ms() - fill.ts_ms)
                 self._account_fill(t, fill)
                 return
+
+    def _on_book(self, book):
+        for t in self.tasks.values():
+            if book.symbol in {t.spot_symbol, t.perp_symbol}:
+                t.book_changed.set()
+                if t.status == 'waiting_depth':
+                    t.changed.set()
 
     async def _prepare(self, t):
         t.gw = await self.gateway_provider()
@@ -1115,6 +1218,7 @@ class MarketSnipeEngine:
         if id(t.gw) not in self._subscribed:
             t.gw.event_bus.subscribe(OrderState, self._on_order)
             t.gw.event_bus.subscribe(FillEvent, self._on_fill)
+            t.gw.event_bus.subscribe(OrderBookSnapshot, self._on_book)
             self._subscribed.add(id(t.gw))
         instruments = [(t.spot_symbol, InstrumentType.MARGIN), (t.perp_symbol, InstrumentType.PERP)]
         await t.gw.subscribe_market_data(instruments)
@@ -1128,13 +1232,13 @@ class MarketSnipeEngine:
         # Resume reconciles every original ID before permitting another sell.
         for o in list(t.pending):
             await self._confirm(t, o)
-        for o in t.orders.values():
+        for o in t.unaudited:
             if not o.pending and not o.rejected and o.state and not o.audited:
                 self._queue("fetch_fills", t, {}, o.request.client_order_id)
-        if any(not o.rejected and o.state and not o.audited for o in t.orders.values()):
+        if any(o.state for o in t.unaudited):
             t.set_phase("核对原订单真实成交明细")
             await self._audit.join()
-            if any(not o.rejected and not o.audited for o in t.orders.values()):
+            if t.unaudited:
                 raise ValueError("原订单真实成交明细尚未核对完整，未发送新增订单")
         await self.store.put("tasks", t.task_id, t.payload())
 
@@ -1150,18 +1254,28 @@ class MarketSnipeEngine:
         return max(valid, key=lambda b: (len(b.bids) + len(b.asks), b.ts_ms)) if valid else None
 
     async def _books(self, t, *, depth=None):
+        started_ns = time.monotonic_ns()
         async def book(symbol, kind):
             cached = None if depth else self._cached_book(t, symbol, kind)
+            if depth:
+                fetched = t._deep_book_fetches.get((symbol, kind, depth))
+                if (fetched is not None
+                        and time.monotonic_ns() - fetched[0] < 250_000_000
+                        and 0 <= now_ms() - fetched[1].ts_ms <= 1000):
+                    cached = fetched[1]
             if cached is not None:
                 return cached
             result = await t.gw.get_orderbook(symbol, kind, depth=depth or 20)
+            t.timings['book_rest_requests'] = int(t.timings.get('book_rest_requests', 0)) + 1
+            t.deep_books[(symbol, kind)] = result
             if depth:
-                t.deep_books[(symbol, kind)] = result
+                t._deep_book_fetches[(symbol, kind, depth)] = (time.monotonic_ns(), result)
             return result
 
         spot, perp = await asyncio.gather(
             book(t.spot_symbol, InstrumentType.MARGIN), book(t.perp_symbol, InstrumentType.PERP)
         )
+        t.timings['book_read_ms'] = (time.monotonic_ns() - started_ns) // 1_000_000
         if any(not 0 <= now_ms() - b.ts_ms <= 1500 for b in (spot, perp)):
             # A stale public snapshot is a known pre-send wait, not an account
             # or execution failure. The hedge path still treats it as a failure
@@ -1256,21 +1370,33 @@ class MarketSnipeEngine:
         return spot, perp, avg
 
     async def _confirm(self, t, o):
-        deadline = now_ms() + self.confirmation_timeout_ms
-        while o.pending and now_ms() < deadline:
+        deadline = time.monotonic_ns() + self.confirmation_timeout_ms * 1_000_000
+        while o.pending and time.monotonic_ns() < deadline:
             t.changed.clear()
             try:
                 await asyncio.wait_for(t.changed.wait(), timeout=0.1)
             except TimeoutError:
+                if not o.pending:
+                    break
+                query = asyncio.create_task(t.gw.get_order(
+                    o.request.symbol, o.request.inst_type,
+                    client_order_id=o.request.client_order_id,
+                ))
+                terminal = asyncio.create_task(o.terminal_event.wait())
                 try:
-                    state = await t.gw.get_order(
-                        o.request.symbol,
-                        o.request.inst_type,
-                        client_order_id=o.request.client_order_id,
+                    done, _ = await asyncio.wait(
+                        {query, terminal}, return_when=asyncio.FIRST_COMPLETED,
+                        timeout=max(0, (deadline - time.monotonic_ns()) / 1_000_000_000),
                     )
-                    self._account_order(t, o, state)
+                    if query in done and o.pending:
+                        self._account_order(t, o, query.result())
                 except GatewayError as exc:
                     o.error = str(exc)
+                finally:
+                    for job in (query, terminal):
+                        if not job.done():
+                            job.cancel()
+                    await asyncio.gather(query, terminal, return_exceptions=True)
         if o.pending:
             o.unknown = True
             self._queue("orders", t, o.payload(), o.request.client_order_id)
@@ -1284,6 +1410,11 @@ class MarketSnipeEngine:
         return o.state
 
     async def _submit(self, t, *, spot, qty, budget=ZERO, reference_price=ZERO):
+        hedge_trigger_ns = t.hedge_ready_ns if not spot else None
+        if not spot:
+            # This hedge owns the recorded trigger; later spot fills can now
+            # timestamp the next hedge while this intent/HTTP is in flight.
+            t.hedge_ready_ns = None
         t.sequence += 1
         prefix = "ms" + hashlib.sha256(t.task_id.encode()).hexdigest()[:18]
         cid = f"{prefix}{'s' if spot else 'h'}{t.sequence:x}"
@@ -1303,11 +1434,17 @@ class MarketSnipeEngine:
         )
         o = MarketOrder(t.task_id, req, budget)
         o.reference_price = reference_price
-        t.orders[cid] = o
+        t.track_order(o)
         if not spot:
             t.acc.lock_in_flight_hedge(cid, qty)
         # Intent/sequence must survive a crash BEFORE any order is sent.
+        intent_started_ns = time.monotonic_ns()
         await self.store.save_intent(t.task_id, t.payload(), o.payload(), cid)
+        o.timings.update({key: t.timings[key] for key in (
+            'admission_ms', 'risk_prepare_ms', 'risk_admit_ms',
+            'account_sample_ms', 'book_read_ms', 'book_rest_requests',
+        ) if key in t.timings})
+        o.timings['intent_persist_ms'] = (time.monotonic_ns() - intent_started_ns) // 1_000_000
         o.timings['intent_durable_ts_ms'] = now_ms()
         send_check = None
         if spot:
@@ -1370,7 +1507,33 @@ class MarketSnipeEngine:
         def before_send():
             if send_check:
                 send_check()
+            sent_ns = time.monotonic_ns()
             o.timings['wire_send_ts_ms'] = now_ms()
+            o.timings['pre_wire_wait_ms'] = (sent_ns - submit_started_ns) // 1_000_000
+            if spot:
+                o.timings.update(t.request_timings)
+                if t.last_wire_ns is not None:
+                    o.timings['probe_interval_ms'] = (sent_ns - t.last_wire_ns) // 1_000_000
+                if t.last_spot_terminal_ns is not None:
+                    o.timings['burst_gap_ms'] = (sent_ns - t.last_spot_terminal_ns) // 1_000_000
+                    t.last_spot_terminal_ns = None
+                t.last_wire_ns = sent_ns
+                t.wire_history.append(sent_ns)
+                while t.wire_history and t.wire_history[0] < sent_ns - 60_000_000_000:
+                    t.wire_history.popleft()
+                t.next_retry_ts_ms = None
+            elif hedge_trigger_ns is not None:
+                o.timings['hedge_dispatch_ms'] = (sent_ns - hedge_trigger_ns) // 1_000_000
+            t.timings.update(o.timings)
+            if spot:
+                costs = {key: o.timings.get(key, 0) for key in (
+                    'risk_prepare_ms', 'risk_admit_ms', 'book_read_ms',
+                    'intent_persist_ms', 'http_rate_limit_ms', 'http_time_sync_ms',
+                )}
+                slowest = max(costs, key=costs.get)
+                t.timings['slow_loop_reason'] = slowest if costs[slowest] >= 50 else ''
+
+        before_send.timings = o.timings
 
         async def post_order():
             try:
@@ -1399,6 +1562,7 @@ class MarketSnipeEngine:
                 self._queue('orders', t, o.payload(), cid)
 
         o.timings['submit_called_ts_ms'] = now_ms()
+        submit_started_ns = time.monotonic_ns()
         post = asyncio.create_task(post_order(), name='market-post-'+cid)
         self._pending_posts.add(post)
         def post_finished(job):
@@ -1447,12 +1611,14 @@ class MarketSnipeEngine:
             self._queue("tasks", t, t.payload())
 
     async def _wait(self, t, milliseconds):
-        deadline = now_ms() + milliseconds
-        while t.control == "run" and now_ms() < deadline:
+        deadline = time.monotonic_ns() + milliseconds * 1_000_000
+        while t.control == "run" and time.monotonic_ns() < deadline:
+            if t.status == 'waiting_depth' and t.book_changed.is_set():
+                return
             t.changed.clear()
             with suppress(TimeoutError):
                 await asyncio.wait_for(
-                    t.changed.wait(), timeout=min(0.1, max(0.001, (deadline - now_ms()) / 1000))
+                    t.changed.wait(), timeout=min(0.1, max(0.001, (deadline - time.monotonic_ns()) / 1_000_000_000))
                 )
 
     async def _release_inflight_if_settled(self, t, *, positions_changed: bool = True):
@@ -1522,12 +1688,15 @@ class MarketSnipeEngine:
         t.status, t.error = "waiting_depth", str(exc)
         t.depth_wait_count += 1
         t.last_depth_wait_ts_ms = now_ms()
-        t.next_retry_ts_ms = now_ms() + t.request.retry_interval_ms
+        # WS depth recovery wakes this wait immediately; a bounded fallback
+        # serves quiet feeds without REST storms or inventory's fixed delay.
+        delay_ms = min(250, t.request.retry_interval_ms)
+        t.next_retry_ts_ms = now_ms() + delay_ms
         self._notify(t)
         if changed:
             self._queue("tasks", t, t.payload())
         try:
-            await self._wait(t, t.request.retry_interval_ms)
+            await self._wait(t, delay_ms)
         finally:
             t.next_retry_ts_ms = None
 
@@ -1556,17 +1725,35 @@ class MarketSnipeEngine:
             t.next_retry_ts_ms = None
 
     async def _admit_batch(self, t, budget):
+        admission_started_ns = time.monotonic_ns()
+        t.book_changed.clear()
+        t.timings['book_rest_requests'] = 0
+        t.timings['account_sample_ms'] = 0
+        t.request_timings = {'rest_requests': 0}
+        request_timings.set(t.request_timings)
         wait_entry = getattr(self.risk, "wait_entry", None)
         if wait_entry:
             await wait_entry(t)
         preparer = getattr(self.risk, "prepare", None)
         try:
             if preparer:
+                prepare_started_ns = time.monotonic_ns()
                 async with asyncio.timeout(30):
+                    prewarm = getattr(self.risk, 'prepare_retry', None)
+                    if prewarm and t.retry_deadline_ns is not None:
+                        remaining_ms = max(0, (t.retry_deadline_ns - time.monotonic_ns()) // 1_000_000)
+                        await prewarm(t, remaining_ms)
                     await preparer(t)
+                t.timings['risk_prepare_ms'] = (time.monotonic_ns() - prepare_started_ns) // 1_000_000
         except TimeoutError as exc:
             raise ValueError("V2 账户资料采集超时，本批尚未发送") from exc
         self._require_entry_enabled(t)
+        if t.retry_deadline_ns is not None:
+            # Prepare within the inventory wait without reserving margin or
+            # creating an in-flight intent for an order that cannot yet send.
+            await self._wait(t, max(0, (t.retry_deadline_ns - time.monotonic_ns() + 999_999) // 1_000_000))
+            t.retry_deadline_ns = None
+            self._require_entry_enabled(t)
         for _ in range(3):
             t.set_phase("读取双腿盘口并检查深度")
             spot, perp = await self._books(t)
@@ -1601,8 +1788,10 @@ class MarketSnipeEngine:
                 return None
             t.set_phase("检查 V2 风控准入")
             try:
+                risk_started_ns = time.monotonic_ns()
                 async with asyncio.timeout(20):
                     await self.risk.authorize(t, budget, required, spot_avg, perp.best_ask.price)
+                t.timings['risk_admit_ms'] = (time.monotonic_ns() - risk_started_ns) // 1_000_000
             except TimeoutError as exc:
                 raise ValueError("V2 风控计算超时，本批尚未发送") from exc
             self._require_entry_enabled(t)
@@ -1618,6 +1807,7 @@ class MarketSnipeEngine:
             if validator:
                 validator(t, spot, perp)
             self._require_entry_enabled(t)
+            t.timings['admission_ms'] = (time.monotonic_ns() - admission_started_ns) // 1_000_000
             return qty, spot.best_bid.price
         raise ValueError("连续盘口变化超出本批已批准数量，尚未发送订单，请核对后继续")
 
@@ -1625,11 +1815,10 @@ class MarketSnipeEngine:
     def _quote_rounding_tolerance(t):
         # quote_ccy market sells can cross the quote target by one BASE lot.
         # Preserve the actual amount; this bound never enlarges an order budget.
-        execution_price = max(
-            (o.state.avg_fill_price for o in t.orders.values()
-             if o.request.side == OrderSide.SELL and o.state and o.state.filled_qty_base > ZERO),
-            default=t.ref_price,
-        )
+        t._ensure_order_indexes()
+        while t._entry_price_heap and t._entry_prices.get(t._entry_price_heap[0][1]) != -t._entry_price_heap[0][0]:
+            heapq.heappop(t._entry_price_heap)
+        execution_price = -t._entry_price_heap[0][0] if t._entry_price_heap else t.ref_price
         return max(D("0.00000001"), t.spot_meta.lot_size * max(t.ref_price, execution_price))
 
     @staticmethod
@@ -1745,12 +1934,14 @@ class MarketSnipeEngine:
                         continue
                     if inventory_exhausted(exc):
                         t.next_batch = INITIAL_BATCH
+                        t.last_spot_terminal_ns = None
                         await self._settle_and_release_before_wait(t)
                         if t.control != "run" or t.hedge_failed:
                             break
                         t.status, t.error = "waiting_inventory", str(exc)
+                        t.retry_deadline_ns = (t.last_wire_ns or time.monotonic_ns()) + t.request.retry_interval_ms * 1_000_000
+                        t.next_retry_ts_ms = now_ms() + max(0, (t.retry_deadline_ns - time.monotonic_ns()) // 1_000_000)
                         self._queue("tasks", t, t.payload())
-                        await self._wait(t, t.request.retry_interval_ms)
                         continue
                     await self._settle_and_release_before_wait(t)
                     raise
@@ -1893,4 +2084,5 @@ class MarketSnipeEngine:
         for gw in {id(t.gw): t.gw for t in self.tasks.values() if t.gw is not None}.values():
             gw.event_bus.unsubscribe(OrderState, self._on_order)
             gw.event_bus.unsubscribe(FillEvent, self._on_fill)
+            gw.event_bus.unsubscribe(OrderBookSnapshot, self._on_book)
         self._subscribed.clear()
