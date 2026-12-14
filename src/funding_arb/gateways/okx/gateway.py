@@ -127,6 +127,7 @@ class OkxExchangeGateway(BaseExchangeGateway):
         self._spot_markets_cache: tuple[float, dict[str, str]] | None = None
         self._account_profile_cache: tuple[float, OkxAccountProfile] | None = None
         self._book_cache: dict[tuple[str, InstrumentType], OrderBookSnapshot] = {}
+        self._book_cache_is_ws: dict[tuple[str, InstrumentType], bool] = {}
         self._ws_health_cache: tuple[int, AccountHealth, dict[str, SpotBalanceSnapshot]] | None = None
         self.event_bus.subscribe(OrderState, self._on_ws_order_state)
         self.event_bus.subscribe(OrderBookSnapshot, self._on_ws_orderbook)
@@ -192,15 +193,44 @@ class OkxExchangeGateway(BaseExchangeGateway):
                 self._collateral_cache = (time.monotonic(), info)
             return {ccy: info.get(ccy, SpotCollateralInfo()) for ccy in assets}
 
-    async def _on_ws_orderbook(self, snapshot: OrderBookSnapshot) -> None:
+    def _cache_orderbook(
+        self, snapshot: OrderBookSnapshot, *, is_ws: bool,
+    ) -> OrderBookSnapshot:
+        """Atomically choose a market-time winner, sharing SPOT/MARGIN aliases."""
         inst = snapshot.inst_type or (
             InstrumentType.PERP if snapshot.symbol.endswith("-SWAP") else InstrumentType.SPOT
         )
-        self._book_cache[(snapshot.symbol.upper(), inst)] = snapshot
+        if inst == InstrumentType.MARGIN:
+            inst = InstrumentType.SPOT
+        key = (snapshot.symbol.strip().upper(), inst)
+        previous = self._book_cache.get(key)
+        if previous is not None and (
+            snapshot.ts_ms < previous.ts_ms
+            or (snapshot.ts_ms == previous.ts_ms
+                and self._book_cache_is_ws.get(key, False) and not is_ws)
+        ):
+            return previous
+        # No await between ordering, source metadata and alias writes. REST
+        # completion time never replaces the exchange snapshot timestamp.
+        self._book_cache[key] = snapshot
+        self._book_cache_is_ws[key] = is_ws
         if inst == InstrumentType.SPOT:
-            self._book_cache[(snapshot.symbol.upper(), InstrumentType.MARGIN)] = snapshot
-        elif inst == InstrumentType.MARGIN:
-            self._book_cache[(snapshot.symbol.upper(), InstrumentType.SPOT)] = snapshot
+            self._book_cache[(key[0], InstrumentType.MARGIN)] = snapshot
+        return snapshot
+
+    async def _on_ws_orderbook(self, snapshot: OrderBookSnapshot) -> None:
+        self._cache_orderbook(snapshot, is_ws=True)
+
+    @staticmethod
+    def _book_covers_latest(snapshot: OrderBookSnapshot, latest: OrderBookSnapshot) -> bool:
+        # An older REST depth response may supplement unseen levels only if it
+        # agrees with every currently visible price AND quantity on both sides.
+        return (
+            snapshot.symbol == latest.symbol and snapshot.venue == latest.venue
+            and bool(latest.bids and latest.asks)
+            and snapshot.bids[:len(latest.bids)] == latest.bids
+            and snapshot.asks[:len(latest.asks)] == latest.asks
+        )
 
     def _on_ws_account_push(self, raw_row: dict[str, Any]) -> None:
         with suppress(Exception):
@@ -906,8 +936,12 @@ class OkxExchangeGateway(BaseExchangeGateway):
         if not data:
             raise GatewayError(f"OKX /api/v5/market/books returned empty data for {symbol}")
         snap = parse_okx_orderbook(data[0], meta)
-        await self._on_ws_orderbook(snap)
-        return snap
+        latest = self._cache_orderbook(snap, is_ws=False)
+        if latest is snap or self._book_covers_latest(snap, latest):
+            # Keep the original timestamp: callers still enforce their own
+            # freshness/depth limits on coherent supplemental REST snapshots.
+            return snap
+        return latest
 
     async def get_funding_snapshot(self, perp_symbol: str) -> FundingSnapshot:
         """Fetch current & predicted funding rate and dynamic settlement interval."""
