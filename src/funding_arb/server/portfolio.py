@@ -771,6 +771,7 @@ class VenuePortfolioService:
             ]
             | None
         ) = None
+        self._cached_borrow_map: dict[str, BorrowRateSnapshot] = {}
         self.capital_cache_ttl_sec: float = 3.0
         self._premium_history_cache: dict[
             tuple[str, str, str], tuple[float, PremiumHistorySeries]
@@ -1082,6 +1083,7 @@ class VenuePortfolioService:
                     _safe_tickers(InstrumentType.SPOT),
                     _safe_tickers(InstrumentType.PERP),
                 )
+                self._cached_borrow_map = dict(borrow_map)
 
                 pos_bases = {p.base_ccy.upper() for p in swap_positions}
                 for base in target_bases - pos_bases:

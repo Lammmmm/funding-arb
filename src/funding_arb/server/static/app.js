@@ -54,6 +54,11 @@
       pollTimer: null,
       inFlight: false,
     },
+    accountOverview: {
+      inFlight: false,
+      lastData: null,
+      lastFetchedMs: 0,
+    },
   };
 
   const CAPITAL_STORAGE_KEY = "funding_arb_capital_params_v1";
@@ -102,6 +107,15 @@
     window.scrollTo({ top: restore ? (workspaceScroll.get(activeWorkspace) || 0) : 0, behavior: "instant" });
     if (focus) page.querySelector("h1").focus({ preventScroll: true });
     scheduleScannerRefresh();
+    if (
+      state.venueInitialized &&
+      activeWorkspace === "leverage" &&
+      (!state.accountOverview.lastData ||
+        (state.accountOverview.lastData.stream_mode !== "ws" &&
+          Date.now() - state.accountOverview.lastFetchedMs > 15000))
+    ) {
+      loadAccountOverview(false);
+    }
   }
 
   function syncWorkspaceVenue(venue) {
@@ -695,6 +709,368 @@
       }
       scheduleCapitalPoll();
     }, delayMs);
+  }
+
+  function aoFmtUsdt(val, { signed = false, suffix = " USDT" } = {}) {
+    if (val == null || val === "") return "--";
+    const num = Number(val);
+    if (!Number.isFinite(num)) return `${val}${suffix}`;
+    const norm = Math.abs(num) < 1e-9 ? 0 : num;
+    const digits = norm !== 0 && Math.abs(norm) < 0.01 ? 4 : 2;
+    const absStr = Math.abs(norm).toLocaleString("en-US", {
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
+    });
+    if (norm < 0) return `-${absStr}${suffix}`;
+    if (signed && norm > 0) return `+${absStr}${suffix}`;
+    return `${absStr}${suffix}`;
+  }
+
+  function aoSignedClass(val) {
+    if (val == null || val === "") return "";
+    const n = Number(val);
+    if (!Number.isFinite(n) || Math.abs(n) < 1e-9) return "";
+    return n > 0 ? "text-pos" : "text-neg";
+  }
+
+  function aoInterestClass(val) {
+    if (val == null || val === "") return "";
+    const n = Number(val);
+    if (!Number.isFinite(n) || Math.abs(n) < 1e-9) return "";
+    return n > 0 ? "text-warn" : "text-pos";
+  }
+
+  function renderAccountOverview(data) {
+    if (!data) return;
+    state.accountOverview.lastData = data;
+    state.accountOverview.lastFetchedMs = Date.now();
+
+    const syncEl = document.getElementById("ao-sync-meta");
+    if (syncEl) {
+      const tsStr = data.generated_ts_ms
+        ? new Date(Number(data.generated_ts_ms)).toLocaleTimeString()
+        : "--";
+      syncEl.textContent = `最近同步 ${tsStr}`;
+    }
+
+    const streamEl = document.getElementById("ao-stream-badge");
+    if (streamEl) {
+      if (data.stream_mode === "ws") {
+        streamEl.textContent = "● WS 实时推送";
+        streamEl.className = "tag mono ao-stream-ws";
+      } else {
+        streamEl.textContent = "REST 快照";
+        streamEl.className = "tag mono";
+      }
+    }
+
+    const warnEl = document.getElementById("ao-warning");
+    if (warnEl) {
+      const warnList = Array.isArray(data.warnings) ? data.warnings.filter(Boolean) : [];
+      if (warnList.length > 0) {
+        warnEl.textContent = warnList.join("；");
+        warnEl.className = "inline-alert";
+        warnEl.classList.remove("hidden");
+      } else {
+        warnEl.classList.add("hidden");
+      }
+    }
+
+    const val = data.valuation || {};
+    const pillEl = document.getElementById("ao-safety-pill");
+    if (pillEl) {
+      const lvl = val.safety_level || "unknown";
+      const cls =
+        lvl === "safe"
+          ? "safety-safe"
+          : lvl === "warning"
+            ? "safety-warning"
+            : lvl === "danger"
+              ? "safety-danger"
+              : lvl === "critical"
+                ? "safety-critical"
+                : "safety-unknown";
+      pillEl.className = `badge ${cls}`;
+      pillEl.textContent = val.safety_label || "未知";
+    }
+
+    const totalEl = document.getElementById("ao-total-usdt");
+    if (totalEl) {
+      totalEl.textContent =
+        val.total_usdt != null ? aoFmtUsdt(val.total_usdt) : "-- USDT";
+    }
+
+    const metaEl = document.getElementById("ao-valuation-meta");
+    if (metaEl) {
+      const items = [];
+      if (val.trading_equity_usdt != null) {
+        items.push(`<span class="ao-meta-item">交易账户 <strong>${escapeHtml(aoFmtUsdt(val.trading_equity_usdt))}</strong></span>`);
+      }
+      if (val.funding_account_usdt != null && Number(val.funding_account_usdt) !== 0) {
+        items.push(`<span class="ao-meta-item">资金账户 <strong>${escapeHtml(aoFmtUsdt(val.funding_account_usdt))}</strong></span>`);
+      }
+      if (val.earn_account_usdt != null && Number(val.earn_account_usdt) !== 0) {
+        items.push(`<span class="ao-meta-item">理财账户 <strong>${escapeHtml(aoFmtUsdt(val.earn_account_usdt))}</strong></span>`);
+      }
+      if (val.classic_account_usdt != null && Number(val.classic_account_usdt) !== 0) {
+        items.push(`<span class="ao-meta-item">经典账户 <strong>${escapeHtml(aoFmtUsdt(val.classic_account_usdt))}</strong></span>`);
+      }
+      if (val.trading_equity_usd != null) {
+        items.push(`<span class="ao-meta-item">OKX 净值 <strong>${escapeHtml(aoFmtUsdt(val.trading_equity_usd, { suffix: " USD" }))}</strong></span>`);
+      }
+      if (val.usdt_usd_rate != null) {
+        items.push(`<span class="ao-meta-item">USDT/USD <strong>${escapeHtml(val.usdt_usd_rate)}</strong></span>`);
+      }
+      if (val.unrealized_pnl_usd != null) {
+        items.push(`<span class="ao-meta-item">未实现盈亏 <strong class="${aoSignedClass(val.unrealized_pnl_usd)}">${escapeHtml(aoFmtUsdt(val.unrealized_pnl_usd, { signed: true, suffix: " USD" }))}</strong></span>`);
+      }
+      if (val.accrued_unpaid_interest_usdt != null && Number(val.accrued_unpaid_interest_usdt) > 0) {
+        items.push(`<span class="ao-meta-item">未结累计利息 <strong class="text-warn">${escapeHtml(aoFmtUsdt(val.accrued_unpaid_interest_usdt))}</strong></span>`);
+      }
+      metaEl.innerHTML = items.length > 0 ? items.join("") : "<span>暂无账户估值明细</span>";
+    }
+
+    // Yesterday
+    const y = data.yesterday || {};
+    const yWinEl = document.getElementById("ao-yday-window");
+    if (yWinEl) yWinEl.textContent = y.date ? `${y.date}（北京时间）` : "--";
+    const yRoeEl = document.getElementById("ao-yday-roe");
+    if (yRoeEl) {
+      if (y.daily_roe_pct != null) {
+        yRoeEl.textContent = `日化 ${formatSignedPct(y.daily_roe_pct, 2)} · 年化 ${formatSignedPct(y.annualized_roe_pct, 2)}`;
+        yRoeEl.classList.remove("hidden");
+      } else {
+        yRoeEl.classList.add("hidden");
+      }
+    }
+    const yFundEl = document.getElementById("ao-yday-funding");
+    if (yFundEl) {
+      yFundEl.textContent = aoFmtUsdt(y.funding_usdt, { signed: true });
+      yFundEl.className = `metric-val ${aoSignedClass(y.funding_usdt)}`;
+    }
+    const yIntEl = document.getElementById("ao-yday-interest");
+    if (yIntEl) {
+      yIntEl.textContent = aoFmtUsdt(y.interest_usdt);
+      yIntEl.className = `metric-val ${aoInterestClass(y.interest_usdt)}`;
+    }
+    const yNetEl = document.getElementById("ao-yday-net");
+    if (yNetEl) {
+      yNetEl.textContent = aoFmtUsdt(y.net_pnl_usdt, { signed: true });
+      yNetEl.className = `metric-val ${aoSignedClass(y.net_pnl_usdt)}`;
+    }
+    const yFeeEl = document.getElementById("ao-yday-fee-note");
+    if (yFeeEl) {
+      if (y.trading_fee_usdt != null && Number(y.trading_fee_usdt) !== 0) {
+        yFeeEl.textContent = `系统成交手续费 ${aoFmtUsdt(y.trading_fee_usdt)} · 扣费后净盈亏 ${aoFmtUsdt(y.net_after_fees_usdt, { signed: true })}`;
+        yFeeEl.classList.remove("hidden");
+      } else {
+        yFeeEl.classList.add("hidden");
+      }
+    }
+    const yCoins = Array.isArray(y.coins) ? y.coins : [];
+    const yMetaEl = document.getElementById("ao-yday-drawer-meta");
+    if (yMetaEl) yMetaEl.textContent = `${yCoins.length} 个币种`;
+    const yTbody = document.getElementById("ao-yday-tbody");
+    const yTfoot = document.getElementById("ao-yday-tfoot");
+    if (yTbody) {
+      if (yCoins.length === 0) {
+        yTbody.innerHTML = '<tr><td colspan="5" class="empty-cell">昨日无资金费或借息流水</td></tr>';
+        if (yTfoot) yTfoot.innerHTML = "";
+      } else {
+        yTbody.innerHTML = yCoins
+          .map((c) => {
+            const statusTag = c.is_active_position
+              ? '<span class="tag tag-info">持仓中</span>'
+              : '<span class="tag">已平仓</span>';
+            const fTitle = c.funding_count ? ` title="结算 ${escapeHtml(c.funding_count)} 笔"` : "";
+            const iParts = [];
+            if (c.interest_count) iParts.push(`计息 ${c.interest_count} 次`);
+            if (c.interest_coin != null) iParts.push(`原币 ${c.interest_coin} ${c.base_ccy}`);
+            const iTitle = iParts.length > 0 ? ` title="${escapeHtml(iParts.join(" · "))}"` : "";
+            return `<tr>
+              <td class="mono"><strong>${escapeHtml(c.base_ccy)}</strong></td>
+              <td class="num mono ${aoSignedClass(c.funding_usdt)}"${fTitle}>${escapeHtml(aoFmtUsdt(c.funding_usdt, { signed: true }))}</td>
+              <td class="num mono ${aoInterestClass(c.interest_usdt)}"${iTitle}>${escapeHtml(aoFmtUsdt(c.interest_usdt))}</td>
+              <td class="num mono ${aoSignedClass(c.net_pnl_usdt)}">${escapeHtml(aoFmtUsdt(c.net_pnl_usdt, { signed: true }))}</td>
+              <td>${statusTag}</td>
+            </tr>`;
+          })
+          .join("");
+        if (yTfoot) {
+          yTfoot.innerHTML = `<tr>
+            <td>合计 (${yCoins.length})</td>
+            <td class="num mono ${aoSignedClass(y.funding_usdt)}">${escapeHtml(aoFmtUsdt(y.funding_usdt, { signed: true }))}</td>
+            <td class="num mono ${aoInterestClass(y.interest_usdt)}">${escapeHtml(aoFmtUsdt(y.interest_usdt))}</td>
+            <td class="num mono ${aoSignedClass(y.net_pnl_usdt)}">${escapeHtml(aoFmtUsdt(y.net_pnl_usdt, { signed: true }))}</td>
+            <td></td>
+          </tr>`;
+        }
+      }
+    }
+
+    // Last 4H
+    const l4 = data.last_4h || {};
+    const l4WinEl = document.getElementById("ao-last4h-window");
+    if (l4WinEl) l4WinEl.textContent = l4.window_label || "--";
+    const l4FundEl = document.getElementById("ao-last4h-funding");
+    if (l4FundEl) {
+      l4FundEl.textContent = aoFmtUsdt(l4.funding_usdt, { signed: true });
+      l4FundEl.className = `metric-val ${aoSignedClass(l4.funding_usdt)}`;
+    }
+    const l4IntEl = document.getElementById("ao-last4h-interest");
+    if (l4IntEl) {
+      l4IntEl.textContent = aoFmtUsdt(l4.interest_usdt);
+      l4IntEl.className = `metric-val ${aoInterestClass(l4.interest_usdt)}`;
+    }
+    const l4NetEl = document.getElementById("ao-last4h-net");
+    if (l4NetEl) {
+      l4NetEl.textContent = aoFmtUsdt(l4.net_pnl_usdt, { signed: true });
+      l4NetEl.className = `metric-val ${aoSignedClass(l4.net_pnl_usdt)}`;
+    }
+    const l4Coins = Array.isArray(l4.coins) ? l4.coins : [];
+    const l4MetaEl = document.getElementById("ao-last4h-drawer-meta");
+    if (l4MetaEl) l4MetaEl.textContent = `${l4Coins.length} 个币种`;
+    const l4Tbody = document.getElementById("ao-last4h-tbody");
+    const l4Tfoot = document.getElementById("ao-last4h-tfoot");
+    if (l4Tbody) {
+      if (l4Coins.length === 0) {
+        l4Tbody.innerHTML = '<tr><td colspan="4" class="empty-cell">上个 4H 窗口无资金费或借息流水</td></tr>';
+        if (l4Tfoot) l4Tfoot.innerHTML = "";
+      } else {
+        l4Tbody.innerHTML = l4Coins
+          .map((c) => {
+            const cyc = c.interval_hours ? ` <span class="tag">${escapeHtml(c.interval_hours)}H</span>` : "";
+            const fTitle = c.funding_count ? ` title="结算 ${escapeHtml(c.funding_count)} 笔"` : "";
+            const iParts = [];
+            if (c.interest_count) iParts.push(`计息 ${c.interest_count} 次`);
+            if (c.interest_coin != null) iParts.push(`原币 ${c.interest_coin} ${c.base_ccy}`);
+            const iTitle = iParts.length > 0 ? ` title="${escapeHtml(iParts.join(" · "))}"` : "";
+            return `<tr>
+              <td class="mono"><strong>${escapeHtml(c.base_ccy)}</strong>${cyc}</td>
+              <td class="num mono ${aoSignedClass(c.funding_usdt)}"${fTitle}>${escapeHtml(aoFmtUsdt(c.funding_usdt, { signed: true }))}</td>
+              <td class="num mono ${aoInterestClass(c.interest_usdt)}"${iTitle}>${escapeHtml(aoFmtUsdt(c.interest_usdt))}</td>
+              <td class="num mono ${aoSignedClass(c.net_pnl_usdt)}">${escapeHtml(aoFmtUsdt(c.net_pnl_usdt, { signed: true }))}</td>
+            </tr>`;
+          })
+          .join("");
+        if (l4Tfoot) {
+          l4Tfoot.innerHTML = `<tr>
+            <td>合计 (${l4Coins.length})</td>
+            <td class="num mono ${aoSignedClass(l4.funding_usdt)}">${escapeHtml(aoFmtUsdt(l4.funding_usdt, { signed: true }))}</td>
+            <td class="num mono ${aoInterestClass(l4.interest_usdt)}">${escapeHtml(aoFmtUsdt(l4.interest_usdt))}</td>
+            <td class="num mono ${aoSignedClass(l4.net_pnl_usdt)}">${escapeHtml(aoFmtUsdt(l4.net_pnl_usdt, { signed: true }))}</td>
+          </tr>`;
+        }
+      }
+    }
+
+    // Next 4H
+    const n4 = data.next_4h || {};
+    const n4WinEl = document.getElementById("ao-next4h-window");
+    if (n4WinEl) n4WinEl.textContent = n4.window_label || "--";
+    const n4CdEl = document.getElementById("ao-next4h-countdown");
+    if (n4CdEl) {
+      n4CdEl.setAttribute("data-next-funding-ts", n4.settle_ts_ms ? String(n4.settle_ts_ms) : "");
+      refreshCountdowns();
+    }
+    const n4FundEl = document.getElementById("ao-next4h-funding");
+    if (n4FundEl) {
+      n4FundEl.textContent = aoFmtUsdt(n4.funding_usdt, { signed: true });
+      n4FundEl.className = `metric-val ${aoSignedClass(n4.funding_usdt)}`;
+    }
+    const n4IntEl = document.getElementById("ao-next4h-interest");
+    if (n4IntEl) {
+      n4IntEl.textContent = aoFmtUsdt(n4.interest_usdt);
+      n4IntEl.className = `metric-val ${aoInterestClass(n4.interest_usdt)}`;
+    }
+    const n4NetEl = document.getElementById("ao-next4h-net");
+    if (n4NetEl) {
+      n4NetEl.textContent = aoFmtUsdt(n4.net_pnl_usdt, { signed: true });
+      n4NetEl.className = `metric-val ${aoSignedClass(n4.net_pnl_usdt)}`;
+    }
+    const n4DefEl = document.getElementById("ao-next4h-deferred-note");
+    if (n4DefEl) {
+      if (Number(n4.deferred_8h_count || 0) > 0) {
+        n4DefEl.textContent = `注：另有 ${n4.deferred_8h_count} 个 8H 币种将在本 4H 窗口之后结算，下笔预计资金费 ${aoFmtUsdt(n4.deferred_next_funding_usdt, { signed: true })}`;
+        n4DefEl.classList.remove("hidden");
+      } else {
+        n4DefEl.classList.add("hidden");
+      }
+    }
+    const n4Coins = Array.isArray(n4.coins) ? n4.coins : [];
+    const n4MetaEl = document.getElementById("ao-next4h-drawer-meta");
+    if (n4MetaEl) n4MetaEl.textContent = `${n4Coins.length} 个币种`;
+    const n4Tbody = document.getElementById("ao-next4h-tbody");
+    const n4Tfoot = document.getElementById("ao-next4h-tfoot");
+    if (n4Tbody) {
+      if (n4Coins.length === 0) {
+        n4Tbody.innerHTML = '<tr><td colspan="5" class="empty-cell">当前无预计资金费或借币利息持仓</td></tr>';
+        if (n4Tfoot) n4Tfoot.innerHTML = "";
+      } else {
+        n4Tbody.innerHTML = n4Coins
+          .map((c) => {
+            const cyc = c.interval_hours ? ` <span class="tag">${escapeHtml(c.interval_hours)}H</span>` : "";
+            const deferredHint =
+              !c.settles_in_window && c.next_settlement_est_usdt != null
+                ? `<div class="kpi-label">本4H不结 · 下笔 ${escapeHtml(aoFmtUsdt(c.next_settlement_est_usdt, { signed: true }))}</div>`
+                : "";
+            const fTitle = c.funding_rate_pct != null ? ` title="当期费率 ${escapeHtml(c.funding_rate_pct)}%"` : "";
+            const iParts = [];
+            if (c.borrow_apr_pct != null) iParts.push(`借币年化 ${c.borrow_apr_pct}%`);
+            if (c.remaining_interest_hours != null) iParts.push(`待计息 ${c.remaining_interest_hours}h`);
+            const iTitle = iParts.length > 0 ? ` title="${escapeHtml(iParts.join(" · "))}"` : "";
+            return `<tr>
+              <td class="mono"><strong>${escapeHtml(c.base_ccy)}</strong>${cyc}${deferredHint}</td>
+              <td class="num mono">${escapeHtml(c.arb_notional_usdt != null ? aoFmtUsdt(c.arb_notional_usdt, { suffix: " U" }) : "--")}</td>
+              <td class="num mono ${aoSignedClass(c.funding_usdt)}"${fTitle}>${escapeHtml(aoFmtUsdt(c.funding_usdt, { signed: true }))}</td>
+              <td class="num mono ${aoInterestClass(c.interest_usdt)}"${iTitle}>${escapeHtml(aoFmtUsdt(c.interest_usdt))}</td>
+              <td class="num mono ${aoSignedClass(c.net_pnl_usdt)}">${escapeHtml(aoFmtUsdt(c.net_pnl_usdt, { signed: true }))}</td>
+            </tr>`;
+          })
+          .join("");
+        if (n4Tfoot) {
+          n4Tfoot.innerHTML = `<tr>
+            <td>合计 (${n4Coins.length})</td>
+            <td></td>
+            <td class="num mono ${aoSignedClass(n4.funding_usdt)}">${escapeHtml(aoFmtUsdt(n4.funding_usdt, { signed: true }))}</td>
+            <td class="num mono ${aoInterestClass(n4.interest_usdt)}">${escapeHtml(aoFmtUsdt(n4.interest_usdt))}</td>
+            <td class="num mono ${aoSignedClass(n4.net_pnl_usdt)}">${escapeHtml(aoFmtUsdt(n4.net_pnl_usdt, { signed: true }))}</td>
+          </tr>`;
+        }
+      }
+    }
+  }
+
+  async function loadAccountOverview(refresh = false) {
+    if (!refresh && state.accountOverview.inFlight) return null;
+    const reqVenue = state.venue;
+    const reqSeq = state.venueSwitchSeq;
+    state.accountOverview.inFlight = true;
+    const btn = document.getElementById("btn-refresh-account-overview");
+    if (btn) btn.disabled = true;
+    try {
+      const data = await apiFetch(
+        withVenue(`/api/account/overview?refresh=${refresh ? "true" : "false"}`, reqVenue)
+      );
+      if (reqVenue !== state.venue || reqSeq !== state.venueSwitchSeq) {
+        return null;
+      }
+      renderAccountOverview(data);
+      return data;
+    } catch (err) {
+      if (reqVenue === state.venue && reqSeq === state.venueSwitchSeq) {
+        const warnEl = document.getElementById("ao-warning");
+        if (warnEl) {
+          warnEl.textContent = `账户资产与盈亏加载失败: ${err.message}`;
+          warnEl.className = "inline-alert alert-danger";
+          warnEl.classList.remove("hidden");
+        }
+      }
+      return null;
+    } finally {
+      state.accountOverview.inFlight = false;
+      if (btn) btn.disabled = false;
+    }
   }
 
   function applyStatusSnapshot(data) {
@@ -3377,6 +3753,9 @@
           if (msg.venue && msg.venue !== state.venue) return;
           updateEnvUi(msg.env, msg.simulated);
           renderTasks(msg.tasks || []);
+        } else if (msg.type === "account_overview") {
+          if (msg.venue && msg.venue !== state.venue) return;
+          renderAccountOverview(msg.data);
         }
       } catch {
         // ignore malformed frame
@@ -3455,11 +3834,13 @@
     }
 
     state.capital.lastData = null;
+    state.accountOverview.lastData = null;
+    state.accountOverview.lastFetchedMs = 0;
     resetCapitalMonitorUi("切换检测中");
 
     connectDashboardWs();
     await loadStatus(v);
-    await Promise.all([loadAccountCapital(true), loadPortfolio(true), loadTasks()]);
+    await Promise.all([loadAccountCapital(true), loadAccountOverview(true), loadPortfolio(true), loadTasks()]);
     showToast(`已切换至 ${venueLabel()} 单所套利控制台`);
   }
 
@@ -3667,6 +4048,9 @@
     });
     document.getElementById("btn-refresh-capital").addEventListener("click", () => {
       loadAccountCapital(true);
+    });
+    document.getElementById("btn-refresh-account-overview")?.addEventListener("click", () => {
+      loadAccountOverview(true);
     });
     document.addEventListener("visibilitychange", () => {
       scheduleScannerRefresh();
@@ -3906,6 +4290,7 @@
 
     await Promise.all([
       loadAccountCapital(true),
+      loadAccountOverview(false),
       loadPortfolio(true),
       loadTasks(),
       loadV2RiskPolicy(),

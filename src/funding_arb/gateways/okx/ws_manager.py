@@ -122,6 +122,9 @@ class OkxWsManager:
         self._instrument_roles: dict[tuple[str, InstrumentType], LegRole] = {}
         self._on_account_push: Callable[[dict[str, Any]], Any] | None = None
         self._on_positions_push: Callable[[list[dict[str, Any]]], Any] | None = None
+        self._on_index_ticker_push: Callable[[dict[str, Any]], Any] | None = None
+        self._on_funding_rate_push: Callable[[dict[str, Any]], Any] | None = None
+        self._on_mark_price_push: Callable[[dict[str, Any]], Any] | None = None
 
     def set_account_callbacks(
         self,
@@ -131,6 +134,17 @@ class OkxWsManager:
     ) -> None:
         self._on_account_push = on_account
         self._on_positions_push = on_positions
+
+    def set_market_callbacks(
+        self,
+        *,
+        on_index_ticker: Callable[[dict[str, Any]], Any] | None = None,
+        on_funding_rate: Callable[[dict[str, Any]], Any] | None = None,
+        on_mark_price: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> None:
+        self._on_index_ticker_push = on_index_ticker
+        self._on_funding_rate_push = on_funding_rate
+        self._on_mark_price_push = on_mark_price
 
     @property
     def trading_streams_ready(self) -> bool:
@@ -275,6 +289,64 @@ class OkxWsManager:
             sub_errors=self._public_sub_errors,
             channel_label="public books5",
             timeout_sec=timeout_sec,
+        )
+
+    async def _subscribe_public_args(
+        self,
+        args: list[dict[str, str]],
+        *,
+        channel_label: str,
+        timeout_sec: float | None = None,
+    ) -> None:
+        if not args:
+            return
+        new_args: list[dict[str, str]] = []
+        target_keys: list[SubKey] = []
+        for arg in args:
+            key = _sub_key(arg)
+            target_keys.append(key)
+            self._public_sub_errors.pop(key, None)
+            if key not in self._public_ack_events:
+                self._public_ack_events[key] = asyncio.Event()
+            if arg not in self._public_subs:
+                self._public_subs.append(arg)
+                new_args.append(arg)
+
+        self._running = True
+        self._ensure_public_task()
+        if new_args and self._public_ws is not None:
+            with suppress(Exception):
+                await self._public_ws.send(json.dumps({"op": "subscribe", "args": new_args}))
+
+        await self._await_subscriptions(
+            target_keys=target_keys,
+            ack_events=self._public_ack_events,
+            sub_errors=self._public_sub_errors,
+            channel_label=channel_label,
+            timeout_sec=timeout_sec,
+        )
+
+    async def subscribe_index_tickers(
+        self, inst_ids: list[str], *, timeout_sec: float | None = None
+    ) -> None:
+        """Subscribe to public `index-tickers` channel for real-time index FX updates."""
+        args = [{"channel": "index-tickers", "instId": inst} for inst in inst_ids if inst]
+        await self._subscribe_public_args(
+            args, channel_label="public index-tickers", timeout_sec=timeout_sec
+        )
+
+    async def subscribe_funding_and_mark(
+        self, perp_symbols: list[str], *, timeout_sec: float | None = None
+    ) -> None:
+        """Subscribe to public `funding-rate` and `mark-price` channels for swap symbols."""
+        args: list[dict[str, str]] = []
+        for sym in perp_symbols:
+            if not sym:
+                continue
+            args.append({"channel": "funding-rate", "instId": sym})
+            args.append({"channel": "mark-price", "instId": sym})
+        await self._subscribe_public_args(
+            args, channel_label="public funding-rate/mark-price", timeout_sec=timeout_sec
         )
 
     async def subscribe_orders(
@@ -585,6 +657,20 @@ class OkxWsManager:
 
         arg = payload.get("arg") or {}
         channel = arg.get("channel")
+        if channel in {"index-tickers", "funding-rate", "mark-price"}:
+            cb = (
+                self._on_index_ticker_push
+                if channel == "index-tickers"
+                else self._on_funding_rate_push
+                if channel == "funding-rate"
+                else self._on_mark_price_push
+            )
+            if cb is not None:
+                for item in payload.get("data", []):
+                    res = cb(item)
+                    if asyncio.iscoroutine(res):
+                        await res
+            return
         if channel not in {"books5", "bbo-tbt"}:
             return
 

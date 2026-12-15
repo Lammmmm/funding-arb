@@ -1878,6 +1878,144 @@ a:focus-visible, button:focus-visible, summary:focus-visible, [tabindex="-1"]:fo
   .emergency-bar .btn-danger { margin: 10px 0 0; white-space: normal; }
   .workpage h1, [id="task-form"], #gr-auto-live { scroll-margin-top: 80px; }
 }
+
+/* Account Overview (Page 04) */
+.ao-hero-panel {
+  border-color: rgba(56, 189, 248, 0.32);
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.08), rgba(18, 25, 35, 0.96) 55%);
+}
+
+.ao-hero-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.ao-hero-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+
+.ao-hero-value {
+  font-size: 32px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: #f8fafc;
+  line-height: 1.15;
+}
+
+.ao-meta-strip {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(37, 51, 71, 0.75);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ao-meta-item strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.ao-section-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ao-section-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ao-section-title-group h2 {
+  margin: 0;
+}
+
+.ao-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.ao-kpi-strip .metric-cell {
+  min-width: 0;
+}
+
+.ao-kpi-strip .metric-val {
+  font-size: 20px;
+  text-align: left;
+  margin-top: 4px;
+}
+
+.ao-kpi-strip .metric-sub {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.ao-kpi-net {
+  border-color: rgba(56, 189, 248, 0.25);
+}
+
+.ao-4h-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+
+.ao-expand-drawer,
+.ao-legacy-drawer {
+  margin-top: 2px;
+}
+
+.ao-drawer-body {
+  padding: 10px 12px 12px;
+}
+
+.ao-expand-drawer .data-table tfoot td {
+  border-top: 1px solid var(--border);
+  font-weight: 700;
+  background: rgba(24, 34, 48, 0.55);
+}
+
+.ao-legacy-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 12px;
+}
+
+.ao-stream-ws {
+  color: #34d399;
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.12);
+}
+
+@media (max-width: 1100px) {
+  .ao-4h-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 800px) {
+  .ao-hero-value {
+    font-size: 24px;
+  }
+  .ao-kpi-strip {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation: none !important; transition: none !important; }
 }
