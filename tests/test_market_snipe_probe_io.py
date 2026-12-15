@@ -70,6 +70,12 @@ def sample_gateway(symbols=("SOL", "BTC", "ETH", "APE", "BABY", "WLFI"), *, dela
         stamp = str(now_ms() - state["stale_ms"])
         if path in {"market/index-tickers", "public/mark-price"} and "instId" not in params:
             stamp = str(now_ms() - state.get("bulk_stale_ms", 0))
+        elif (
+            path in {"market/index-tickers", "public/mark-price"}
+            and params.get("instId") != "USDT-USD"
+            and "single_price_stale_ms" in state
+        ):
+            stamp = str(now_ms() - state["single_price_stale_ms"])
         if path == "market/index-tickers":
             ids = [params["instId"]] if "instId" in params else [s + "-USDT" for s in symbols]
             rows = [dict(instId=i, idxPx="1" if i == "USDT-USD" else "100", ts=stamp) for i in ids]
@@ -479,11 +485,12 @@ async def test_prefetch_never_bypasses_later_control_or_latest_basis(tmp_path, m
 async def test_stale_bulk_prices_cannot_gain_admission(tmp_path, monkeypatch):
     engine, gw, task, state = await sample_pipeline(tmp_path, monkeypatch)
     state["bulk_stale_ms"] = 21000
+    state["single_price_stale_ms"] = 21000
     try:
         await engine.control(task.task_id, "start")
         await asyncio.wait_for(task.runner, 5)
         assert not gw.requests and task.status == "paused"
-        assert "快照已过期" in task.error
+        assert "行情补查仍过期" in task.error
     finally:
         await engine.shutdown()
 

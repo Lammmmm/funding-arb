@@ -395,10 +395,19 @@ class MarketSnipeRisk:
                     await asyncio.sleep(0.2)
                     continue
                 raise
+            finally:
+                if hasattr(t, 'timings'):
+                    t.timings['account_sample_ms'] = (
+                        time.monotonic_ns() - sample_started_ns
+                    ) // 1_000_000
         if version != t.activity_version:
             raise AdmissionDenied("采样期间本任务成交已变化，暂停等待重新评估")
         if not 0 <= now_ms() - f.ts_ms <= 20000:
-            raise AdmissionDenied("V2 账户资料采集耗时过长，快照已过期，未发送订单")
+            elapsed_ms = (time.monotonic_ns() - sample_started_ns) // 1_000_000
+            raise AdmissionDenied(
+                f"V2 账户资料快照已过期或时间异常（交易所数据年龄{now_ms() - f.ts_ms}ms，"
+                f"本次采样耗时{elapsed_ms}ms），未发送订单"
+            )
         self._frames[t.task_id] = (f, usd, committed, now_ms(), pre_rev)
         if hasattr(t, 'timings'):
             t.timings['account_sample_ms'] = (time.monotonic_ns() - sample_started_ns) // 1_000_000

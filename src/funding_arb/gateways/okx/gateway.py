@@ -941,7 +941,49 @@ class OkxExchangeGateway(BaseExchangeGateway):
 
         async def public_rows(path, params, required):
             rows = await self.http.get(path, params=params, auth=False)
-            return select(rows, "instId", required)
+            selected = select(rows, "instId", required)
+            if path not in {"/api/v5/market/index-tickers", "/api/v5/public/mark-price"}:
+                return selected
+
+            def age(row):
+                try:
+                    return now_ms() - int(row["ts"])
+                except (KeyError, TypeError, ValueError):
+                    return None
+
+            async def refresh(inst_id):
+                previous = selected[inst_id]
+                # The all-instrument index response can lag individual reads
+                # by tens of seconds. Re-read only aged/invalid price rows.
+                previous_age = age(previous)
+                if previous_age is not None and 0 <= previous_age <= 5000:
+                    return
+                query = {"instId": inst_id}
+                if "instType" in params:
+                    query["instType"] = params["instType"]
+                fresh = select(
+                    await self.http.get(path, params=query, auth=False), "instId", [inst_id],
+                )[inst_id]
+                # Keep whole price/timestamp rows together. Neither request
+                # completion time nor a successful GET renews exchange data.
+                valid = [row for row in (previous, fresh)
+                         if (value := age(row)) is not None and 0 <= value <= 20000]
+                if not valid:
+                    raise GatewayError(
+                        f"{inst_id} 行情补查仍过期或时间异常（原数据年龄{previous_age}ms，"
+                        f"补查数据年龄{age(fresh)}ms），未发送订单"
+                    )
+                selected[inst_id] = max(valid, key=lambda row: int(row["ts"]))
+
+            jobs = [asyncio.create_task(refresh(inst_id)) for inst_id in required]
+            try:
+                await asyncio.gather(*jobs)
+            except BaseException:
+                for job in jobs:
+                    job.cancel()
+                await asyncio.gather(*jobs, return_exceptions=True)
+                raise
+            return selected
 
         async def leverage(key, required):
             result = {}
