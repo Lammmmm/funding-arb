@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import time
 from typing import Any, Literal, cast
 from uuid import uuid4
 
@@ -78,6 +79,10 @@ from funding_arb.risk.global_risk import (
     normalize_margin_ratio_payload,
 )
 from funding_arb.risk.position_manager import PositionRiskManager
+from funding_arb.server.account_overview import (
+    AccountOverviewLiveService,
+    collect_account_overview,
+)
 from funding_arb.server.portfolio import OkxPortfolioService, VenuePortfolioService
 from funding_arb.server.risk_monitor import AccountRiskMonitor
 from funding_arb.server.reporting import collect_daily_report
@@ -196,15 +201,24 @@ class _DashboardWsHub:
         server_env: Environment,
         simulated: bool,
         push_interval_sec: float = 1.0,
+        overview_provider: Callable[[], tuple[int, dict[str, Any] | None]] | None = None,
     ) -> None:
         self._supervisor = supervisor
         self._venue = venue
         self._server_env = server_env
         self._simulated = simulated
         self._push_interval_sec = push_interval_sec
+        self._overview_provider = overview_provider
         self._clients: set[WebSocket] = set()
         self._wake_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        self._last_overview_rev: int = -1
+        self._last_overview_push_mono: float = 0.0
+
+    def set_overview_provider(
+        self, provider: Callable[[], tuple[int, dict[str, Any] | None]] | None
+    ) -> None:
+        self._overview_provider = provider
 
     def notify_change(self) -> None:
         self._wake_event.set()
@@ -240,6 +254,12 @@ class _DashboardWsHub:
         self._clients.add(ws)
         payload = await self.build_payload()
         await ws.send_json(payload)
+        if self._overview_provider is not None:
+            _, ov_data = self._overview_provider()
+            if ov_data is not None:
+                await ws.send_json(
+                    {"type": "account_overview", "venue": self._venue.value, "data": ov_data}
+                )
 
     def remove_client(self, ws: WebSocket) -> None:
         self._clients.discard(ws)
@@ -259,10 +279,28 @@ class _DashboardWsHub:
                 if not self._clients:
                     continue
                 payload = await self.build_payload()
+                ov_frame: dict[str, Any] | None = None
+                if self._overview_provider is not None:
+                    rev, ov_data = self._overview_provider()
+                    now_mono = time.monotonic()
+                    if (
+                        ov_data is not None
+                        and rev != self._last_overview_rev
+                        and (now_mono - self._last_overview_push_mono) >= 0.5
+                    ):
+                        self._last_overview_rev = rev
+                        self._last_overview_push_mono = now_mono
+                        ov_frame = {
+                            "type": "account_overview",
+                            "venue": self._venue.value,
+                            "data": ov_data,
+                        }
                 dead: list[WebSocket] = []
                 for ws in list(self._clients):
                     try:
                         await ws.send_json(payload)
+                        if ov_frame is not None:
+                            await ws.send_json(ov_frame)
                     except Exception:
                         dead.append(ws)
                 for ws in dead:
@@ -294,6 +332,7 @@ class _VenueRuntime:
     risk_gate: GlobalCapitalRiskGate
     snipe_engine: BorrowSnipeEngine
     market_snipe: MarketSnipeEngine | None = None
+    overview_stream: AccountOverviewLiveService | None = None
     emergency_closing: bool = False
 
 
@@ -686,6 +725,13 @@ def create_app(
             v_supervisor.configure_external_open_positions(
                 sources=_market_sources, stop_open=rt_obj.market_snipe.stop_entries
             )
+            rt_obj.overview_stream = AccountOverviewLiveService(
+                v_portfolio,
+                state_store=v_store,
+                market_snipe_store=rt_obj.market_snipe.store,
+                on_update=v_ws_hub.notify_change,
+            )
+            v_ws_hub.set_overview_provider(rt_obj.overview_stream.get_latest)
 
         runtimes[v] = rt_obj
 
@@ -761,6 +807,13 @@ def create_app(
             rt.snipe_engine.start()
             rt.position_manager.start()
             rt.ws_hub.start()
+            if (
+                rt.overview_stream is not None
+                and rt.venue == VenueId.OKX
+                and not rt.simulated
+                and rt.portfolio._has_credentials()
+            ):
+                rt.overview_stream.start()
             if rt.venue == VenueId.OKX and not rt.simulated and rt.portfolio._has_credentials():
                 monitors.append(asyncio.create_task(AccountRiskMonitor(rt).run()))
         if spot_borrow_queue is not None:
@@ -786,6 +839,9 @@ def create_app(
                     await rt.snipe_engine.stop()
                 with suppress(Exception):
                     await rt.ws_hub.stop()
+                if rt.overview_stream is not None:
+                    with suppress(Exception):
+                        await rt.overview_stream.stop()
                 with suppress(Exception):
                     await rt.supervisor.shutdown()
                 with suppress(Exception):
@@ -805,6 +861,8 @@ def create_app(
     app.state.default_venue = default_venue
     app.state.supervisor = default_rt.supervisor
     app.state.portfolio = default_rt.portfolio
+    account_overview_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+    account_overview_locks: dict[str, asyncio.Lock] = {}
 
     def _resolve_runtime(venue_param: str | None) -> _VenueRuntime:
         if venue_param is None or not venue_param.strip():
@@ -1446,6 +1504,40 @@ def create_app(
             ) from exc
         except GatewayError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/api/account/overview", dependencies=[Depends(require_auth)])
+    async def get_account_overview(
+        venue: str | None = Query(default=None),
+        refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        rt = _resolve_runtime(venue)
+        if rt.overview_stream is not None and rt.overview_stream.is_running:
+            if not refresh:
+                _, latest = rt.overview_stream.get_latest()
+                if latest is not None:
+                    return latest
+            try:
+                return await rt.overview_stream.refresh_now(force_bills=True)
+            except GatewayError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+        venue_key = rt.venue.value
+        lock = account_overview_locks.setdefault(venue_key, asyncio.Lock())
+        async with lock:
+            now_mono = time.monotonic()
+            cached = account_overview_cache.get(venue_key)
+            if not refresh and cached is not None and (now_mono - cached[0]) < 15.0:
+                return cached[1]
+            try:
+                data = await collect_account_overview(
+                    rt.portfolio,
+                    state_store=rt.store,
+                    market_snipe_store=rt.market_snipe.store if rt.market_snipe else None,
+                    force_refresh=refresh,
+                )
+            except GatewayError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+            account_overview_cache[venue_key] = (time.monotonic(), data)
+            return data
 
     @app.post("/api/portfolio/risk-monitor", dependencies=[Depends(require_auth)])
     async def toggle_risk_monitor(

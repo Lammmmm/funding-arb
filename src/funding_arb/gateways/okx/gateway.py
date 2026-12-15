@@ -322,6 +322,37 @@ class OkxExchangeGateway(BaseExchangeGateway):
             raise GatewayError("OKX /api/v5/account/balance returned empty data")
         return parse_okx_account_health(data[0]), parse_okx_balance_details(data[0])
 
+    async def get_usdt_usd_rate(self) -> Decimal | None:
+        """Query OKX public `USDT-USD` index price for USD -> USDT conversion."""
+        data = await self.http.get(
+            "/api/v5/market/index-tickers",
+            params={"instId": "USDT-USD"},
+            auth=False,
+        )
+        if not data or not isinstance(data[0], dict):
+            return None
+        raw_px = data[0].get("idxPx")
+        if raw_px in (None, ""):
+            return None
+        try:
+            rate = Decimal(str(raw_px))
+        except (InvalidOperation, ValueError):
+            return None
+        if not rate.is_finite() or rate <= Decimal("0"):
+            return None
+        return rate
+
+    async def get_asset_valuation_usdt(self) -> dict[str, Any] | None:
+        """Query OKX `GET /api/v5/asset/asset-valuation?ccy=USDT` across account buckets."""
+        data = await self.http.get(
+            "/api/v5/asset/asset-valuation",
+            params={"ccy": "USDT"},
+            auth=True,
+        )
+        if not data or not isinstance(data[0], dict):
+            return None
+        return data[0]
+
     async def get_all_swap_positions(self) -> list[PerpPositionSnapshot]:
         """Fetch all non-zero USDT SWAP positions normalized into base currency (`pos * ctVal`)."""
         data = await self.http.get(

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Funding-Arb · OKX 低敞口套利控制台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261213-portfolio-layout" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261215-account-overview-ws" />
 </head>
 <body>
   <header class="topbar">
@@ -64,12 +64,12 @@
     <a href="#opportunities" data-page-link="opportunities" aria-controls="page-opportunities" aria-current="page"><span class="nav-index">01</span><span>机会筛选</span></a>
     <a href="#execution" data-page-link="execution" aria-controls="page-execution"><span class="nav-index">02</span><span>下单对冲</span></a>
     <a href="#maintenance" data-page-link="maintenance" aria-controls="page-maintenance"><span class="nav-index">03</span><span>订单维护</span></a>
-    <a href="#leverage" data-page-link="leverage" aria-controls="page-leverage"><span class="nav-index">04</span><span>账户杠杆</span></a>
+    <a href="#leverage" data-page-link="leverage" aria-controls="page-leverage"><span class="nav-index">04</span><span>账户盈亏</span></a>
     <p class="nav-note">筛选币种 → 预览双腿<br>跟踪任务与持仓</p>
   </nav>
   <main class="dashboard-grid" id="workspace-main">
 <section id="page-opportunities" class="workpage" data-workpage="opportunities" aria-labelledby="page-opportunities-title">
-      <div class="workpage-header"><div><div class="workspace-eyebrow">FUNDING ARBITRAGE / WORKSPACE</div><h1 id="page-opportunities-title" tabindex="-1">机会筛选</h1><p>筛选币种、核对收益与借币状态，将机会带入下单。</p></div><a class="workspace-shortcut" href="#leverage">账户杠杆 ↗</a></div>
+      <div class="workpage-header"><div><div class="workspace-eyebrow">FUNDING ARBITRAGE / WORKSPACE</div><h1 id="page-opportunities-title" tabindex="-1">机会筛选</h1><p>筛选币种、核对收益与借币状态，将机会带入下单。</p></div><a class="workspace-shortcut" href="#leverage">账户盈亏 ↗</a></div>
 
 <section class="panel panel-scanner" id="scan-public">
       <div class="panel-header">
@@ -154,7 +154,7 @@
 
     </section>
 <section id="page-execution" class="workpage" data-workpage="execution" aria-labelledby="page-execution-title" hidden>
-      <div class="workpage-header"><div><div class="workspace-eyebrow">FUNDING ARBITRAGE / WORKSPACE</div><h1 id="page-execution-title" tabindex="-1">下单对冲</h1><p>配置目标、核对双腿计划并启动执行，在对应任务列表跟踪进度。</p></div><a class="workspace-shortcut" href="#leverage">账户杠杆 ↗</a></div>
+      <div class="workpage-header"><div><div class="workspace-eyebrow">FUNDING ARBITRAGE / WORKSPACE</div><h1 id="page-execution-title" tabindex="-1">下单对冲</h1><p>配置目标、核对双腿计划并启动执行，在对应任务列表跟踪进度。</p></div><a class="workspace-shortcut" href="#leverage">账户盈亏 ↗</a></div>
       <section class="panel panel-order-form">
       <div class="panel-header">
         <div>
@@ -369,7 +369,7 @@
 
     </section>
 <section id="page-maintenance" class="workpage" data-workpage="maintenance" aria-labelledby="page-maintenance-title" hidden>
-      <div class="workpage-header"><div><div class="workspace-eyebrow">FUNDING ARBITRAGE / WORKSPACE</div><h1 id="page-maintenance-title" tabindex="-1">订单维护</h1><p>从持仓、风险巡检与成交流水核对双腿风险。</p></div><a class="workspace-shortcut" href="#leverage">账户杠杆 ↗</a></div>
+      <div class="workpage-header"><div><div class="workspace-eyebrow">FUNDING ARBITRAGE / WORKSPACE</div><h1 id="page-maintenance-title" tabindex="-1">订单维护</h1><p>从持仓、风险巡检与成交流水核对双腿风险。</p></div><a class="workspace-shortcut" href="#leverage">账户盈亏 ↗</a></div>
 <div class="workspace-section-heading"><h2>持仓与巡检</h2></div>
 <section class="panel panel-portfolio">
       <div class="panel-header">
@@ -475,7 +475,187 @@
     </section>
     </section>
 <section id="page-leverage" class="workpage" data-workpage="leverage" aria-labelledby="page-leverage-title" hidden>
-      <div class="workpage-header"><div><div class="workspace-eyebrow">FUNDING ARBITRAGE / WORKSPACE</div><h1 id="page-leverage-title" tabindex="-1">账户杠杆</h1><p>查看账户杠杆、保证金缓冲与实际风控状态。</p></div><a class="workspace-shortcut" href="#leverage">账户杠杆 ↗</a></div>
+      <div class="workpage-header">
+        <div>
+          <div class="workspace-eyebrow">FUNDING ARBITRAGE / ACCOUNT</div>
+          <h1 id="page-leverage-title" tabindex="-1">账户资产与盈亏</h1>
+          <p>精确 USDT 账户价值、昨日总资金费/利息与净盈亏，以及今日每 4 小时实收与预计收益。</p>
+        </div>
+        <div class="panel-actions">
+          <span id="ao-stream-badge" class="tag mono hidden">--</span>
+          <span id="ao-sync-meta" class="kpi-label mono">待同步</span>
+          <button id="btn-refresh-account-overview" class="btn btn-secondary btn-sm" type="button">刷新数据</button>
+        </div>
+      </div>
+
+      <div id="ao-warning" class="inline-alert hidden"></div>
+
+      <section class="panel ao-hero-panel" id="account-overview-valuation">
+        <div class="ao-hero-top">
+          <div>
+            <div class="ao-hero-label">当前账户准确价值 (USDT)</div>
+            <div id="ao-total-usdt" class="ao-hero-value mono">-- USDT</div>
+          </div>
+          <span id="ao-safety-pill" class="badge safety-unknown">待同步</span>
+        </div>
+        <div id="ao-valuation-meta" class="ao-meta-strip mono">正在读取账户估值与实时 USDT/USD 汇率...</div>
+      </section>
+
+      <section class="panel ao-section-panel" id="account-overview-yesterday">
+        <div class="panel-header">
+          <div class="ao-section-title-group">
+            <h2>昨日资金费与利息</h2>
+            <span id="ao-yday-window" class="tag tag-info mono">--</span>
+            <span id="ao-yday-roe" class="tag mono hidden">--</span>
+          </div>
+        </div>
+        <div class="ao-kpi-strip">
+          <div class="metric-cell">
+            <div class="metric-label">昨日总资金费</div>
+            <div id="ao-yday-funding" class="metric-val">--</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-label">昨日总利息</div>
+            <div id="ao-yday-interest" class="metric-val">--</div>
+          </div>
+          <div class="metric-cell ao-kpi-net">
+            <div class="metric-label">昨日具体盈亏</div>
+            <div id="ao-yday-net" class="metric-val">--</div>
+            <div id="ao-yday-fee-note" class="metric-sub mono hidden"></div>
+          </div>
+        </div>
+        <details class="advanced-drawer ao-expand-drawer" id="ao-yday-drawer">
+          <summary class="advanced-summary">
+            <span id="ao-yday-drawer-title" class="advanced-summary-title">展开查看昨日各币种盈亏明细</span>
+            <span id="ao-yday-drawer-meta" class="advanced-summary-meta mono">--</span>
+          </summary>
+          <div class="ao-drawer-body">
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>币种</th>
+                    <th class="num">昨日资金费 (USDT)</th>
+                    <th class="num">昨日利息 (USDT)</th>
+                    <th class="num">昨日净盈亏 (USDT)</th>
+                    <th>状态</th>
+                  </tr>
+                </thead>
+                <tbody id="ao-yday-tbody">
+                  <tr><td colspan="5" class="empty-cell">等待加载昨日明细...</td></tr>
+                </tbody>
+                <tfoot id="ao-yday-tfoot"></tfoot>
+              </table>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <div class="ao-4h-grid" id="account-overview-4h-grid">
+        <section class="panel ao-section-panel" id="account-overview-last4h">
+          <div class="panel-header">
+            <div class="ao-section-title-group">
+              <h2>今日上个 4H</h2>
+              <span id="ao-last4h-window" class="tag tag-info mono">--</span>
+            </div>
+          </div>
+          <div class="ao-kpi-strip">
+            <div class="metric-cell">
+              <div class="metric-label">上个 4H 资金费</div>
+              <div id="ao-last4h-funding" class="metric-val">--</div>
+            </div>
+            <div class="metric-cell">
+              <div class="metric-label">上个 4H 利息</div>
+              <div id="ao-last4h-interest" class="metric-val">--</div>
+            </div>
+            <div class="metric-cell ao-kpi-net">
+              <div class="metric-label">上个 4H 净盈亏</div>
+              <div id="ao-last4h-net" class="metric-val">--</div>
+            </div>
+          </div>
+          <details class="advanced-drawer ao-expand-drawer" id="ao-last4h-drawer">
+            <summary class="advanced-summary">
+              <span id="ao-last4h-drawer-title" class="advanced-summary-title">展开查看上个 4H 各币种明细</span>
+              <span id="ao-last4h-drawer-meta" class="advanced-summary-meta mono">--</span>
+            </summary>
+            <div class="ao-drawer-body">
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>币种</th>
+                      <th class="num">资金费 (USDT)</th>
+                      <th class="num">利息 (USDT)</th>
+                      <th class="num">净盈亏 (USDT)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ao-last4h-tbody">
+                    <tr><td colspan="4" class="empty-cell">等待加载上个 4H 明细...</td></tr>
+                  </tbody>
+                  <tfoot id="ao-last4h-tfoot"></tfoot>
+                </table>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        <section class="panel ao-section-panel" id="account-overview-next4h">
+          <div class="panel-header">
+            <div class="ao-section-title-group">
+              <h2>预计下个 4H</h2>
+              <span id="ao-next4h-window" class="tag tag-info mono">--</span>
+              <span class="tag mono">距结算 <strong id="ao-next4h-countdown" data-next-funding-ts="">--</strong></span>
+            </div>
+          </div>
+          <div class="ao-kpi-strip">
+            <div class="metric-cell">
+              <div class="metric-label">预计资金费</div>
+              <div id="ao-next4h-funding" class="metric-val">--</div>
+            </div>
+            <div class="metric-cell">
+              <div class="metric-label">预计总利息</div>
+              <div id="ao-next4h-interest" class="metric-val">--</div>
+            </div>
+            <div class="metric-cell ao-kpi-net">
+              <div class="metric-label">预计净盈亏</div>
+              <div id="ao-next4h-net" class="metric-val">--</div>
+            </div>
+          </div>
+          <div id="ao-next4h-deferred-note" class="panel-desc mono hidden"></div>
+          <details class="advanced-drawer ao-expand-drawer" id="ao-next4h-drawer">
+            <summary class="advanced-summary">
+              <span id="ao-next4h-drawer-title" class="advanced-summary-title">展开查看预计下个 4H 各币种明细</span>
+              <span id="ao-next4h-drawer-meta" class="advanced-summary-meta mono">--</span>
+            </summary>
+            <div class="ao-drawer-body">
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>币种 / 周期</th>
+                      <th class="num">名义规模</th>
+                      <th class="num">预计资金费 (USDT)</th>
+                      <th class="num">预计利息 (USDT)</th>
+                      <th class="num">预计净盈亏 (USDT)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ao-next4h-tbody">
+                    <tr><td colspan="5" class="empty-cell">等待加载预计明细...</td></tr>
+                  </tbody>
+                  <tfoot id="ao-next4h-tfoot"></tfoot>
+                </table>
+              </div>
+            </div>
+          </details>
+        </section>
+      </div>
+
+      <details id="leverage-advanced-tools" class="advanced-drawer ao-legacy-drawer">
+        <summary class="advanced-summary">
+          <span class="advanced-summary-title">高级风控与运维工具（MM 底线 / 杠杆优化 / 容量诊断 / 保证金详情 / 紧急控制）</span>
+          <span class="advanced-summary-meta">点击展开原有账户监控与运维操作</span>
+        </summary>
+        <div class="ao-legacy-body">
       <section class="panel panel-capital" id="capital-monitor-panel">
       <div class="panel-header">
         <div>
@@ -785,6 +965,8 @@
         <button id="btn-em-reduce-only" class="btn btn-secondary btn-sm" type="button">4. 切换仅降敞口模式</button>
         <button id="btn-em-close-all" class="btn btn-danger btn-sm" type="button">5. [紧急] 全部平仓并偿还负债</button>
       </div></section>
+        </div>
+      </details>
     </section>
   </main>
   </div>
@@ -1245,6 +1427,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261213-rebalance-market-batches"></script>
+  <script src="/static/app.js?v=20261215-account-overview-ws"></script>
 </body>
 </html>
