@@ -286,15 +286,19 @@ def test_private_ws_amend_response_mapping_and_rest_fallback(okx_btc_spot_meta, 
     async def run():
         from funding_arb.config.schema import ExchangeConfig
         from funding_arb.core.types import AmendOrderRequest
+        meta_with_code = replace(okx_btc_spot_meta, inst_id_code=10459)
         gw = OkxExchangeGateway(ExchangeConfig(), ExchangeCredentials("", "", "", simulated=True), AsyncEventBus(),
                                 rate_limiter=OkxRateLimiter())
-        gw.get_instrument_meta = AsyncMock(return_value=okx_btc_spot_meta)
+        gw.get_instrument_meta = AsyncMock(return_value=meta_with_code)
         gw.http.post = AsyncMock(return_value=[{"sCode": "0", "clOrdId": "maker"}])
         gw.ws._private_authed = True
 
         async def send(raw):
             req = json.loads(raw)
             assert req["op"] == "amend-order"
+            arg = req["args"][0]
+            assert arg["instIdCode"] == 10459
+            assert "instId" not in arg
             await gw.ws.handle_private_message(json.dumps({
                 "id": req["id"], "op": "amend-order", "code": "0" if code == "0" else "1",
                 "data": [{"sCode": code, "clOrdId": "maker", "sMsg": "test"}],
@@ -709,9 +713,10 @@ def test_ws_becoming_unavailable_while_waiting_for_quota_uses_rest(okx_btc_spot_
     async def run():
         from funding_arb.config.schema import ExchangeConfig
         from funding_arb.core.types import AmendOrderRequest
+        meta_with_code = replace(okx_btc_spot_meta, inst_id_code=10459)
         gw = OkxExchangeGateway(ExchangeConfig(), ExchangeCredentials("", "", "", simulated=True), AsyncEventBus(),
                                 rate_limiter=OkxRateLimiter())
-        gw.get_instrument_meta = AsyncMock(return_value=okx_btc_spot_meta)
+        gw.get_instrument_meta = AsyncMock(return_value=meta_with_code)
         gw.http.post = AsyncMock(return_value=[{"sCode": "0", "clOrdId": "maker"}])
         gw.ws._private_authed = True
         gw.ws._private_ws = SimpleNamespace(send=AsyncMock())

@@ -362,22 +362,27 @@ class OkxWsManager:
         new_args: list[dict[str, str]] = []
         target_keys: list[SubKey] = []
         for symbol, inst_type in instruments:
-            okx_inst_type = (
-                "SPOT"
+            # OKX Multi-Currency / Portfolio Margin accounts emit cross-margin spot
+            # order pushes on instType=SPOT rather than MARGIN, so MARGIN tasks
+            # must subscribe to both channels.
+            okx_inst_types = (
+                ("SPOT",)
                 if inst_type == InstrumentType.SPOT
-                else "MARGIN"
+                else ("MARGIN", "SPOT")
                 if inst_type == InstrumentType.MARGIN
-                else "SWAP"
+                else ("SWAP",)
             )
-            arg = {"channel": "orders", "instType": okx_inst_type, "instId": symbol}
-            key = _sub_key(arg)
-            target_keys.append(key)
-            self._private_sub_errors.pop(key, None)
-            if key not in self._private_ack_events:
-                self._private_ack_events[key] = asyncio.Event()
-            if arg not in self._private_subs:
-                self._private_subs.append(arg)
-                new_args.append(arg)
+            for okx_inst_type in okx_inst_types:
+                arg = {"channel": "orders", "instType": okx_inst_type, "instId": symbol}
+                key = _sub_key(arg)
+                if key not in target_keys:
+                    target_keys.append(key)
+                self._private_sub_errors.pop(key, None)
+                if key not in self._private_ack_events:
+                    self._private_ack_events[key] = asyncio.Event()
+                if arg not in self._private_subs:
+                    self._private_subs.append(arg)
+                    new_args.append(arg)
 
         self._running = True
         self._ensure_private_task()
@@ -859,6 +864,13 @@ class OkxWsManager:
             return LegRole.MAKER
 
         inst_role = self._instrument_roles.get((meta.symbol, meta.inst_type))
+        if inst_role is None and meta.inst_type in {InstrumentType.SPOT, InstrumentType.MARGIN}:
+            sibling = (
+                InstrumentType.MARGIN
+                if meta.inst_type == InstrumentType.SPOT
+                else InstrumentType.SPOT
+            )
+            inst_role = self._instrument_roles.get((meta.symbol, sibling))
         if inst_role is not None:
             return inst_role
 

@@ -304,14 +304,19 @@ class PositionReconciler:
                 for fill in real_fills:
                     normalized_fill = (
                         fill
-                        if (fill.client_order_id == cid and fill.leg_role == ref.leg_role and fill.leg_type == ref.leg_type)
+                        if (
+                            fill.client_order_id == cid
+                            and fill.inst_type == ref.inst_type
+                            and fill.leg_role == ref.leg_role
+                            and fill.leg_type == ref.leg_type
+                        )
                         else FillEvent(
                             fill_id=fill.fill_id,
                             client_order_id=fill.client_order_id or cid,
                             exchange_order_id=fill.exchange_order_id or order.exchange_order_id,
                             venue=fill.venue,
                             symbol=fill.symbol,
-                            inst_type=fill.inst_type,
+                            inst_type=ref.inst_type,
                             leg_type=ref.leg_type,
                             leg_role=ref.leg_role,
                             side=fill.side,

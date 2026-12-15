@@ -1785,10 +1785,21 @@ class OkxExchangeGateway(BaseExchangeGateway):
         """Submit a new Maker or Taker order."""
         meta = await self.get_instrument_meta(req.symbol, req.inst_type)
         spot_td_mode = "cash"
-        if req.inst_type == InstrumentType.SPOT and not req.auto_borrow_repay:
+        needs_multi_ccy_cross_check = (
+            (req.inst_type == InstrumentType.SPOT and not req.auto_borrow_repay)
+            or (
+                req.inst_type == InstrumentType.MARGIN
+                and req.margin_mode == MarginMode.CROSS
+                and req.order_type == OrderType.MARKET
+                and req.market_quote_notional_usdt is None
+            )
+        )
+        if needs_multi_ccy_cross_check:
             # Trade mode follows the account, not the availability of borrowing.
             # Multi-currency / Portfolio accounts require `cross` even for SPOT-only
             # coins (e.g. VVV). Missing MARGIN tiers do not make `cash` valid.
+            # Cross-margin MARKET orders in Multi-currency / Portfolio accounts also
+            # require `tgtCcy="base_ccy"` (without `ccy`) so BUY `sz` stays in base coins.
             profile = await self.get_account_config()
             if profile.acct_lv in {OKX_ACCT_MULTI_CCY_MARGIN, OKX_ACCT_PORTFOLIO_MARGIN}:
                 spot_td_mode = "cross"
@@ -1846,14 +1857,16 @@ class OkxExchangeGateway(BaseExchangeGateway):
         )
         effective_side = req.side or (prev.side if prev else OrderSide.BUY)
         payload = build_okx_amend_payload(req, meta, side=effective_side)
-        if self.ws.is_private_connected:
+        if self.ws.is_private_connected and meta.inst_id_code is not None:
+            ws_payload = {k: v for k, v in payload.items() if k != "instId"}
+            ws_payload["instIdCode"] = meta.inst_id_code
             identity = build_identity_key(
                 auth=True, api_key=self.credentials.api_key, uid=self.http._uid,
             )
             if self.rate_limiter is not None:
                 await self.rate_limiter.acquire("trade_write", identity, apply_jitter=False)
             try:
-                data = await self.ws.amend_order(payload)
+                data = await self.ws.amend_order(ws_payload)
             except GatewayError as exc:
                 if exc.code == "ws_not_ready" and not exc.outcome_unknown:
                     # The connection may have dropped while waiting for the shared quota.
@@ -1988,11 +2001,36 @@ class OkxExchangeGateway(BaseExchangeGateway):
         """List all currently open orders on the given instrument via REST."""
         meta = await self.get_instrument_meta(symbol, inst_type)
         okx_inst_type = OKX_INST_TYPE_MAP[inst_type]
-        data = await self.http.get(
-            "/api/v5/trade/orders-pending",
-            params={"instType": okx_inst_type, "instId": symbol},
-            auth=True,
-        )
+        if inst_type == InstrumentType.MARGIN:
+            # OKX Multi-Currency / Portfolio Margin accounts report cross-margin
+            # spot orders under instType=SPOT rather than MARGIN.
+            margin_rows, spot_rows = await asyncio.gather(
+                self.http.get(
+                    "/api/v5/trade/orders-pending",
+                    params={"instType": "MARGIN", "instId": symbol},
+                    auth=True,
+                ),
+                self.http.get(
+                    "/api/v5/trade/orders-pending",
+                    params={"instType": "SPOT", "instId": symbol},
+                    auth=True,
+                ),
+            )
+            data: list[dict[str, Any]] = []
+            seen_keys: set[str] = set()
+            for entry in (*margin_rows, *spot_rows):
+                dedup_key = str(entry.get("ordId") or entry.get("clOrdId") or "")
+                if dedup_key:
+                    if dedup_key in seen_keys:
+                        continue
+                    seen_keys.add(dedup_key)
+                data.append(entry)
+        else:
+            data = await self.http.get(
+                "/api/v5/trade/orders-pending",
+                params={"instType": okx_inst_type, "instId": symbol},
+                auth=True,
+            )
         states = [parse_okx_order_state(entry, meta) for entry in data]
         for state in states:
             self._cache_order(state)

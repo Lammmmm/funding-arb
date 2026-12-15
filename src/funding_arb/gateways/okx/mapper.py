@@ -156,14 +156,26 @@ def build_okx_order_payload(
         "sz": decimal_to_str(exch_size),
     }
 
-    # CRITICAL PITFALL GUARD: Force base_ccy sizing ONLY on OKX SPOT Market orders (no `ccy`!).
-    # `MARGIN` orders specify `ccy=quote_ccy`, where OKX already treats `sz` as base currency;
-    # sending `tgtCcy` alongside `ccy` on MARGIN orders triggers OKX 51000 conflict.
-    if req.inst_type == InstrumentType.SPOT and req.order_type == OrderType.MARKET:
+    # CRITICAL PITFALL GUARD: Force base_ccy sizing on OKX SPOT Market orders AND
+    # cross-margin MARKET orders in Multi-Currency / Portfolio margin (`spot_td_mode="cross"`),
+    # without sending `ccy`! On OKX unified accounts (`acctLv=3/4`), sending `ccy="USDT"`
+    # without `tgtCcy` causes market BUY `sz` to be interpreted as USDT instead of base coins,
+    # while sending `tgtCcy` alongside `ccy` triggers OKX 51000 conflict.
+    is_multi_ccy_cross_margin_market = (
+        req.inst_type == InstrumentType.MARGIN
+        and td_mode == "cross"
+        and spot_td_mode == "cross"
+        and req.order_type == OrderType.MARKET
+        and req.market_quote_notional_usdt is None
+    )
+    if (
+        (req.inst_type == InstrumentType.SPOT and req.order_type == OrderType.MARKET)
+        or is_multi_ccy_cross_margin_market
+    ):
         payload["tgtCcy"] = "base_ccy"
 
     # Margin currency specification when trading spot-margin (negative arb borrow/repay)
-    if req.inst_type == InstrumentType.MARGIN:
+    if req.inst_type == InstrumentType.MARGIN and not is_multi_ccy_cross_margin_market:
         payload["ccy"] = meta.quote_ccy
 
     if req.market_quote_notional_usdt is not None:
@@ -263,6 +275,16 @@ def parse_okx_instrument_meta(raw: dict[str, Any], inst_type: InstrumentType) ->
         if value not in (None, "") and Decimal(str(value)) > 0
     ] if not is_contract else []
 
+    raw_inst_id_code = raw.get("instIdCode")
+    inst_id_code: int | None = None
+    if raw_inst_id_code not in (None, ""):
+        try:
+            parsed_code = int(str(raw_inst_id_code).strip())
+            if parsed_code > 0:
+                inst_id_code = parsed_code
+        except (ValueError, TypeError):
+            inst_id_code = None
+
     return InstrumentMeta(
         venue=VenueId.OKX,
         symbol=raw["instId"],
@@ -277,6 +299,7 @@ def parse_okx_instrument_meta(raw: dict[str, Any], inst_type: InstrumentType) ->
         contract_val=ct_val,
         max_market_size=market_size if is_contract else None,
         max_market_notional=min(market_amounts) if market_amounts else None,
+        inst_id_code=inst_id_code,
     )
 
 

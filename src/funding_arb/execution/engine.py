@@ -236,6 +236,8 @@ class ArbitrageExecutionEngine:
         self._emergency_wait_start_mono: float | None = None
         self._last_emergency_poll_mono: float = 0.0
         self._last_cancel_poll_mono: float = 0.0
+        self._stopping: bool = False
+        self._shutdown_lock = asyncio.Lock()
         self._graceful_shutdown_done = False
 
         self._risk_recovery_attempts = 0
@@ -1055,7 +1057,7 @@ class ArbitrageExecutionEngine:
             exchange_order_id=ex_id,
             venue=incoming.venue,
             symbol=incoming.symbol,
-            inst_type=incoming.inst_type,
+            inst_type=prev.inst_type,
             side=incoming.side,
             order_type=incoming.order_type,
             price=incoming.price if incoming.price is not None else prev.price,
@@ -1333,34 +1335,49 @@ class ArbitrageExecutionEngine:
 
     async def _shutdown_gracefully_core(self, reason: str) -> None:
         """Idempotent shutdown sequence: cancel owned Maker orders, sweep orderable exposure, mark HALTED."""
-        if self._graceful_shutdown_done:
-            return
-        self._graceful_shutdown_done = True
-
-        async with self._quote_lock:
-            with suppress(Exception):
-                await self._cancel_active_maker_order()
-            with suppress(Exception):
-                await self._cancel_owned_orders(purpose=OrderPurpose.MAKER)
-            canceling_cids = self._canceling_order_cids()
-            if canceling_cids:
-                with suppress(Exception):
-                    await self.reconciler.reconcile_tracked_orders(only_cids=canceling_cids)
-
-        if not self.fsm.is_terminal and self.hedger is not None:
-            with suppress(Exception):
-                await self._await_in_flight_hedges(timeout_sec=2.0)
-                dispatched = await self._evaluate_and_hedge(is_tail_sweep=True)
-                if dispatched:
-                    await self._await_in_flight_hedges(timeout_sec=2.0)
-
-        if not self.fsm.is_terminal:
-            halt_meta: dict[str, Any] = {"state_reason": reason}
-            if self._last_error:
-                halt_meta["last_error"] = self._last_error
-            await self._transition_to(TaskState.HALTED, reason=reason, metadata=halt_meta)
-        self._done_event.set()
+        self._stopping = True
         self._wake_event.set()
+        async with self._shutdown_lock:
+            if self._graceful_shutdown_done:
+                return
+            self._graceful_shutdown_done = True
+
+            async with self._quote_lock:
+                with suppress(Exception):
+                    await self._cancel_active_maker_order()
+                with suppress(Exception):
+                    await self._cancel_owned_orders(purpose=OrderPurpose.MAKER)
+                canceling_cids = self._canceling_order_cids()
+                if canceling_cids:
+                    with suppress(Exception):
+                        await self.reconciler.reconcile_tracked_orders(only_cids=canceling_cids)
+
+            if not self.fsm.is_terminal and self.hedger is not None:
+                with suppress(Exception):
+                    await self._await_in_flight_hedges(timeout_sec=2.0)
+                    dispatched = await self._evaluate_and_hedge(is_tail_sweep=True)
+                    if dispatched:
+                        await self._await_in_flight_hedges(timeout_sec=2.0)
+
+            # Final safety pass: cancel any owned Maker order that may have been
+            # accepted right as `_stopping` was set before transitioning to HALTED.
+            async with self._quote_lock:
+                with suppress(Exception):
+                    await self._cancel_active_maker_order()
+                with suppress(Exception):
+                    await self._cancel_owned_orders(purpose=OrderPurpose.MAKER, include_canceling=True)
+                canceling_cids = self._canceling_order_cids()
+                if canceling_cids:
+                    with suppress(Exception):
+                        await self.reconciler.reconcile_tracked_orders(only_cids=canceling_cids)
+
+            if not self.fsm.is_terminal:
+                halt_meta: dict[str, Any] = {"state_reason": reason}
+                if self._last_error:
+                    halt_meta["last_error"] = self._last_error
+                await self._transition_to(TaskState.HALTED, reason=reason, metadata=halt_meta)
+            self._done_event.set()
+            self._wake_event.set()
 
     @staticmethod
     async def _run_shielded(coro: object) -> None:
@@ -1388,20 +1405,20 @@ class ArbitrageExecutionEngine:
         self._store_orderbook(snapshot, fallback_inst_type=inferred_inst)
         self._trip_hard_exposure_cap(snapshot.mid_price)
         self._wake_event.set()
-        if self.fsm.is_terminal or self._done_event.is_set():
+        if self._stopping or self.fsm.is_terminal or self._done_event.is_set():
             return
 
         if self.fsm.state in {TaskState.RUNNING, TaskState.PAUSED_BASIS}:
             async with self._step_lock:
-                if self.fsm.is_terminal or self._done_event.is_set():
+                if self._stopping or self.fsm.is_terminal or self._done_event.is_set():
                     return
                 if self.fsm.state not in {TaskState.RUNNING, TaskState.PAUSED_BASIS}:
                     return
                 await self._check_runtime_exposure_guard()
-                if self.fsm.is_terminal or self._done_event.is_set():
+                if self._stopping or self.fsm.is_terminal or self._done_event.is_set():
                     return
                 await self._evaluate_and_hedge(is_tail_sweep=self._force_market_mode)
-                if self.fsm.is_terminal or self._done_event.is_set():
+                if self._stopping or self.fsm.is_terminal or self._done_event.is_set():
                     return
                 if self._is_maker_target_reached():
                     await self._transition_to(TaskState.TAIL_SWEEPING, "maker_target_reached")
@@ -1528,6 +1545,7 @@ class ArbitrageExecutionEngine:
             fill
             if (
                 fill.client_order_id == normalized_cid
+                and fill.inst_type == rec.order.inst_type
                 and fill.leg_type == rec.leg_type
                 and fill.leg_role == rec.leg_role
             )
@@ -1537,7 +1555,7 @@ class ArbitrageExecutionEngine:
                 exchange_order_id=normalized_ex_id,
                 venue=fill.venue,
                 symbol=fill.symbol,
-                inst_type=fill.inst_type,
+                inst_type=rec.order.inst_type,
                 leg_type=rec.leg_type,
                 leg_role=rec.leg_role,
                 side=fill.side,
@@ -1572,28 +1590,28 @@ class ArbitrageExecutionEngine:
     async def _step_execution_loop(self) -> None:
         """Single non-reentrant execution step driven by the independent loop."""
         async with self._step_lock:
-            if self.fsm.is_terminal or self._done_event.is_set():
+            if self._stopping or self.fsm.is_terminal or self._done_event.is_set():
                 return
 
             await self._check_runtime_exposure_guard()
-            if self.fsm.is_terminal or self._done_event.is_set():
+            if self._stopping or self.fsm.is_terminal or self._done_event.is_set():
                 return
             state = self.fsm.state
             if state in {TaskState.RUNNING, TaskState.PAUSED_BASIS, TaskState.HEDGING}:
                 await self._handle_stale_or_unknown_orders_if_needed()
-                if self.fsm.is_terminal or self._done_event.is_set():
+                if self._stopping or self.fsm.is_terminal or self._done_event.is_set():
                     return
                 if self.fsm.state == TaskState.PAUSED_RISK:
                     return
 
                 await self._poll_canceling_orders_if_needed()
-                if self.fsm.is_terminal or self._done_event.is_set():
+                if self._stopping or self.fsm.is_terminal or self._done_event.is_set():
                     return
                 if self.fsm.state == TaskState.PAUSED_RISK:
                     return
 
                 await self._evaluate_and_hedge(is_tail_sweep=self._force_market_mode)
-                if self.fsm.is_terminal or self._done_event.is_set():
+                if self._stopping or self.fsm.is_terminal or self._done_event.is_set():
                     return
                 if self.fsm.state == TaskState.PAUSED_RISK:
                     return
@@ -1603,8 +1621,25 @@ class ArbitrageExecutionEngine:
                     await self._advance_tail_sweep()
                     return
 
-                await self._run_periodic_checks_if_due()
-                if self.fsm.is_terminal or self._done_event.is_set():
+                if await self._run_periodic_checks_if_due():
+                    if self._stopping or self.fsm.is_terminal or self._done_event.is_set():
+                        return
+                    await self._check_runtime_exposure_guard()
+                    if self._stopping or self.fsm.is_terminal or self._done_event.is_set():
+                        return
+                    if self.fsm.state == TaskState.PAUSED_RISK:
+                        return
+                    await self._evaluate_and_hedge(is_tail_sweep=self._force_market_mode)
+                    if self._stopping or self.fsm.is_terminal or self._done_event.is_set():
+                        return
+                    if self.fsm.state == TaskState.PAUSED_RISK:
+                        return
+                    if self._is_maker_target_reached():
+                        await self._transition_to(TaskState.TAIL_SWEEPING, "maker_target_reached")
+                        await self._advance_tail_sweep()
+                        return
+
+                if self._stopping or self.fsm.is_terminal or self._done_event.is_set():
                     return
                 if self.fsm.state in {TaskState.RUNNING, TaskState.PAUSED_BASIS}:
                     await self._manage_maker_quote()
@@ -2009,10 +2044,10 @@ class ArbitrageExecutionEngine:
             return False
 
     async def _manage_maker_quote(self) -> None:
-        if await self._block_maker_on_hard_cap(self._get_ref_price()):
+        if self._stopping or await self._block_maker_on_hard_cap(self._get_ref_price()):
             return
         async with self._quote_lock:
-            if await self._block_maker_on_hard_cap(self._get_ref_price()):
+            if self._stopping or await self._block_maker_on_hard_cap(self._get_ref_price()):
                 return
             if self.fsm.is_terminal or self._done_event.is_set():
                 return
@@ -2173,7 +2208,7 @@ class ArbitrageExecutionEngine:
         *,
         force_market: bool = False,
     ) -> None:
-        if await self._block_maker_on_hard_cap(self._get_ref_price() or price):
+        if self._stopping or await self._block_maker_on_hard_cap(self._get_ref_price() or price):
             return
         if now_ts < self._post_only_retry_at:
             return
@@ -2242,15 +2277,18 @@ class ArbitrageExecutionEngine:
                     or not self._risk_ledger.has_owner(self.config.task.task_id)
                     or not self.gateway.ws.trading_streams_ready):
                 return
+        if self._stopping:
+            return
         rec = await self._register_order_intent(
             req,
             leg_type=maker_leg.leg_type,
             leg_role=LegRole.MAKER,
             purpose=OrderPurpose.MAKER,
         )
-        if await self._block_maker_on_hard_cap(self._get_ref_price() or price):
+        if self._stopping or await self._block_maker_on_hard_cap(self._get_ref_price() or price):
             rec.submission_unknown = False
             rec.order.status = OrderStatus.REJECTED
+            self._terminal_order_ids.add(req.client_order_id)
             self.reconciler.mark_order_settled(req.client_order_id)
             await self._persist_order_record(rec)
             return
@@ -2291,7 +2329,7 @@ class ArbitrageExecutionEngine:
                 ),
             )
             self._trip_hard_exposure_cap(price)
-            if self._hard_cap_breached:
+            if self._hard_cap_breached or (self._stopping and not merged.status.is_terminal):
                 await self._best_effort_cancel_active_maker_unlocked()
             await self._persist_order_record(rec)
             if merged.filled_qty_base > Decimal("0") or merged.status.is_terminal:
@@ -2362,7 +2400,7 @@ class ArbitrageExecutionEngine:
     async def _amend_or_replace_maker_order(
         self, desired_price: Decimal, now_ts: int
     ) -> None:
-        if await self._block_maker_on_hard_cap(self._get_ref_price() or desired_price):
+        if self._stopping or await self._block_maker_on_hard_cap(self._get_ref_price() or desired_price):
             return
         if now_ts < self._post_only_retry_at:
             return
@@ -3139,12 +3177,12 @@ class ArbitrageExecutionEngine:
                 AlertSeverity.INFO,
             )
 
-    async def _run_periodic_checks_if_due(self) -> None:
+    async def _run_periodic_checks_if_due(self) -> bool:
         """Periodically reconcile positions via REST and check unified account margin ratio."""
         now_ts = self._clock_ms()
         interval_ms = int(self.config.system.reconcile_interval_sec * 1000)
         if now_ts - self._last_periodic_check_ts_ms < interval_ms:
-            return
+            return False
         self._last_periodic_check_ts_ms = now_ts
 
         try:
@@ -3156,12 +3194,13 @@ class ArbitrageExecutionEngine:
             health = await self.gateway.get_account_health()
         except GatewayError as exc:
             await self._handle_api_error(exc)
-            return
+            return True
 
         self.risk_guard.record_api_success()
         verdict = self.risk_guard.check_account_health(health)
         if not verdict.passed and verdict.should_halt:
             await self._handle_emergency(verdict.reason)
+        return True
 
     async def _handle_emergency(self, reason: str, *, holds_quote_lock: bool = False) -> None:
         if self._emergency_triggered or self.fsm.is_terminal:

@@ -103,6 +103,7 @@ class InstrumentMeta:
     max_market_size: Decimal | None = None
     # Quote notional limit, separate from native quantity (contracts or base).
     max_market_notional: Decimal | None = None
+    inst_id_code: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
