@@ -27,6 +27,14 @@ from funding_arb.risk.v2 import Evaluator
 D = Decimal
 ZERO = D("0")
 IDLE_REFRESH_MS = 15000
+FRAME_PRE_SEND_HEADROOM_MS = 2500
+
+
+def _fmt_plain_decimal(val: Decimal) -> str:
+    """Format Decimal without scientific notation while keeping zero as '0'."""
+    if val == ZERO:
+        return "0"
+    return format(val.normalize(), "f")
 
 
 class MarketSnipeRisk:
@@ -125,8 +133,13 @@ class MarketSnipeRisk:
         if any(not 0 <= now_ms() - b.ts_ms <= 1500 for b in (spot, perp)):
             raise StaleMarketDataError("下单前双腿盘口已过期，等待新鲜行情")
         cached = self._frames.get(t.task_id)
-        if cached is None or not 0 <= now_ms() - cached[0].ts_ms <= 20000:
-            raise AdmissionDenied("下单前 V2 账户快照已过期，未发送订单")
+        if cached is None:
+            raise AdmissionDenied("下单前 V2 账户快照缺失，未发送订单")
+        frame_age = now_ms() - cached[0].ts_ms
+        if frame_age < 0:
+            raise AdmissionDenied("下单前 V2 账户快照时间异常，未发送订单")
+        if frame_age > 20000:
+            raise StaleMarketDataError("下单前 V2 账户快照已过期，等待刷新后自动继续")
         if not self.ledger.has_owner(t.task_id):
             raise AdmissionDenied("本批在途风控预占尚未生效或已释放，未发送订单")
 
@@ -191,7 +204,7 @@ class MarketSnipeRisk:
         f, _, baseline, collected, _ = unpacked
         if t.spot_notional > baseline or t.pending or t.acc.in_flight_hedge_qty_base:
             return
-        horizon = now_ms() + max(0, remaining_ms) + 50
+        horizon = now_ms() + max(0, remaining_ms) + FRAME_PRE_SEND_HEADROOM_MS
         if horizon > min(collected + IDLE_REFRESH_MS, f.ts_ms + 20000):
             f, _, _ = await self._frame(t, force=True)
             t.entry_fee_rate = max(ZERO, next(c for c in f.coins if c.symbol == t.ccy).fee)
@@ -203,7 +216,11 @@ class MarketSnipeRisk:
         if ok and t.task_id in self._fitted_tasks:
             f, usd, baseline, collected, _ = unpacked
             in_burst = t.spot_notional > baseline or bool(t.pending or t.acc.in_flight_hedge_qty_base)
-            if not in_burst and now_ms() - collected > IDLE_REFRESH_MS:
+            now = now_ms()
+            if not in_burst and (
+                now - collected > IDLE_REFRESH_MS
+                or now - f.ts_ms > 20000 - FRAME_PRE_SEND_HEADROOM_MS
+            ):
                 f, usd, _ = await self._frame(t, force=True)
                 target = next(c for c in f.coins if c.symbol == t.ccy)
                 t.entry_fee_rate = max(ZERO, target.fee)
@@ -471,7 +488,7 @@ class MarketSnipeRisk:
             borrow_apr_pct=str(target.borrow_apr),
             borrow_hourly_pct=str(target.borrow_apr / D("8760")),
             net_apr_pct=str(-target.funding_apr - target.borrow_apr),
-            estimated_daily_net_usdt=str(
+            estimated_daily_net_usdt=_fmt_plain_decimal(
                 t.hedged_notional * (-target.funding_apr - target.borrow_apr) / D("36500")
             ),
             basis_bps=str(net_basis),

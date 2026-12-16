@@ -46,6 +46,16 @@ ZERO = D("0")
 INITIAL_BATCH = D("500")
 PROGRESS_ALERT_USDT = D("500")
 MAX_CONCURRENT_MARKET_TASKS = 20
+_UNSENT_LOCAL_ABORT_CODES = frozenset(
+    {"LOCAL_DEPTH_WAIT", "LOCAL_RECONCILIATION_WAIT", "LOCAL_SUBMISSION_ABORT"}
+)
+
+
+def _fmt_plain_decimal(val: Decimal) -> str:
+    """Format Decimal without scientific notation while keeping zero as '0'."""
+    if val == ZERO:
+        return "0"
+    return format(val.normalize(), "f")
 
 
 class InsufficientDepth(ValueError):
@@ -420,7 +430,7 @@ class MarketTask:
             has_unknown_orders=any(o.unknown for o in self.pending),
             rates={
                 **self.rates,
-                "estimated_daily_net_usdt": str(
+                "estimated_daily_net_usdt": _fmt_plain_decimal(
                     self.hedged_notional * D(self.rates["net_apr_pct"]) / D("36500")
                 )
                 if "net_apr_pct" in self.rates
@@ -574,7 +584,16 @@ class MarketSnipeEngine:
                 (o for o in t.orders.values() if o.request.side == OrderSide.SELL),
                 key=lambda o: (o.sent_ts_ms, int(o.request.client_order_id.rsplit("s", 1)[-1], 16)),
             )
-            t.attempts = len(entries)
+            t.attempts = sum(
+                1
+                for o in entries
+                if not (
+                    o.rejected
+                    and not o.unknown
+                    and o.state is None
+                    and o.error_code in _UNSENT_LOCAL_ABORT_CODES
+                )
+            )
             t.successes = sum(
                 o.state is not None and o.state.status == OrderStatus.FILLED for o in entries
             )
@@ -662,7 +681,20 @@ class MarketSnipeEngine:
                 t.control_version += 1
                 t.control = action
                 if not t.runner or t.runner.done():
-                    if t.pending or t.acc.confirmed_net_exposure_base != ZERO:
+                    needs_reconcile = (
+                        bool(t.pending)
+                        or t.hedge_failed
+                        or self._has_executable_unhedged(t)
+                        or (
+                            t.status == "reconciling"
+                            and (
+                                bool(t._accepted_ids)
+                                or t.acc.gross_maker_filled_base > ZERO
+                                or t.acc.gross_taker_filled_base > ZERO
+                            )
+                        )
+                    )
+                    if needs_reconcile:
                         t.status = "reconciling"
                     else:
                         t.status = "stopped" if action == "stop" else "paused"
@@ -673,6 +705,21 @@ class MarketSnipeEngine:
             else:
                 raise ValueError("不支持的任务操作")
             return t.snapshot()
+
+    @staticmethod
+    def _has_executable_unhedged(t) -> bool:
+        residual = abs(t.acc.confirmed_net_exposure_base)
+        if residual <= ZERO:
+            return False
+        if t.perp_meta is None:
+            return True
+        _, executable = base_qty_to_exchange_size(
+            residual,
+            t.perp_meta,
+            strict_min_check=False,
+            ref_price=t.ref_price if t.ref_price > ZERO else None,
+        )
+        return executable > ZERO
 
     async def update_parameters(self, task_id: str, update: MarketSnipeUpdate):
         async with self._control_lock:
@@ -2016,6 +2063,7 @@ class MarketSnipeEngine:
                         t, spot=True, qty=qty, budget=budget, reference_price=reference_price
                     )
                 except (InsufficientDepth, StaleMarketDataError) as exc:
+                    t.attempts = max(0, t.attempts - 1)
                     t.last_capture_ms = now_ms() - started
                     if self._is_sibling_sampling_wait(exc):
                         await self._wait_sampling(t)
@@ -2023,6 +2071,8 @@ class MarketSnipeEngine:
                         await self._wait_depth(t, exc)
                     continue
                 except GatewayError as exc:
+                    if exc.code in _UNSENT_LOCAL_ABORT_CODES and not exc.outcome_unknown:
+                        t.attempts = max(0, t.attempts - 1)
                     t.last_capture_ms = now_ms() - started
                     if exc.code == "LOCAL_RECONCILIATION_WAIT" and not exc.outcome_unknown:
                         await self._wait_reconciliation(t, exc)
