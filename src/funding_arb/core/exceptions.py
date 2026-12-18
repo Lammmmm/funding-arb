@@ -115,6 +115,13 @@ class StaleMarketDataError(ValueError):
     """Known pre-send market-data wait; never evidence that an order was submitted."""
 
 
+class AccountFrameInvalidated(GatewayError):
+    """A known local pre-send rejection after a settled reservation changed the account."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="LOCAL_FRAME_INVALIDATED")
+
+
 class ReconciliationPendingError(GatewayError):
     """A shared entry fence: wait for existing evidence without submitting an order."""
 

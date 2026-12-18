@@ -33,7 +33,12 @@ from funding_arb.core.enums import (
     OrderType,
     VenueId,
 )
-from funding_arb.core.exceptions import GatewayError, ReconciliationPendingError, StaleMarketDataError
+from funding_arb.core.exceptions import (
+    AccountFrameInvalidated,
+    GatewayError,
+    ReconciliationPendingError,
+    StaleMarketDataError,
+)
 from funding_arb.core.precision import base_qty_to_exchange_size
 from funding_arb.core.types import FillEvent, OrderBookSnapshot, OrderRequest, OrderState, PendingMarketHedge, now_ms
 from funding_arb.execution.accumulator import ExposureAccumulator
@@ -47,7 +52,7 @@ INITIAL_BATCH = D("500")
 PROGRESS_ALERT_USDT = D("500")
 MAX_CONCURRENT_MARKET_TASKS = 20
 _UNSENT_LOCAL_ABORT_CODES = frozenset(
-    {"LOCAL_DEPTH_WAIT", "LOCAL_RECONCILIATION_WAIT", "LOCAL_SUBMISSION_ABORT"}
+    {"LOCAL_DEPTH_WAIT", "LOCAL_RECONCILIATION_WAIT", "LOCAL_SUBMISSION_ABORT", "LOCAL_FRAME_INVALIDATED"}
 )
 
 
@@ -240,6 +245,8 @@ class MarketTask:
         self.last_inventory_wire_ns: int | None = None
         self.retry_deadline_ns: int | None = None
         self.last_spot_terminal_ns: int | None = None
+        self.frame_retries = 0
+        self.depth_retry_until_ns = 0
         self.hedge_ready_ns: int | None = None
         self.active_hedge_ns: int | None = None
         self.wire_history: deque = deque()
@@ -629,7 +636,7 @@ class MarketSnipeEngine:
                     (
                         o
                         for o in reversed(entries)
-                        if not (o.rejected and o.error_code == "LOCAL_DEPTH_WAIT")
+                        if not (o.rejected and o.error_code in {"LOCAL_DEPTH_WAIT", "LOCAL_FRAME_INVALIDATED"})
                     ),
                     None,
                 )
@@ -1374,18 +1381,26 @@ class MarketSnipeEngine:
                 t, symbol, kind, result, prefer_depth=bool(requested_depth),
             ) or result
 
-        spot, perp = await asyncio.gather(
-            book(t.spot_symbol, InstrumentType.MARGIN), book(t.perp_symbol, InstrumentType.PERP)
-        )
-        # The other leg's REST read may have yielded after this leg completed.
-        spot = self._cached_book(
-            t, t.spot_symbol, InstrumentType.MARGIN, spot,
-            prefer_depth=bool(depth) and (depth_symbols is None or t.spot_symbol in depth_symbols),
-        ) or spot
-        perp = self._cached_book(
-            t, t.perp_symbol, InstrumentType.PERP, perp,
-            prefer_depth=bool(depth) and (depth_symbols is None or t.perp_symbol in depth_symbols),
-        ) or perp
+        # During a burst both WS snapshots are usually available in this turn.
+        # Keep the original REST fallback and the independent post-admission and
+        # pre-wire checks. Do not reuse a pair across an await.
+        spot = perp = None
+        if depth is None and t.last_spot_terminal_ns is not None:
+            spot = self._cached_book(t, t.spot_symbol, InstrumentType.MARGIN)
+            perp = self._cached_book(t, t.perp_symbol, InstrumentType.PERP)
+        if spot is None or perp is None:
+            spot, perp = await asyncio.gather(
+                book(t.spot_symbol, InstrumentType.MARGIN), book(t.perp_symbol, InstrumentType.PERP)
+            )
+            # The other leg's REST read may have yielded after this leg completed.
+            spot = self._cached_book(
+                t, t.spot_symbol, InstrumentType.MARGIN, spot,
+                prefer_depth=bool(depth) and (depth_symbols is None or t.spot_symbol in depth_symbols),
+            ) or spot
+            perp = self._cached_book(
+                t, t.perp_symbol, InstrumentType.PERP, perp,
+                prefer_depth=bool(depth) and (depth_symbols is None or t.perp_symbol in depth_symbols),
+            ) or perp
         t.timings['book_read_ms'] = (time.monotonic_ns() - started_ns) // 1_000_000
         if any(not 0 <= now_ms() - b.ts_ms <= 1500 for b in (spot, perp)):
             # A stale public snapshot is a known pre-send wait, not an account
@@ -1595,6 +1610,7 @@ class MarketSnipeEngine:
         o.timings.update({key: t.timings[key] for key in (
             'admission_ms', 'risk_prepare_ms', 'risk_admit_ms',
             'account_sample_ms', 'book_read_ms', 'book_rest_requests',
+            'sample_lock_ms', 'sibling_wait_ms',
         ) if key in t.timings})
         o.timings['intent_persist_ms'] = (time.monotonic_ns() - intent_started_ns) // 1_000_000
         o.timings['intent_durable_ts_ms'] = now_ms()
@@ -1675,6 +1691,9 @@ class MarketSnipeEngine:
                 if t.last_spot_terminal_ns is not None:
                     o.timings['burst_gap_ms'] = (sent_ns - t.last_spot_terminal_ns) // 1_000_000
                     t.last_spot_terminal_ns = None
+                o.timings["frame_retries"] = t.frame_retries
+                t.frame_retries = 0
+                t.depth_retry_until_ns = 0
                 t.last_wire_ns = sent_ns
                 t.wire_history.append(sent_ns)
                 while t.wire_history and t.wire_history[0] < sent_ns - 60_000_000_000:
@@ -1829,6 +1848,21 @@ class MarketSnipeEngine:
         else:
             await self._wait(t, 100)
 
+    async def _refresh_before_entry(self, t, exc):
+        # Only local rejections before wire_send may enter this path. No order is replayed.
+        self._require_entry_enabled(t)
+        if t.frame_retries >= 2:
+            raise ValueError("账户快照连续失效，已停止新增抢币") from exc
+        t.frame_retries += 1
+        t.set_phase("其他任务结清，重新采样并检查新批次")
+        logger.info("Market snipe {} recheck {}/2: {}", t.task_id, t.frame_retries, exc)
+        # Do not release earlier fills or cancel an independent hedge during resampling.
+        if t.pending or t.acc.in_flight_hedge_qty_base or t.hedge_ready_ns is not None:
+            await self._drain(t)
+        self._require_entry_enabled(t)
+        if t.pending or t.acc.in_flight_hedge_qty_base or t.hedge_ready_ns is not None:
+            raise ValueError("原订单尚未结清，未重新准入")
+
     async def _wait_depth(self, t, exc):
         if t.control != "run" or t.hedge_failed:
             return
@@ -1836,6 +1870,22 @@ class MarketSnipeEngine:
             callable(getattr(self.risk, "has_unsettled_burst_fills", None))
             and self.risk.has_unsettled_burst_fills(t)
         )
+        # A brief book gap within an active burst need not discard its valid frame
+        # or its cumulative claim. Re-run full admission on the next book. The window
+        # is fixed per filled batch and never applies to inventory or risk rejection.
+        now = time.monotonic_ns()
+        if had_burst_fills and t.last_spot_terminal_ns is not None:
+            if not t.depth_retry_until_ns:
+                t.depth_retry_until_ns = min(now + 250_000_000, t.last_spot_terminal_ns + 500_000_000)
+            if now < t.depth_retry_until_ns:
+                t.set_phase("连续加码等待盘口恢复")
+                t.depth_wait_count += 1
+                t.last_depth_wait_ts_ms = now_ms()
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        t.book_changed.wait(), min(.025, (t.depth_retry_until_ns - now) / 1e9)
+                    )
+                return
         if not had_burst_fills and not t.pending and not t.acc.in_flight_hedge_qty_base:
             unfilled_fn = getattr(self.risk, "release_unfilled_inflight", None)
             if callable(unfilled_fn):
@@ -1889,11 +1939,13 @@ class MarketSnipeEngine:
         t.book_changed.clear()
         t.timings['book_rest_requests'] = 0
         t.timings['account_sample_ms'] = 0
+        t.timings['sample_lock_ms'] = 0
         t.request_timings = {'rest_requests': 0}
         request_timings.set(t.request_timings)
         wait_entry = getattr(self.risk, "wait_entry", None)
         if wait_entry:
             await wait_entry(t)
+        t.timings["sibling_wait_ms"] = (time.monotonic_ns() - admission_started_ns) // 1_000_000
         preparer = getattr(self.risk, "prepare", None)
         try:
             if preparer:
@@ -2056,6 +2108,8 @@ class MarketSnipeEngine:
         dust_candidate, tail_batch = False, False
         control_version = t.control_version
         try:
+            t.frame_retries = 0
+            t.depth_retry_until_ns = 0
             acquire = getattr(self.risk, "acquire_task", None)
             if acquire:
                 acquire(t)
@@ -2076,6 +2130,9 @@ class MarketSnipeEngine:
                 t.current_batch = budget
                 try:
                     admission = await self._admit_batch(t, budget)
+                except AccountFrameInvalidated as exc:
+                    await self._refresh_before_entry(t, exc)
+                    continue
                 except ReconciliationPendingError as exc:
                     await self._wait_reconciliation(t, exc)
                     continue
@@ -2090,6 +2147,7 @@ class MarketSnipeEngine:
                 qty, reference_price = admission
                 t.status, t.error = "running", ""
                 t.attempts += 1
+                previous_wire = t.last_wire_ns
                 started = now_ms()
                 try:
                     result = await self._submit(
@@ -2107,6 +2165,11 @@ class MarketSnipeEngine:
                     if exc.code in _UNSENT_LOCAL_ABORT_CODES and not exc.outcome_unknown:
                         t.attempts = max(0, t.attempts - 1)
                     t.last_capture_ms = now_ms() - started
+                    if isinstance(exc, AccountFrameInvalidated):
+                        if exc.outcome_unknown or t.last_wire_ns != previous_wire:
+                            raise
+                        await self._refresh_before_entry(t, exc)
+                        continue
                     if exc.code == "LOCAL_RECONCILIATION_WAIT" and not exc.outcome_unknown:
                         await self._wait_reconciliation(t, exc)
                         continue
@@ -2271,3 +2334,5 @@ class MarketSnipeEngine:
             gw.event_bus.unsubscribe(FillEvent, self._on_fill)
             gw.event_bus.unsubscribe(OrderBookSnapshot, self._on_book)
         self._subscribed.clear()
+        if isinstance(self.store, MarketSnipeStore):
+            await asyncio.to_thread(self.store.close_writer)

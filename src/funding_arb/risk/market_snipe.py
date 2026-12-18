@@ -12,11 +12,15 @@ from decimal import Decimal
 from typing import Any
 
 from funding_arb.core.enums import ArbDirection, InstrumentType
-from funding_arb.core.exceptions import ReconciliationPendingError, StaleMarketDataError
+from funding_arb.core.exceptions import (
+    AccountFrameInvalidated,
+    ReconciliationPendingError,
+    StaleMarketDataError,
+)
 from funding_arb.core.precision import base_qty_to_exchange_size, truncate_to_step
 from funding_arb.core.types import now_ms
 from funding_arb.risk.admission import Simulation, assess
-from funding_arb.risk.ledger import AdmissionDenied
+from funding_arb.risk.ledger import AdmissionDenied, ReleasedFrame
 from funding_arb.risk.leverage_engine import (
     apply_portfolio_leverage_plan,
     plan_portfolio_leverage,
@@ -54,6 +58,7 @@ class MarketSnipeRisk:
         self.blocked_provider = blocked_provider
         self.pending_targets_provider = pending_targets_provider
         self._frames = {}
+        self._invalidated: set[str] = set()
         self._approvals = {}
         self._fitted_tasks: set[str] = set()
         self._admission_lock = asyncio.Lock()
@@ -108,7 +113,13 @@ class MarketSnipeRisk:
                 return floored
         return cap_usdt
 
+    def _invalidate_frames(self, owner):
+        # A missing frame alone is not evidence of a concurrent settlement.
+        self._invalidated.update(key for key in self._frames if key != owner)
+        self._frames.clear()
+
     def acquire_task(self, t):
+        self._invalidated.discard(t.task_id)
         if self.ledger is None:
             raise AdmissionDenied("未接入 V2 风控账本，禁止市价循环抢币")
         # Acquire before recovery or hedger startup, not merely before entries:
@@ -134,6 +145,8 @@ class MarketSnipeRisk:
             raise StaleMarketDataError("下单前双腿盘口已过期，等待新鲜行情")
         cached = self._frames.get(t.task_id)
         if cached is None:
+            if t.task_id in self._invalidated and self.ledger.has_owner(t.task_id):
+                raise AccountFrameInvalidated("其他任务结清后账户快照已失效，未发送订单")
             raise AdmissionDenied("下单前 V2 账户快照缺失，未发送订单")
         frame_age = now_ms() - cached[0].ts_ms
         if frame_age < 0:
@@ -142,6 +155,14 @@ class MarketSnipeRisk:
             raise StaleMarketDataError("下单前 V2 账户快照已过期，等待刷新后自动继续")
         if not self.ledger.has_owner(t.task_id):
             raise AdmissionDenied("本批在途风控预占尚未生效或已释放，未发送订单")
+
+        # A different executor can release a reservation after approval without
+        # touching our in-process cache. Check again at the actual send boundary.
+        rev, released = self._ledger_watermark()
+        sampled = self._unpack_frame(cached)[4]
+        if cached[0].ts_ms < released or (cached[0].ts_ms == released and sampled != rev):
+            self._frames.pop(t.task_id, None)
+            raise AccountFrameInvalidated("最新结清时间晚于账户快照，未发送订单")
 
     def validate_execution_basis(self, t, spot_average, perp_ask):
         # Startup may reserve capacity while books are thin. Recheck the actual
@@ -348,7 +369,12 @@ class MarketSnipeRisk:
                 return f, usd, baseline
         # Briefly fence new entries while collecting an account-wide frame.
         # Independent hedgers keep running so already filled legs can settle.
+        lock_started_ns = time.monotonic_ns()
         async with self._sample_lock:
+            if hasattr(t, "timings"):
+                t.timings["sample_lock_ms"] = t.timings.get("sample_lock_ms", 0) + (
+                    time.monotonic_ns() - lock_started_ns
+                ) // 1_000_000
             self._sampling_owner = t.task_id
             try:
                 deadline = now_ms() + 15000
@@ -425,6 +451,7 @@ class MarketSnipeRisk:
                 f"V2 账户资料快照已过期或时间异常（交易所数据年龄{now_ms() - f.ts_ms}ms，"
                 f"本次采样耗时{elapsed_ms}ms），未发送订单"
             )
+        self._invalidated.discard(t.task_id)
         self._frames[t.task_id] = (f, usd, committed, now_ms(), pre_rev)
         if hasattr(t, 'timings'):
             t.timings['account_sample_ms'] = (time.monotonic_ns() - sample_started_ns) // 1_000_000
@@ -462,7 +489,7 @@ class MarketSnipeRisk:
                     return
         async with self._admission_lock:
             if positions_changed:
-                self._frames.clear()
+                self._invalidate_frames(t.task_id)
             if self.reservations is not None:
                 await self.reservations.set_inflight_notional(t.task_id, t.ccy, ZERO)
             if self.ledger is not None and self.ledger.has_owner(t.task_id):
@@ -589,20 +616,24 @@ class MarketSnipeRisk:
 
             cached_entry = self._frames.get(t.task_id)
             sampled_rev = self._unpack_frame(cached_entry)[4] if cached_entry is not None else None
-            self.ledger.claim(
-                t.task_id,
-                cumulative_burst_usd,
-                revision,
-                f.ts_ms,
-                now_ms(),
-                symbol=t.ccy,
-                expected_other_reserved=other_marginal["notional_usd"],
-                imr_usd=claim_imr,
-                mmr_usd=claim_mmr,
-                cash_usd=ZERO,
-                fees_usd=claim_fees,
-                sampled_revision=sampled_rev,
-            )
+            try:
+                self.ledger.claim(
+                    t.task_id,
+                    cumulative_burst_usd,
+                    revision,
+                    f.ts_ms,
+                    now_ms(),
+                    symbol=t.ccy,
+                    expected_other_reserved=other_marginal["notional_usd"],
+                    imr_usd=claim_imr,
+                    mmr_usd=claim_mmr,
+                    cash_usd=ZERO,
+                    fees_usd=claim_fees,
+                    sampled_revision=sampled_rev,
+                )
+            except ReleasedFrame as exc:
+                self._frames.pop(t.task_id, None)
+                raise AccountFrameInvalidated("采样后有预占结清，重新读取账户再准入") from exc
             if self.reservations is not None:
                 await self.reservations.set_inflight_notional(t.task_id, t.ccy, cumulative_burst_usdt)
 
@@ -807,6 +838,7 @@ class MarketSnipeRisk:
         return report
 
     async def finish(self, t):
+        self._invalidated.discard(t.task_id)
         if t.baseline_spot is None:
             await self.release_inflight(t)
             self._approvals.pop(t.task_id, None)
@@ -867,7 +899,7 @@ class MarketSnipeRisk:
         # Releasing a completed task's reservation must invalidate every older
         # cached account frame that could otherwise miss its new positions.
         async with self._admission_lock:
-            self._frames.clear()
+            self._invalidate_frames(t.task_id)
             if self.reservations is not None:
                 await self.reservations.release(t.task_id, t.ccy)
             if self.ledger:

@@ -4,6 +4,7 @@ import asyncio
 import json
 import sqlite3
 import threading
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 
@@ -11,6 +12,29 @@ class MarketSnipeStore:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self._lock = threading.Lock()
+        self._writer: sqlite3.Connection | None = None
+
+    @contextmanager
+    def _write_transaction(self):
+        # to_thread may select a different worker for each intent. Serialize all
+        # access including commit, rollback and close. Never share a transaction.
+        with self._lock:
+            if self._writer is None:
+                db = sqlite3.connect(self.path, timeout=5, check_same_thread=False)
+                try:
+                    db.execute("PRAGMA synchronous=FULL")
+                except BaseException:
+                    db.close()
+                    raise
+                self._writer = db
+            with self._writer as db:
+                yield db
+
+    def close_writer(self):
+        with self._lock:
+            if self._writer is not None:
+                self._writer.close()
+                self._writer = None
 
     async def initialize(self):
         await asyncio.to_thread(self._initialize)
@@ -53,7 +77,7 @@ class MarketSnipeStore:
 
     def _save_intent(self, task_id, encoded, client_id):
         # Sequence and intent become durable with one commit, before the POST.
-        with self._lock, sqlite3.connect(self.path, timeout=5) as db:
+        with self._write_transaction() as db:
             db.execute(
                 "INSERT OR REPLACE INTO market_snipe_tasks VALUES (?,?)", (task_id, encoded[0])
             )
@@ -71,7 +95,7 @@ class MarketSnipeStore:
             "orders": "market_snipe_orders",
             "fills": "market_snipe_fills",
         }
-        with self._lock, sqlite3.connect(self.path, timeout=5) as db:
+        with self._write_transaction() as db:
             for table, task_id, encoded, key in records:
                 name = tables[table]
                 if table == "tasks":
@@ -93,7 +117,7 @@ class MarketSnipeStore:
 
     def _save_control_alert(self, task_id, task_payload, event_id, alert_payload):
         # The accepted control and its notification survive the same commit.
-        with self._lock, sqlite3.connect(self.path, timeout=5) as db:
+        with self._write_transaction() as db:
             db.execute(
                 "INSERT OR REPLACE INTO market_snipe_tasks VALUES (?,?)", (task_id, task_payload)
             )
@@ -118,7 +142,7 @@ class MarketSnipeStore:
         await asyncio.to_thread(self._mark_control_alert_sent, event_id)
 
     def _mark_control_alert_sent(self, event_id):
-        with self._lock, sqlite3.connect(self.path, timeout=5) as db:
+        with self._write_transaction() as db:
             db.execute(
                 "UPDATE market_snipe_lifecycle_alerts SET sent=1 WHERE event_id=?", (event_id,)
             )
@@ -130,7 +154,7 @@ class MarketSnipeStore:
         return await asyncio.to_thread(self._load_fills_since, since_ts_ms, limit, until_ts_ms)
 
     def _load_fills_since(self, since_ts_ms: int, limit: int, until_ts_ms: int | None) -> list[dict]:
-        with self._lock, sqlite3.connect(self.path, timeout=5) as db:
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
             return [
                 json.loads(row[0]) for row in db.execute(
                     "SELECT payload FROM market_snipe_fills "
@@ -146,7 +170,7 @@ class MarketSnipeStore:
         return await asyncio.to_thread(self._load_pair_history, ccy.upper())
 
     def _load_pair_history(self, ccy):
-        with self._lock, sqlite3.connect(self.path, timeout=5) as db:
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
             # One snapshot keeps fill coverage and order snapshots consistent during live trading.
             db.execute("BEGIN")
             tasks = [
@@ -181,7 +205,7 @@ class MarketSnipeStore:
         return await asyncio.to_thread(self._queue_progress_alert, task_id, milestone, encoded)
 
     def _queue_progress_alert(self, task_id, milestone, encoded):
-        with self._lock, sqlite3.connect(self.path, timeout=5) as db:
+        with self._write_transaction() as db:
             db.execute(
                 "INSERT OR IGNORE INTO market_snipe_alerts VALUES (?,?,?,0)",
                 (task_id, milestone, encoded),
@@ -196,7 +220,7 @@ class MarketSnipeStore:
         await asyncio.to_thread(self._mark_progress_alert_sent, task_id, milestone)
 
     def _mark_progress_alert_sent(self, task_id, milestone):
-        with self._lock, sqlite3.connect(self.path, timeout=5) as db:
+        with self._write_transaction() as db:
             db.execute(
                 "UPDATE market_snipe_alerts SET sent=1 WHERE task_id=? AND milestone=?",
                 (task_id, milestone),

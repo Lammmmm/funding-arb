@@ -3,6 +3,7 @@
 from decimal import Decimal
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -11,6 +12,10 @@ from funding_arb.risk.v2 import RiskPolicy
 
 class AdmissionDenied(ValueError):
     pass
+
+
+class ReleasedFrame(AdmissionDenied):
+    """Only the release watermark invalidated this still-timely admission."""
 
 
 def _is_family_linked(
@@ -54,6 +59,7 @@ class RiskLedger:
             or Path.home() / ".funding-arb" / "okx-cross-risk.sqlite3"
         )
         self._execution_connections: dict[str, sqlite3.Connection] = {}
+        self._executor_db: tuple[threading.Thread, sqlite3.Connection] | None = None
         self._policy_cache: tuple[str, RiskPolicy] | None = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         init_db = sqlite3.connect(self.path, timeout=5)
@@ -93,19 +99,34 @@ class RiskLedger:
                 name TEXT PRIMARY KEY, value TEXT NOT NULL, sent INTEGER NOT NULL)""")
 
     @contextmanager
-    def transaction(self):
-        db = sqlite3.connect(self.path, timeout=5)
-        db.row_factory = sqlite3.Row
+    def _connection(self):
+        # Keep the WAL open during active execution. Reuse the handle only on
+        # the executor thread, never a transaction, cursor, or cached risk result.
+        pinned = self._executor_db
+        if pinned and pinned[0] is threading.current_thread() and not pinned[1].in_transaction:
+            db = pinned[1]
+        else:
+            db = sqlite3.connect(self.path, timeout=5)
+            db.row_factory = sqlite3.Row
         try:
+            yield db
+        finally:
+            if not pinned or db is not pinned[1]:
+                db.close()
+            elif db.in_transaction:
+                db.rollback()
+
+    @contextmanager
+    def transaction(self):
+        with self._connection() as db:
             db.execute("PRAGMA synchronous=NORMAL")
             db.execute("BEGIN IMMEDIATE")
-            yield db
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.close()
+            try:
+                yield db
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
 
     def lock_executor(self, owner):
         # A second process must not execute the same persisted task ID concurrently.
@@ -126,10 +147,13 @@ class RiskLedger:
             for conn in self._execution_connections.values():
                 conn.close()
             self._execution_connections.clear()
-            return
-        conn = self._execution_connections.pop(owner, None)
-        if conn is not None:
-            conn.close()
+        else:
+            conn = self._execution_connections.pop(owner, None)
+            if conn is not None:
+                conn.close()
+        if not self._execution_connections and self._executor_db:
+            self._executor_db[1].close()
+            self._executor_db = None
 
     def snapshot(self):
         with self.transaction() as db:
@@ -166,9 +190,12 @@ class RiskLedger:
     ) -> dict:
         """Read policy, revision, symbol conflict, and marginal reservations in one WAL snapshot."""
         sym = symbol.strip().upper()
-        db = sqlite3.connect(self.path, timeout=5)
-        db.row_factory = sqlite3.Row
-        try:
+        if self._execution_connections and self._executor_db is None:
+            conn = sqlite3.connect(self.path, timeout=5)
+            conn.row_factory = sqlite3.Row
+            self._executor_db = threading.current_thread(), conn
+        with self._connection() as db:
+            db.execute("BEGIN")
             st = db.execute("SELECT policy, revision, released, owner, reserved_usd FROM risk_state").fetchone()
             rows = db.execute(
                 "SELECT r.owner, r.parent_snipe_task_id, r.symbol, r.reserved_usd, "
@@ -180,8 +207,7 @@ class RiskLedger:
                 "LEFT JOIN task_reservation_margins m ON r.owner = m.owner "
                 "ORDER BY r.updated_ts"
             ).fetchall()
-        finally:
-            db.close()
+            db.commit()
 
         policy = self._parse_policy(st["policy"])
         conflict: str | None = None
@@ -248,12 +274,9 @@ class RiskLedger:
 
     def fast_watermark(self) -> tuple[int, int]:
         """Read (revision, released) using a lock-free snapshot query in WAL mode."""
-        db = sqlite3.connect(self.path, timeout=5)
-        try:
+        with self._connection() as db:
             row = db.execute("SELECT revision, released FROM risk_state").fetchone()
             return (int(row[0]), int(row[1])) if row else (0, 0)
-        finally:
-            db.close()
 
     def has_owner(self, owner: str) -> bool:
         with self.transaction() as db:
@@ -445,10 +468,13 @@ class RiskLedger:
             if (
                 row["revision"] != revision
                 or db.execute("SELECT 1 FROM reduction_batch").fetchone()
-                or stale_release
                 or not 0 <= now - stamp <= 20_000
             ):
                 raise AdmissionDenied("账户风控状态已变化，请重新评估")
+            if stale_release:
+                if row["reducing"]:
+                    raise AdmissionDenied("账户风控状态已变化，请重新评估")
+                raise ReleasedFrame("账户风控状态已变化，请重新评估")
             existing_rows = db.execute(
                 "SELECT owner, parent_snipe_task_id, symbol, reserved_usd FROM task_reservations"
             ).fetchall()
