@@ -1935,6 +1935,11 @@ class MarketSnipeEngine:
                 await self._wait(t, 100)
                 return None
             t.set_phase("检查 V2 风控准入")
+            # Native fill audits may refine the previous batch's actual quote
+            # amount during awaits. Recompute the tail in the producer; never
+            # relax authorize's strict remaining-target bound or send this size.
+            if budget > max(ZERO, t.request.target_notional_usdt - t.spot_notional):
+                return None
             try:
                 risk_started_ns = time.monotonic_ns()
                 async with asyncio.timeout(20):

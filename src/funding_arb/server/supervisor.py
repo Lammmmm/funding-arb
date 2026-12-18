@@ -388,6 +388,7 @@ class TaskSupervisor:
         self._parent_snipe_task_ids: dict[str, str] = {}
         self._self_reserved_open_tasks: set[str] = set()
         self._last_errors: dict[str, str] = {}
+        self._record_snapshot_cache: dict[str, tuple[Any, Any, TaskSnapshotResponse]] = {}
         self._external_open_sources = None
         self._external_stop_open = None
 
@@ -1840,6 +1841,15 @@ class TaskSupervisor:
         snapshots: list[TaskSnapshotResponse] = []
         seen_ids: set[str] = set()
 
+        # Display-only reuse: trading, close ownership and direct task lookups
+        # still read/replay their authoritative state. No time-based staleness.
+        revision_fn = getattr(self.state_store, "snapshot_revision", None)
+        revision = await revision_fn() if callable(revision_fn) else None
+        visible = {rec.task_id for rec in records} - active_copy.keys()
+        self._record_snapshot_cache = {
+            tid: item for tid, item in self._record_snapshot_cache.items() if tid in visible
+        }
+
         for task_id, managed in active_copy.items():
             seen_ids.add(task_id)
             snapshots.append(await self._snapshot_from_managed(managed))
@@ -1848,7 +1858,28 @@ class TaskSupervisor:
             if rec.task_id in seen_ids:
                 continue
             seen_ids.add(rec.task_id)
-            snapshots.append(await self._snapshot_from_record(rec))
+            reusable = revision is not None and rec.state in {TaskState.COMPLETED, TaskState.HALTED}
+            cfg = self._resolve_config_for_record(rec) if reusable else None
+            context = (
+                rec, cfg.model_dump_json() if cfg is not None else None,
+                self._last_errors.get(rec.task_id),
+                self._source_open_task_ids.get(rec.task_id),
+                self._parent_snipe_task_ids.get(rec.task_id), self.server_env, self.venue,
+            )
+            cached = self._record_snapshot_cache.get(rec.task_id) if reusable else None
+            if cached is not None and cached[:2] == (revision, context):
+                snapshots.append(cached[2].model_copy(deep=True))
+            else:
+                snapshot = await self._snapshot_from_record(rec)
+                snapshots.append(snapshot)
+                if reusable:
+                    # Keep the revision from before the reads; a concurrent
+                    # commit/correction must invalidate this result next time.
+                    self._record_snapshot_cache[rec.task_id] = (
+                        revision, context, snapshot.model_copy(deep=True),
+                    )
+                else:
+                    self._record_snapshot_cache.pop(rec.task_id, None)
 
         snapshots.sort(key=lambda item: (not item.is_active, -item.updated_ts_ms))
         return snapshots

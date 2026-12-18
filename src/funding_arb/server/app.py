@@ -265,6 +265,7 @@ class _DashboardWsHub:
         self._clients.discard(ws)
 
     async def _broadcast_loop(self) -> None:
+        last_snapshot_mono: float | None = None
         while True:
             try:
                 interval = (
@@ -278,7 +279,15 @@ class _DashboardWsHub:
                 self._wake_event.clear()
                 if not self._clients:
                     continue
+                if last_snapshot_mono is not None:
+                    # Notifications may arrive for every fill/market push.
+                    # Coalesce display work without delaying trading callbacks.
+                    delay = last_snapshot_mono + interval - time.monotonic()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    self._wake_event.clear()
                 payload = await self.build_payload()
+                last_snapshot_mono = time.monotonic()
                 ov_frame: dict[str, Any] | None = None
                 if self._overview_provider is not None:
                     rev, ov_data = self._overview_provider()

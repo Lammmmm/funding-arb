@@ -117,6 +117,7 @@ class SqliteStateStore(BaseStateStore):
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self._conn: sqlite3.Connection | None = None
+        self._snapshot_generation = 0
         self._lock = asyncio.Lock()
 
     async def initialize(self) -> None:
@@ -890,6 +891,13 @@ class SqliteStateStore(BaseStateStore):
                 last_query_ts_ms=record.last_query_ts_ms,
             )
             conn.commit()
+
+    async def snapshot_revision(self) -> tuple[int, int, int]:
+        """Invalidate display snapshots on both local and external SQLite writes."""
+        async with self._lock:
+            conn = self._require_conn()
+            return (self._snapshot_generation, conn.total_changes,
+                    int(conn.execute("PRAGMA data_version").fetchone()[0]))
 
     async def load_task_orders(self, task_id: str) -> list[PersistedOrderRecord]:
         """Load all persisted orders and ownership records for `task_id`."""
@@ -1739,6 +1747,7 @@ class SqliteStateStore(BaseStateStore):
         if self._conn is None:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            self._snapshot_generation += 1
 
     def _require_conn(self) -> sqlite3.Connection:
         self._ensure_open()
