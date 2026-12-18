@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, replace
@@ -23,6 +24,7 @@ from funding_arb.core.enums import (
 from funding_arb.core.types import (
     AccountHealth,
     OrderRequest,
+    PendingMarketHedge,
     PerpPositionSnapshot,
     SpotBalanceSnapshot,
     now_ms,
@@ -119,6 +121,7 @@ class PositionRiskManager:
 
         self._patrol_task: asyncio.Task[None] | None = None
         self._patrol_lock = asyncio.Lock()
+        self._pending_hedges: Callable[[], dict[str, PendingMarketHedge]] = dict
         self._running = False
 
     def update_risk_config(self, risk_config: GlobalRiskConfig) -> None:
@@ -165,6 +168,7 @@ class PositionRiskManager:
         emergency_reduce_executor: Callable[[ManagedPositionReport, Decimal, Any], Awaitable[str]]
         | None = None,
         on_patrol_change: Callable[[], None] | None = None,
+        pending_hedges_provider: Callable[[], dict[str, PendingMarketHedge]] | None = None,
     ) -> None:
         if gateway_provider is not None:
             self._gateway_provider = gateway_provider
@@ -188,6 +192,8 @@ class PositionRiskManager:
             self._emergency_closing_checker = emergency_closing_checker
         if emergency_reduce_executor is not None:
             self._emergency_reduce_executor = emergency_reduce_executor
+        if pending_hedges_provider is not None:
+            self._pending_hedges = pending_hedges_provider
         if on_patrol_change is not None:
             self._on_patrol_change = on_patrol_change
 
@@ -534,6 +540,73 @@ class PositionRiskManager:
             f"status={getattr(getattr(res, 'status', None), 'value', 'submitted')}"
         )
 
+    def _hedge_snapshot(self) -> dict[str, PendingMarketHedge]:
+        try:
+            return self._pending_hedges()
+        except Exception as exc:
+            logger.warning("Market hedge evidence unavailable: {}", type(exc).__name__)
+            return {}
+
+    def _matches_market_hedge(self, rep: ManagedPositionReport, hedge: PendingMarketHedge) -> bool:
+        # Never defer external exposure, a shrinking leg, forced repayment or a margin breach.
+        return (
+            rep.exit_signal == "emergency_exposure" and rep.net_delta_base < _ZERO
+            and not rep.passive_reduction_detected and not rep.forced_repay_risk
+            and rep.margin_ratio is not None and rep.margin_ratio >= self.risk_config.min_margin_ratio
+            and rep.mark_price > _ZERO
+            and abs(hedge.baseline_delta * rep.mark_price) <= _ABNORMAL_DELTA_USDT
+            and rep.spot_net_base == hedge.spot_base and rep.perp_base == hedge.perp_base
+            and rep.base_ccy not in self._unresolved_blocks
+        )
+
+    @staticmethod
+    def _known_risk_state(state) -> bool:
+        return isinstance(state, dict) and str(state.get("atRisk")).lower() in {"true", "false", "1", "0"}
+
+    async def _recheck_market_hedges(
+        self, gw, candidates: dict[str, PendingMarketHedge], **inputs,
+    ) -> tuple[dict[str, ManagedPositionReport], dict[str, Any]]:
+        """Wait only in the patrol. Share a fresh account read across all affected coins."""
+        deadline = min(h.deadline_ns for h in candidates.values())
+        try:
+            quiet_since = None
+            while True:
+                live = self._pending_hedges()
+                now = time.monotonic_ns()
+                if any(c in live and live[c].task_id == h.task_id for c, h in candidates.items()):
+                    quiet_since = None
+                else:
+                    # Consecutive hedges can briefly be flat between two fills.
+                    quiet_since = quiet_since or now
+                    if now - quiet_since >= 60_000_000:
+                        break
+                if now >= deadline:
+                    # A stalled sibling must not pause coins that have already settled.
+                    # Recheck the account once, retaining every unresolved signal.
+                    break
+                await asyncio.sleep(min(0.02, (deadline - now) / 1_000_000_000))
+            # A stale first sample may outlive the hedge while auxiliary PnL is fetched.
+            # Missing or failed reads must keep the original emergency signal.
+            async with asyncio.timeout(1):
+                (health, balances), positions = await asyncio.gather(
+                    gw.get_account_health_and_balances(), gw.get_all_swap_positions()
+                )
+                risk_fn = getattr(gw, "get_account_risk_state", None)
+                risk = await risk_fn() if callable(risk_fn) else {}
+            if (not self._known_risk_state(risk) or health.margin_ratio is None
+                    or health.margin_ratio < self.risk_config.min_margin_ratio):
+                return {}, {}
+            fresh = self.evaluate_positions(
+                health=health, balances=balances, swap_positions=positions, risk_state=risk,
+                managed_ccys=set(candidates), **inputs,
+            )
+            return {r.base_ccy: r for r in fresh
+                    if r.exit_signal or (not r.forced_repay_risk and r.mark_price > _ZERO
+                                         and r.base_ccy in balances)}, risk
+        except Exception as exc:
+            logger.warning("Market hedge patrol recheck failed: {}", type(exc).__name__)
+            return {}, {}
+
     async def run_patrol_once(self) -> list[ManagedPositionReport]:
         """Execute one full independent risk patrol cycle with verification & authorized reduction."""
         if self._gateway_provider is None:
@@ -553,15 +626,23 @@ class PositionRiskManager:
             if gw is None:
                 return []
 
+            # Account reads and PnL collection can straddle a complete hedge.
+            before = self._hedge_snapshot()
             (health, balances), swap_positions = await asyncio.gather(
                 gw.get_account_health_and_balances(),
                 gw.get_all_swap_positions(),
             )
+            after = self._hedge_snapshot()
             risk_state: dict[str, Any] = {}
             risk_fn = getattr(gw, "get_account_risk_state", None)
             if callable(risk_fn):
-                with suppress(Exception):
+                try:
                     risk_state = await risk_fn()
+                except Exception:
+                    risk_state = {}
+            if not self._known_risk_state(risk_state):
+                # Keep normal patrol behavior without allowing a hedge exception.
+                before = after = {}
 
             pnl_data: dict[str, Any] = {}
             if self._realized_pnl_provider is not None:
@@ -610,9 +691,32 @@ class PositionRiskManager:
                 managed_ccys=managed_ccys,
             )
 
-            updated_reports: list[ManagedPositionReport] = []
+            candidates = {}
             for rep in reports:
+                for snapshot in (before, after):
+                    hedge = snapshot.get(rep.base_ccy)
+                    if hedge and self._matches_market_hedge(rep, hedge):
+                        candidates[rep.base_ccy] = hedge
+                        break
+
+            # Handle every other risk immediately, before waiting on temporary deltas.
+            checked = None
+            updated_reports: list[ManagedPositionReport] = []
+            for rep in sorted(reports, key=lambda r: r.base_ccy in candidates):
                 ccy = rep.base_ccy.upper()
+                if ccy in candidates:
+                    if checked is None:
+                        checked, latest_risk = await self._recheck_market_hedges(
+                            gw, candidates, spot_prices=sp_prices,
+                            funding_rates_apr=f_aprs, borrow_rates_apr=b_aprs,
+                            realized_funding_by_ccy=pnl_data.get("realized_funding_by_ccy"),
+                            realized_interest_by_ccy=pnl_data.get("realized_interest_by_ccy"),
+                            realized_fees_by_ccy=pnl_data.get("realized_fees_by_ccy"),
+                        )
+                        if latest_risk:
+                            # Keep newly observed forced-repayment alerts through verification.
+                            risk_state = latest_risk
+                    rep = checked.get(ccy, rep)
                 action_taken = self._action_taken_by_ccy.get(ccy, "")
 
                 if rep.exit_signal is None:
@@ -645,6 +749,13 @@ class PositionRiskManager:
                     managed_ccys={ccy},
                 )
                 fresh_rep = re_eval[0] if re_eval else rep
+
+                if ccy in candidates and fresh_rep.exit_signal is None:
+                    # A late hedge settled during stop_entries. Do not execute a stale exit
+                    # or undo the stop (which may also have been requested manually).
+                    self._action_taken_by_ccy[ccy] = "halted_new_open;signal_cleared"
+                    updated_reports.append(replace(fresh_rep, action_taken=self._action_taken_by_ccy[ccy]))
+                    continue
 
                 # 3. Query strict strategy-owned position cap (NEVER touch manual positions)
                 cap_qty = abs(fresh_rep.net_delta_base)
@@ -742,6 +853,7 @@ class PositionRiskManager:
                 self._action_taken_by_ccy[ccy] = action_taken
                 updated_reports.append(replace(fresh_rep, action_taken=action_taken))
 
+            updated_reports.sort(key=lambda report: report.base_ccy)
             self._latest_reports = updated_reports
             self._last_patrol_ts_ms = now_ms()
             self._last_patrol_error = None

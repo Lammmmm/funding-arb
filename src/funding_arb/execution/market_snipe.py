@@ -35,7 +35,7 @@ from funding_arb.core.enums import (
 )
 from funding_arb.core.exceptions import GatewayError, ReconciliationPendingError, StaleMarketDataError
 from funding_arb.core.precision import base_qty_to_exchange_size
-from funding_arb.core.types import FillEvent, OrderBookSnapshot, OrderRequest, OrderState, now_ms
+from funding_arb.core.types import FillEvent, OrderBookSnapshot, OrderRequest, OrderState, PendingMarketHedge, now_ms
 from funding_arb.execution.accumulator import ExposureAccumulator
 from funding_arb.gateways.okx.order_evidence import verify_empty_entry
 from funding_arb.gateways.okx.http_client import request_timings
@@ -241,6 +241,7 @@ class MarketTask:
         self.retry_deadline_ns: int | None = None
         self.last_spot_terminal_ns: int | None = None
         self.hedge_ready_ns: int | None = None
+        self.active_hedge_ns: int | None = None
         self.wire_history: deque = deque()
         self.timings: dict[str, int | str] = {}
         self.request_timings: dict[str, int] = {}
@@ -468,6 +469,30 @@ class MarketSnipeEngine:
         self._closing = False
         self._pending_posts: set[asyncio.Task] = set()
         self._reconciliation_locks: dict[str, asyncio.Lock] = {}
+
+    def patrol_hedges(self) -> dict[str, PendingMarketHedge]:
+        """Only a live, fill-backed hedge can justify a bounded account recheck."""
+        result = {}
+        for t in self.tasks.values():
+            if (not t.runner or t.runner.done() or t.control != "run" or t.hedge_failed
+                    or t.baseline_spot is None or t.baseline_perp is None
+                    or t.acc.confirmed_net_exposure_base >= ZERO or t.spot_notional <= ZERO):
+                continue
+            # Keep the original trigger across the handoff to the HTTP/WS confirmation.
+            # A later batch cannot extend the window of an earlier unfilled hedge.
+            started = t.active_hedge_ns or t.hedge_ready_ns
+            if (started is None or t.acc.has_unknown_in_flight()
+                    or any(o.error for o in t.pending)):
+                continue
+            deadline = started + min(2000, self.confirmation_timeout_ms) * 1_000_000
+            if time.monotonic_ns() >= deadline:
+                continue
+            result[t.ccy] = PendingMarketHedge(
+                t.task_id, t.baseline_spot + t.acc._maker_signed_base,
+                t.baseline_perp + t.acc._taker_signed_base,
+                t.baseline_spot + t.baseline_perp, deadline,
+            )
+        return result
 
     @property
     def reconcile_blocked(self):
@@ -1540,6 +1565,7 @@ class MarketSnipeEngine:
         if not spot:
             # This hedge owns the recorded trigger; later spot fills can now
             # timestamp the next hedge while this intent/HTTP is in flight.
+            t.active_hedge_ns = hedge_trigger_ns
             t.hedge_ready_ns = None
         t.sequence += 1
         prefix = "ms" + hashlib.sha256(t.task_id.encode()).hexdigest()[:18]
@@ -1740,6 +1766,8 @@ class MarketSnipeEngine:
             except Exception as exc:
                 t.last_hedge_ms = now_ms() - started
                 self._fail_hedge(t, str(exc))
+            finally:
+                t.active_hedge_ns = None
             self._queue("tasks", t, t.payload())
 
     async def _wait(self, t, milliseconds):

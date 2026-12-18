@@ -457,6 +457,17 @@ class AccountHealth:
 
 
 @dataclass(frozen=True, slots=True)
+class PendingMarketHedge:
+    """Local evidence for rechecking a transient account delta during a market hedge."""
+
+    task_id: str
+    spot_base: Decimal
+    perp_base: Decimal
+    baseline_delta: Decimal
+    deadline_ns: int
+
+
+@dataclass(frozen=True, slots=True)
 class HedgeDecision:
     """Output decision from ExposureAccumulator indicating whether to fire a Taker hedge."""
 

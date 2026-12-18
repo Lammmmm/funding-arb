@@ -632,6 +632,7 @@ def create_app(
 
         async def _stop_coin(ccy, reason, _sup=v_supervisor, _holder=rt_holder):
             if _holder and _holder[0].market_snipe:
+                logger.warning("Position risk patrol requests entry pause: {} ({})", ccy, reason)
                 await _holder[0].market_snipe.stop_entries(ccy=ccy, settle=True)
             return await _sup.stop_open_tasks_for_ccy(ccy, reason=reason)
 
@@ -723,6 +724,8 @@ def create_app(
                 alert=_snipe_alert_cb,
                 on_change=v_ws_hub.notify_change,
             )
+
+            v_pos_mgr.configure_runtime(pending_hedges_provider=rt_obj.market_snipe.patrol_hedges)
 
             async def _market_sources(ccy, _engine=rt_obj.market_snipe, _sup=v_supervisor):
                 return {
