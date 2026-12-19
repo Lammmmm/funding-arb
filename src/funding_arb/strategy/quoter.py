@@ -47,6 +47,36 @@ def compute_effective_basis_bps(
     return ((sell_leg_price - buy_leg_price) / buy_leg_price) * BPS_DIVISOR
 
 
+def close_premium_block_reason(
+    *, spot_price: Decimal, spot_side: OrderSide, perp_book: OrderBookSnapshot,
+    qty_base: Decimal, target_pct: Decimal,
+) -> str | None:
+    """Match the spot Maker slice against executable perp depth, in base units."""
+    if spot_price <= 0 or qty_base <= 0:
+        return "等待有效平仓数量和价格"
+    reverse = spot_side == OrderSide.BUY
+    remaining = qty_base
+    perp_value = Decimal("0")
+    for level in (perp_book.bids if reverse else perp_book.asks):
+        if level.price <= 0 or level.qty_base <= 0:
+            continue
+        take = min(remaining, level.qty_base)
+        perp_value += take * level.price
+        remaining -= take
+        if not remaining:
+            break
+    if remaining:
+        return "永续盘口深度不足，等待完整切片"
+    # Compare notionals before division so an exact boundary passes in either direction.
+    spot_value = spot_price * qty_base
+    spread = (perp_value - spot_value) * 100
+    limit = spot_value * target_pct
+    if (spread < limit if reverse else spread > limit):
+        op = "≥" if reverse else "≤"
+        return f"可执行溢价 {spread / spot_value:.6f}%，等待 {op} {target_pct}%"
+    return None
+
+
 class MakerQuoter:
     """Stateless/pure Maker pricing and re-quoting calculator."""
 

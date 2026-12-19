@@ -87,7 +87,10 @@ from funding_arb.risk.pre_trade import PreTradeChecker
 from funding_arb.risk.unwind import EmergencyUnwinder, compute_safe_unwind_delta
 from funding_arb.storage.state_store import BaseStateStore
 from funding_arb.strategy.leg_planner import ArbitrageLegPlan, build_leg_plan
-from funding_arb.strategy.quoter import MakerQuoter
+from funding_arb.strategy.quoter import MakerQuoter, close_premium_block_reason
+
+
+PREMIUM_BOOK_MAX_AGE_MS = 3000
 
 
 def classify_startup_error(exc: Exception) -> tuple[str, str]:
@@ -316,8 +319,34 @@ class ArbitrageExecutionEngine:
     def force_market_mode(self) -> bool:
         return self._force_market_mode
 
+    async def update_close_premium(self, target: Decimal) -> None:
+        """Serialize edits with Maker placement. Keep fills, reservations and audit identity."""
+        async with self._quote_lock:
+            if (self.config.quoting.close_premium_pct is None or self._stopping
+                    or self.fsm.state not in {TaskState.RUNNING, TaskState.PAUSED_BASIS}):
+                raise ValueError("当前任务暂不可修改溢价，请刷新后重试")
+            if self.state_store is None:
+                raise ValueError("无法保存平仓条件")
+            data = self.config.model_dump()
+            data["quoting"]["close_premium_pct"] = target
+            updated = AppConfig.model_validate(data)
+            await self._cancel_active_maker_order()
+            if self._stopping or self.fsm.is_terminal:
+                raise ValueError("任务正在结束")
+            if (self._active_maker_order is not None
+                    and self._active_maker_order.status != OrderStatus.CANCELING):
+                raise ValueError("未能撤销原挂单，溢价条件未修改，请核对委托")
+            await self.state_store.save_task_config(self.config.task.task_id, updated.model_dump_json())
+            self.config.quoting.close_premium_pct = updated.quoting.close_premium_pct
+            self._last_quote_allowed = False
+            self._last_quote_reason = "已更新平仓条件，等待重新报价"
+            self._record_event("info", "close_premium", f"目标平仓溢价已更新为 {target}%")
+            self._wake_event.set()
+
     async def enable_market_hedge_mode(self) -> None:
         """Switch a running task from passive Maker quoting to dual-Market immediate execution."""
+        if self.config.quoting.close_premium_pct is not None:
+            raise ValueError("请从持仓看板使用一键平仓接替溢价平仓")
         if self.fsm.is_terminal or self._done_event.is_set():
             raise ValueError(f"当前任务状态 {self.fsm.state.value.upper()} 不支持切换市价对冲")
         if self.fsm.state not in {TaskState.RUNNING, TaskState.PAUSED_BASIS, TaskState.HEDGING}:
@@ -2043,6 +2072,37 @@ class ArbitrageExecutionEngine:
             )
             return False
 
+    @staticmethod
+    def _premium_book_ready(book: OrderBookSnapshot, now: int) -> bool:
+        return (
+            book.best_bid is not None and book.best_ask is not None
+            and 0 < book.best_bid.price < book.best_ask.price
+            and 0 <= now - book.ts_ms <= PREMIUM_BOOK_MAX_AGE_MS
+        )
+
+    def _premium_block(self, price: Decimal | None, qty: Decimal) -> str | None:
+        target = self.config.quoting.close_premium_pct
+        if target is None:
+            return None
+        spot = self.get_book_for_leg(self.leg_plan.spot_leg)
+        perp = self.get_book_for_leg(self.leg_plan.perp_leg)
+        now = self._clock_ms()
+        if (spot is None or perp is None or price is None
+                or not self._premium_book_ready(spot, now) or not self._premium_book_ready(perp, now)):
+            return "等待双腿有效实时盘口"
+        return close_premium_block_reason(
+            spot_price=price, spot_side=self.leg_plan.spot_leg.side, perp_book=perp,
+            qty_base=qty + abs(self.accumulator.projected_unhedged_signed_base),
+            target_pct=target,
+        )
+
+    async def _pause_for_basis(self, reason: str) -> None:
+        self._last_quote_allowed = False
+        self._last_quote_reason = reason
+        await self._cancel_active_maker_order()
+        if self.fsm.state == TaskState.RUNNING:
+            await self._transition_to(TaskState.PAUSED_BASIS, reason)
+
     async def _manage_maker_quote(self) -> None:
         if self._stopping or await self._block_maker_on_hard_cap(self._get_ref_price()):
             return
@@ -2086,14 +2146,15 @@ class ArbitrageExecutionEngine:
             taker_leg = self.leg_plan.taker_leg
             maker_book = self.get_book_for_leg(maker_leg)
             taker_book = self.get_book_for_leg(taker_leg)
-            if maker_book is None or taker_book is None:
-                return
-            if (
-                maker_book.best_bid is None
-                or maker_book.best_ask is None
-                or taker_book.best_bid is None
-                or taker_book.best_ask is None
+            if self.config.quoting.close_premium_pct is not None and any(
+                book is None or not self._premium_book_ready(book, now_ts)
+                for book in (maker_book, taker_book)
             ):
+                await self._pause_for_basis("等待双腿有效实时盘口")
+                return
+            if (maker_book is None or taker_book is None
+                    or not maker_book.bids or not maker_book.asks
+                    or not taker_book.bids or not taker_book.asks):
                 return
 
             if self._force_market_mode:
@@ -2150,19 +2211,25 @@ class ArbitrageExecutionEngine:
                 active_order=self._active_maker_order,
             )
             self._last_quote_target_price = proposal.target_price
-            self._last_quote_allowed = proposal.allowed_by_basis
-            self._last_quote_reason = proposal.reason
-
-            if not proposal.allowed_by_basis or proposal.target_price is None:
-                await self._cancel_active_maker_order()
-                if self.fsm.state != TaskState.PAUSED_BASIS:
-                    await self._transition_to(TaskState.PAUSED_BASIS, proposal.reason)
+            desired_price = proposal.target_price
+            if self.config.quoting.close_premium_pct is not None and desired_price is not None:
+                # A quote can stay live within requote tolerance. Check its actual price too.
+                active = self._active_maker_order
+                qty = active.remaining_qty_base if active else self._compute_next_slice_qty_base(desired_price)
+                reason = self._premium_block(desired_price, qty)
+                if not reason and active and active.price != desired_price:
+                    reason = self._premium_block(active.price, qty)
+                if reason:
+                    await self._pause_for_basis(reason)
+                    return
+            elif not proposal.allowed_by_basis or desired_price is None:
+                await self._pause_for_basis(proposal.reason)
                 return
+            self._last_quote_allowed = True
+            self._last_quote_reason = "ok"
 
             if self.fsm.state == TaskState.PAUSED_BASIS:
                 await self._transition_to(TaskState.RUNNING, "basis_recovered")
-
-            desired_price = proposal.target_price
 
             if self._risk_ledger and not await self._v2_maker_allowed(desired_price, now_ts):
                 await self._cancel_active_maker_order()
@@ -2285,12 +2352,16 @@ class ArbitrageExecutionEngine:
             leg_role=LegRole.MAKER,
             purpose=OrderPurpose.MAKER,
         )
-        if self._stopping or await self._block_maker_on_hard_cap(self._get_ref_price() or price):
+        # Intent persistence may yield to a newer book. Never submit on a stale approval.
+        premium_block = self._premium_block(price, qty_base)
+        if self._stopping or await self._block_maker_on_hard_cap(self._get_ref_price() or price) or premium_block:
             rec.submission_unknown = False
             rec.order.status = OrderStatus.REJECTED
             self._terminal_order_ids.add(req.client_order_id)
             self.reconciler.mark_order_settled(req.client_order_id)
             await self._persist_order_record(rec)
+            if premium_block and not self._stopping:
+                await self._pause_for_basis(premium_block)
             return
         try:
             order_state = await self.gateway.place_order(req)
@@ -2434,6 +2505,10 @@ class ArbitrageExecutionEngine:
             self._post_only_retry_at = 0
             return
 
+        reason = self._premium_block(desired_price, active.remaining_qty_base)
+        if reason:
+            await self._pause_for_basis(reason)
+            return
         if self.gateway.capabilities.supports_native_amend:
             amend_req = AmendOrderRequest(
                 venue=self.gateway.capabilities.venue,

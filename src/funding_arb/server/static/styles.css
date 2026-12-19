@@ -346,6 +346,32 @@ body {
   white-space: nowrap;
 }
 
+.premium-close-slot { grid-column: 1 / -1; }
+.premium-close-slot .pc-state {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 5px;
+}
+.pc-state > span { font-size: 12px; white-space: normal; overflow-wrap: anywhere; }
+.pc-state small { display: block; color: var(--text-muted); }
+.portfolio-actions .pc-state .btn { width: auto; min-height: 28px; padding: 4px 8px; }
+#premium-close { color: var(--text); background: none; border: none; padding: 0; border-radius: 12px; }
+#premium-close::backdrop { background: rgba(2, 7, 16, .76); }
+#pc-form { margin: 0; width: min(430px, 92vw); padding: 22px; gap: 12px; }
+.pc-header { display: flex; align-items: center; justify-content: space-between; }
+.pc-header h2 { font-size: 19px; margin: 0; }
+#pc-position { color: var(--text-muted); }
+#pc-shortcuts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+#pc-shortcuts button { display: grid; gap: 4px; padding: 9px 2px; font-size: 12px; }
+#pc-shortcuts strong { color: var(--accent); font: bold 13px var(--mono); }
+.pc-field { position: relative; }
+#pc-target { font: 20px var(--mono); width: 100%; padding: 10px 36px 10px 12px; }
+.pc-field span { position: absolute; top: 50%; right: 14px; transform: translateY(-50%); }
+#pc-form .modal-actions { gap: 10px; }
+#pc-form .panel-desc { margin: 0; line-height: 1.6; }
+#pc-form :is(#pc-cleanup, #pc-error):empty { display: none; }
+
 .clickable-rows tbody tr {
   cursor: pointer;
   transition: background 0.12s ease;

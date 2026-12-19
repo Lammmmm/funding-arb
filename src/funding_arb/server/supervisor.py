@@ -263,6 +263,7 @@ def _build_preview_response(cfg: AppConfig, simulated: bool) -> TaskPreviewRespo
         max_unhedged_sec=cfg.hedging.max_unhedged_sec,
         adverse_move_bps=dec_to_str(cfg.hedging.adverse_move_bps) or "0",
         min_acceptable_basis_bps=dec_to_str(cfg.quoting.min_acceptable_basis_bps) or "0",
+        close_premium_pct=dec_to_str(cfg.quoting.close_premium_pct),
         hard_max_unhedged_usdt=dec_to_str(cfg.risk.hard_max_unhedged_usdt) or "0",
         min_margin_ratio=dec_to_str(cfg.risk.min_margin_ratio),
         max_borrow_apr_pct=dec_to_str(cfg.risk.max_borrow_apr_pct),
@@ -297,6 +298,7 @@ class _ManagedTask:
         self.last_error: str | None = None
         self.runner: asyncio.Task[None] | None = None
         self.done: bool = False
+        self.stop_requested = False
 
         engine.event_bus.subscribe(FillEvent, self._handle_fill_event)
         engine.event_bus.subscribe(OrderState, self._handle_order_event)
@@ -461,6 +463,9 @@ class TaskSupervisor:
             return "缺少原始持仓基线，无法安全恢复此任务，请先核对账户。"
         with suppress(ValueError, TypeError):
             meta = json.loads(rec.metadata_json)
+            if (isinstance(meta, dict) and cfg.quoting.close_premium_pct is not None
+                    and meta.get("state_reason") == "replace_premium_close"):
+                return "该溢价平仓任务已被一键平仓接替，请刷新持仓后重新建单。"
             if isinstance(meta, dict) and meta.get("remainder_below_minimum"):
                 return "剩余目标低于交易所最小下单门槛，无法按原目标继续。"
         if await self.state_store.has_newer_linked_execution(rec.task_id):
@@ -500,6 +505,7 @@ class TaskSupervisor:
             stop_reason = metadata.get("halt_reason") or metadata.get("state_reason")
         stop_reason = {
             "manual_stop": "用户手动停止任务",
+            "replace_premium_close": "已停止溢价平仓，准备一键平仓",
             "server_shutdown": "服务重启时停止任务，可继续执行剩余目标",
             "cancelled": "执行已取消，可在核验后继续剩余目标",
         }.get(stop_reason, stop_reason)
@@ -515,6 +521,8 @@ class TaskSupervisor:
         """Gracefully stop all running engines (cancel Makers & sweep tail) before closing DB."""
         async with self._lock:
             active_list = list(self._active_tasks.values())
+            for managed in active_list:
+                managed.stop_requested = True
 
         if active_list:
             logger.info(
@@ -1276,6 +1284,7 @@ class TaskSupervisor:
             return await self._snapshot_from_record(rec)
 
         with suppress(Exception):
+            managed.stop_requested = True
             await managed.engine.stop_gracefully(reason=reason)
 
         if managed.runner is not None and not managed.runner.done():
@@ -1287,6 +1296,16 @@ class TaskSupervisor:
                     await managed.runner
 
         return await self.get_task_snapshot(task_id)
+
+    async def update_close_premium(self, task_id: str, target: Decimal) -> TaskSnapshotResponse:
+        async with self._close_request_lock:
+            async with self._lock:
+                managed = self._active_tasks.get(task_id)
+            if managed is None or managed.stop_requested:
+                raise TaskConflictError("溢价平仓任务已停止，请刷新持仓")
+            await managed.engine.update_close_premium(target)
+            await managed._emit_change()
+            return await self.get_task_snapshot(task_id)
 
     async def switch_task_to_market_hedge(self, task_id: str) -> TaskSnapshotResponse:
         """Switch an active running task from passive Maker quoting to dual-Market execution."""
@@ -1468,6 +1487,18 @@ class TaskSupervisor:
             await self._external_stop_open(ccy=extract_base_ccy(spot_sym), settle=True)
         async with self._lock:
             matching = [m for m in self._active_tasks.values() if m.symbol_key == sym_key]
+        if payload.replace_premium_task_id:
+            if (len(matching) != 1 or matching[0].task_id != payload.replace_premium_task_id
+                    or matching[0].config.quoting.close_premium_pct is None
+                    or matching[0].config.task.direction != payload.direction
+                    or matching[0].stop_requested or matching[0].engine.fsm.is_terminal):
+                raise TaskConflictError("溢价平仓任务已变化，请刷新持仓后重试")
+            previous = matching.pop()
+            await self.stop_task(previous.task_id, reason="replace_premium_close")
+            settled = await self.get_execution_settlement_status(previous.task_id)
+            if (not settled["is_terminal"] or settled["has_unknown_orders"]
+                    or settled["open_order_count"] or settled["in_flight_hedge_base"]):
+                raise TaskConflictError("原平仓订单尚未确认结束，请核对后重试")
         if any(m.config.task.action != ArbAction.OPEN
                or m.config.task.direction != payload.direction for m in matching):
             raise TaskConflictError("该币种已有执行任务，请等待其结束后再平仓。")
@@ -1505,6 +1536,7 @@ class TaskSupervisor:
             quoting=QuotingCreateParams(
                 single_slice_usdt=single_slice,
                 min_acceptable_basis_bps=Decimal("-50.0"),
+                close_premium_pct=payload.close_premium_pct,
             ),
             hedging=HedgingCreateParams(hedge_threshold_usdt=hedge_threshold),
             risk=RiskCreateParams(hard_max_unhedged_usdt=hard_max),
@@ -2095,6 +2127,7 @@ class TaskSupervisor:
             can_resume=False,
             can_create_close=can_close,
             force_market_mode=engine.force_market_mode,
+            close_premium_pct=dec_to_str(cfg.quoting.close_premium_pct),
             target_notional_usdt=dec_to_str(cfg.task.target_notional_usdt),
             target_base_qty=dec_to_str(cfg.task.target_base_qty),
             target_display=cfg.task.format_target_display(),
@@ -2236,6 +2269,7 @@ class TaskSupervisor:
         )
         return TaskSnapshotResponse(
             task_id=rec.task_id,
+            close_premium_pct=dec_to_str(cfg.quoting.close_premium_pct) if cfg else None,
             venue=(rec.venue.value if rec.venue else self.venue.value),
             env=env_val,
             spot_symbol=spot_symbol,

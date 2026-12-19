@@ -93,6 +93,7 @@ from funding_arb.server.schemas import (
     EmergencyToggleRequest,
     FillItemResponse,
     OpportunityDetailResponse,
+    ClosePremiumUpdate,
     PortfolioCloseNowRequest,
     PortfolioPairDetailResponse,
     PortfolioRebalanceRequest,
@@ -1845,6 +1846,22 @@ def create_app(
             return snap
         except TaskNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.patch(
+        "/api/tasks/{task_id}/close-premium",
+        response_model=TaskSnapshotResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def update_close_premium(
+        task_id: str, payload: ClosePremiumUpdate, venue: str | None = Query(default=None),
+    ) -> TaskSnapshotResponse:
+        rt = _resolve_runtime(venue)
+        try:
+            snap = await rt.supervisor.update_close_premium(task_id, payload.close_premium_pct)
+            rt.ws_hub.notify_change()
+            return snap
+        except (TaskConflictError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post(
         "/api/tasks/{task_id}/market-hedge",

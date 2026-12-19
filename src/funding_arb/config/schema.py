@@ -120,6 +120,8 @@ class QuotingConfig(BaseModel):
     chase_immediately_on_undercut: bool = True
     max_order_age_sec: float = Field(default=30.0, gt=1.0)
     min_acceptable_basis_bps: Decimal = Decimal("-10.0")
+    # Portfolio close uses (perp - spot) / spot in percent, independently of the legacy bps gate.
+    close_premium_pct: Decimal | None = Field(default=None, gt=-100, max_digits=12, decimal_places=6)
 
 
 class HedgingConfig(BaseModel):
@@ -161,6 +163,10 @@ class AppConfig(BaseModel):
     @model_validator(mode="after")
     def validate_instrument_pair(self) -> "AppConfig":
         t = self.task
+        if self.quoting.close_premium_pct is not None and (
+            t.action != ArbAction.CLOSE or t.maker_leg != LegType.SPOT or not self.quoting.post_only
+        ):
+            raise ValueError("溢价平仓仅支持现货腿 Post-Only 挂单平仓")
         if self.exchange.venue == VenueId.OKX:
             spot = f"{t.symbol_base}-{t.symbol_quote}"
             perp = f"{spot}-SWAP"

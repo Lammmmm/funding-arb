@@ -97,6 +97,9 @@ class ExchangeCreateParams(BaseModel):
     recv_window_ms: int = Field(default=5000, ge=1000, le=60000)
 
 
+ClosePremiumPct = Annotated[SafeDecimal, Field(gt=-100, max_digits=12, decimal_places=6)]
+
+
 class QuotingCreateParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -108,6 +111,7 @@ class QuotingCreateParams(BaseModel):
     min_requote_interval_ms: int = Field(default=400, ge=50)
     max_order_age_sec: float = Field(default=30.0, gt=1.0)
     min_acceptable_basis_bps: SafeDecimal = Decimal("-5.0")
+    close_premium_pct: ClosePremiumPct | None = None
 
 
 class HedgingCreateParams(BaseModel):
@@ -237,6 +241,7 @@ class TaskCreateRequest(BaseModel):
                 min_requote_interval_ms=self.quoting.min_requote_interval_ms,
                 max_order_age_sec=self.quoting.max_order_age_sec,
                 min_acceptable_basis_bps=self.quoting.min_acceptable_basis_bps,
+                close_premium_pct=self.quoting.close_premium_pct,
             ),
             hedging=HedgingConfig(
                 hedge_threshold_usdt=self.hedging.hedge_threshold_usdt,
@@ -334,6 +339,7 @@ class TaskPreviewResponse(BaseModel):
     max_unhedged_sec: float
     adverse_move_bps: str
     min_acceptable_basis_bps: str
+    close_premium_pct: str | None = None
     hard_max_unhedged_usdt: str
     min_margin_ratio: str | None = None
     max_borrow_apr_pct: str | None = None
@@ -413,6 +419,7 @@ class TaskSnapshotResponse(BaseModel):
     can_resume: bool
     can_create_close: bool
     force_market_mode: bool = False
+    close_premium_pct: str | None = None
     target_notional_usdt: str | None = None
     target_base_qty: str | None = None
     target_display: str
@@ -460,6 +467,20 @@ class PortfolioCloseNowRequest(BaseModel):
     direction: ArbDirection
     target_base_qty: SafeDecimal = Field(gt=Decimal("0"))
     notional_usdt: SafeDecimal | None = Field(default=None, gt=Decimal("0"))
+
+    close_premium_pct: ClosePremiumPct | None = None
+    replace_premium_task_id: str | None = Field(default=None, min_length=3, max_length=64)
+
+    @model_validator(mode="after")
+    def validate_replacement(self) -> "PortfolioCloseNowRequest":
+        if self.replace_premium_task_id and self.close_premium_pct is not None:
+            raise ValueError("仅一键平仓可接替溢价平仓任务")
+        return self
+
+
+class ClosePremiumUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    close_premium_pct: ClosePremiumPct
 
 
 class PortfolioRebalanceRequest(BaseModel):

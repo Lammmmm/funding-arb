@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Funding-Arb · OKX 低敞口套利控制台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261215-account-overview-ws" />
+  <link rel="stylesheet" href="/static/styles.css?v=premium-close-1" />
 </head>
 <body>
   <header class="topbar">
@@ -1427,6 +1427,26 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261215-account-overview-ws"></script>
+  <dialog id="premium-close" aria-labelledby="pc-title">
+    <form class="modal-card" id="pc-form">
+      <div class="pc-header"><h2 id="pc-title">溢价平仓</h2><span id="pc-env" class="tag"></span></div>
+      <div id="pc-position" class="mono"></div>
+      <div id="pc-shortcuts"></div>
+      <label for="pc-target" id="pc-condition">目标平仓溢价</label>
+      <div class="pc-field">
+        <input type="text" id="pc-target" required autocomplete="off" placeholder="输入目标溢价" autofocus />
+        <span>%</span>
+      </div>
+      <div id="pc-estimate" aria-live="polite"></div>
+      <div class="panel-desc">按现货挂单价和永续对冲深度逐批判断。条件不满足时撤单等待，已成交部分继续对冲。估算未计手续费、等待成本和滑点，实际成交可能偏离目标。</div>
+      <div class="panel-desc" id="pc-cleanup"></div>
+      <div role="alert" class="text-neg" id="pc-error"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="pc-dismiss">取消</button>
+        <button class="btn btn-primary" type="submit" id="pc-submit">确认溢价平仓</button>
+      </div>
+    </form>
+  </dialog>
+  <script src="/static/app.js?v=premium-close-1"></script>
 </body>
 </html>

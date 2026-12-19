@@ -2112,6 +2112,142 @@
     return `<span class="${color}" title="${quantityTitle}">${formatInventoryBalance(pair.borrow_available_base)} ${escapeHtml(pair.base_ccy)}</span><div class="kpi-label" title="${note}">${usd}</div>`;
   }
 
+  function portfolioClosePayload(p) {
+    return {
+      spot_symbol: p.spot_symbol, perp_symbol: p.perp_symbol, direction: p.direction,
+      target_base_qty: p.recommended_close_qty_base,
+      notional_usdt: Number(p.arb_notional_usdt) > 0 ? p.arb_notional_usdt : null,
+    };
+  }
+
+  function premiumTask(p) {
+    return state.tasks.find((t) => t.is_active && t.close_premium_pct != null &&
+      t.spot_symbol === p.spot_symbol && t.perp_symbol === p.perp_symbol && t.direction === p.direction);
+  }
+
+  function premiumOperator(p) {
+    return p.direction === "negative" ? "≥" : "≤";
+  }
+
+  // Estimate only the spread difference, in cents, using the server's decimal strings.
+  function premiumEstimate(p, target) {
+    if (p.premium_pct == null || !p.arb_notional_usdt || !target) return "预计价差变化　—";
+    const scaled = (value, digits) => {
+      const [whole, fraction = ""] = String(value).split(".");
+      return BigInt(whole + fraction.padEnd(digits, "0").slice(0, digits));
+    };
+    const delta = (scaled(target, 6) - scaled(p.premium_pct, 6)) * (p.direction === "negative" ? 1n : -1n);
+    const cents = (scaled(p.arb_notional_usdt, 2) * (delta < 0n ? -delta : delta) + 50000000n) / 100000000n;
+    const amount = cents / 100n + "." + String(cents % 100n).padStart(2, "0");
+    return "相比当前参考溢价，预计" + (delta < 0n ? "多付 " : "节省 ") + amount + " U";
+  }
+
+  function showPremiumClose(p, task) {
+    const venue = state.venue;
+    const dialog = document.getElementById("premium-close");
+    const el = (id) => dialog.querySelector("#pc-" + id);
+    const input = el("target");
+    const submit = el("submit");
+    el("title").textContent = (task ? "修改平仓溢价" : "溢价平仓") + " · " + p.base_ccy;
+    el("env").textContent = venue.toUpperCase() + (state.simulated ? " 模拟盘" : " 实盘");
+    el("env").className = state.simulated ? "tag tag-pos" : "tag tag-danger";
+    el("position").textContent = (p.direction === "negative" ? "反套" : "正套") +
+      " · " + p.arb_notional_usdt + " U · " + (task ? "剩余 " + task.remaining_base_qty : "全平 " + p.recommended_close_qty_base) + " " + p.base_ccy;
+    el("condition").textContent = "当合约相对现货溢价 " + premiumOperator(p);
+    el("cleanup").textContent = task ? "" : "结束后复核账户余仓。";
+    el("error").textContent = "";
+    input.value = task?.close_premium_pct ?? "";
+    submit.textContent = task ? "确认修改" : "确认溢价平仓";
+    input.oninput = () => {
+      const value = input.value.trim();
+      const valid = /^[+-]?\d{1,6}(?:\.\d{1,6})?$/.test(value) && Number(value) > -100;
+      input.setCustomValidity(value && !valid ? "请输入大于 -100 的百分数，最多 6 位小数" : "");
+      submit.disabled = !valid;
+      el("estimate").textContent = premiumEstimate(p, valid ? value : "");
+    };
+    input.oninput();
+    el("shortcuts").replaceChildren(...[
+      ["当前参考", p.premium_pct], ["24h 均值", p.premium_24h_avg_pct], ["7d 均值", p.premium_7d_avg_pct],
+    ].map(([label, value]) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "btn btn-secondary";
+      button.disabled = value == null;
+      button.innerHTML = label + "<strong>" + escapeHtml(formatSignedPct(value)) + "</strong>";
+      button.onclick = () => { input.value = value; input.oninput(); input.focus(); };
+      return button;
+    }));
+    el("dismiss").onclick = () => dialog.close();
+    const form = el("form");
+    dialog.oncancel = (event) => { if (form.inert) event.preventDefault(); };
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      if (form.inert || submit.disabled || venue !== state.venue) return;
+      const target = input.value.trim();
+      const url = task ? withVenue("/api/tasks/" + encodeURIComponent(task.task_id) + "/close-premium")
+                       : withVenue("/api/portfolio/close-now");
+      form.inert = true;
+      try {
+        await apiFetch(url, {
+          method: task ? "PATCH" : "POST",
+          body: JSON.stringify({ ...(task ? {} : portfolioClosePayload(p)), close_premium_pct: target }),
+        });
+        await loadTasks();
+        dialog.close();
+        showToast(task ? "已修改平仓溢价" : "已创建溢价平仓任务");
+      } catch (err) {
+        el("error").textContent = err.message;
+      } finally {
+        form.inert = false;
+      }
+    };
+    dialog.showModal();
+  }
+
+  function renderPremiumCloses() {
+    document.querySelectorAll("#portfolio-tbody .premium-close-slot").forEach((slot) => {
+      const p = slot.pair;
+      const task = premiumTask(p);
+      const key = JSON.stringify([task?.task_id, task?.state, task?.close_premium_pct, task?.progress_pct]);
+      const status = slot.querySelector(".pc-state span");
+      if (status) status.title = task?.quote_basis_reason || "";
+      if (slot.dataset.key === key) return;
+      slot.dataset.key = key;
+      if (!task) {
+        slot.innerHTML = '<button type="button" class="btn btn-secondary btn-sm">溢价平仓</button>';
+        const button = slot.querySelector("button");
+        button.disabled = !(Number(p.recommended_close_qty_base) > 0);
+        button.onclick = () => showPremiumClose(p, null);
+        return;
+      }
+      const waiting = task.state === "PAUSED_BASIS";
+      const label = waiting ? "等待溢价" : task.state === "PAUSED_RISK" ? "风控暂停" :
+        task.state === "RUNNING" ? "平仓中" : task.state === "HEDGING" ? "对冲中" :
+        task.state === "TAIL_SWEEPING" ? "收尾中" : "准备中";
+      slot.innerHTML = `<div class="pc-state">
+        <span class="${waiting ? "text-warn" : ""}" title="${escapeHtml(task.quote_basis_reason || "")}">
+          ${label} ${premiumOperator(p)} ${escapeHtml(task.close_premium_pct)}%
+          <small>挂单成交 ${escapeHtml(task.progress_pct)}%</small>
+        </span>
+        <button type="button" class="btn btn-secondary pc-edit">修改</button>
+        <button type="button" class="btn btn-ghost pc-cancel">取消</button>
+      </div>`;
+      const edit = slot.querySelector(".pc-edit");
+      edit.disabled = !waiting && task.state !== "RUNNING";
+      edit.onclick = () => showPremiumClose(p, premiumTask(p));
+      slot.querySelector(".pc-cancel").onclick = async () => {
+        if (!window.confirm("取消 " + p.base_ccy + " 溢价平仓？将撤销剩余挂单并处理已成交的敞口。")) return;
+        try {
+          await apiFetch(withVenue("/api/tasks/" + encodeURIComponent(task.task_id) + "/stop"), {
+            method: "POST", body: JSON.stringify({ reason: "manual_stop" }),
+          });
+          await Promise.all([loadTasks(), loadPortfolio(true)]);
+          showToast("已停止溢价平仓，请核对剩余持仓");
+        } catch (err) { showToast(err.message, "error"); }
+      };
+    });
+  }
+
   async function loadPortfolio(refresh = true) {
     const tbody = document.getElementById("portfolio-tbody");
     const warnEl = document.getElementById("portfolio-warning");
@@ -2233,10 +2369,10 @@
                     data-perp="${escapeHtml(p.perp_symbol)}"
                     data-dir="${escapeHtml(p.direction)}"
                     data-qty="${escapeHtml(p.recommended_close_qty_base)}"
-                    data-notional="${escapeHtml(p.arb_notional_usdt || "1000")}"
                     ${Number(p.recommended_close_qty_base) > 0 ? "" : "disabled"}
                     title="按账户总配对仓位平仓，结束后复核余仓；单腿余仓请使用清理按钮"
                   >一键平仓</button>
+                  <div class="premium-close-slot"></div>
                 </div>
               </td>
             </tr>
@@ -2246,17 +2382,22 @@
 
       bindPremiumButtons(tbody);
       bindDetailButtons(tbody);
-      tbody.querySelectorAll(".btn-portfolio-close-now").forEach((btn) => {
+      tbody.querySelectorAll(".premium-close-slot").forEach((slot, i) => { slot.pair = data.pairs[i]; });
+      renderPremiumCloses();
+      tbody.querySelectorAll(".btn-portfolio-close-now").forEach((btn, i) => {
         btn.addEventListener("click", async () => {
+          if (reqVenue !== state.venue) return;
+          const pair = data.pairs[i];
+          const prior = premiumTask(pair);
           const spotSymbol = btn.dataset.spot;
           const perpSymbol = btn.dataset.perp;
           const direction = btn.dataset.dir;
           const qty = btn.dataset.qty;
-          const notional = btn.dataset.notional;
           const dirLabel = direction === "positive" ? "正套" : "反套";
-          if (!state.simulated) {
+          if (!state.simulated || prior) {
             const ok = window.confirm(
-              `[实盘一键平仓] 立即平仓 ${spotSymbol} / ${perpSymbol} (${dirLabel} · 数量 ${qty})？\n\n无需填写参数，确认后按账户总配对数量挂单平仓（覆盖多笔开仓任务）；结束后复核余仓。尾差或单腿仓位将保留显示并提醒。`
+              (prior ? "将先停止溢价平仓并重新核对剩余仓位。\n" : "") +
+              `[${state.simulated ? "模拟盘" : "实盘"}一键平仓] 立即平仓 ${spotSymbol} / ${perpSymbol} (${dirLabel} · 数量 ${qty})？\n\n确认后按账户总配对数量挂单平仓，覆盖多笔开仓任务。结束后复核余仓，尾差或单腿仓位将保留显示并提醒。`
             );
             if (!ok) return;
           }
@@ -2265,11 +2406,8 @@
             const snap = await apiFetch(withVenue("/api/portfolio/close-now"), {
               method: "POST",
               body: JSON.stringify({
-                spot_symbol: spotSymbol,
-                perp_symbol: perpSymbol,
-                direction,
-                target_base_qty: qty,
-                notional_usdt: Number(notional) > 0 ? notional : null,
+                ...portfolioClosePayload(pair),
+                replace_premium_task_id: prior?.task_id,
               }),
             });
             showToast(`已启动一键平仓 (${perpSymbol}) · 任务 ${snap.task_id}`);
@@ -3324,7 +3462,7 @@
           ${isExpanded ? "收起明细" : `成交明细 (${escapeHtml(t.fill_count)})`}
         </button>
         ${
-          t.is_active && ["RUNNING", "PAUSED_BASIS", "HEDGING"].includes(t.state)
+          t.is_active && t.close_premium_pct == null && ["RUNNING", "PAUSED_BASIS", "HEDGING"].includes(t.state)
             ? t.force_market_mode
               ? '<button type="button" class="btn btn-warn btn-sm" disabled>市价对冲中...</button>'
               : state.marketHedgeSubmitting.has(t.task_id)
@@ -3460,6 +3598,7 @@
           <div class="metric-val">${escapeHtml(t.unhedged_net_base)} (${escapeHtml(t.unhedged_net_usdt ?? "--")} U)</div>
         </div>
         <div class="metric-cell">
+          ${t.close_premium_pct != null ? `<div class="metric-label">平仓溢价 ${premiumOperator(t)} ${escapeHtml(t.close_premium_pct)}%</div>` : ""}
           <div class="metric-label">实时跨腿基差</div>
           <div class="metric-val">${t.current_basis_bps != null ? `${escapeHtml(t.current_basis_bps)} bps` : "--"}</div>
         </div>
@@ -3581,6 +3720,7 @@
 
   function renderTasks(tasks) {
     state.tasks = tasks || [];
+    renderPremiumCloses();
     const activeCount = state.tasks.filter((t) => t.is_active).length;
     document.getElementById("kpi-active-tasks").textContent = String(activeCount);
 
