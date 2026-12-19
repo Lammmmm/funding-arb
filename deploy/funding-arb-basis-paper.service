@@ -1,0 +1,22 @@
+[Unit]
+Description=FUNDING-ARB OKX read-only basis take-profit observer
+After=network-online.target funding-arb.service
+
+[Service]
+Type=simple
+WorkingDirectory=/root/funding-arb
+ExecStart=/root/funding-arb/.venv/bin/python -B -m funding_arb.server.basis_monitor
+Restart=on-failure
+RestartSec=10
+UMask=0077
+Nice=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/root/funding-arb/data/basis-paper
+InaccessiblePaths=-/root/funding-arb/.env
+PrivateTmp=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

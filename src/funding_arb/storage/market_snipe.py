@@ -170,7 +170,8 @@ class MarketSnipeStore:
         return await asyncio.to_thread(self._load_pair_history, ccy.upper())
 
     def _load_pair_history(self, ccy):
-        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+        uri = self.path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
             # One snapshot keeps fill coverage and order snapshots consistent during live trading.
             db.execute("BEGIN")
             tasks = [

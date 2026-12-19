@@ -8,7 +8,7 @@ from math import lcm
 
 from funding_arb.core.enums import OrderSide
 from funding_arb.core.exceptions import PrecisionConstraintError
-from funding_arb.core.types import FillEvent, InstrumentMeta
+from funding_arb.core.types import FillEvent, InstrumentMeta, OrderState
 
 
 def round_price_to_tick(
@@ -103,7 +103,7 @@ def paired_order_increment(spot: InstrumentMeta, perp: InstrumentMeta) -> Decima
 
 
 def compute_net_fill_delta(
-    fill: FillEvent,
+    fill: FillEvent | OrderState,
     base_ccy: str,
     *,
     compensate_base_fee: bool = True,
@@ -116,9 +116,13 @@ def compute_net_fill_delta(
     directly from the received BTC (e.g. buy 0.1000 BTC, fee = +0.0001 BTC -> net +0.0999 BTC).
     If we don't track net inventory delta, after 100 slices we accumulate a naked short Perp bias!
     """
-    gross_signed = fill.fill_qty_base if fill.side == OrderSide.BUY else -fill.fill_qty_base
+    if isinstance(fill, OrderState):
+        qty, fee = fill.filled_qty_base, fill.fee_paid
+    else:
+        qty, fee = fill.fill_qty_base, fill.fee
+    gross_signed = qty if fill.side == OrderSide.BUY else -qty
     if compensate_base_fee and fill.fee_ccy.upper() == base_ccy.upper():
-        return gross_signed - fill.fee
+        return gross_signed - fee
     return gross_signed
 
 

@@ -12,6 +12,7 @@ from funding_arb.core.precision import round_price_to_tick
 from funding_arb.core.types import InstrumentMeta, OrderBookSnapshot, OrderState
 
 BPS_DIVISOR = Decimal("10000")
+PREMIUM_BOOK_MAX_AGE_MS = 3000
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,13 +48,18 @@ def compute_effective_basis_bps(
     return ((sell_leg_price - buy_leg_price) / buy_leg_price) * BPS_DIVISOR
 
 
-def close_premium_block_reason(
-    *, spot_price: Decimal, spot_side: OrderSide, perp_book: OrderBookSnapshot,
-    qty_base: Decimal, target_pct: Decimal,
-) -> str | None:
-    """Match the spot Maker slice against executable perp depth, in base units."""
-    if spot_price <= 0 or qty_base <= 0:
-        return "等待有效平仓数量和价格"
+def premium_book_ready(book: OrderBookSnapshot, now: int) -> bool:
+    return (
+        book.best_bid is not None and book.best_ask is not None
+        and 0 < book.best_bid.price < book.best_ask.price
+        and 0 <= now - book.ts_ms <= PREMIUM_BOOK_MAX_AGE_MS
+    )
+
+
+def close_perp_value(
+    perp_book: OrderBookSnapshot, spot_side: OrderSide, qty_base: Decimal,
+) -> Decimal | None:
+    """Total hedge value in quote currency, or None if not fully covered."""
     reverse = spot_side == OrderSide.BUY
     remaining = qty_base
     perp_value = Decimal("0")
@@ -65,7 +71,19 @@ def close_premium_block_reason(
         remaining -= take
         if not remaining:
             break
-    if remaining:
+    return None if remaining else perp_value
+
+
+def close_premium_block_reason(
+    *, spot_price: Decimal, spot_side: OrderSide, perp_book: OrderBookSnapshot,
+    qty_base: Decimal, target_pct: Decimal,
+) -> str | None:
+    """Match the spot Maker slice against executable perp depth, in base units."""
+    if spot_price <= 0 or qty_base <= 0:
+        return "等待有效平仓数量和价格"
+    reverse = spot_side == OrderSide.BUY
+    perp_value = close_perp_value(perp_book, spot_side, qty_base)
+    if perp_value is None:
         return "永续盘口深度不足，等待完整切片"
     # Compare notionals before division so an exact boundary passes in either direction.
     spot_value = spot_price * qty_base

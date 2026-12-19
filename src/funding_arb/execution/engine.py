@@ -87,10 +87,7 @@ from funding_arb.risk.pre_trade import PreTradeChecker
 from funding_arb.risk.unwind import EmergencyUnwinder, compute_safe_unwind_delta
 from funding_arb.storage.state_store import BaseStateStore
 from funding_arb.strategy.leg_planner import ArbitrageLegPlan, build_leg_plan
-from funding_arb.strategy.quoter import MakerQuoter, close_premium_block_reason
-
-
-PREMIUM_BOOK_MAX_AGE_MS = 3000
+from funding_arb.strategy.quoter import MakerQuoter, close_premium_block_reason, premium_book_ready
 
 
 def classify_startup_error(exc: Exception) -> tuple[str, str]:
@@ -2072,14 +2069,6 @@ class ArbitrageExecutionEngine:
             )
             return False
 
-    @staticmethod
-    def _premium_book_ready(book: OrderBookSnapshot, now: int) -> bool:
-        return (
-            book.best_bid is not None and book.best_ask is not None
-            and 0 < book.best_bid.price < book.best_ask.price
-            and 0 <= now - book.ts_ms <= PREMIUM_BOOK_MAX_AGE_MS
-        )
-
     def _premium_block(self, price: Decimal | None, qty: Decimal) -> str | None:
         target = self.config.quoting.close_premium_pct
         if target is None:
@@ -2088,7 +2077,7 @@ class ArbitrageExecutionEngine:
         perp = self.get_book_for_leg(self.leg_plan.perp_leg)
         now = self._clock_ms()
         if (spot is None or perp is None or price is None
-                or not self._premium_book_ready(spot, now) or not self._premium_book_ready(perp, now)):
+                or not premium_book_ready(spot, now) or not premium_book_ready(perp, now)):
             return "等待双腿有效实时盘口"
         return close_premium_block_reason(
             spot_price=price, spot_side=self.leg_plan.spot_leg.side, perp_book=perp,
@@ -2147,7 +2136,7 @@ class ArbitrageExecutionEngine:
             maker_book = self.get_book_for_leg(maker_leg)
             taker_book = self.get_book_for_leg(taker_leg)
             if self.config.quoting.close_premium_pct is not None and any(
-                book is None or not self._premium_book_ready(book, now_ts)
+                book is None or not premium_book_ready(book, now_ts)
                 for book in (maker_book, taker_book)
             ):
                 await self._pause_for_basis("等待双腿有效实时盘口")

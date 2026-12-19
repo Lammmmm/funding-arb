@@ -117,6 +117,7 @@ class SqliteStateStore(BaseStateStore):
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self._conn: sqlite3.Connection | None = None
+        self._read_only = False
         self._snapshot_generation = 0
         self._lock = asyncio.Lock()
 
@@ -1743,8 +1744,19 @@ class SqliteStateStore(BaseStateStore):
                 for r in rows
             ]
 
+    @classmethod
+    def read_only(cls, path: Path) -> "SqliteStateStore":
+        """Open an existing audit without migrations or write privileges."""
+        store = cls(path)
+        store._read_only = True
+        store._ensure_open()
+        return store
+
     def _ensure_open(self) -> None:
         if self._conn is None:
+            if self._read_only:
+                self._conn = sqlite3.connect(self.db_path.resolve().as_uri() + "?mode=ro", uri=True)
+                return
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
             self._snapshot_generation += 1

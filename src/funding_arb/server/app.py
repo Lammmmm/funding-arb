@@ -83,6 +83,7 @@ from funding_arb.server.account_overview import (
     AccountOverviewLiveService,
     collect_account_overview,
 )
+from funding_arb.storage.basis_paper import read_snapshot, snapshot_path
 from funding_arb.server.portfolio import OkxPortfolioService, VenuePortfolioService
 from funding_arb.server.risk_monitor import AccountRiskMonitor
 from funding_arb.server.reporting import collect_daily_report
@@ -1122,6 +1123,11 @@ def create_app(
                 force_refresh=refresh,
                 active_open_tasks_remaining_usdt=active_rem,
             )
+            if rt.venue == VenueId.OKX and not rt.simulated:
+                path = snapshot_path(rt.store.db_path)
+                if path.is_file():
+                    snapshot = await asyncio.to_thread(read_snapshot, path)
+                    summary = summary.model_copy(update={"basis_monitor": snapshot})
             if execution_policy:
                 summary.capital_monitor = await rt.portfolio.get_account_capital_snapshot(
                     params=CapitalSizingParams(target_margin_ratio=Decimal(execution_policy['post_open']),

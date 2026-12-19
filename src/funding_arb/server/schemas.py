@@ -766,6 +766,7 @@ class PortfolioSummaryResponse(BaseModel):
     account_health: AccountHealthResponse
     capital_monitor: AccountCapitalMonitorResponse | None = None
     pairs: list[PortfolioPairResponse]
+    basis_monitor: dict[str, Any] | None = None
     total_arb_notional_usdt: str
     total_net_delta_usdt: str
     total_abs_net_delta_usdt: str

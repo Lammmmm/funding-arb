@@ -2248,6 +2248,49 @@
     });
   }
 
+  function renderBasisMonitor(snapshot) {
+    const panel = document.getElementById("basis-paper");
+    const summary = document.getElementById("basis-paper-summary");
+    const body = document.getElementById("basis-paper-body");
+    panel.classList.toggle("hidden", snapshot?.mode !== "paper");
+    summary.textContent = "";
+    body.textContent = "";
+    if (snapshot?.mode !== "paper") return;
+    if (snapshot.error) {
+      summary.textContent = snapshot.error;
+      return;
+    }
+    const rows = snapshot.rows;
+    const count = rows.filter(r => r.first_signal_ms).length;
+    summary.textContent = `${rows.length} 个币种 · 本轮持仓已触发 ${count} 个 · ${formatShortTime(snapshot.ts_ms)} 更新`;
+    const pct = v => escapeHtml(formatSignedPct(v, 4));
+    const money = v => escapeHtml(fmtUsdFixed(v, 2));
+    const signals = snapshot.recent.map(r =>
+      `${escapeHtml(r.base_ccy)}　${formatShortTime(r.quote_ms)}　${money(r.net_usdt)} U`).join("　·　");
+    body.innerHTML = `
+      <p class="panel-desc">仅计算已核实的配对仓位。扣除开平仓手续费后，净利须覆盖 7 天预估净套利收益及 0.20% 底线，同时达到近期有利分位。假设现货挂单成交，永续按盘口深度估算。不会下单。</p>
+      <div class="table-wrap"><table class="data-table">
+        <thead><tr><th>币种 / 核实数量</th><th>开仓溢价</th><th>有利分位 (24h / 7d)</th>
+          <th>模拟平仓溢价</th><th>自动目标</th><th>日净套利 (U)</th>
+          <th>基差净利 / 目标 (U)</th><th>状态</th></tr></thead>
+        <tbody>${rows.map(r => `
+          <tr><td><strong>${escapeHtml(r.base_ccy)}</strong>
+            <div class="kpi-label">${escapeHtml(r.qty_base ?? "--")} / ${escapeHtml(r.paired_qty ?? "--")}</div></td>
+            <td>${pct(r.entry_pct)}</td>
+            <td>${r.percentile ? "P" + escapeHtml(r.percentile) : ""}　${pct(r.p_24h)} / ${pct(r.p_168h)}</td>
+            <td>${pct(r.current_pct)}</td>
+            <td>${r.direction === "negative" ? "≥" : "≤"} ${pct(r.close_premium_pct)}
+              ${r.outside_history ? '<div class="kpi-label">超出近 7 天小时范围</div>' : ""}</td>
+            <td>${money(r.daily_usdt)}</td>
+            <td>${money(r.net_usdt)} / ${money(r.target_usdt)}
+              ${r.days == null ? "" : '<div class="kpi-label">折合 ' + money(r.days) + ' 天</div>'}</td>
+            <td class="${r.signal ? "text-pos" : ""}">${escapeHtml(r.status)}
+              ${r.first_signal_ms ? '<div class="kpi-label">首次达标 ' + formatShortTime(r.first_signal_ms) + '</div>' : ""}</td>
+          </tr>`).join("")}</tbody>
+      </table></div>
+      ${signals ? '<p class="panel-desc">最近模拟止盈　' + signals + '</p>' : ""}`;
+  }
+
   async function loadPortfolio(refresh = true) {
     const tbody = document.getElementById("portfolio-tbody");
     const warnEl = document.getElementById("portfolio-warning");
@@ -2285,6 +2328,7 @@
         warnEl.classList.add("hidden");
       }
 
+      renderBasisMonitor(reqVenue === "okx" ? data.basis_monitor : null);
       if (!data.pairs || data.pairs.length === 0) {
         tbody.innerHTML = '<tr><td colspan="14" class="empty-cell">当前账户暂无配对套利持仓</td></tr>';
         return;
@@ -2485,6 +2529,7 @@
       });
     } catch (err) {
       if (reqVenue === state.venue && reqSeq === state.venueSwitchSeq) {
+        renderBasisMonitor(null);
         updateExposureBanner(`持仓读取失败，无法确认已清仓或已对冲：${err.message}`);
         tbody.innerHTML = `<tr><td colspan="14" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
       }
