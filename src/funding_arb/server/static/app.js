@@ -23,6 +23,7 @@
     authToken: localStorage.getItem("funding_arb_dashboard_token") || "",
     targetMode: "notional", // "notional" | "base"
     tasks: [],
+    activeTaskCardOrderByVenue: Object.create(null),
     expandedTaskFills: new Set(),
     collapsedTaskBooks: new Set(),
     taskFillsCache: new Map(),
@@ -3365,12 +3366,24 @@
       }
     }
 
+    // Live prices and risk events change updated_ts_ms continuously. Keep
+    // existing active cards in place; append newly active cards after them.
+    const previousActiveOrder = state.activeTaskCardOrderByVenue[state.venue] || [];
+    const activeRanks = new Map(previousActiveOrder.map((id, rank) => [id, rank]));
     allEntries.sort((a, b) => {
       if (a.cardIsActive !== b.cardIsActive) {
         return a.cardIsActive ? -1 : 1;
       }
-      return b.latestUpdatedTsMs - a.latestUpdatedTsMs;
+      if (a.cardIsActive) {
+        const rankA = activeRanks.get(a.cardId) ?? Infinity;
+        const rankB = activeRanks.get(b.cardId) ?? Infinity;
+        if (rankA !== rankB) return rankA < rankB ? -1 : 1;
+      }
+      return b.latestUpdatedTsMs - a.latestUpdatedTsMs || a.cardId.localeCompare(b.cardId);
     });
+    state.activeTaskCardOrderByVenue[state.venue] = allEntries
+      .filter((entry) => entry.cardIsActive)
+      .map((entry) => entry.cardId);
     return allEntries;
   }
 
