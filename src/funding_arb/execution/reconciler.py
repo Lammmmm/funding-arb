@@ -74,6 +74,9 @@ class PositionReconciler:
         in_flight_stale_sec: float = 5.0,
         on_order_recovered: Callable[[TrackedOrderRef, OrderState], Awaitable[None]] | None = None,
         on_order_not_found: Callable[[TrackedOrderRef], Awaitable[None]] | None = None,
+        ref_price_provider: Callable[[], Decimal | None] | None = None,
+        drift_alert_cooldown_sec: float = 300.0,
+        drift_alert_min_step_base: Decimal | None = None,
     ) -> None:
         self.gateway = gateway
         self.accumulator = accumulator
@@ -87,6 +90,12 @@ class PositionReconciler:
         self.in_flight_stale_sec = in_flight_stale_sec
         self.on_order_recovered = on_order_recovered
         self.on_order_not_found = on_order_not_found
+        self._ref_price_provider = ref_price_provider
+        self.drift_alert_cooldown_sec = max(0.0, float(drift_alert_cooldown_sec))
+        self.drift_alert_min_step_base = drift_alert_min_step_base
+        self._last_drift_alert_ts_ms: int | None = None
+        self._last_drift_alert_value: Decimal | None = None
+        self._suppressed_drift_cycles: int = 0
 
         self._baseline_captured = False
         self._baseline_spot_base = Decimal("0")
@@ -214,6 +223,28 @@ class PositionReconciler:
             for cid, ref in self._tracked_orders.items()
         )
 
+    def _has_unsettled_orders(self, *, only_cids: set[str] | None = None) -> bool:
+        for cid in self._tracked_orders:
+            if cid in self._settled_order_ids:
+                continue
+            if only_cids is not None and cid not in only_cids:
+                continue
+            return True
+        return False
+
+    def _current_taker_ref(self) -> tuple[Decimal | None, LegRole | None]:
+        if self._ref_price_provider is None:
+            return None, None
+        px = self._ref_price_provider()
+        if px is not None and px > Decimal("0"):
+            return px, LegRole.TAKER
+        return None, None
+
+    def _reset_drift_alert_state(self) -> None:
+        self._last_drift_alert_ts_ms = None
+        self._last_drift_alert_value = None
+        self._suppressed_drift_cycles = 0
+
     async def reconcile_tracked_orders(
         self,
         *,
@@ -275,8 +306,14 @@ class PositionReconciler:
                     )
                 )
             if order.filled_qty_base > Decimal("0"):
+                taker_px, taker_leg = self._current_taker_ref()
                 added_qty = self.accumulator.apply_order_snapshot(
-                    order, leg_type=ref.leg_type, leg_role=ref.leg_role, purpose=ref.purpose,
+                    order,
+                    leg_type=ref.leg_type,
+                    leg_role=ref.leg_role,
+                    purpose=ref.purpose,
+                    ref_price=taker_px,
+                    ref_leg=taker_leg,
                 )
                 if added_qty > Decimal("0"):
                     snapshot_repairs += 1
@@ -290,15 +327,16 @@ class PositionReconciler:
 
             # 1. Prefer true per-trade fills with real exchange trade IDs
             real_fills: list[FillEvent] | None = None
-            with suppress(Exception):
-                real_fills = await self.gateway.get_order_fills(
-                    ref.symbol,
-                    ref.inst_type,
-                    client_order_id=ref.client_order_id,
-                    exchange_order_id=order.exchange_order_id or ref.exchange_order_id or None,
-                    leg_type=ref.leg_type,
-                    leg_role=ref.leg_role,
-                )
+            if not (order.status.is_terminal and order.filled_qty_base <= Decimal("0")):
+                with suppress(Exception):
+                    real_fills = await self.gateway.get_order_fills(
+                        ref.symbol,
+                        ref.inst_type,
+                        client_order_id=ref.client_order_id,
+                        exchange_order_id=order.exchange_order_id or ref.exchange_order_id or None,
+                        leg_type=ref.leg_type,
+                        leg_role=ref.leg_role,
+                    )
 
             if real_fills:
                 for fill in real_fills:
@@ -339,7 +377,10 @@ class PositionReconciler:
                     elif self.event_bus is not None:
                         await self.event_bus.publish(normalized_fill)
                         if normalized_fill.dedup_key not in self.accumulator._seen_fill_keys:
-                            if self.accumulator.record_fill(normalized_fill):
+                            taker_px, taker_leg = self._current_taker_ref()
+                            if self.accumulator.record_fill(
+                                normalized_fill, ref_price=taker_px, ref_leg=taker_leg
+                            ):
                                 self.record_known_fill(normalized_fill)
                                 if self.state_store is not None and self.task_id:
                                     with suppress(Exception):
@@ -348,7 +389,10 @@ class PositionReconciler:
                                         )
                         recovered_fills.append(normalized_fill)
                     else:
-                        if self.accumulator.record_fill(normalized_fill):
+                        taker_px, taker_leg = self._current_taker_ref()
+                        if self.accumulator.record_fill(
+                            normalized_fill, ref_price=taker_px, ref_leg=taker_leg
+                        ):
                             self.record_known_fill(normalized_fill)
                             if self.state_store is not None and self.task_id:
                                 with suppress(Exception):
@@ -428,6 +472,7 @@ class PositionReconciler:
             or verify_in_flight
         )
         if not need_order_query:
+            self._reset_drift_alert_state()
             return ReconcileReport(
                 skipped_in_flight=False,
                 exchange_net_delta_base=exchange_net_delta,
@@ -447,9 +492,12 @@ class PositionReconciler:
                 )
                 else None
             )
-            recovered_fills, updated_orders, snapshot_repairs = await self.reconcile_tracked_orders(
-                only_cids=only_cids
-            )
+            if self._has_unsettled_orders(only_cids=only_cids):
+                recovered_fills, updated_orders, snapshot_repairs = (
+                    await self.reconcile_tracked_orders(only_cids=only_cids)
+                )
+            else:
+                recovered_fills, updated_orders, snapshot_repairs = [], [], 0
         else:
             recovered_fills, updated_orders, snapshot_repairs = [], [], 0
         repaired = len(recovered_fills) + snapshot_repairs
@@ -474,22 +522,47 @@ class PositionReconciler:
         )
 
         if has_drift:
+            min_step = (
+                self.drift_alert_min_step_base
+                if self.drift_alert_min_step_base is not None
+                else tolerance
+            )
+            cooldown_ms = int(self.drift_alert_cooldown_sec * 1000)
+            should_emit = (
+                self._last_drift_alert_ts_ms is None
+                or (cur_ts - self._last_drift_alert_ts_ms) >= cooldown_ms
+                or self._last_drift_alert_value is None
+                or abs(discrepancy_after - self._last_drift_alert_value) >= min_step
+            )
             msg = (
                 f"REST/WS position discrepancy remains for task {self.task_id}: "
                 f"exchange_delta={exchange_net_delta}, acc_delta={acc_after}, "
                 f"drift={discrepancy_after}, repaired={repaired}"
             )
-            logger.warning(msg)
-            with suppress(Exception):
-                await self.notifier.send_alert(
-                    "Position Reconciliation Drift",
-                    msg,
-                    AlertSeverity.WARNING,
+            if should_emit:
+                if self._suppressed_drift_cycles > 0:
+                    msg = f"{msg}, suppressed_repeats={self._suppressed_drift_cycles}"
+                self._last_drift_alert_ts_ms = cur_ts
+                self._last_drift_alert_value = discrepancy_after
+                self._suppressed_drift_cycles = 0
+                logger.warning(msg)
+                with suppress(Exception):
+                    await self.notifier.send_alert(
+                        "Position Reconciliation Drift",
+                        msg,
+                        AlertSeverity.WARNING,
+                    )
+            else:
+                self._suppressed_drift_cycles += 1
+                logger.debug(
+                    f"Suppressed duplicate drift alert ({self._suppressed_drift_cycles}): {msg}"
                 )
         elif repaired > 0:
+            self._reset_drift_alert_state()
             msg = f"reconciled_ok (repaired={repaired})"
             logger.info(f"PositionReconciler repaired {repaired} missed fills for {self.task_id}")
         else:
+            self._reset_drift_alert_state()
             msg = "matched"
 
         return ReconcileReport(

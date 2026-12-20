@@ -87,7 +87,17 @@ from funding_arb.risk.pre_trade import PreTradeChecker
 from funding_arb.risk.unwind import EmergencyUnwinder, compute_safe_unwind_delta
 from funding_arb.storage.state_store import BaseStateStore
 from funding_arb.strategy.leg_planner import ArbitrageLegPlan, build_leg_plan
-from funding_arb.strategy.quoter import MakerQuoter, close_premium_block_reason, premium_book_ready
+from funding_arb.strategy.quoter import (
+    BPS_DIVISOR,
+    MakerQuoter,
+    PREMIUM_BOOK_MAX_AGE_MS,
+    close_premium_block_reason,
+    compute_basis_limit_price,
+    compute_close_premium_limit_price,
+    compute_decayed_close_premium_pct,
+    compute_effective_basis_bps,
+    premium_book_ready,
+)
 
 
 def classify_startup_error(exc: Exception) -> tuple[str, str]:
@@ -199,6 +209,7 @@ class ArbitrageExecutionEngine:
             in_flight_stale_sec=self.in_flight_stale_sec,
             on_order_recovered=self._on_reconciler_order_recovered,
             on_order_not_found=self._on_reconciler_order_not_found,
+            ref_price_provider=self._get_taker_ref_price,
         )
         self.hedger: TakerHedger | None = None
 
@@ -209,6 +220,14 @@ class ArbitrageExecutionEngine:
 
         self._books: dict[str, OrderBookSnapshot] = {}
         self._books_by_leg: dict[tuple[str, InstrumentType], OrderBookSnapshot] = {}
+        self._book_received_ts_ms: dict[tuple[str, InstrumentType], int] = {}
+        self._book_verified_ts_ms: dict[tuple[str, InstrumentType], int] = {}
+        self._book_arrived_stale: dict[tuple[str, InstrumentType], bool] = {}
+        self._book_rest_verify_last_ts_ms: dict[tuple[str, InstrumentType], int] = {}
+        self._book_rest_verify_cooldown_ms: int = 1500
+        self._close_premium_decay_accum_ms: int = 0
+        self._close_premium_decay_last_ts_ms: int | None = None
+        self._close_premium_decay_last_effective: Decimal | None = None
         self._active_maker_order: OrderState | None = None
         self._terminal_order_ids: set[str] = set()
         self._owned_orders: dict[str, PersistedOrderRecord] = {}
@@ -336,6 +355,9 @@ class ArbitrageExecutionEngine:
                 raise ValueError("未能撤销原挂单，溢价条件未修改，请核对委托")
             await self.state_store.save_task_config(self.config.task.task_id, updated.model_dump_json())
             self.config.quoting.close_premium_pct = updated.quoting.close_premium_pct
+            self._close_premium_decay_accum_ms = 0
+            self._close_premium_decay_last_ts_ms = None
+            self._close_premium_decay_last_effective = None
             self._last_quote_allowed = False
             self._last_quote_reason = "已更新平仓条件，等待重新报价"
             self._record_event("info", "close_premium", f"目标平仓溢价已更新为 {target}%")
@@ -497,8 +519,12 @@ class ArbitrageExecutionEngine:
             perp_book = await self.gateway.get_orderbook(
                 perp_leg.symbol, perp_leg.inst_type, depth=5
             )
-            self._store_orderbook(spot_book, fallback_inst_type=spot_leg.inst_type)
-            self._store_orderbook(perp_book, fallback_inst_type=perp_leg.inst_type)
+            self._store_orderbook(
+                spot_book, fallback_inst_type=spot_leg.inst_type, verified_by_rest=True
+            )
+            self._store_orderbook(
+                perp_book, fallback_inst_type=perp_leg.inst_type, verified_by_rest=True
+            )
 
             ref_price = self._get_ref_price()
             if ref_price is None:
@@ -1462,11 +1488,16 @@ class ArbitrageExecutionEngine:
         merged = self._merge_order_state_into_owned(rec, order, submission_unknown=False)
         self.reconciler.mark_order_known(merged.client_order_id, merged.exchange_order_id)
         if merged.filled_qty_base > Decimal("0"):
+            taker_ref = self._get_taker_ref_price()
             self.accumulator.apply_order_snapshot(
                 merged,
                 leg_type=rec.leg_type,
                 leg_role=rec.leg_role,
                 purpose=rec.purpose,
+                ref_price=taker_ref,
+                ref_leg=(
+                    LegRole.TAKER if taker_ref is not None and taker_ref > Decimal("0") else None
+                ),
             )
 
         self._trip_hard_exposure_cap(merged.avg_fill_price or merged.price)
@@ -1598,7 +1629,14 @@ class ArbitrageExecutionEngine:
         if rec.purpose == OrderPurpose.UNWIND:
             is_new = self.accumulator.record_unwind_fill(owned_fill)
         else:
-            is_new = self.accumulator.record_fill(owned_fill)
+            taker_ref = self._get_taker_ref_price()
+            is_new = self.accumulator.record_fill(
+                owned_fill,
+                ref_price=taker_ref,
+                ref_leg=(
+                    LegRole.TAKER if taker_ref is not None and taker_ref > Decimal("0") else None
+                ),
+            )
 
         self._last_fill_price = owned_fill.fill_price
         self._trip_hard_exposure_cap(owned_fill.fill_price)
@@ -2070,19 +2108,192 @@ class ArbitrageExecutionEngine:
             )
             return False
 
-    def _premium_block(self, price: Decimal | None, qty: Decimal) -> str | None:
-        target = self.config.quoting.close_premium_pct
+    def _is_public_stream_healthy(self) -> bool:
+        if self._paused_for_ws_disconnect:
+            return False
+        ws = getattr(self.gateway, "ws", None)
+        if ws is None:
+            return True
+        if getattr(ws, "_public_sub_errors", None):
+            return False
+        if hasattr(ws, "_public_ws") and getattr(ws, "_running", False) and ws._public_ws is None:
+            return False
+        return True
+
+    @staticmethod
+    def _is_valid_two_sided_book(book: OrderBookSnapshot | None) -> bool:
+        return (
+            book is not None
+            and book.best_bid is not None
+            and book.best_ask is not None
+            and Decimal("0") < book.best_bid.price < book.best_ask.price
+        )
+
+    def _is_premium_book_ready(
+        self, leg: LegSpec, book: OrderBookSnapshot | None, now_ts: int
+    ) -> bool:
+        if not self._is_valid_two_sided_book(book):
+            return False
+        assert book is not None
+        if premium_book_ready(book, now_ts):
+            return True
+        key = (leg.symbol, self._norm_book_inst_type(leg.inst_type))
+        verified_ts = self._book_verified_ts_ms.get(key)
+        return verified_ts is not None and 0 <= now_ts - verified_ts <= PREMIUM_BOOK_MAX_AGE_MS
+
+    async def _refresh_stale_premium_books_if_needed(self, now_ts: int) -> None:
+        if not self._is_public_stream_healthy():
+            return
+        for leg in (self.leg_plan.maker_leg, self.leg_plan.taker_leg):
+            book = self.get_book_for_leg(leg)
+            if self._is_premium_book_ready(leg, book, now_ts):
+                continue
+            key = (leg.symbol, self._norm_book_inst_type(leg.inst_type))
+            # Directly injected stale snapshots (arrived stale) and empty/one-sided books
+            # must NOT be masked by REST verification.
+            if not self._is_valid_two_sided_book(book) or self._book_arrived_stale.get(key, False):
+                continue
+            last_probe = self._book_rest_verify_last_ts_ms.get(key, 0)
+            if now_ts - last_probe < self._book_rest_verify_cooldown_ms:
+                continue
+            self._book_rest_verify_last_ts_ms[key] = now_ts
+            try:
+                fresh = await self.gateway.get_orderbook(leg.symbol, leg.inst_type, depth=5)
+            except Exception as exc:
+                logger.debug(f"REST orderbook freshness check failed for {leg.symbol}: {exc}")
+                self._book_verified_ts_ms.pop(key, None)
+                continue
+            if self._is_valid_two_sided_book(fresh):
+                cur = self.get_book_for_leg(leg)
+                if cur is None or fresh.ts_ms >= cur.ts_ms:
+                    self._store_orderbook(
+                        fresh, fallback_inst_type=leg.inst_type, verified_by_rest=True
+                    )
+                else:
+                    self._book_verified_ts_ms[key] = self._clock_ms()
+                    self._book_arrived_stale[key] = False
+            else:
+                self._book_verified_ts_ms.pop(key, None)
+
+    def _effective_close_premium_pct(self, now_ts: int) -> Decimal | None:
+        base = self.config.quoting.close_premium_pct
+        if base is None:
+            return None
+        if self.config.quoting.close_premium_decay_interval_sec is None:
+            return base
+        if self.fsm.state in {TaskState.RUNNING, TaskState.PAUSED_BASIS}:
+            if self._close_premium_decay_last_ts_ms is None:
+                self._close_premium_decay_last_ts_ms = now_ts
+            else:
+                dt = now_ts - self._close_premium_decay_last_ts_ms
+                if dt > 0:
+                    self._close_premium_decay_accum_ms += dt
+                self._close_premium_decay_last_ts_ms = now_ts
+        effective, steps = compute_decayed_close_premium_pct(
+            base_target_pct=base,
+            spot_side=self.leg_plan.spot_leg.side,
+            elapsed_ms=self._close_premium_decay_accum_ms,
+            interval_sec=self.config.quoting.close_premium_decay_interval_sec,
+            step_pct=self.config.quoting.close_premium_decay_step_pct,
+            worst_pct=self.config.quoting.close_premium_worst_pct,
+        )
+        if steps > 0 and effective != self._close_premium_decay_last_effective:
+            self._close_premium_decay_last_effective = effective
+            self._record_event(
+                "info",
+                "close_premium_decay",
+                (
+                    f"溢价平仓时间阶梯放宽生效（第 {steps} 阶，累计 "
+                    f"{self._close_premium_decay_accum_ms // 1000}s）："
+                    f"有效目标 {base}% -> {effective}%（底线 {self.config.quoting.close_premium_worst_pct}%）"
+                ),
+            )
+        return effective
+
+    def _hold_close_premium_pct(self, effective_target: Decimal) -> Decimal:
+        hyst = self.config.quoting.close_premium_hysteresis_pct
+        if hyst <= Decimal("0"):
+            return effective_target
+        if self.leg_plan.spot_leg.side == OrderSide.BUY:
+            return max(Decimal("-99.999999"), effective_target - hyst)
+        return effective_target + hyst
+
+    def _premium_eval_qty_base(self, qty: Decimal, price: Decimal | None) -> Decimal:
+        hedge_qty = (
+            self.config.hedging.hedge_threshold_usdt / price
+            if (price is not None and price > Decimal("0"))
+            else qty
+        )
+        eval_qty = min(qty, hedge_qty) + abs(self.accumulator.projected_unhedged_signed_base)
+        if self._taker_meta is not None:
+            taker_min = exchange_size_to_base_qty(self._taker_meta.min_size, self._taker_meta)
+            if taker_min > Decimal("0") and eval_qty < taker_min:
+                eval_qty = taker_min
+        return eval_qty
+
+    @staticmethod
+    def _clamp_distances_bps(
+        clamped: Decimal,
+        desired: Decimal,
+        maker_book: OrderBookSnapshot,
+        side: OrderSide,
+    ) -> tuple[Decimal, Decimal]:
+        if side == OrderSide.BUY:
+            top = maker_book.best_bid.price if maker_book.best_bid is not None else clamped
+            behind_top = (
+                max(Decimal("0"), (top - clamped) / top * BPS_DIVISOR)
+                if top > Decimal("0")
+                else Decimal("0")
+            )
+            shift = (
+                max(Decimal("0"), (desired - clamped) / desired * BPS_DIVISOR)
+                if desired > Decimal("0")
+                else Decimal("0")
+            )
+            return behind_top, shift
+        top = maker_book.best_ask.price if maker_book.best_ask is not None else clamped
+        behind_top = (
+            max(Decimal("0"), (clamped - top) / top * BPS_DIVISOR)
+            if top > Decimal("0")
+            else Decimal("0")
+        )
+        shift = (
+            max(Decimal("0"), (clamped - desired) / desired * BPS_DIVISOR)
+            if desired > Decimal("0")
+            else Decimal("0")
+        )
+        return behind_top, shift
+
+    def _premium_block(
+        self,
+        price: Decimal | None,
+        qty: Decimal,
+        *,
+        target_override: Decimal | None = None,
+    ) -> str | None:
+        now = self._clock_ms()
+        target = (
+            target_override
+            if target_override is not None
+            else self._effective_close_premium_pct(now)
+        )
         if target is None:
             return None
         spot = self.get_book_for_leg(self.leg_plan.spot_leg)
         perp = self.get_book_for_leg(self.leg_plan.perp_leg)
-        now = self._clock_ms()
-        if (spot is None or perp is None or price is None
-                or not premium_book_ready(spot, now) or not premium_book_ready(perp, now)):
+        if (
+            spot is None
+            or perp is None
+            or price is None
+            or not self._is_premium_book_ready(self.leg_plan.spot_leg, spot, now)
+            or not self._is_premium_book_ready(self.leg_plan.perp_leg, perp, now)
+        ):
             return "等待双腿有效实时盘口"
         return close_premium_block_reason(
-            spot_price=price, spot_side=self.leg_plan.spot_leg.side, perp_book=perp,
-            qty_base=qty + abs(self.accumulator.projected_unhedged_signed_base),
+            spot_price=price,
+            spot_side=self.leg_plan.spot_leg.side,
+            perp_book=perp,
+            qty_base=self._premium_eval_qty_base(qty, price),
             target_pct=target,
         )
 
@@ -2134,11 +2345,14 @@ class ArbitrageExecutionEngine:
 
             maker_leg = self.leg_plan.maker_leg
             taker_leg = self.leg_plan.taker_leg
+            if self.config.quoting.close_premium_pct is not None:
+                await self._refresh_stale_premium_books_if_needed(now_ts)
+                now_ts = self._clock_ms()
             maker_book = self.get_book_for_leg(maker_leg)
             taker_book = self.get_book_for_leg(taker_leg)
             if self.config.quoting.close_premium_pct is not None and any(
-                book is None or not premium_book_ready(book, now_ts)
-                for book in (maker_book, taker_book)
+                not self._is_premium_book_ready(leg, book, now_ts)
+                for leg, book in ((maker_leg, maker_book), (taker_leg, taker_book))
             ):
                 await self._pause_for_basis("等待双腿有效实时盘口")
                 return
@@ -2200,21 +2414,219 @@ class ArbitrageExecutionEngine:
                 maker_meta=self._maker_meta,
                 active_order=self._active_maker_order,
             )
-            self._last_quote_target_price = proposal.target_price
             desired_price = proposal.target_price
+            force_amend_retreat = False
+            max_clamp_bps = self.config.quoting.max_basis_clamp_distance_bps
+            active = self._active_maker_order
+
             if self.config.quoting.close_premium_pct is not None and desired_price is not None:
-                # A quote can stay live within requote tolerance. Check its actual price too.
-                active = self._active_maker_order
-                qty = active.remaining_qty_base if active else self._compute_next_slice_qty_base(desired_price)
-                reason = self._premium_block(desired_price, qty)
-                if not reason and active and active.price != desired_price:
-                    reason = self._premium_block(active.price, qty)
-                if reason:
-                    await self._pause_for_basis(reason)
-                    return
+                effective_target = self._effective_close_premium_pct(now_ts)
+                assert effective_target is not None
+                hold_target = self._hold_close_premium_pct(effective_target)
+                qty = (
+                    active.remaining_qty_base
+                    if active is not None
+                    else self._compute_next_slice_qty_base(desired_price)
+                )
+                desired_block = self._premium_block(
+                    desired_price, qty, target_override=effective_target
+                )
+                active_hold_block = (
+                    self._premium_block(active.price, qty, target_override=hold_target)
+                    if (active is not None and active.price is not None)
+                    else None
+                )
+                if desired_block is not None:
+                    limit_px = compute_close_premium_limit_price(
+                        perp_book=taker_book,
+                        spot_side=maker_leg.side,
+                        qty_base=self._premium_eval_qty_base(qty, desired_price),
+                        target_pct=effective_target,
+                        tick_size=self._maker_meta.tick_size,
+                        maker_book=maker_book,
+                        post_only=self.config.quoting.post_only,
+                    )
+                    clamped_px: Decimal | None = None
+                    if limit_px is not None:
+                        clamped_px = (
+                            min(desired_price, limit_px)
+                            if maker_leg.side == OrderSide.BUY
+                            else max(desired_price, limit_px)
+                        )
+                        if (
+                            self._premium_block(
+                                clamped_px, qty, target_override=effective_target
+                            )
+                            is not None
+                        ):
+                            recomputed = compute_close_premium_limit_price(
+                                perp_book=taker_book,
+                                spot_side=maker_leg.side,
+                                qty_base=self._premium_eval_qty_base(qty, clamped_px),
+                                target_pct=effective_target,
+                                tick_size=self._maker_meta.tick_size,
+                                maker_book=maker_book,
+                                post_only=self.config.quoting.post_only,
+                            )
+                            if recomputed is not None:
+                                cand = (
+                                    min(desired_price, recomputed)
+                                    if maker_leg.side == OrderSide.BUY
+                                    else max(desired_price, recomputed)
+                                )
+                                clamped_px = (
+                                    cand
+                                    if self._premium_block(
+                                        cand, qty, target_override=effective_target
+                                    )
+                                    is None
+                                    else None
+                                )
+                            else:
+                                clamped_px = None
+
+                    if active is None:
+                        if clamped_px is not None:
+                            behind_top, shift = self._clamp_distances_bps(
+                                clamped_px, desired_price, maker_book, maker_leg.side
+                            )
+                            if max(behind_top, shift) <= max_clamp_bps:
+                                desired_price = clamped_px
+                            else:
+                                await self._pause_for_basis(desired_block)
+                                return
+                        else:
+                            await self._pause_for_basis(desired_block)
+                            return
+                    elif active_hold_block is None and active.price is not None:
+                        # Active order is still valid within hysteresis band: hold FIFO or step
+                        # up to clamped_px if it improves queue position without crossing gate.
+                        if clamped_px is not None:
+                            is_more_aggressive = (
+                                clamped_px > active.price
+                                if maker_leg.side == OrderSide.BUY
+                                else clamped_px < active.price
+                            )
+                            if is_more_aggressive:
+                                behind_top, _ = self._clamp_distances_bps(
+                                    clamped_px, desired_price, maker_book, maker_leg.side
+                                )
+                                desired_price = (
+                                    clamped_px if behind_top <= max_clamp_bps else active.price
+                                )
+                            else:
+                                desired_price = active.price
+                        else:
+                            desired_price = active.price
+                    else:
+                        # Active order breached hysteresis band: retreat via amend if clamped limit
+                        # is still meaningfully near top of book; otherwise cancel and pause.
+                        if clamped_px is not None:
+                            behind_top, _ = self._clamp_distances_bps(
+                                clamped_px, desired_price, maker_book, maker_leg.side
+                            )
+                            if behind_top <= max_clamp_bps:
+                                desired_price = clamped_px
+                                force_amend_retreat = True
+                            else:
+                                await self._pause_for_basis(active_hold_block or desired_block)
+                                return
+                        else:
+                            await self._pause_for_basis(active_hold_block or desired_block)
+                            return
+                elif (
+                    active is not None
+                    and active.price != desired_price
+                    and active_hold_block is not None
+                ):
+                    force_amend_retreat = True
             elif not proposal.allowed_by_basis or desired_price is None:
-                await self._pause_for_basis(proposal.reason)
-                return
+                if desired_price is None:
+                    await self._pause_for_basis(proposal.reason)
+                    return
+                limit_px = compute_basis_limit_price(
+                    taker_book=taker_book,
+                    maker_side=maker_leg.side,
+                    min_acceptable_basis_bps=self.config.quoting.min_acceptable_basis_bps,
+                    tick_size=self._maker_meta.tick_size,
+                    maker_book=maker_book,
+                    post_only=self.config.quoting.post_only,
+                )
+                clamped_px = (
+                    (
+                        min(desired_price, limit_px)
+                        if maker_leg.side == OrderSide.BUY
+                        else max(desired_price, limit_px)
+                    )
+                    if limit_px is not None
+                    else None
+                )
+                active_valid = False
+                if active is not None and active.price is not None and active.price > Decimal("0"):
+                    if maker_leg.side == OrderSide.BUY and taker_book.best_bid is not None:
+                        buy_p, sell_p = active.price, taker_book.best_bid.price
+                        active_valid = (
+                            compute_effective_basis_bps(
+                                buy_leg_price=buy_p, sell_leg_price=sell_p
+                            )
+                            >= self.config.quoting.min_acceptable_basis_bps
+                        )
+                    elif maker_leg.side == OrderSide.SELL and taker_book.best_ask is not None:
+                        buy_p, sell_p = taker_book.best_ask.price, active.price
+                        active_valid = (
+                            compute_effective_basis_bps(
+                                buy_leg_price=buy_p, sell_leg_price=sell_p
+                            )
+                            >= self.config.quoting.min_acceptable_basis_bps
+                        )
+
+                if active is None:
+                    if clamped_px is not None:
+                        behind_top, shift = self._clamp_distances_bps(
+                            clamped_px, desired_price, maker_book, maker_leg.side
+                        )
+                        if max(behind_top, shift) <= max_clamp_bps:
+                            desired_price = clamped_px
+                        else:
+                            await self._pause_for_basis(proposal.reason)
+                            return
+                    else:
+                        await self._pause_for_basis(proposal.reason)
+                        return
+                elif active_valid and active.price is not None:
+                    if clamped_px is not None:
+                        is_more_aggressive = (
+                            clamped_px > active.price
+                            if maker_leg.side == OrderSide.BUY
+                            else clamped_px < active.price
+                        )
+                        if is_more_aggressive:
+                            behind_top, _ = self._clamp_distances_bps(
+                                clamped_px, desired_price, maker_book, maker_leg.side
+                            )
+                            desired_price = (
+                                clamped_px if behind_top <= max_clamp_bps else active.price
+                            )
+                        else:
+                            desired_price = active.price
+                    else:
+                        desired_price = active.price
+                else:
+                    if clamped_px is not None:
+                        behind_top, _ = self._clamp_distances_bps(
+                            clamped_px, desired_price, maker_book, maker_leg.side
+                        )
+                        if behind_top <= max_clamp_bps:
+                            desired_price = clamped_px
+                            force_amend_retreat = True
+                        else:
+                            await self._pause_for_basis(proposal.reason)
+                            return
+                    else:
+                        await self._pause_for_basis(proposal.reason)
+                        return
+
+            self._last_quote_target_price = desired_price
             self._last_quote_allowed = True
             self._last_quote_reason = "ok"
 
@@ -2248,12 +2660,16 @@ class ArbitrageExecutionEngine:
             ):
                 return
 
-            if (self._post_only_rejections and now_ts >= self._post_only_retry_at) or self.quoter.should_requote(
-                active_order=self._active_maker_order,
-                desired_price=desired_price,
-                now_ts_ms=now_ts,
-                last_requote_ts_ms=self._last_requote_ts_ms,
-                tick_size=self._maker_meta.tick_size,
+            if (
+                force_amend_retreat
+                or (self._post_only_rejections and now_ts >= self._post_only_retry_at)
+                or self.quoter.should_requote(
+                    active_order=self._active_maker_order,
+                    desired_price=desired_price,
+                    now_ts_ms=now_ts,
+                    last_requote_ts_ms=self._last_requote_ts_ms,
+                    tick_size=self._maker_meta.tick_size,
+                )
             ):
                 await self._amend_or_replace_maker_order(desired_price, now_ts)
 
@@ -2368,11 +2784,18 @@ class ArbitrageExecutionEngine:
                 merged.client_order_id, merged.exchange_order_id
             )
             if merged.filled_qty_base > Decimal("0"):
+                taker_ref = self._get_taker_ref_price()
                 self.accumulator.apply_order_snapshot(
                     merged,
                     leg_type=maker_leg.leg_type,
                     leg_role=LegRole.MAKER,
                     purpose=OrderPurpose.MAKER,
+                    ref_price=taker_ref,
+                    ref_leg=(
+                        LegRole.TAKER
+                        if taker_ref is not None and taker_ref > Decimal("0")
+                        else None
+                    ),
                 )
             if merged.status.is_terminal:
                 self._terminal_order_ids.add(merged.client_order_id)
@@ -2532,8 +2955,18 @@ class ArbitrageExecutionEngine:
                             rec, amended, submission_unknown=False
                         )
                         if amended.filled_qty_base > Decimal("0"):
+                            taker_ref = self._get_taker_ref_price()
                             self.accumulator.apply_order_snapshot(
-                                amended, leg_type=rec.leg_type, leg_role=rec.leg_role, purpose=rec.purpose,
+                                amended,
+                                leg_type=rec.leg_type,
+                                leg_role=rec.leg_role,
+                                purpose=rec.purpose,
+                                ref_price=taker_ref,
+                                ref_leg=(
+                                    LegRole.TAKER
+                                    if taker_ref is not None and taker_ref > Decimal("0")
+                                    else None
+                                ),
                             )
                         self._trip_hard_exposure_cap(desired_price)
                         await self._persist_order_record(rec)
@@ -2744,15 +3177,31 @@ class ArbitrageExecutionEngine:
             if self._has_unknown_orders():
                 return False
 
-            ref_price = self._get_ref_price()
-            if ref_price is None or ref_price <= Decimal("0"):
-                return False
+            taker_ref = self._get_taker_ref_price()
+            maker_ref = self._get_maker_ref_price()
+            if taker_ref is not None and taker_ref > Decimal("0"):
+                eval_price = taker_ref
+                eval_leg: LegRole | None = LegRole.TAKER
+                fallback_same_leg = maker_ref
+            elif maker_ref is not None and maker_ref > Decimal("0"):
+                eval_price = maker_ref
+                eval_leg = LegRole.MAKER
+                fallback_same_leg = None
+            else:
+                ref_price = self._get_ref_price()
+                if ref_price is None or ref_price <= Decimal("0"):
+                    return False
+                eval_price = ref_price
+                eval_leg = None
+                fallback_same_leg = None
 
             decision = self.accumulator.evaluate_hedge(
                 taker_meta=self._taker_meta,
-                mark_or_mid_price=ref_price,
+                mark_or_mid_price=eval_price,
                 now_ts_ms=self._clock_ms(),
                 is_tail_sweep=is_tail_sweep,
+                price_leg=eval_leg,
+                fallback_same_leg_price=fallback_same_leg,
             )
             if not decision.should_hedge or decision.hedge_qty_base <= Decimal("0"):
                 return False
@@ -3506,11 +3955,28 @@ class ArbitrageExecutionEngine:
         snapshot: OrderBookSnapshot,
         *,
         fallback_inst_type: InstrumentType | None = None,
+        verified_by_rest: bool = False,
     ) -> None:
         self._books[snapshot.symbol] = snapshot
         inst_type = snapshot.inst_type or fallback_inst_type
         if inst_type is not None:
-            self._books_by_leg[(snapshot.symbol, self._norm_book_inst_type(inst_type))] = snapshot
+            key = (snapshot.symbol, self._norm_book_inst_type(inst_type))
+            self._books_by_leg[key] = snapshot
+            recv_ts = self._clock_ms()
+            self._book_received_ts_ms[key] = recv_ts
+            valid_two_sided = self._is_valid_two_sided_book(snapshot)
+            if verified_by_rest:
+                if valid_two_sided:
+                    self._book_arrived_stale[key] = False
+                    self._book_verified_ts_ms[key] = recv_ts
+                else:
+                    self._book_verified_ts_ms.pop(key, None)
+            elif premium_book_ready(snapshot, recv_ts):
+                self._book_arrived_stale[key] = False
+                self._book_verified_ts_ms[key] = snapshot.ts_ms
+            else:
+                self._book_arrived_stale[key] = True
+                self._book_verified_ts_ms.pop(key, None)
 
     def get_book_for_leg(self, leg: LegSpec) -> OrderBookSnapshot | None:
         norm_inst = self._norm_book_inst_type(leg.inst_type)
@@ -3521,19 +3987,29 @@ class ArbitrageExecutionEngine:
             return self._books.get(leg.symbol)
         return None
 
-    def _get_ref_price(self) -> Decimal | None:
-        taker_book = self.get_book_for_leg(self.leg_plan.taker_leg)
-        maker_book = self.get_book_for_leg(self.leg_plan.maker_leg)
-        for book in (taker_book, maker_book):
-            if book is None:
-                continue
-            if book.mid_price is not None:
-                return book.mid_price
-            if book.best_bid is not None:
-                return book.best_bid.price
-            if book.best_ask is not None:
-                return book.best_ask.price
+    @staticmethod
+    def _book_ref_price(book: OrderBookSnapshot | None) -> Decimal | None:
+        if book is None:
+            return None
+        if book.mid_price is not None:
+            return book.mid_price
+        if book.best_bid is not None:
+            return book.best_bid.price
+        if book.best_ask is not None:
+            return book.best_ask.price
         return None
+
+    def _get_taker_ref_price(self) -> Decimal | None:
+        return self._book_ref_price(self.get_book_for_leg(self.leg_plan.taker_leg))
+
+    def _get_maker_ref_price(self) -> Decimal | None:
+        return self._book_ref_price(self.get_book_for_leg(self.leg_plan.maker_leg))
+
+    def _get_ref_price(self) -> Decimal | None:
+        taker_px = self._get_taker_ref_price()
+        if taker_px is not None:
+            return taker_px
+        return self._get_maker_ref_price()
 
     def _remaining_maker_base_qty(self, ref_price: Decimal) -> Decimal:
         return self.config.task.compute_remaining_base_qty(
@@ -3622,6 +4098,8 @@ class ArbitrageExecutionEngine:
         if target == TaskState.COMPLETED:
             self._state_metadata.pop("stop_reason", None)
         self.fsm.transition_to(target, reason=reason)
+        if target not in {TaskState.RUNNING, TaskState.PAUSED_BASIS}:
+            self._close_premium_decay_last_ts_ms = None
         self._last_state_reason = reason
         if prev != target:
             level = (

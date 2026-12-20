@@ -114,9 +114,10 @@ class ExposureAccumulator:
         # client_order_id -> InFlightHedgeLock
         self._in_flight_taker: dict[str, InFlightHedgeLock] = {}
 
-        # Tracking onset timestamp & reference entry price of current unhedged batch
+        # Tracking onset timestamp & reference entry price/leg of current unhedged batch
         self._unhedged_since_ts_ms: int | None = None
         self._unhedged_ref_price: Decimal | None = None
+        self._unhedged_ref_leg: LegRole | None = None
 
     @property
     def gross_maker_filled_base(self) -> Decimal:
@@ -283,6 +284,8 @@ class ExposureAccumulator:
         order_key: OrderKey,
         event_ts_ms: int,
         event_price: Decimal,
+        ref_price: Decimal | None = None,
+        ref_leg: LegRole | None = None,
     ) -> Decimal:
         was_confirmed_flat = abs(self.confirmed_net_exposure_base) == Decimal("0")
         eff_qty, eff_net, eff_notional, eff_fees = self._compute_effective_for_order(entry)
@@ -334,8 +337,12 @@ class ExposureAccumulator:
         if entry.purpose != OrderPurpose.UNWIND and entry.leg_role == LegRole.MAKER:
             if was_confirmed_flat and abs(self.confirmed_net_exposure_base) > Decimal("0"):
                 self._unhedged_since_ts_ms = event_ts_ms
-                if event_price > Decimal("0"):
+                if ref_price is not None and ref_price > Decimal("0"):
+                    self._unhedged_ref_price = ref_price
+                    self._unhedged_ref_leg = ref_leg or LegRole.TAKER
+                elif event_price > Decimal("0"):
                     self._unhedged_ref_price = event_price
+                    self._unhedged_ref_leg = LegRole.MAKER
 
         if (
             abs(self.confirmed_net_exposure_base) == Decimal("0")
@@ -343,15 +350,22 @@ class ExposureAccumulator:
         ):
             self._unhedged_since_ts_ms = None
             self._unhedged_ref_price = None
+            self._unhedged_ref_leg = None
 
         return delta_net
 
-    def record_fill(self, fill: FillEvent) -> bool:
+    def record_fill(
+        self,
+        fill: FillEvent,
+        *,
+        ref_price: Decimal | None = None,
+        ref_leg: LegRole | None = None,
+    ) -> bool:
         """
         Ingest a `FillEvent` idempotently.
         Returns True if this is a new fill, False if `(venue, inst_type, symbol, fill_id)` was seen.
         """
-        is_new, _ = self.record_fill_with_delta(fill)
+        is_new, _ = self.record_fill_with_delta(fill, ref_price=ref_price, ref_leg=ref_leg)
         return is_new
 
     def record_unwind_fill(self, fill: FillEvent) -> bool:
@@ -364,6 +378,8 @@ class ExposureAccumulator:
         fill: FillEvent,
         *,
         purpose: OrderPurpose | None = None,
+        ref_price: Decimal | None = None,
+        ref_leg: LegRole | None = None,
     ) -> tuple[bool, Decimal]:
         """Ingest a `FillEvent` idempotently and return `(is_new, effective_net_delta_change)`."""
         dedup_key = fill.dedup_key
@@ -407,6 +423,8 @@ class ExposureAccumulator:
             order_key=order_key,
             event_ts_ms=fill.ts_ms,
             event_price=fill.fill_price,
+            ref_price=ref_price,
+            ref_leg=ref_leg,
         )
         return True, delta_net
 
@@ -417,6 +435,8 @@ class ExposureAccumulator:
         leg_type: LegType,
         leg_role: LegRole,
         purpose: OrderPurpose | None = None,
+        ref_price: Decimal | None = None,
+        ref_leg: LegRole | None = None,
     ) -> Decimal:
         """
         Merge a provisional REST order cumulative fill snapshot (`accFillSz`, `avgPx`, `fee`).
@@ -463,6 +483,8 @@ class ExposureAccumulator:
             order_key=order_key,
             event_ts_ms=order.updated_ts_ms,
             event_price=ref_px,
+            ref_price=ref_price,
+            ref_leg=ref_leg,
         )
         qty_added = entry.applied_qty_base - prev_effective_qty
         return qty_added if qty_added > Decimal("0") else Decimal("0")
@@ -519,6 +541,7 @@ class ExposureAccumulator:
         ):
             self._unhedged_since_ts_ms = None
             self._unhedged_ref_price = None
+            self._unhedged_ref_leg = None
 
     def evaluate_hedge(
         self,
@@ -527,6 +550,8 @@ class ExposureAccumulator:
         mark_or_mid_price: Decimal,
         now_ts_ms: int,
         is_tail_sweep: bool = False,
+        price_leg: LegRole | None = None,
+        fallback_same_leg_price: Decimal | None = None,
     ) -> HedgeDecision:
         """
         Check if accumulated projected unhedged delta should trigger a new Taker hedge order.
@@ -561,6 +586,7 @@ class ExposureAccumulator:
             if self._unhedged_since_ts_ms is None:
                 self._unhedged_since_ts_ms = now_ts_ms
                 self._unhedged_ref_price = mark_or_mid_price
+                self._unhedged_ref_leg = price_leg
             return HedgeDecision(
                 should_hedge=False,
                 reason=HedgeTriggerReason.NONE,
@@ -590,18 +616,39 @@ class ExposureAccumulator:
             )
 
         # 3. Adverse Price Drift Trigger: Market moving against our unhedged exposure
-        if self._unhedged_ref_price is not None and self._unhedged_ref_price > Decimal("0"):
+        # Strictly compare reference price and current price on the SAME leg to prevent
+        # cross-leg basis (e.g. negative perp discount) from firing false adverse triggers.
+        if self._unhedged_ref_price is None and mark_or_mid_price > Decimal("0"):
+            self._unhedged_ref_price = mark_or_mid_price
+            self._unhedged_ref_leg = price_leg
+
+        compare_price: Decimal | None
+        if self._unhedged_ref_price is None or self._unhedged_ref_price <= Decimal("0"):
+            compare_price = None
+        elif (
+            price_leg is None
+            or self._unhedged_ref_leg is None
+            or self._unhedged_ref_leg == price_leg
+        ):
+            compare_price = mark_or_mid_price
+        elif fallback_same_leg_price is not None and fallback_same_leg_price > Decimal("0"):
+            compare_price = fallback_same_leg_price
+        else:
+            compare_price = None
+
+        if compare_price is not None and compare_price > Decimal("0"):
+            assert self._unhedged_ref_price is not None
             if expected_maker_positive:
                 # Holding unhedged LONG -> price drop is adverse
                 adverse_bps = (
-                    (self._unhedged_ref_price - mark_or_mid_price)
+                    (self._unhedged_ref_price - compare_price)
                     / self._unhedged_ref_price
                     * BPS_DIVISOR
                 )
             else:
                 # Holding unhedged SHORT -> price spike is adverse
                 adverse_bps = (
-                    (mark_or_mid_price - self._unhedged_ref_price)
+                    (compare_price - self._unhedged_ref_price)
                     / self._unhedged_ref_price
                     * BPS_DIVISOR
                 )

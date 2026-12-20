@@ -122,6 +122,34 @@ class QuotingConfig(BaseModel):
     min_acceptable_basis_bps: Decimal = Decimal("-10.0")
     # Portfolio close uses (perp - spot) / spot in percent, independently of the legacy bps gate.
     close_premium_pct: Decimal | None = Field(default=None, gt=-100, max_digits=12, decimal_places=6)
+    close_premium_hysteresis_pct: Decimal = Field(
+        default=Decimal("0"), ge=Decimal("0"), le=Decimal("10")
+    )
+    min_anchor_notional_usdt: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    max_basis_clamp_distance_bps: Decimal = Field(default=Decimal("5.0"), ge=Decimal("0"))
+    close_premium_decay_interval_sec: float | None = Field(default=None, gt=0.0)
+    close_premium_decay_step_pct: Decimal | None = Field(
+        default=None, gt=Decimal("0"), max_digits=12, decimal_places=6
+    )
+    close_premium_worst_pct: Decimal | None = Field(
+        default=None, gt=Decimal("-100"), max_digits=12, decimal_places=6
+    )
+
+    @model_validator(mode="after")
+    def validate_decay_fields(self) -> "QuotingConfig":
+        decay_fields = (
+            self.close_premium_decay_interval_sec,
+            self.close_premium_decay_step_pct,
+            self.close_premium_worst_pct,
+        )
+        if any(f is not None for f in decay_fields) and not all(
+            f is not None for f in decay_fields
+        ):
+            raise ValueError(
+                "close_premium_decay_interval_sec, close_premium_decay_step_pct, "
+                "and close_premium_worst_pct must either all be set or all be None."
+            )
+        return self
 
 
 class HedgingConfig(BaseModel):
@@ -167,6 +195,11 @@ class AppConfig(BaseModel):
             t.action != ArbAction.CLOSE or t.maker_leg != LegType.SPOT or not self.quoting.post_only
         ):
             raise ValueError("溢价平仓仅支持现货腿 Post-Only 挂单平仓")
+        if (
+            self.quoting.close_premium_decay_interval_sec is not None
+            and self.quoting.close_premium_pct is None
+        ):
+            raise ValueError("时间阶梯放宽仅支持溢价平仓模式 (close_premium_pct)")
         if self.exchange.venue == VenueId.OKX:
             spot = f"{t.symbol_base}-{t.symbol_quote}"
             perp = f"{spot}-SWAP"

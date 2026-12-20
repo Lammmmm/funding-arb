@@ -112,6 +112,16 @@ class QuotingCreateParams(BaseModel):
     max_order_age_sec: float = Field(default=30.0, gt=1.0)
     min_acceptable_basis_bps: SafeDecimal = Decimal("-5.0")
     close_premium_pct: ClosePremiumPct | None = None
+    close_premium_hysteresis_pct: SafeDecimal = Field(
+        default=Decimal("0"), ge=Decimal("0"), le=Decimal("10")
+    )
+    min_anchor_notional_usdt: SafeDecimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    max_basis_clamp_distance_bps: SafeDecimal = Field(default=Decimal("5.0"), ge=Decimal("0"))
+    close_premium_decay_interval_sec: float | None = Field(default=None, gt=0.0)
+    close_premium_decay_step_pct: SafeDecimal | None = Field(
+        default=None, gt=Decimal("0"), max_digits=12, decimal_places=6
+    )
+    close_premium_worst_pct: ClosePremiumPct | None = None
 
 
 class HedgingCreateParams(BaseModel):
@@ -242,6 +252,12 @@ class TaskCreateRequest(BaseModel):
                 max_order_age_sec=self.quoting.max_order_age_sec,
                 min_acceptable_basis_bps=self.quoting.min_acceptable_basis_bps,
                 close_premium_pct=self.quoting.close_premium_pct,
+                close_premium_hysteresis_pct=self.quoting.close_premium_hysteresis_pct,
+                min_anchor_notional_usdt=self.quoting.min_anchor_notional_usdt,
+                max_basis_clamp_distance_bps=self.quoting.max_basis_clamp_distance_bps,
+                close_premium_decay_interval_sec=self.quoting.close_premium_decay_interval_sec,
+                close_premium_decay_step_pct=self.quoting.close_premium_decay_step_pct,
+                close_premium_worst_pct=self.quoting.close_premium_worst_pct,
             ),
             hedging=HedgingConfig(
                 hedge_threshold_usdt=self.hedging.hedge_threshold_usdt,

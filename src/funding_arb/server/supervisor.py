@@ -1615,10 +1615,66 @@ class TaskSupervisor:
         try:
             await gw.connect()
             capacity = await self._live_close_capacity(cfg, gw)
+            with suppress(Exception):
+                spot_inst = (
+                    InstrumentType.SPOT
+                    if payload.direction == ArbDirection.POSITIVE
+                    else InstrumentType.MARGIN
+                )
+                perp_book, spot_meta, perp_meta = await asyncio.gather(
+                    gw.get_orderbook(perp_sym, InstrumentType.PERP, depth=5),
+                    gw.get_instrument_meta(spot_sym, spot_inst),
+                    gw.get_instrument_meta(perp_sym, InstrumentType.PERP),
+                )
+                levels = (
+                    perp_book.bids[:5]
+                    if payload.direction == ArbDirection.NEGATIVE
+                    else perp_book.asks[:5]
+                )
+                perp_depth_usdt = sum(
+                    (lv.price * lv.qty_base for lv in levels if lv.price > 0 and lv.qty_base > 0),
+                    Decimal("0"),
+                )
+                ref_px = perp_book.mid_price or Decimal("0")
+                min_leg_notional = max(
+                    Decimal("50"),
+                    spot_meta.min_notional,
+                    perp_meta.min_notional,
+                    spot_meta.min_size * spot_meta.contract_val * ref_px,
+                    perp_meta.min_size * perp_meta.contract_val * ref_px,
+                )
+                if perp_depth_usdt > Decimal("0"):
+                    depth_cap = (perp_depth_usdt * Decimal("0.50")).quantize(Decimal("1"))
+                    adjusted_slice = min(
+                        single_slice,
+                        max(min_leg_notional.quantize(Decimal("1")), depth_cap),
+                    )
+                    if Decimal("50") <= adjusted_slice < single_slice:
+                        single_slice = adjusted_slice
+                        hedge_threshold = max(
+                            Decimal("10"),
+                            min(
+                                hedge_threshold,
+                                (single_slice * Decimal("0.60")).quantize(Decimal("1")),
+                                hard_max - Decimal("1"),
+                            ),
+                        )
         finally:
             await gw.close()
         if capacity <= 0:
             raise ValueError("当前没有可配对平仓的双腿仓位；单腿余仓请使用减仓拉平清理。")
+        min_anchor = min(
+            Decimal("25"),
+            max(Decimal("0"), (single_slice * Decimal("0.10")).quantize(Decimal("1"))),
+        )
+        req.quoting.single_slice_usdt = single_slice
+        req.quoting.min_anchor_notional_usdt = min_anchor
+        req.quoting.close_premium_hysteresis_pct = (
+            Decimal("0.03") if payload.close_premium_pct is not None else Decimal("0")
+        )
+        if payload.close_premium_pct is not None:
+            req.quoting.max_basis_clamp_distance_bps = Decimal("10.0")
+        req.hedging.hedge_threshold_usdt = hedge_threshold
         req.target_base_qty = min(payload.target_base_qty, capacity)
         allocations: dict[str, str] = {}
         remaining = req.target_base_qty
