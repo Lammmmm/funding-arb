@@ -1992,10 +1992,15 @@ def create_app(
         task_id: str,
         venue: str | None = Query(default=None),
         auto_cleanup: bool = Query(default=False),
+        force_market_mode: bool = Query(default=False),
     ) -> TaskSnapshotResponse:
         rt = _resolve_runtime(venue)
         try:
-            snap = await rt.supervisor.close_task_now(task_id, auto_cleanup=auto_cleanup)
+            snap = await rt.supervisor.close_task_now(
+                task_id,
+                auto_cleanup=auto_cleanup,
+                force_market_mode=force_market_mode,
+            )
             rt.ws_hub.notify_change()
             return snap
         except TaskNotFoundError as exc:

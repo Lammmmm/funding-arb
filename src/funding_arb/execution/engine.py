@@ -16,7 +16,7 @@ import asyncio
 from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from decimal import Decimal
+from decimal import ROUND_CEILING, Decimal
 import json
 from typing import Any
 import uuid
@@ -54,7 +54,12 @@ from funding_arb.core.exceptions import (
     PreTradeCheckError,
     RiskAdmissionError,
 )
-from funding_arb.core.precision import base_qty_to_exchange_size, exchange_size_to_base_qty, truncate_to_step
+from funding_arb.core.precision import (
+    base_qty_to_exchange_size,
+    clamp_market_order_qty_base,
+    exchange_size_to_base_qty,
+    truncate_to_step,
+)
 from funding_arb.core.types import (
     AmendOrderRequest,
     FillEvent,
@@ -145,6 +150,7 @@ class ArbitrageExecutionEngine:
         hedge_timeout_ms: int = DEFAULT_HEDGE_TIMEOUT_MS,
         pre_order_risk_gate: Callable[[OrderRequest], Awaitable[tuple[bool, str]]] | None = None,
         parent_snipe_task_id: str | None = None,
+        force_market_mode: bool = False,
     ) -> None:
         self.config = config
         self.gateway = gateway
@@ -192,7 +198,7 @@ class ArbitrageExecutionEngine:
         self._admission_cancel_job: asyncio.Task[None] | None = None
         self._admission_baseline_usdt = Decimal("0")
         self._admission_baseline_base = Decimal("0")
-        self._force_market_mode: bool = False
+        self._force_market_mode: bool = bool(force_market_mode)
         self.pre_trade_checker = PreTradeChecker(config, gateway)
         self.risk_guard = RuntimeRiskGuard(config.risk)
         self.unwinder = EmergencyUnwinder(gateway)
@@ -281,7 +287,7 @@ class ArbitrageExecutionEngine:
         self._last_error: str | None = None
         self._last_error_category: str | None = None
         self._last_state_reason: str = ""
-        self._state_metadata: dict[str, Any] = {}
+        self._state_metadata: dict[str, Any] = {"force_market_mode": True} if self._force_market_mode else {}
         self._tail_exit_reason: str | None = None
         self.settled_below_minimum = False
         self._last_admission_reason: str | None = None
@@ -365,8 +371,6 @@ class ArbitrageExecutionEngine:
 
     async def enable_market_hedge_mode(self) -> None:
         """Switch a running task from passive Maker quoting to dual-Market immediate execution."""
-        if self.config.quoting.close_premium_pct is not None:
-            raise ValueError("请从持仓看板使用一键平仓接替溢价平仓")
         if self.fsm.is_terminal or self._done_event.is_set():
             raise ValueError(f"当前任务状态 {self.fsm.state.value.upper()} 不支持切换市价对冲")
         if self.fsm.state not in {TaskState.RUNNING, TaskState.PAUSED_BASIS, TaskState.HEDGING}:
@@ -374,20 +378,41 @@ class ArbitrageExecutionEngine:
         if self._force_market_mode:
             self._wake_event.set()
             return
-        self._force_market_mode = True
-        self._admission_next = 0
-        self._state_metadata["force_market_mode"] = True
-        self._record_event(
-            "info",
-            "mode_switch",
-            "已切换为双边市价对冲：撤消被动挂单，主腿改用市价成交并立即市价对冲另一侧",
-        )
         async with self._quote_lock:
+            was_premium = self.config.quoting.close_premium_pct is not None
             if (
                 self._active_maker_order is not None
                 and self._active_maker_order.order_type != OrderType.MARKET
             ):
                 await self._cancel_active_maker_order()
+            if was_premium:
+                data = self.config.model_dump()
+                data["quoting"]["close_premium_pct"] = None
+                data["quoting"]["close_premium_decay_interval_sec"] = None
+                data["quoting"]["close_premium_decay_step_pct"] = None
+                data["quoting"]["close_premium_worst_pct"] = None
+                updated = AppConfig.model_validate(data)
+                if self.state_store is not None:
+                    await self.state_store.save_task_config(
+                        self.config.task.task_id, updated.model_dump_json()
+                    )
+                self.config.quoting.close_premium_pct = None
+                self.config.quoting.close_premium_decay_interval_sec = None
+                self.config.quoting.close_premium_decay_step_pct = None
+                self.config.quoting.close_premium_worst_pct = None
+                self._close_premium_decay_accum_ms = 0
+                self._close_premium_decay_last_ts_ms = None
+                self._close_premium_decay_last_effective = None
+            self._force_market_mode = True
+            self._admission_next = 0
+            self._last_quote_target_price = None
+            self._state_metadata["force_market_mode"] = True
+            self._record_event(
+                "info",
+                "mode_switch",
+                "已切换为双边市价对冲：撤消被动挂单，主腿改用市价成交并立即市价对冲另一侧"
+                + ("（已解除溢价门控）" if was_premium else ""),
+            )
         if self.fsm.state == TaskState.PAUSED_BASIS:
             await self._transition_to(
                 TaskState.RUNNING,
@@ -645,6 +670,21 @@ class ArbitrageExecutionEngine:
                 )
 
                 b_spot, b_perp = await self.reconciler.capture_baseline()
+                if self.config.task.action == ArbAction.CLOSE:
+                    if (
+                        self.config.task.direction == ArbDirection.NEGATIVE
+                        and (b_spot > Decimal("0") or b_perp < Decimal("0"))
+                    ):
+                        raise PreTradeCheckError(
+                            f"反套平仓实仓方向冲突：spot={b_spot}, perp={b_perp}，已拒绝下单"
+                        )
+                    if (
+                        self.config.task.direction == ArbDirection.POSITIVE
+                        and (b_spot < Decimal("0") or b_perp > Decimal("0"))
+                    ):
+                        raise PreTradeCheckError(
+                            f"正套平仓实仓方向冲突：spot={b_spot}, perp={b_perp}，已拒绝下单"
+                        )
                 if self.state_store is not None:
                     save_baseline_fn = getattr(self.state_store, "save_task_baseline", None)
                     if callable(save_baseline_fn):
@@ -715,7 +755,10 @@ class ArbitrageExecutionEngine:
         else:
             if has_history and self._risk_ledger is not None:
                 self._risk_ledger.clear_wait(self.config.task.task_id)
-            await self._transition_to(TaskState.RUNNING, "pre_check_passed")
+            run_meta = {"force_market_mode": True} if self._force_market_mode else None
+            if self._force_market_mode:
+                self._record_event("info", "mode_switch", "以双边市价全平模式启动")
+            await self._transition_to(TaskState.RUNNING, "pre_check_passed", metadata=run_meta)
             await self._notify(
                 "Arbitrage Task Started",
                 f"Task {self.config.task.task_id} running ({self.config.task.direction.value}/{self.config.task.action.value})",
@@ -1194,7 +1237,39 @@ class ArbitrageExecutionEngine:
             self._wake_event.set()
         await self._persist_order_record(rec)
 
+    def _assert_close_order_invariants(self, req: OrderRequest) -> None:
+        """Hard-lock CLOSE order sides, reduce_only, and auto_borrow_repay flags."""
+        if self.config.task.action != ArbAction.CLOSE:
+            return
+        is_spot_leg = req.inst_type in {InstrumentType.SPOT, InstrumentType.MARGIN}
+        if self.config.task.direction == ArbDirection.NEGATIVE:
+            if is_spot_leg and req.side != OrderSide.BUY:
+                raise PreTradeCheckError(
+                    f"反套平仓现货/杠杆腿方向违规：要求 BUY，实际 {req.side.value.upper()} ({req.symbol})"
+                )
+            if req.inst_type == InstrumentType.PERP and (
+                req.side != OrderSide.SELL or not req.reduce_only
+            ):
+                raise PreTradeCheckError(
+                    f"反套平仓永续腿方向/reduceOnly违规：要求 SELL+reduceOnly，实际 "
+                    f"{req.side.value.upper()} reduce_only={req.reduce_only} ({req.symbol})"
+                )
+        elif self.config.task.direction == ArbDirection.POSITIVE:
+            if is_spot_leg and (req.side != OrderSide.SELL or req.auto_borrow_repay):
+                raise PreTradeCheckError(
+                    f"正套平仓现货腿方向/借币违规：要求 SELL+no_borrow，实际 "
+                    f"{req.side.value.upper()} auto_borrow_repay={req.auto_borrow_repay} ({req.symbol})"
+                )
+            if req.inst_type == InstrumentType.PERP and (
+                req.side != OrderSide.BUY or not req.reduce_only
+            ):
+                raise PreTradeCheckError(
+                    f"正套平仓永续腿方向/reduceOnly违规：要求 BUY+reduceOnly，实际 "
+                    f"{req.side.value.upper()} reduce_only={req.reduce_only} ({req.symbol})"
+                )
+
     async def _on_taker_order_intent(self, req: OrderRequest) -> None:
+        self._assert_close_order_invariants(req)
         taker_leg = self.leg_plan.taker_leg
         await self._register_order_intent(
             req,
@@ -1407,9 +1482,11 @@ class ArbitrageExecutionEngine:
 
             if not self.fsm.is_terminal and self.hedger is not None:
                 with suppress(Exception):
-                    await self._await_in_flight_hedges(timeout_sec=2.0)
-                    dispatched = await self._evaluate_and_hedge(is_tail_sweep=True)
-                    if dispatched:
+                    for _ in range(20):
+                        await self._await_in_flight_hedges(timeout_sec=2.0)
+                        dispatched = await self._evaluate_and_hedge(is_tail_sweep=True)
+                        if not dispatched:
+                            break
                         await self._await_in_flight_hedges(timeout_sec=2.0)
 
             # Final safety pass: cancel any owned Maker order that may have been
@@ -2345,14 +2422,18 @@ class ArbitrageExecutionEngine:
 
             maker_leg = self.leg_plan.maker_leg
             taker_leg = self.leg_plan.taker_leg
-            if self.config.quoting.close_premium_pct is not None:
+            if self.config.quoting.close_premium_pct is not None and not self._force_market_mode:
                 await self._refresh_stale_premium_books_if_needed(now_ts)
                 now_ts = self._clock_ms()
             maker_book = self.get_book_for_leg(maker_leg)
             taker_book = self.get_book_for_leg(taker_leg)
-            if self.config.quoting.close_premium_pct is not None and any(
-                not self._is_premium_book_ready(leg, book, now_ts)
-                for leg, book in ((maker_leg, maker_book), (taker_leg, taker_book))
+            if (
+                self.config.quoting.close_premium_pct is not None
+                and not self._force_market_mode
+                and any(
+                    not self._is_premium_book_ready(leg, book, now_ts)
+                    for leg, book in ((maker_leg, maker_book), (taker_leg, taker_book))
+                )
             ):
                 await self._pause_for_basis("等待双腿有效实时盘口")
                 return
@@ -2382,7 +2463,8 @@ class ArbitrageExecutionEngine:
                     exec_price = maker_book.mid_price
                 if exec_price is None or exec_price <= Decimal("0"):
                     return
-                self._last_quote_target_price = exec_price
+                # In market-taker mode there is no passive resting target on the book.
+                self._last_quote_target_price = None
                 self._last_quote_allowed = True
                 self._last_quote_reason = "force_market_mode"
                 if self.fsm.state == TaskState.PAUSED_BASIS:
@@ -2707,6 +2789,7 @@ class ArbitrageExecutionEngine:
             auto_borrow_repay=maker_leg.auto_borrow_repay,
             tag="arbmaker",
         )
+        self._assert_close_order_invariants(req)
         if (
             self.config.task.action == ArbAction.OPEN
             and self._pre_order_risk_gate is not None
@@ -2759,7 +2842,7 @@ class ArbitrageExecutionEngine:
             purpose=OrderPurpose.MAKER,
         )
         # Intent persistence may yield to a newer book. Never submit on a stale approval.
-        premium_block = self._premium_block(price, qty_base)
+        premium_block = None if self._force_market_mode else self._premium_block(price, qty_base)
         if self._stopping or await self._block_maker_on_hard_cap(self._get_ref_price() or price) or premium_block:
             rec.submission_unknown = False
             rec.order.status = OrderStatus.REJECTED
@@ -3232,7 +3315,10 @@ class ArbitrageExecutionEngine:
                     qty_base=decision.hedge_qty_base,
                     taker_book=taker_book,
                     force_market=self._force_market_mode,
+                    ref_price=eval_price,
                 )
+                if taker_order.qty_base < decision.hedge_qty_base:
+                    self._wake_event.set()
                 self._taker_submit_meta[taker_order.client_order_id] = (
                     maker_fill_ts, submit_ts, exp_taker_px, decision.unhedged_notional_usdt,
                 )
@@ -3391,7 +3477,7 @@ class ArbitrageExecutionEngine:
             and self.accumulator.in_flight_hedge_qty_base == Decimal("0")
         ):
             if not self.config.task.is_target_filled(
-                self.accumulator.gross_maker_filled_base,
+                self._maker_target_filled_base(),
                 self.accumulator.maker_filled_notional_usdt,
             ):
                 reason = self._tail_exit_reason or "收尾已结束，但目标尚未完成"
@@ -4011,9 +4097,49 @@ class ArbitrageExecutionEngine:
             return taker_px
         return self._get_maker_ref_price()
 
+    def _maker_target_filled_base(self) -> Decimal:
+        return self.config.task.effective_maker_filled_base(
+            gross_maker_filled_base=self.accumulator.gross_maker_filled_base,
+            net_maker_filled_base=self.accumulator.net_maker_filled_base,
+        )
+
+    def _gross_needed_for_net_remaining(self, rem_net_base: Decimal) -> Decimal:
+        """Gross up remaining BUY qty on CLOSE tasks to offset observed base-currency fee deductions."""
+        if rem_net_base <= Decimal("0"):
+            return Decimal("0")
+        if (
+            self.config.task.action != ArbAction.CLOSE
+            or self.leg_plan.maker_leg.side != OrderSide.BUY
+            or not self.config.hedging.compensate_base_fee
+        ):
+            return rem_net_base
+        fee_paid = self.accumulator.maker_base_fee_paid
+        gross_filled = self.accumulator.gross_maker_filled_base
+        if fee_paid <= Decimal("0") or gross_filled <= Decimal("0"):
+            return rem_net_base
+        obs_rate = fee_paid / gross_filled
+        if not (Decimal("0") < obs_rate < Decimal("0.05")):
+            return rem_net_base
+        raw_gross = rem_net_base / (Decimal("1") - obs_rate)
+        if self._maker_meta is not None:
+            maker_step = exchange_size_to_base_qty(self._maker_meta.lot_size, self._maker_meta)
+            if maker_step > Decimal("0"):
+                ceil_gross = (raw_gross / maker_step).to_integral_value(rounding=ROUND_CEILING) * maker_step
+                taker_step = (
+                    exchange_size_to_base_qty(self._taker_meta.lot_size, self._taker_meta)
+                    if self._taker_meta is not None
+                    else Decimal("0")
+                )
+                expected_excess = ceil_gross * (Decimal("1") - obs_rate) - rem_net_base
+                if taker_step <= Decimal("0") or expected_excess < taker_step:
+                    return ceil_gross
+                floored = truncate_to_step(raw_gross, maker_step)
+                return floored if floored > Decimal("0") else rem_net_base
+        return raw_gross
+
     def _remaining_maker_base_qty(self, ref_price: Decimal) -> Decimal:
         return self.config.task.compute_remaining_base_qty(
-            filled_base=self.accumulator.gross_maker_filled_base,
+            filled_base=self._maker_target_filled_base(),
             filled_notional_usdt=self.accumulator.maker_filled_notional_usdt,
             ref_price=ref_price,
         )
@@ -4033,8 +4159,9 @@ class ArbitrageExecutionEngine:
             aligned = truncate_to_step(rem_base, self._approved_step)
             if aligned <= 0 or aligned < self._approved_min:
                 return True
+        order_rem = self._gross_needed_for_net_remaining(rem_base)
         _, orderable_rem = base_qty_to_exchange_size(
-            rem_base, self._maker_meta, strict_min_check=False, ref_price=ref_price
+            order_rem, self._maker_meta, strict_min_check=False, ref_price=ref_price
         )
         return orderable_rem <= Decimal("0")
 
@@ -4044,7 +4171,8 @@ class ArbitrageExecutionEngine:
         if self._is_hard_exposure_cap_touched(self._get_ref_price() or desired_price):
             self._trip_hard_exposure_cap(self._get_ref_price() or desired_price)
             return Decimal("0")
-        rem_base = self._remaining_maker_base_qty(desired_price)
+        rem_net = self._remaining_maker_base_qty(desired_price)
+        rem_base = self._gross_needed_for_net_remaining(rem_net)
         rem_base = max(Decimal("0"), rem_base - self._reserved_maker_remaining_base())
         if rem_base <= Decimal("0"):
             return Decimal("0")
@@ -4064,6 +4192,26 @@ class ArbitrageExecutionEngine:
         _, actual_base = base_qty_to_exchange_size(
             raw_slice, self._maker_meta, strict_min_check=False, ref_price=desired_price
         )
+        if self._force_market_mode and actual_base > Decimal("0"):
+            clamped = clamp_market_order_qty_base(actual_base, self._maker_meta, desired_price)
+            if clamped > Decimal("0") and actual_base > clamped and rem_base - clamped > Decimal("0"):
+                _, tail_check = base_qty_to_exchange_size(
+                    rem_base - clamped, self._maker_meta, strict_min_check=False, ref_price=desired_price
+                )
+                if tail_check <= Decimal("0"):
+                    half = clamp_market_order_qty_base(
+                        rem_base / Decimal("2"), self._maker_meta, desired_price
+                    )
+                    if half > Decimal("0"):
+                        _, other_half = base_qty_to_exchange_size(
+                            rem_base - half,
+                            self._maker_meta,
+                            strict_min_check=False,
+                            ref_price=desired_price,
+                        )
+                        if other_half > Decimal("0"):
+                            return half
+            return clamped
         return actual_base
 
     async def _transition_to(
@@ -4075,7 +4223,7 @@ class ArbitrageExecutionEngine:
     ) -> None:
         prev = self.fsm.state
         target_filled = self.config.task.is_target_filled(
-            self.accumulator.gross_maker_filled_base,
+            self._maker_target_filled_base(),
             self.accumulator.maker_filled_notional_usdt,
         )
         if target == TaskState.COMPLETED and not target_filled:

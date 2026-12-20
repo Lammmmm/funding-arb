@@ -52,6 +52,7 @@ class ExposureSnapshot:
     gross_maker_filled_base: Decimal
     maker_filled_notional_usdt: Decimal
     has_unknown_in_flight: bool
+    net_maker_filled_base: Decimal = Decimal("0")
 
 
 @dataclass(slots=True)
@@ -123,6 +124,18 @@ class ExposureAccumulator:
     def gross_maker_filled_base(self) -> Decimal:
         """Total cumulative gross base quantity filled on the Maker leg (for progress tracking)."""
         return self._gross_maker_filled_base
+
+    @property
+    def net_maker_filled_base(self) -> Decimal:
+        """Net Maker base quantity settled after base-currency fee deduction on BUY legs."""
+        if self.taker_side == OrderSide.SELL and self.config.compensate_base_fee:
+            return max(Decimal("0"), self._maker_signed_base)
+        return self._gross_maker_filled_base
+
+    @property
+    def maker_base_fee_paid(self) -> Decimal:
+        """Cumulative base-currency fee deducted from Maker BUY fills when compensation is active."""
+        return max(Decimal("0"), self._gross_maker_filled_base - self.net_maker_filled_base)
 
     @property
     def maker_filled_notional_usdt(self) -> Decimal:
@@ -210,6 +223,7 @@ class ExposureAccumulator:
             gross_maker_filled_base=self._gross_maker_filled_base,
             maker_filled_notional_usdt=self._maker_filled_notional_usdt,
             has_unknown_in_flight=self.has_unknown_in_flight(),
+            net_maker_filled_base=self.net_maker_filled_base,
         )
 
     def has_unknown_in_flight(self) -> bool:

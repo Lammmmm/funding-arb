@@ -16,7 +16,7 @@ from funding_arb.core.exceptions import (
     OrderNotFoundError,
     OrderOutcomeUnknownError,
 )
-from funding_arb.core.precision import round_price_to_tick
+from funding_arb.core.precision import clamp_market_order_qty_base, round_price_to_tick
 from funding_arb.core.types import (
     InstrumentMeta,
     LegSpec,
@@ -82,17 +82,45 @@ class TakerHedger:
         self.verify_order = verify_order
         self._clock_ms = clock_ms or now_ms
 
+    def _resolve_market_ref_price(
+        self,
+        taker_book: OrderBookSnapshot | None,
+        ref_price: Decimal | None,
+    ) -> Decimal | None:
+        if ref_price is not None and ref_price > Decimal("0"):
+            return ref_price
+        if taker_book is None:
+            return None
+        if self.taker_leg.side == OrderSide.BUY and taker_book.best_ask is not None:
+            return taker_book.best_ask.price
+        if self.taker_leg.side == OrderSide.SELL and taker_book.best_bid is not None:
+            return taker_book.best_bid.price
+        return taker_book.mid_price
+
     def build_hedge_request(
         self,
         qty_base: Decimal,
         taker_book: OrderBookSnapshot | None = None,
         *,
         force_market: bool = False,
+        ref_price: Decimal | None = None,
     ) -> OrderRequest:
         cl_ord_id = f"hdg{uuid.uuid4().hex[:20]}"
+        eff_qty = qty_base
         if force_market or self.config.taker_order_type == TakerOrderMode.MARKET:
             ord_type = OrderType.MARKET
             price = None
+            has_cap = (
+                (self.taker_meta.max_market_size is not None and self.taker_meta.max_market_size > Decimal("0"))
+                or (self.taker_meta.max_market_notional is not None and self.taker_meta.max_market_notional > Decimal("0"))
+            )
+            if has_cap:
+                eff_ref = self._resolve_market_ref_price(taker_book, ref_price)
+                eff_qty = clamp_market_order_qty_base(qty_base, self.taker_meta, eff_ref)
+                if eff_qty <= Decimal("0"):
+                    raise LeggingEmergencyError(
+                        f"Taker 市价单上限低于最小下单门槛，无法执行对冲: {self.taker_meta.symbol} qty={qty_base}"
+                    )
         else:
             if taker_book is None:
                 raise ValueError("taker_book required for AGGRESSIVE_IOC hedge orders")
@@ -111,7 +139,7 @@ class TakerHedger:
             inst_type=self.taker_leg.inst_type,
             side=self.taker_leg.side,
             order_type=ord_type,
-            qty_base=qty_base,
+            qty_base=eff_qty,
             price=price,
             margin_mode=self.taker_leg.margin_mode,
             reduce_only=self.taker_leg.reduce_only,
@@ -137,6 +165,7 @@ class TakerHedger:
         taker_book: OrderBookSnapshot | None = None,
         *,
         force_market: bool = False,
+        ref_price: Decimal | None = None,
     ) -> OrderState:
         """
         Persist intent & lock `qty_base` before placing Taker order.
@@ -151,12 +180,14 @@ class TakerHedger:
                 qty_base=qty_base,
                 taker_book=taker_book,
                 force_market=force_market,
+                ref_price=ref_price,
             )
+            locked_qty = req.qty_base
             if self.on_order_intent is not None:
                 await self.on_order_intent(req)
             self.accumulator.lock_in_flight_hedge(
                 req.client_order_id,
-                qty_base,
+                locked_qty,
                 ts_ms=self._clock_ms(),
                 unknown_outcome=False,
             )
@@ -178,7 +209,7 @@ class TakerHedger:
                 if exc.outcome_unknown:
                     self.accumulator.update_in_flight_hedge(
                         req.client_order_id,
-                        qty_base,
+                        locked_qty,
                         unknown_outcome=True,
                     )
                     if self.on_order_unknown is not None:
@@ -196,7 +227,7 @@ class TakerHedger:
                         if verified.status.is_terminal:
                             self.accumulator.release_in_flight_hedge(req.client_order_id)
                         else:
-                            rem = max(Decimal("0"), qty_base - verified.filled_qty_base)
+                            rem = max(Decimal("0"), locked_qty - verified.filled_qty_base)
                             self.accumulator.update_in_flight_hedge(
                                 req.client_order_id,
                                 rem,

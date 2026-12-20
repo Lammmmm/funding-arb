@@ -907,6 +907,37 @@ class OkxExchangeGateway(BaseExchangeGateway):
 
         return {"perp": confirmed_perp, "margin": confirmed_margin}
 
+    async def get_spot_equity_and_liability(
+        self, symbol: str, inst_type: InstrumentType
+    ) -> tuple[Decimal, Decimal]:
+        """Return `(equity_base, abs_liability_base)` for a spot/margin currency."""
+        meta = await self.get_instrument_meta(symbol, inst_type)
+        data = await self.http.get(
+            "/api/v5/account/balance",
+            params={"ccy": meta.base_ccy},
+            auth=True,
+        )
+        if not data:
+            return Decimal("0"), Decimal("0")
+        for detail in data[0].get("details", []):
+            if str(detail.get("ccy", "")).upper() == meta.base_ccy.upper():
+                liab = (
+                    abs(Decimal(str(detail["liab"])))
+                    if detail.get("liab") not in (None, "")
+                    else Decimal("0")
+                )
+                if detail.get("eq") not in (None, ""):
+                    eq = Decimal(str(detail["eq"]))
+                else:
+                    cash_bal = (
+                        Decimal(str(detail["cashBal"]))
+                        if detail.get("cashBal") not in (None, "")
+                        else Decimal("0")
+                    )
+                    eq = cash_bal - liab
+                return eq, liab
+        return Decimal("0"), Decimal("0")
+
     async def get_net_position_base(
         self, symbol: str, inst_type: InstrumentType
     ) -> Decimal:

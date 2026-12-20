@@ -29,6 +29,7 @@ from funding_arb.core.enums import (
     Environment,
     InstrumentType,
     LegType,
+    OrderSide,
     OrderType,
     TaskState,
     VenueId,
@@ -81,7 +82,7 @@ from funding_arb.server.schemas import (
     quantize_str,
 )
 from funding_arb.storage.state_store import SqliteStateStore
-from funding_arb.strategy.leg_planner import build_leg_plan
+from funding_arb.strategy.leg_planner import ArbitrageLegPlan, build_leg_plan
 
 
 class TaskNotFoundError(LookupError):
@@ -227,6 +228,49 @@ def _serialize_leg_orderbook(
     )
 
 
+def _negative_interest_tolerance_base(
+    before_spot: Decimal,
+    *,
+    elapsed_ms: int,
+    ref_price: Decimal | None,
+) -> Decimal:
+    """Compute bounded negative-direction borrow interest drift tolerance in base coins."""
+    if before_spot >= Decimal("0"):
+        return Decimal("0")
+    elapsed_hours = max(Decimal("1"), Decimal(max(0, elapsed_ms)) / Decimal("3600000"))
+    # High upper-bound hourly rate (~525% APR) + 1 billing boundary.
+    rate_based = abs(before_spot) * Decimal("0.0006") * (elapsed_hours + Decimal("1"))
+    if ref_price is not None and ref_price > Decimal("0"):
+        min_buffer = Decimal("0.5") / ref_price
+        hard_cap = Decimal("5") / ref_price
+    else:
+        min_buffer = Decimal("0")
+        hard_cap = abs(before_spot) * Decimal("0.005")
+    return min(hard_cap, max(rate_based, min_buffer))
+
+
+def _spot_within_close_tolerance(
+    direction: ArbDirection,
+    before_spot: Decimal,
+    actual_spot: Decimal,
+    expected_spot: Decimal,
+    *,
+    elapsed_ms: int,
+    ref_price: Decimal | None,
+) -> bool:
+    """Allow tiny rounding variance, plus bounded negative-side interest drift on NEGATIVE closes."""
+    base_tol = min(abs(before_spot) * Decimal("1e-14"), Decimal("0.00000001"))
+    diff = actual_spot - expected_spot
+    if abs(diff) <= base_tol:
+        return True
+    if direction == ArbDirection.NEGATIVE and before_spot < Decimal("0") and diff < Decimal("0"):
+        interest_tol = _negative_interest_tolerance_base(
+            before_spot, elapsed_ms=elapsed_ms, ref_price=ref_price
+        )
+        return (-diff) <= max(base_tol, interest_tol)
+    return False
+
+
 def _compute_progress_pct(
     cfg: AppConfig, gross_maker_base: Decimal, maker_notional_usdt: Decimal
 ) -> Decimal:
@@ -328,6 +372,7 @@ class _ManagedTask:
         self.runner: asyncio.Task[None] | None = None
         self.done: bool = False
         self.cleanup_baseline: tuple[Decimal, Decimal] | None = None
+        self.auto_cleanup_authorized: bool = False
         self.stop_requested = False
 
         engine.event_bus.subscribe(FillEvent, self._handle_fill_event)
@@ -466,7 +511,11 @@ class TaskSupervisor:
         if cfg is None or cfg.exchange.venue != self.venue or cfg.system.env != self.server_env:
             return rec
         acc = await self._replay_accumulator(rec.task_id, cfg, rec)
-        if cfg.task.is_target_filled(acc.gross_maker_filled_base, acc.maker_filled_notional_usdt):
+        eff_filled = cfg.task.effective_maker_filled_base(
+            gross_maker_filled_base=acc.gross_maker_filled_base,
+            net_maker_filled_base=acc.net_maker_filled_base,
+        )
+        if cfg.task.is_target_filled(eff_filled, acc.maker_filled_notional_usdt):
             return rec
         meta: dict[str, Any] = {}
         with suppress(ValueError, TypeError):
@@ -500,6 +549,8 @@ class TaskSupervisor:
             if (isinstance(meta, dict) and cfg.quoting.close_premium_pct is not None
                     and meta.get("state_reason") == "replace_premium_close"):
                 return "该溢价平仓任务已被一键平仓接替，请刷新持仓后重新建单。"
+            if isinstance(meta, dict) and meta.get("state_reason") == "replace_close_with_market":
+                return "该限价平仓任务已被市价全平接替，请刷新持仓后重新建单。"
             if isinstance(meta, dict) and meta.get("remainder_below_minimum"):
                 return "剩余目标低于交易所最小下单门槛，无法按原目标继续。"
         if await self.state_store.has_newer_linked_execution(rec.task_id):
@@ -525,12 +576,16 @@ class TaskSupervisor:
     ) -> dict[str, Any]:
         if cfg is None:
             return {"stop_reason": metadata.get("stop_reason")}
-        reached = cfg.task.is_target_filled(acc.gross_maker_filled_base, acc.maker_filled_notional_usdt)
+        eff_filled = cfg.task.effective_maker_filled_base(
+            gross_maker_filled_base=acc.gross_maker_filled_base,
+            net_maker_filled_base=acc.net_maker_filled_base,
+        )
+        reached = cfg.task.is_target_filled(eff_filled, acc.maker_filled_notional_usdt)
         remaining_base: Decimal | None = None
         if cfg.task.target_notional_usdt is not None:
             remaining_u = max(Decimal("0"), cfg.task.target_notional_usdt - acc.maker_filled_notional_usdt)
         else:
-            remaining_base = max(Decimal("0"), cfg.task.target_base_qty - acc.gross_maker_filled_base)
+            remaining_base = max(Decimal("0"), cfg.task.target_base_qty - eff_filled)
             remaining_u = remaining_base * ref_price if ref_price is not None and ref_price > 0 else None
         label = state.value.upper()
         if state == TaskState.HALTED:
@@ -543,6 +598,7 @@ class TaskSupervisor:
         stop_reason = {
             "manual_stop": "用户手动停止任务",
             "replace_premium_close": "已停止溢价平仓，准备一键平仓",
+            "replace_close_with_market": "已停止限价平仓，准备市价全平",
             "server_shutdown": "服务重启时停止任务，可继续执行剩余目标",
             "cancelled": "执行已取消，可在核验后继续剩余目标",
         }.get(stop_reason, stop_reason)
@@ -708,7 +764,15 @@ class TaskSupervisor:
                 created_gw = self._create_gateway(cfg.exchange, creds, created_bus)
                 try:
                     await created_gw.connect()
-                    positions = await self._live_close_positions(cfg, created_gw)
+                    spot, debt, perp = await self._live_close_positions_with_debt(cfg, created_gw)
+                    positions = (spot, perp)
+                    self._validate_close_direction_and_positions(
+                        cfg.task.direction,
+                        spot,
+                        perp,
+                        debt=debt,
+                        leg_plan=build_leg_plan(cfg),
+                    )
                     capacity = self._paired_capacity(cfg.task.direction, *positions)
                     # Account-wide currency operations cannot be scoped to a partial close.
                     if (auto_cleanup and self.venue == VenueId.OKX
@@ -800,10 +864,12 @@ class TaskSupervisor:
                     parent_snipe_task_id=req.parent_snipe_task_id,
                     bus=created_bus,
                     gateway=created_gw,
+                    force_market_mode=req.force_market_mode,
                 )
-                # Only the original live runner carries permission to write. Restart audits
-                # and resumed tasks always remain read-only.
+                # Only the original live runner (or explicit user resume_task of an
+                # authorized close) carries permission to write. Restart audits stay read-only.
                 managed.cleanup_baseline = cleanup_baseline
+                managed.auto_cleanup_authorized = cleanup_baseline is not None
             except Exception:
                 if created_gw is not None:
                     with suppress(Exception):
@@ -941,14 +1007,65 @@ class TaskSupervisor:
                             await created_gw.close()
                         raise
 
+            persisted_force_market = False
+            if rec.metadata_json:
+                with suppress(ValueError, TypeError):
+                    parsed_meta = json.loads(rec.metadata_json)
+                    if isinstance(parsed_meta, dict):
+                        persisted_force_market = bool(parsed_meta.get("force_market_mode", False))
+
+            resume_cleanup_baseline: tuple[Decimal, Decimal] | None = None
+            resume_auto_cleanup = False
             if cfg.task.action == ArbAction.CLOSE:
                 existing_audit = await self.state_store.load_close_audit(task_id)
+                acc_hist = await self._replay_accumulator(task_id, cfg, rec)
+                eff_filled = cfg.task.effective_maker_filled_base(
+                    gross_maker_filled_base=acc_hist.gross_maker_filled_base,
+                    net_maker_filled_base=acc_hist.net_maker_filled_base,
+                )
+                rem_target = (
+                    max(Decimal("0"), cfg.task.target_base_qty - eff_filled)
+                    if cfg.task.target_base_qty is not None
+                    else None
+                )
+                created_bus = AsyncEventBus()
+                created_gw = self._create_gateway(cfg.exchange, creds, created_bus)
+                try:
+                    await created_gw.connect()
+                    live_spot, live_debt, live_perp = await self._live_close_positions_with_debt(
+                        cfg, created_gw
+                    )
+                    if rem_target is None or rem_target > Decimal("0"):
+                        self._validate_close_direction_and_positions(
+                            cfg.task.direction,
+                            live_spot,
+                            live_perp,
+                            debt=live_debt,
+                            leg_plan=build_leg_plan(cfg),
+                        )
+                    live_capacity = self._paired_capacity(cfg.task.direction, live_spot, live_perp)
+                    if (
+                        existing_audit is not None
+                        and bool(existing_audit.get("auto_cleanup"))
+                        and self.venue == VenueId.OKX
+                        and rec.baseline_spot_base is not None
+                        and rec.baseline_perp_base is not None
+                        and rem_target is not None
+                        and live_capacity <= rem_target + abs(acc_hist.confirmed_net_exposure_base)
+                        and abs(live_perp) <= abs(rec.baseline_perp_base)
+                    ):
+                        resume_auto_cleanup = True
+                        resume_cleanup_baseline = (rec.baseline_spot_base, rec.baseline_perp_base)
+                except Exception:
+                    with suppress(Exception):
+                        await created_gw.close()
+                    raise
                 if existing_audit is not None:
                     await self.state_store.save_close_audit(
                         task_id,
                         scope=str(existing_audit.get("scope") or "task"),
                         allocations=dict(existing_audit.get("allocations") or {}),
-                        result={"status": "pending", "auto_cleanup": False},
+                        result={"status": "pending", "auto_cleanup": resume_auto_cleanup},
                     )
 
             try:
@@ -961,7 +1078,11 @@ class TaskSupervisor:
                     parent_snipe_task_id=parent_snipe,
                     bus=created_bus,
                     gateway=created_gw,
+                    force_market_mode=persisted_force_market,
                 )
+                if resume_auto_cleanup:
+                    managed.cleanup_baseline = resume_cleanup_baseline
+                    managed.auto_cleanup_authorized = True
             except Exception:
                 if created_gw is not None:
                     with suppress(Exception):
@@ -1249,6 +1370,7 @@ class TaskSupervisor:
         parent_snipe_task_id: str | None = None,
         bus: AsyncEventBus | None = None,
         gateway: BaseExchangeGateway | None = None,
+        force_market_mode: bool = False,
     ) -> _ManagedTask:
         if (
             not self._risk_config_provider().margin_ratio_gate_enabled
@@ -1281,6 +1403,8 @@ class TaskSupervisor:
                     )
             if parent_snipe_task_id and (has_kw or "parent_snipe_task_id" in sig.parameters):
                 engine_kwargs["parent_snipe_task_id"] = parent_snipe_task_id
+            if force_market_mode and (has_kw or "force_market_mode" in sig.parameters):
+                engine_kwargs["force_market_mode"] = force_market_mode
         except (TypeError, ValueError):
             pass
         engine = self._engine_factory(
@@ -1289,6 +1413,8 @@ class TaskSupervisor:
             bus,
             **engine_kwargs,
         )
+        if force_market_mode and not getattr(engine, "force_market_mode", False):
+            engine._force_market_mode = True
         engine_ref.append(engine)
         managed = _ManagedTask(
             task_id=cfg.task.task_id,
@@ -1328,7 +1454,13 @@ class TaskSupervisor:
                 try:
                     await self._verify_close_result(
                         managed.config, managed.engine.fsm.state,
-                        cleanup=managed if settled and managed.cleanup_baseline and not managed.stop_requested else None,
+                        cleanup=(
+                            managed
+                            if settled
+                            and (managed.auto_cleanup_authorized or managed.cleanup_baseline)
+                            and not managed.stop_requested
+                            else None
+                        ),
                     )
                 except asyncio.CancelledError:
                     # Do not leave the symbol permanently reserved after stop/shutdown.
@@ -1516,7 +1648,13 @@ class TaskSupervisor:
             preview=preview,
         )
 
-    async def close_task_now(self, task_id: str, *, auto_cleanup: bool = False) -> TaskSnapshotResponse:
+    async def close_task_now(
+        self,
+        task_id: str,
+        *,
+        auto_cleanup: bool = False,
+        force_market_mode: bool = False,
+    ) -> TaskSnapshotResponse:
         """One-click close: stop active open task if needed and immediately start its close task."""
         async with self._lock:
             managed = self._active_tasks.get(task_id)
@@ -1548,6 +1686,7 @@ class TaskSupervisor:
             cur_basis = Decimal("-5.0")
         quoting["min_acceptable_basis_bps"] = dec_to_str(min(cur_basis, Decimal("-50.0"))) or "-50"
         draft["quoting"] = quoting
+        draft["force_market_mode"] = bool(force_market_mode)
 
         req = TaskCreateRequest.model_validate(draft)
         return await self.start_task(req, auto_cleanup=auto_cleanup)
@@ -1581,6 +1720,18 @@ class TaskSupervisor:
             if (not settled["is_terminal"] or settled["has_unknown_orders"]
                     or settled["open_order_count"] or settled["in_flight_hedge_base"]):
                 raise TaskConflictError("原平仓订单尚未确认结束，请核对后重试")
+        if payload.replace_close_task_id:
+            if (len(matching) != 1 or matching[0].task_id != payload.replace_close_task_id
+                    or matching[0].config.task.action != ArbAction.CLOSE
+                    or matching[0].config.task.direction != payload.direction
+                    or matching[0].stop_requested or matching[0].engine.fsm.is_terminal):
+                raise TaskConflictError("限价平仓任务已变化，请刷新持仓后重试")
+            previous = matching.pop()
+            await self.stop_task(previous.task_id, reason="replace_close_with_market")
+            settled = await self.get_execution_settlement_status(previous.task_id)
+            if (not settled["is_terminal"] or settled["has_unknown_orders"]
+                    or settled["open_order_count"] or settled["in_flight_hedge_base"]):
+                raise TaskConflictError("原平仓订单尚未确认结束，请核对后重试")
         if any(m.config.task.action != ArbAction.OPEN
                or m.config.task.direction != payload.direction for m in matching):
             raise TaskConflictError("该币种已有执行任务，请等待其结束后再平仓。")
@@ -1597,6 +1748,7 @@ class TaskSupervisor:
             direction=payload.direction,
             action=ArbAction.CLOSE,
             maker_leg=LegType.SPOT,
+            force_market_mode=payload.force_market_mode,
             target_base_qty=payload.target_base_qty,
             quoting=QuotingCreateParams(
                 single_slice_usdt=single_slice,
@@ -1614,7 +1766,15 @@ class TaskSupervisor:
         gw = self._create_gateway(cfg.exchange, self._credentials_provider(), AsyncEventBus())
         try:
             await gw.connect()
-            capacity = await self._live_close_capacity(cfg, gw)
+            spot, debt, perp = await self._live_close_positions_with_debt(cfg, gw)
+            self._validate_close_direction_and_positions(
+                payload.direction,
+                spot,
+                perp,
+                debt=debt,
+                leg_plan=build_leg_plan(cfg),
+            )
+            capacity = self._paired_capacity(cfg.task.direction, spot, perp)
             with suppress(Exception):
                 spot_inst = (
                     InstrumentType.SPOT
@@ -1782,6 +1942,59 @@ class TaskSupervisor:
         finally:
             await gw.close()
 
+    async def _live_close_positions_with_debt(
+        self, cfg: AppConfig, gw: BaseExchangeGateway,
+    ) -> tuple[Decimal, Decimal, Decimal]:
+        inst = InstrumentType.SPOT if cfg.task.direction == ArbDirection.POSITIVE else InstrumentType.MARGIN
+        get_eq_liab = getattr(gw, "get_spot_equity_and_liability", None)
+        if callable(get_eq_liab):
+            (spot, debt), perp = await asyncio.gather(
+                get_eq_liab(cfg.task.spot_symbol, inst),
+                gw.get_net_position_base(cfg.task.perp_symbol, InstrumentType.PERP),
+            )
+            return spot, abs(debt), perp
+        spot, perp = await self._live_close_positions(cfg, gw)
+        return spot, max(Decimal("0"), -spot), perp
+
+    @staticmethod
+    def _validate_close_direction_and_positions(
+        direction: ArbDirection,
+        spot: Decimal,
+        perp: Decimal,
+        *,
+        debt: Decimal | None = None,
+        leg_plan: ArbitrageLegPlan | None = None,
+    ) -> None:
+        eff_debt = abs(debt) if debt is not None else max(Decimal("0"), -spot)
+        if direction == ArbDirection.NEGATIVE:
+            if spot > Decimal("0") and eff_debt == Decimal("0") and perp < Decimal("0"):
+                raise ValueError(
+                    "平仓方向与交易所实时持仓方向冲突（实时为正套），已拒绝下单，请刷新持仓后重试。"
+                )
+            if not ((spot < Decimal("0") or eff_debt > Decimal("0")) and perp > Decimal("0")):
+                raise ValueError(
+                    "当前没有可配对平仓的反套双腿仓位（需存在借币负债且永续为多仓），请刷新持仓后重试。"
+                )
+            if leg_plan is not None:
+                if leg_plan.spot_leg.side != OrderSide.BUY:
+                    raise ValueError("反套平仓现货/杠杆腿委托方向必须为 BUY，已拒绝下单。")
+                if leg_plan.perp_leg.side != OrderSide.SELL or not leg_plan.perp_leg.reduce_only:
+                    raise ValueError("反套平仓永续腿委托必须为 SELL 且 reduce_only=True，已拒绝下单。")
+        else:
+            if (spot < Decimal("0") or eff_debt > Decimal("0")) and perp > Decimal("0"):
+                raise ValueError(
+                    "平仓方向与交易所实时持仓方向冲突（实时为反套），已拒绝下单，请刷新持仓后重试。"
+                )
+            if not (spot > Decimal("0") and eff_debt == Decimal("0") and perp < Decimal("0")):
+                raise ValueError(
+                    "当前没有可配对平仓的正套双腿仓位（需存在正现货无负债且永续为空仓），请刷新持仓后重试。"
+                )
+            if leg_plan is not None:
+                if leg_plan.spot_leg.side != OrderSide.SELL or leg_plan.spot_leg.auto_borrow_repay:
+                    raise ValueError("正套平仓现货腿委托必须为 SELL 且禁止自动借币，已拒绝下单。")
+                if leg_plan.perp_leg.side != OrderSide.BUY or not leg_plan.perp_leg.reduce_only:
+                    raise ValueError("正套平仓永续腿委托必须为 BUY 且 reduce_only=True，已拒绝下单。")
+
     async def _live_close_positions(
         self, cfg: AppConfig, gw: BaseExchangeGateway,
     ) -> tuple[Decimal, Decimal]:
@@ -1801,6 +2014,22 @@ class TaskSupervisor:
         sign = Decimal("1") if direction == ArbDirection.POSITIVE else Decimal("-1")
         return max(Decimal("0"), min(sign * spot, -sign * perp))
 
+    async def _resolve_cleanup_ref_price(self, gw, ccy: str) -> Decimal | None:
+        spot_sym = f"{ccy}-USDT"
+        get_ticker = getattr(gw, "get_ticker", None)
+        if callable(get_ticker):
+            with suppress(Exception):
+                ticker = await get_ticker(spot_sym)
+                if ticker is not None:
+                    px = ticker.ask or ticker.bid or ticker.last
+                    if px is not None and px > Decimal("0"):
+                        return px
+        with suppress(Exception):
+            book = await gw.get_orderbook(spot_sym, InstrumentType.SPOT, depth=1)
+            if book is not None and book.mid_price is not None and book.mid_price > Decimal("0"):
+                return book.mid_price
+        return None
+
     async def _cleanup_after_close(self, managed: _ManagedTask, gw, steps: list[str]) -> TailBalance:
         cfg = managed.config
         ccy = cfg.task.symbol_base
@@ -1810,27 +2039,72 @@ class TaskSupervisor:
             raise ValueError("无法确认清理范围")
         async with self._cleanup_guard(ccy, after_close=True):
             rec = await self.state_store.load_task_record(managed.task_id)
-            if (not rec or not managed.cleanup_baseline
-                    or managed.cleanup_baseline != (rec.baseline_spot_base, rec.baseline_perp_base)):
+            if (
+                not rec
+                or rec.baseline_spot_base is None
+                or rec.baseline_perp_base is None
+                or not (managed.auto_cleanup_authorized or managed.cleanup_baseline)
+            ):
                 raise ValueError("交易前仓位基线发生变化")
+            before_spot, before_perp = rec.baseline_spot_base, rec.baseline_perp_base
+            elapsed_ms = max(0, now_ms() - (rec.baseline_captured_ts_ms or now_ms()))
+            ref_price_cache: list[Decimal | None] = []
+
+            async def _get_ref_price_lazy() -> Decimal | None:
+                if not ref_price_cache:
+                    ref_price_cache.append(await self._resolve_cleanup_ref_price(gw, ccy))
+                return ref_price_cache[0]
+
+            if managed.cleanup_baseline is not None:
+                pre_spot, pre_perp = managed.cleanup_baseline
+                if before_perp != pre_perp:
+                    raise ValueError("交易前仓位基线发生变化")
+                base_tol = min(abs(pre_spot) * Decimal("1e-14"), Decimal("0.00000001"))
+                if abs(before_spot - pre_spot) > base_tol:
+                    ref_px = await _get_ref_price_lazy()
+                    if not _spot_within_close_tolerance(
+                        cfg.task.direction,
+                        pre_spot,
+                        before_spot,
+                        pre_spot,
+                        elapsed_ms=elapsed_ms,
+                        ref_price=ref_px,
+                    ):
+                        raise ValueError("交易前仓位基线发生变化")
             if (managed.engine.accumulator.in_flight_hedge_qty_base
                     or await self.state_store.find_unsettled_task(*managed.symbol_key, excluding="")):
                 raise ValueError("仍有订单或对冲待确认")
-            before_spot, before_perp = managed.cleanup_baseline
             ds, dp = managed.engine.accumulator.net_leg_positions()
             expected = before_spot + ds
-            # OKX balance and fills can differ in the last significant digits.
-            tolerance = min(abs(before_spot) * Decimal("1e-14"), Decimal("0.00000001"))
+            base_tol = min(abs(before_spot) * Decimal("1e-14"), Decimal("0.00000001"))
             for delay in (0, 0.4, 1):
                 await asyncio.sleep(delay)
                 actual = await read_tail(gw, ccy)
-                if (actual.perp == before_perp + dp and abs(actual.spot - expected) <= tolerance):
-                    break
+                if actual.perp == before_perp + dp:
+                    if abs(actual.spot - expected) <= base_tol:
+                        break
+                    ref_px = await _get_ref_price_lazy()
+                    if _spot_within_close_tolerance(
+                        cfg.task.direction,
+                        before_spot,
+                        actual.spot,
+                        expected,
+                        elapsed_ms=elapsed_ms,
+                        ref_price=ref_px,
+                    ):
+                        break
             else:
                 raise ValueError("账户余仓与本次平仓成交不一致，请手动核对")
             if managed.stop_requested:
                 raise ValueError("收到停止请求")
-            return await sweep_after_close(gw, ccy, cfg.task.direction, actual, steps=steps)
+            return await sweep_after_close(
+                gw,
+                ccy,
+                cfg.task.direction,
+                actual,
+                steps=steps,
+                baseline=(before_spot, before_perp),
+            )
 
     async def _verify_close_result(
         self, cfg: AppConfig, state: TaskState, *, cleanup: _ManagedTask | None = None,
@@ -1842,6 +2116,8 @@ class TaskSupervisor:
         steps: list[str] = []
         if cleanup:
             result.update(auto_cleanup=True, cleanup_steps=steps)
+        elif audit.get("auto_cleanup"):
+            result["auto_cleanup"] = True
         gw = self._create_gateway(cfg.exchange, self._credentials_provider(), AsyncEventBus())
         try:
             async with asyncio.timeout(40 if cleanup else 12):
@@ -2299,7 +2575,11 @@ class TaskSupervisor:
         )
         _ = unhedged_usdt
 
-        progress_pct = _compute_progress_pct(cfg, gross_maker, maker_notional)
+        eff_maker = cfg.task.effective_maker_filled_base(
+            gross_maker_filled_base=gross_maker,
+            net_maker_filled_base=snap.net_maker_filled_base,
+        )
+        progress_pct = _compute_progress_pct(cfg, eff_maker, maker_notional)
         active_order = engine._active_maker_order
         fees = {
             ccy: (dec_to_str(val) or "0")
@@ -2436,7 +2716,11 @@ class TaskSupervisor:
         )
 
         if cfg is not None:
-            progress_pct = _compute_progress_pct(cfg, gross_maker, maker_notional)
+            eff_maker = cfg.task.effective_maker_filled_base(
+                gross_maker_filled_base=gross_maker,
+                net_maker_filled_base=acc.net_maker_filled_base,
+            )
+            progress_pct = _compute_progress_pct(cfg, eff_maker, maker_notional)
             target_display = cfg.task.format_target_display()
             target_notional = dec_to_str(cfg.task.target_notional_usdt)
             target_base = dec_to_str(cfg.task.target_base_qty)

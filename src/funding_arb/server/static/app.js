@@ -2114,13 +2114,21 @@
     return `<span class="${color}" title="${quantityTitle}">${formatInventoryBalance(pair.borrow_available_base)} ${escapeHtml(pair.base_ccy)}</span><div class="kpi-label" title="${note}">${usd}</div>`;
   }
 
-  function oneClickCloseUrl(path) {
-    return withVenue(state.venue === "okx" ? path + "?auto_cleanup=true" : path);
+  function oneClickCloseUrl(path, extraParams = {}) {
+    const params = new URLSearchParams();
+    if (state.venue === "okx") params.set("auto_cleanup", "true");
+    for (const [k, v] of Object.entries(extraParams || {})) {
+      if (v !== undefined && v !== null && v !== "" && v !== false) {
+        params.set(k, String(v));
+      }
+    }
+    const qs = params.toString();
+    return withVenue(qs ? `${path}?${qs}` : path);
   }
 
   function closeCleanupNote() {
     return state.venue === "okx"
-      ? "\n\n全平后将自动复核。确认归属且每腿不足 1 USDT 时，按需用 USDT 还币、只减仓平永续，并将余币兑换为 USDT，不再弹窗。还币可能按最小买量成交，实际支出和费用以 OKX 为准。"
+      ? "\n\n全平后将两段式自动复核清理：若仍有达到最小下单额的同向残余（如累积借币利息超额负债），先市价收口至低于最小下单额；再用 USDT 还币、只减仓平永续并将余币兑换为 USDT，不再弹窗。实际支出和费用以 OKX 成交为准。"
       : "\n\n结束后复核账户余仓。";
   }
 
@@ -2130,6 +2138,11 @@
       target_base_qty: p.recommended_close_qty_base,
       notional_usdt: Number(p.arb_notional_usdt) > 0 ? p.arb_notional_usdt : null,
     };
+  }
+
+  function activeCloseTask(p) {
+    return state.tasks.find((t) => t.is_active && t.action === "close" &&
+      t.spot_symbol === p.spot_symbol && t.perp_symbol === p.perp_symbol && t.direction === p.direction);
   }
 
   function premiumTask(p) {
@@ -2673,8 +2686,18 @@
                     data-dir="${escapeHtml(p.direction)}"
                     data-qty="${escapeHtml(p.recommended_close_qty_base)}"
                     ${Number(p.recommended_close_qty_base) > 0 ? "" : "disabled"}
-                    title="按账户总配对仓位平仓，结束后复核。OKX 全平时自动清理符合条件的零头"
-                  >一键平仓</button>
+                    title="按账户总配对仓位挂 Post-Only 限价单平仓，结束后复核。OKX 全平时自动两段式收尾清零"
+                  >限价平仓</button>
+                  <button
+                    type="button"
+                    class="btn btn-danger btn-sm btn-portfolio-market-close"
+                    data-spot="${escapeHtml(p.spot_symbol)}"
+                    data-perp="${escapeHtml(p.perp_symbol)}"
+                    data-dir="${escapeHtml(p.direction)}"
+                    data-qty="${escapeHtml(p.recommended_close_qty_base)}"
+                    ${Number(p.recommended_close_qty_base) > 0 ? "" : "disabled"}
+                    title="直接双边市价全平（自动按单笔市价上限分批），可接替运行中的限价/溢价平仓，完成后自动两段式清零"
+                  >市价全平</button>
                   <div class="premium-close-slot"></div>
                 </div>
               </td>
@@ -2707,23 +2730,68 @@
                 : "";
             const ok = window.confirm(
               prefix +
-              `[${state.simulated ? "模拟盘" : "实盘"}一键平仓] 立即平仓 ${spotSymbol} / ${perpSymbol} (${dirLabel} · 数量 ${qty})？\n\n确认后按账户总配对数量挂单平仓，覆盖多笔开仓任务。${closeCleanupNote()}`
+              `[${state.simulated ? "模拟盘" : "实盘"}限价平仓] 以 Post-Only 限价挂单平仓 ${spotSymbol} / ${perpSymbol} (${dirLabel} · 数量 ${qty})？\n\n确认后按账户总配对数量挂单平仓，覆盖多笔开仓任务。${closeCleanupNote()}`
             );
             if (!ok) return;
           }
           btn.disabled = true;
           try {
-            const body = { ...portfolioClosePayload(pair) };
+            const body = { ...portfolioClosePayload(pair), force_market_mode: false };
             if (priorTask) body.replace_premium_task_id = priorTask.task_id;
             else if (priorWatch) body.replace_premium_watch_id = priorWatch.watch_id;
             const snap = await apiFetch(oneClickCloseUrl("/api/portfolio/close-now"), {
               method: "POST",
               body: JSON.stringify(body),
             });
-            showToast(`已启动一键平仓 (${perpSymbol}) · 任务 ${snap.task_id}`);
+            showToast(`已启动限价平仓 (${perpSymbol}) · 任务 ${snap.task_id}`);
             await Promise.all([loadTasks(), loadPremiumWatches(), loadAccountCapital(true), loadPortfolio(true)]);
           } catch (err) {
-            showToast(`一键平仓失败: ${err.message}`, "error");
+            showToast(`限价平仓失败: ${err.message}`, "error");
+          } finally {
+            btn.disabled = false;
+          }
+        });
+      });
+      tbody.querySelectorAll(".btn-portfolio-market-close").forEach((btn, i) => {
+        btn.addEventListener("click", async () => {
+          if (reqVenue !== state.venue) return;
+          const pair = data.pairs[i];
+          const priorClose = activeCloseTask(pair);
+          const priorWatch = priorClose ? null : premiumWatch(pair);
+          const spotSymbol = btn.dataset.spot;
+          const perpSymbol = btn.dataset.perp;
+          const direction = btn.dataset.dir;
+          const qty = btn.dataset.qty;
+          const dirLabel = direction === "positive" ? "正套" : "反套";
+          const prefix = priorClose
+            ? (priorClose.close_premium_pct != null
+              ? "将先停止溢价平仓并重新核对剩余仓位，然后双边市价全平。\n"
+              : "将先停止当前限价平仓并重新核对剩余仓位，然后双边市价全平。\n")
+            : priorWatch
+              ? "将先取消预设溢价监测，然后立即双边市价全平。\n"
+              : "";
+          const ok = window.confirm(
+            prefix +
+            `[${state.simulated ? "模拟盘" : "实盘"}市价全平] 立即以双边市价全平 ${spotSymbol} / ${perpSymbol} (${dirLabel} · 数量 ${qty})？\n\n将按单笔市价上限自动分批吃单并即时对冲，结束后自动两段式收尾。${closeCleanupNote()}`
+          );
+          if (!ok) return;
+          btn.disabled = true;
+          try {
+            const body = { ...portfolioClosePayload(pair), force_market_mode: true };
+            if (priorClose) {
+              if (priorClose.close_premium_pct != null) body.replace_premium_task_id = priorClose.task_id;
+              else body.replace_close_task_id = priorClose.task_id;
+            } else if (priorWatch) {
+              body.replace_premium_watch_id = priorWatch.watch_id;
+            }
+            const snap = await apiFetch(oneClickCloseUrl("/api/portfolio/close-now"), {
+              method: "POST",
+              body: JSON.stringify(body),
+            });
+            showToast(`已启动市价全平 (${perpSymbol}) · 任务 ${snap.task_id}`);
+            await Promise.all([loadTasks(), loadPremiumWatches(), loadAccountCapital(true), loadPortfolio(true)]);
+          } catch (err) {
+            showToast(`市价全平失败: ${err.message}`, "error");
           } finally {
             btn.disabled = false;
           }
@@ -3428,7 +3496,8 @@
     const maxNotional = allNotionals.length > 0 ? Math.max(...allNotionals) : 1;
 
     const activePx = isMakerLeg ? task.active_maker_order_price : null;
-    const targetPx = isMakerLeg ? task.target_quote_price : null;
+    const targetPx = isMakerLeg && !task.force_market_mode ? task.target_quote_price : null;
+    const expectedSideCls = book.side === "buy" ? "book-row-bid" : "book-row-ask";
     let matchedActiveInLevels = false;
     let matchedTargetInLevels = false;
 
@@ -3436,10 +3505,11 @@
       if (levels.length === 0) {
         return `<div class="empty-cell" style="padding:4px 0">暂无档位</div>`;
       }
+      const matchSide = sideCls === expectedSideCls;
       return levels
         .map((lv) => {
-          const isMine = activePx != null && samePriceStr(lv.price, activePx);
-          const isTarget = !isMine && targetPx != null && samePriceStr(lv.price, targetPx);
+          const isMine = matchSide && activePx != null && samePriceStr(lv.price, activePx);
+          const isTarget = matchSide && !isMine && targetPx != null && samePriceStr(lv.price, targetPx);
           if (isMine) matchedActiveInLevels = true;
           if (isTarget) matchedTargetInLevels = true;
           const pct = Math.min(100, Math.max(4, (Number(lv.notional_usdt) / maxNotional) * 100 || 0));
@@ -3551,7 +3621,7 @@
         <div class="task-quote-bar">
           <span class="quote-kv">Maker 腿: <strong>${escapeHtml(String(t.maker_leg || "spot").toUpperCase())}</strong></span>
           <span class="quote-kv">当前挂单: <strong>${activeOrderDesc}</strong></span>
-          <span class="quote-kv">策略目标价: <strong>${escapeHtml(t.target_quote_price ?? "--")}</strong></span>
+          <span class="quote-kv">策略目标价: <strong>${t.force_market_mode ? "市价吃单" : escapeHtml(t.target_quote_price ?? "--")}</strong></span>
           <span class="quote-kv">基差门控: ${basisGateHtml}</span>
           ${t.state_reason ? `<span class="quote-kv">状态原因: <strong class="text-warn">${escapeHtml(t.state_reason)}</strong></span>` : ""}
         </div>
@@ -3667,10 +3737,15 @@
       t.resume_block_reason || "",
       JSON.stringify(t.close_verification || null),
       t.is_active ? "1" : "0",
+      t.force_market_mode ? "1" : "0",
+      t.close_premium_pct ?? "",
+      state.marketHedgeSubmitting.has(t.task_id) ? "1" : "0",
+      (state.marketHedgeArmedUntil.get(t.task_id) || 0) > Date.now() ? "1" : "0",
       t.can_resume ? "1" : "0",
       t.can_create_close ? "1" : "0",
       t.remaining_close_qty_base || "",
-      lc ? `${lc.task_id}:${lc.state}:${lc.last_error || ""}:${lc.is_active ? "1" : "0"}` : "",
+      lc ? `${lc.task_id}:${lc.state}:${lc.last_error || ""}:${lc.is_active ? "1" : "0"}:${lc.force_market_mode ? "1" : "0"}:${lc.close_premium_pct ?? ""}` : "",
+      entry.activeClose ? `${state.marketHedgeSubmitting.has(entry.activeClose.task_id) ? "1" : "0"}:${(state.marketHedgeArmedUntil.get(entry.activeClose.task_id) || 0) > Date.now() ? "1" : "0"}` : "",
       JSON.stringify(lc?.close_verification || null),
       String(entry.combinedFillCount ?? 0),
       isExpanded ? "1" : "0",
@@ -3685,10 +3760,21 @@
     const cardId = entry.cardId;
 
     if (entry.mode === "closing" && ac) {
+      const canSwitchAc = ["RUNNING", "PAUSED_BASIS", "HEDGING"].includes(ac.state);
+      const acMarketBtn = canSwitchAc
+        ? ac.force_market_mode
+          ? '<button type="button" class="btn btn-warn btn-sm" disabled>市价全平中...</button>'
+          : state.marketHedgeSubmitting.has(ac.task_id)
+            ? '<button type="button" class="btn btn-warn btn-sm" disabled>切换市价中...</button>'
+            : (state.marketHedgeArmedUntil.get(ac.task_id) || 0) > Date.now()
+              ? `<button type="button" class="btn btn-danger btn-sm btn-market-hedge-task" data-id="${escapeHtml(ac.task_id)}">确认双边市价</button>`
+              : `<button type="button" class="btn btn-warn btn-sm btn-market-hedge-task" data-id="${escapeHtml(ac.task_id)}">市价全平</button>`
+        : "";
       return `
         <div class="task-title-group">
           <span class="task-id-label">${escapeHtml(p.task_id)}</span>
           <span class="tag tag-info">平仓中 · ${escapeHtml(ac.state)}</span>
+          ${ac.force_market_mode ? '<span class="tag tag-info">双边市价平仓</span>' : ""}
           <span class="tag ${p.direction === "positive" ? "tag-pos" : "tag-neg"}">
             ${escapeHtml(p.direction.toUpperCase())} · 平仓中
           </span>
@@ -3701,6 +3787,7 @@
           <button type="button" class="btn btn-ghost btn-sm btn-toggle-fills" data-id="${escapeHtml(cardId)}">
             ${isExpanded ? "收起明细" : `成交明细 (${escapeHtml(entry.combinedFillCount)})`}
           </button>
+          ${acMarketBtn}
           <button type="button" class="btn btn-danger btn-sm btn-stop-task" data-id="${escapeHtml(ac.task_id)}">停止平仓</button>
         </div>
       `;
@@ -3745,7 +3832,8 @@
           <button type="button" class="btn btn-ghost btn-sm btn-toggle-fills" data-id="${escapeHtml(cardId)}">
             ${isExpanded ? "收起明细" : `成交明细 (${escapeHtml(entry.combinedFillCount)})`}
           </button>
-          <button type="button" class="btn btn-warn btn-sm btn-close-now" data-id="${escapeHtml(cardId)}">继续一键平仓</button>
+          <button type="button" class="btn btn-warn btn-sm btn-close-now" data-id="${escapeHtml(cardId)}" data-market="0">继续限价平仓</button>
+          <button type="button" class="btn btn-danger btn-sm btn-close-now" data-id="${escapeHtml(cardId)}" data-market="1">市价全平</button>
         </div>
       `;
     }
@@ -3786,14 +3874,14 @@
           ${isExpanded ? "收起明细" : `成交明细 (${escapeHtml(t.fill_count)})`}
         </button>
         ${
-          t.is_active && t.close_premium_pct == null && ["RUNNING", "PAUSED_BASIS", "HEDGING"].includes(t.state)
+          t.is_active && ["RUNNING", "PAUSED_BASIS", "HEDGING"].includes(t.state)
             ? t.force_market_mode
               ? '<button type="button" class="btn btn-warn btn-sm" disabled>市价对冲中...</button>'
               : state.marketHedgeSubmitting.has(t.task_id)
                 ? '<button type="button" class="btn btn-warn btn-sm" disabled>切换市价中...</button>'
                 : (state.marketHedgeArmedUntil.get(t.task_id) || 0) > Date.now()
                   ? `<button type="button" class="btn btn-danger btn-sm btn-market-hedge-task" data-id="${escapeHtml(t.task_id)}">确认双边市价</button>`
-                  : `<button type="button" class="btn btn-warn btn-sm btn-market-hedge-task" data-id="${escapeHtml(t.task_id)}">市价对冲</button>`
+                  : `<button type="button" class="btn btn-warn btn-sm btn-market-hedge-task" data-id="${escapeHtml(t.task_id)}">${t.action === "close" ? "市价全平" : "市价对冲"}</button>`
             : ""
         }
         ${
@@ -3808,7 +3896,8 @@
         }
         ${
           t.can_create_close
-            ? `<button type="button" class="btn btn-warn btn-sm btn-close-now" data-id="${escapeHtml(t.task_id)}">一键平仓</button>`
+            ? `<button type="button" class="btn btn-warn btn-sm btn-close-now" data-id="${escapeHtml(t.task_id)}" data-market="0">限价平仓</button>
+               <button type="button" class="btn btn-danger btn-sm btn-close-now" data-id="${escapeHtml(t.task_id)}" data-market="1">市价全平</button>`
             : ""
         }
       </div>
@@ -4422,25 +4511,34 @@
       if (btn.classList.contains("btn-close-now")) {
         const t = state.tasks.find((item) => item.task_id === id);
         if (!t) return;
-        if (!state.simulated) {
+        const isMarket = btn.dataset.market === "1";
+        const modeLabel = isMarket ? "市价全平" : "限价平仓";
+        if (!state.simulated || isMarket) {
           const dirLabel = t.direction === "positive" ? "正套" : "反套";
           const qty = t.remaining_close_qty_base || t.gross_maker_filled_base;
-          const stopNote = t.is_active ? "\n注意：当前建仓任务仍在运行，将先优雅停止再直接平仓。" : "";
+          const stopNote = t.is_active ? "\n注意：当前建仓任务仍在运行，将先优雅停止再执行平仓。" : "";
+          const modeNote = isMarket
+            ? "确认后将直接以双边市价吃单平掉此任务的仓位（按单笔市价上限自动分批）。"
+            : "确认后将在盘口挂 Post-Only 限价单平掉此任务的仓位。";
           const ok = window.confirm(
-            `[实盘一键平仓] 立即平仓 ${t.spot_symbol} / ${t.perp_symbol} (${dirLabel} · 待平 ${qty} ${t.symbol_base})？${stopNote}\n\n确认后仅平此任务的仓位。同币种其他开仓请在持仓看板按账户总量平仓。${closeCleanupNote()}`
+            `[${state.simulated ? "模拟盘" : "实盘"}${modeLabel}] ${modeLabel} ${t.spot_symbol} / ${t.perp_symbol} (${dirLabel} · 待平 ${qty} ${t.symbol_base})？${stopNote}\n\n${modeNote}同币种其他开仓请在持仓看板按账户总量平仓。${closeCleanupNote()}`
           );
           if (!ok) return;
         }
         btn.disabled = true;
         try {
-          await apiFetch(oneClickCloseUrl(`/api/tasks/${encodeURIComponent(id)}/close-now`), {
+          const closeUrl = oneClickCloseUrl(
+            `/api/tasks/${encodeURIComponent(id)}/close-now`,
+            isMarket ? { force_market_mode: "true" } : {}
+          );
+          await apiFetch(closeUrl, {
             method: "POST",
           });
           state.taskFillsCache.delete(id);
-          showToast(`已启动一键平仓 (${t ? t.perp_symbol : id})`);
+          showToast(`已启动${modeLabel} (${t ? t.perp_symbol : id})`);
           await Promise.all([loadTasks(), loadAccountCapital(true), loadPortfolio(true)]);
         } catch (err) {
-          showToast(`一键平仓失败: ${err.message}`, "error");
+          showToast(`${modeLabel}失败: ${err.message}`, "error");
         } finally {
           btn.disabled = false;
         }

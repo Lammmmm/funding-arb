@@ -74,6 +74,17 @@ class TaskTargetConfig(BaseModel):
         assert self.target_base_qty is not None
         return f"{self.target_base_qty} {self.symbol_base}"
 
+    def effective_maker_filled_base(
+        self,
+        *,
+        gross_maker_filled_base: Decimal,
+        net_maker_filled_base: Decimal,
+    ) -> Decimal:
+        """Use net settled base quantity for CLOSE tasks so base-fee deductions are compensated."""
+        if self.action == ArbAction.CLOSE:
+            return net_maker_filled_base
+        return gross_maker_filled_base
+
     def is_target_filled(self, filled_base: Decimal, filled_notional_usdt: Decimal) -> bool:
         """A settled exposure or an untradeable remainder does not complete the target."""
         if self.target_base_qty is not None:

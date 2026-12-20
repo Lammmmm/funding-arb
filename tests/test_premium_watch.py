@@ -365,5 +365,5 @@ def test_resume_close_task_resets_stale_interrupted_close_audit(dashboard):
     assert resumed.status_code == 200, resumed.text
     audit = resumed.json()["close_verification"]
     assert audit["status"] == "pending"
-    assert audit["auto_cleanup"] is False
+    assert audit["auto_cleanup"] is True
     assert client.post(f"/api/tasks/{tid}/stop?venue=okx").status_code == 200

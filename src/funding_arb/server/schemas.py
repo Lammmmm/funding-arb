@@ -166,6 +166,7 @@ class TaskCreateRequest(BaseModel):
     direction: ArbDirection
     action: ArbAction
     maker_leg: LegType = LegType.SPOT
+    force_market_mode: bool = False
     target_notional_usdt: SafeDecimal | None = Field(default=None, gt=Decimal("0"))
     target_base_qty: SafeDecimal | None = Field(default=None, gt=Decimal("0"))
     reconcile_interval_sec: float = Field(default=10.0, gt=0.5)
@@ -178,6 +179,8 @@ class TaskCreateRequest(BaseModel):
     def _validate_target_pair(self) -> "TaskCreateRequest":
         if self.source_open_task_id and (self.action != ArbAction.CLOSE or self.target_base_qty is None):
             raise ValueError("A linked close requires action=close and target_base_qty.")
+        if self.force_market_mode and self.quoting.close_premium_pct is not None:
+            raise ValueError("市价全平模式不可与溢价平仓条件同时设置")
         has_notional = self.target_notional_usdt is not None
         has_base = self.target_base_qty is not None
         if not has_notional and not has_base:
@@ -485,15 +488,30 @@ class PortfolioCloseNowRequest(BaseModel):
     notional_usdt: SafeDecimal | None = Field(default=None, gt=Decimal("0"))
 
     close_premium_pct: ClosePremiumPct | None = None
+    force_market_mode: bool = False
     replace_premium_task_id: str | None = Field(default=None, min_length=3, max_length=64)
     replace_premium_watch_id: str | None = Field(default=None, min_length=3, max_length=64)
+    replace_close_task_id: str | None = Field(default=None, min_length=3, max_length=64)
 
     @model_validator(mode="after")
     def validate_replacement(self) -> "PortfolioCloseNowRequest":
-        if (self.replace_premium_task_id or self.replace_premium_watch_id) and self.close_premium_pct is not None:
+        if self.force_market_mode and self.close_premium_pct is not None:
+            raise ValueError("市价全平模式不可与溢价平仓条件同时设置")
+        replace_ids = [
+            x
+            for x in (
+                self.replace_premium_task_id,
+                self.replace_premium_watch_id,
+                self.replace_close_task_id,
+            )
+            if x
+        ]
+        if replace_ids and self.close_premium_pct is not None:
             raise ValueError("仅一键平仓可接替溢价平仓任务")
-        if self.replace_premium_task_id and self.replace_premium_watch_id:
+        if len(replace_ids) > 1:
             raise ValueError("接替参数冲突，请刷新持仓后重试")
+        if self.replace_close_task_id and not self.force_market_mode:
+            raise ValueError("仅市价全平可接替运行中的限价平仓任务")
         return self
 
 

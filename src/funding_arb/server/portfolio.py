@@ -54,7 +54,12 @@ from funding_arb.gateways.okx.gateway import OkxExchangeGateway
 from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
 from funding_arb.gateways.registry import create_gateway
 from funding_arb.monitor.notifier import AlertSeverity, BaseNotifier, NoopNotifier
-from funding_arb.risk.exposure import SINGLE_LEG_IGNORE_USDT, is_cleanup_candidate, is_ignored_single_leg
+from funding_arb.risk.exposure import (
+    SINGLE_LEG_IGNORE_USDT,
+    is_cleanup_candidate,
+    is_ignored_single_leg,
+    min_order_notional_usdt,
+)
 from funding_arb.storage.state_store import SqliteStateStore
 from funding_arb.storage.market_snipe import MarketSnipeStore
 from funding_arb.risk.capital import (
@@ -470,6 +475,7 @@ def aggregate_arb_portfolio(
     ts_ms: int | None = None,
     account_mode: AccountMode | None = None,
     active_open_tasks_remaining_usdt: Decimal = Decimal("0"),
+    instrument_min_usdt_map: dict[str, tuple[Decimal, Decimal]] | None = None,
 ) -> PortfolioSummaryResponse:
     """Pair single-venue Spot/Margin balances with USDT perp positions and evaluate delta & APR."""
     pos_by_base: dict[str, PerpPositionSnapshot] = {}
@@ -593,10 +599,23 @@ def aggregate_arb_portfolio(
         total_arb_notional += arb_notional
         total_net_delta_usdt += net_delta_usdt
         total_abs_net_delta_usdt += abs_net_delta_usdt
-        if venue == VenueId.OKX and is_cleanup_candidate(
-            spot_base, spot_liability_base, perp_base, mark_price
-        ):
-            cleanup_assets.append(base_ccy)
+        if venue == VenueId.OKX:
+            min_bounds = (
+                instrument_min_usdt_map.get(base_ccy)
+                if instrument_min_usdt_map is not None
+                else None
+            )
+            spot_min_u = min_bounds[0] if min_bounds is not None else None
+            perp_min_u = min_bounds[1] if min_bounds is not None else None
+            if is_cleanup_candidate(
+                spot_base,
+                spot_liability_base,
+                perp_base,
+                mark_price,
+                spot_min_usdt=spot_min_u,
+                perp_min_usdt=perp_min_u,
+            ):
+                cleanup_assets.append(base_ccy)
         # Keep actual account totals, but omit immaterial single-leg rows and patrol alarms.
         if is_ignored_single_leg(spot_base, perp_base, mark_price):
             continue
@@ -1130,6 +1149,44 @@ class VenuePortfolioService:
 
                 await asyncio.gather(*(_enrich_pair_premium(base) for base in target_bases))
 
+            instrument_min_usdt_map: dict[str, tuple[Decimal, Decimal]] = {}
+            if self.venue == VenueId.OKX and target_bases:
+                sem_meta = asyncio.Semaphore(4)
+
+                async def _fetch_min_usdt(base_ccy: str) -> None:
+                    spot_sym = format_spot_symbol(self.venue, base_ccy)
+                    perp_sym = format_perp_symbol(self.venue, base_ccy)
+                    pos_i = next((p for p in swap_positions if p.base_ccy.upper() == base_ccy), None)
+                    bal_i = balances.get(base_ccy)
+                    px_i = pos_i.mark_price if pos_i is not None and pos_i.mark_price > 0 else Decimal("0")
+                    if px_i <= 0:
+                        fb = fallback_prices.get(base_ccy)
+                        if fb is not None and fb > 0:
+                            px_i = fb
+                    if px_i <= 0 and base_ccy in premium_map and premium_map[base_ccy].spot_price:
+                        px_i = premium_map[base_ccy].spot_price or Decimal("0")
+                    if px_i <= 0:
+                        return
+                    max_leg = max(
+                        abs(bal_i.equity_base) if bal_i is not None else Decimal("0"),
+                        bal_i.liability_base if bal_i is not None else Decimal("0"),
+                        abs(pos_i.position_base) if pos_i is not None else Decimal("0"),
+                    )
+                    if max_leg * px_i > Decimal("50"):
+                        return
+                    async with sem_meta:
+                        spot_m = perp_m = None
+                        with suppress(Exception):
+                            spot_m = await gw.get_instrument_meta(spot_sym, InstrumentType.SPOT)
+                        with suppress(Exception):
+                            perp_m = await gw.get_instrument_meta(perp_sym, InstrumentType.PERP)
+                        instrument_min_usdt_map[base_ccy] = (
+                            min_order_notional_usdt(spot_m, px_i),
+                            min_order_notional_usdt(perp_m, px_i),
+                        )
+
+                await asyncio.gather(*(_fetch_min_usdt(base) for base in target_bases))
+
             summary = aggregate_arb_portfolio(
                 venue=self.venue,
                 env=self.env,
@@ -1145,6 +1202,7 @@ class VenuePortfolioService:
                 risk_monitor_enabled=self.risk_alert_enabled,
                 account_mode=self.account_mode,
                 active_open_tasks_remaining_usdt=active_open_tasks_remaining_usdt,
+                instrument_min_usdt_map=instrument_min_usdt_map,
             )
             await self._enrich_portfolio_borrow_inventory(summary, gw)
             self._cached_portfolio = summary

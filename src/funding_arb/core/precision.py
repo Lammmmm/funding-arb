@@ -126,6 +126,36 @@ def compute_net_fill_delta(
     return gross_signed
 
 
+def clamp_market_order_qty_base(
+    qty_base: Decimal,
+    meta: InstrumentMeta,
+    ref_price: Decimal | None,
+) -> Decimal:
+    """Clamp a market order quantity to exchange max market size and notional limits."""
+    if qty_base <= Decimal("0"):
+        return Decimal("0")
+    cap_base = qty_base
+    if meta.max_market_size is not None and meta.max_market_size > Decimal("0"):
+        max_sz_base = exchange_size_to_base_qty(meta.max_market_size, meta)
+        cap_base = min(cap_base, max_sz_base)
+    if (
+        meta.max_market_notional is not None
+        and meta.max_market_notional > Decimal("0")
+        and ref_price is not None
+        and ref_price > Decimal("0")
+    ):
+        # Leave 1% headroom for price movement between quote and submission.
+        max_notional_base = meta.max_market_notional * Decimal("0.99") / ref_price
+        cap_base = min(cap_base, max_notional_base)
+    _, actual_base = base_qty_to_exchange_size(
+        cap_base,
+        meta,
+        strict_min_check=False,
+        ref_price=ref_price,
+    )
+    return actual_base
+
+
 def rebalance_market_batches(
     qty_base: Decimal, meta: InstrumentMeta, ref_price: Decimal,
 ) -> tuple[Decimal, ...]:

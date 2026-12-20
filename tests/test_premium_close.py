@@ -99,7 +99,6 @@ def test_wait_edit_persist_cancel_and_duplicate_protection(dashboard):
     assert not engine.gateway.placed_orders
     assert client.post(URL, json=PAIR).status_code == 409
     assert client.post(URL, json=dict(PAIR, replace_premium_task_id="old")).status_code == 409
-    assert client.post(f"/api/tasks/{tid}/market-hedge").status_code == 409
     edit = f"/api/tasks/{tid}/close-premium"
     assert client.patch(edit, json={"close_premium_pct": None}).status_code == 422
     r = client.patch(edit, json={"close_premium_pct": "-0.6"})
