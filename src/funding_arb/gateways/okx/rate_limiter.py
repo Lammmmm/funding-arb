@@ -164,12 +164,18 @@ class OkxRateLimiter:
         identity_key: str = "ip",
         *,
         apply_jitter: bool = True,
+        market_entry: bool = False,
     ) -> float:
         """
         Wait until a slot in `(bucket, identity_key)` is available and return total waited seconds.
         """
         key = (bucket, identity_key)
         rule = self._rule_for(bucket)
+        # Inventory probes share the normal write window. Leave its last 10%
+        # available to hedges, close orders, cancels and amendments.
+        limit = rule.max_requests
+        if market_entry and bucket == "trade_write":
+            limit = max(1, limit - max(1, limit // 10))
         waited = 0.0
 
         while True:
@@ -184,7 +190,7 @@ class OkxRateLimiter:
                     cutoff = now - rule.window_sec
                     while q and q[0] <= cutoff:
                         q.popleft()
-                    if len(q) < rule.max_requests:
+                    if len(q) < limit:
                         q.append(now)
                         self._total_requests += 1
                         return waited

@@ -274,7 +274,10 @@ class OkxHttpClient:
         identity_key = build_identity_key(auth=auth, api_key=self.credentials.api_key, uid=uid)
         limiter_started_ns = time.monotonic_ns()
         if self.rate_limiter is not None:
-            await self.rate_limiter.acquire(bucket, identity_key)
+            if bucket == "trade_write" and getattr(before_send, "market_entry", False) is True:
+                await self.rate_limiter.acquire(bucket, identity_key, market_entry=True)
+            else:
+                await self.rate_limiter.acquire(bucket, identity_key)
         send_timings = getattr(before_send, 'timings', None)
         if send_timings is not None:
             send_timings['http_rate_limit_ms'] = (time.monotonic_ns() - limiter_started_ns) // 1_000_000

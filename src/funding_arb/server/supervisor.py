@@ -59,6 +59,7 @@ from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
 from funding_arb.gateways.registry import create_gateway
 from funding_arb.monitor.notifier import AlertSeverity, BaseNotifier, NoopNotifier
 from funding_arb.risk.exposure import is_ignored_single_leg
+from funding_arb.risk.v2 import CloseActivity
 from funding_arb.risk.global_risk import (
     CapitalReservationManager,
     GlobalCapitalRiskGate,
@@ -468,15 +469,34 @@ class TaskSupervisor:
         self._record_snapshot_cache: dict[str, tuple[Any, Any, TaskSnapshotResponse]] = {}
         self._external_open_sources = None
         self._external_stop_open = None
+        self._external_close_guard = None
+        self._close_generation = 0
         self._cleanup_guard = None
 
     def configure_cleanup_guard(self, guard):
         self._cleanup_guard = guard
 
-    def configure_external_open_positions(self, *, sources, stop_open):
+    def configure_external_open_positions(self, *, sources, stop_open, close_guard=None):
         """Let the market-entry module share existing close ownership accounting."""
         self._external_open_sources = sources
         self._external_stop_open = stop_open
+        self._external_close_guard = close_guard
+
+    def market_close_activity(self) -> CloseActivity:
+        symbols, progress = set(), []
+        blocked = False
+        for m in self._active_tasks.values():
+            if m.config.task.action != ArbAction.CLOSE or m.done:
+                continue
+            symbols.add(m.config.task.symbol_base.upper())
+            engine = m.engine
+            blocked = blocked or m.stop_requested or engine.blocks_concurrent_entry()
+            acc = engine.accumulator
+            maker = engine._active_maker_order
+            progress.append((m.task_id, acc.gross_maker_filled_base, acc.gross_taker_filled_base,
+                             acc.confirmed_net_exposure_base,
+                             (maker.client_order_id, maker.qty_base, maker.price) if maker else None))
+        return CloseActivity(self._close_generation, frozenset(symbols), tuple(progress), blocked)
 
     async def startup(self) -> None:
         """Initialize SQLite WAL store and load persisted task metadata/configs."""
@@ -944,6 +964,8 @@ class TaskSupervisor:
                     f"server_env={self.server_env.value!r}."
                 )
 
+            if cfg.task.action == ArbAction.CLOSE and self._external_stop_open:
+                await self._external_stop_open(ccy=cfg.task.symbol_base, settle=True)
             self._last_errors.pop(task_id, None)
             src_open = rec.source_open_task_id or self._source_open_task_ids.get(task_id)
             if src_open:
@@ -1372,6 +1394,9 @@ class TaskSupervisor:
         gateway: BaseExchangeGateway | None = None,
         force_market_mode: bool = False,
     ) -> _ManagedTask:
+        # No await between the last mutual-exclusion check and publication.
+        if cfg.task.action == ArbAction.CLOSE and self._external_close_guard:
+            self._external_close_guard(cfg.task.symbol_base)
         if (
             not self._risk_config_provider().margin_ratio_gate_enabled
             and cfg.risk.min_margin_ratio is not None
@@ -1427,6 +1452,8 @@ class TaskSupervisor:
         )
         if preloaded_fills:
             managed.recent_fills = list(preloaded_fills[-50:])
+        if cfg.task.action == ArbAction.CLOSE:
+            self._close_generation += 1
         self._active_tasks[cfg.task.task_id] = managed
         self._symbol_locks[sym_key] = cfg.task.task_id
         managed.runner = asyncio.create_task(

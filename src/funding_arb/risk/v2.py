@@ -194,6 +194,16 @@ class Coin:
 
 
 @dataclass(frozen=True)
+class CloseActivity:
+    """In-process close lifecycle and execution evidence at account sampling."""
+
+    generation: int = 0
+    symbols: frozenset[str] = frozenset()
+    progress: tuple = ()
+    blocked: bool = False
+
+
+@dataclass(frozen=True)
 class Frame:
     equity: Decimal
     available: Decimal
@@ -223,6 +233,7 @@ class Frame:
     renewal_imr_credit_usd: Decimal = ZERO
     # Market entry cache metadata, independent of the financial projection.
     funding_valid_until_ms: int | None = field(default=None, compare=False)
+    close_activity: CloseActivity = field(default=CloseActivity(), compare=False)
 
 
 def with_inflight_reservations(

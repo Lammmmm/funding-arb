@@ -8,6 +8,7 @@ batch's spot and perp legs settle.
 
 import asyncio
 import time
+from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 
@@ -27,7 +28,7 @@ from funding_arb.risk.leverage_engine import (
     plan_portfolio_leverage,
 )
 from funding_arb.risk.okx_v2 import read_frame
-from funding_arb.risk.v2 import Evaluator
+from funding_arb.risk.v2 import CloseActivity, Evaluator
 
 D = Decimal
 ZERO = D("0")
@@ -54,6 +55,7 @@ class MarketSnipeRisk:
         reservations,
         risk_config_provider,
         blocked_provider=None,
+        close_provider=None,
         pending_targets_provider=None,
     ):
         self.gate = gate
@@ -61,6 +63,8 @@ class MarketSnipeRisk:
         self.reservations = reservations
         self.risk_config_provider = risk_config_provider
         self.blocked_provider = blocked_provider
+        self.close_provider = close_provider
+        self.adjusting_symbols: set[str] = set()
         self.pending_targets_provider = pending_targets_provider
         self._frames = {}
         self._invalidated: set[str] = set()
@@ -75,6 +79,18 @@ class MarketSnipeRisk:
 
     def _cfg(self):
         return self.risk_config_provider()
+
+    def check_start(self, t):
+        if self.close_provider and t.ccy in self.close_provider().symbols:
+            raise AdmissionDenied(f"{t.ccy} 正在平仓，不能同时抢同一币种")
+
+    def _check_close(self, t, sampled: CloseActivity | None = None) -> CloseActivity:
+        current = self.close_provider() if self.close_provider else CloseActivity()
+        if t.ccy in current.symbols or current.blocked:
+            raise PreparationBlocked("同币种平仓或账户正在对冲、核对，等待完成后自动继续")
+        if sampled is not None and current != sampled:
+            raise PreparationBlocked("平仓进度已变化，等待重新核验账户")
+        return current
 
     def _pending_target_base_by_ccy(
         self, frame, *, excluding_task_id: str | None = None
@@ -157,6 +173,8 @@ class MarketSnipeRisk:
                 raise AccountFrameInvalidated("其他任务结清后账户快照已失效，未发送订单")
             raise AdmissionDenied("下单前 V2 账户快照缺失，未发送订单")
         now = now_ms()
+        if self.close_provider:
+            self._check_close(t, cached[0].close_activity)
         self._check_funding(cached[0], now)
         frame_age = now - cached[0].ts_ms
         if frame_age < 0:
@@ -213,6 +231,8 @@ class MarketSnipeRisk:
         now = now_ms()
         if not 0 <= now - f.ts_ms <= 20000:
             return False, None
+        if self.close_provider and self.close_provider() != f.close_activity:
+            return False, None
         deadline = getattr(f, "funding_valid_until_ms", None)
         if deadline is not None and now >= deadline:
             return False, None
@@ -264,6 +284,7 @@ class MarketSnipeRisk:
             if cfg.pause_new_tasks or cfg.reduce_only_mode:
                 raise AdmissionDenied("全局已暂停开仓或处于仅减仓模式")
             raise PreparationBlocked("等待其他任务平仓或核对完成后自动继续")
+        self._check_close(t)
         # Fast path: task already completed initial leverage fitting and holds a warm frame.
         # Refresh only if idle past IDLE_REFRESH_MS, without open orders or burst fills.
         ok, unpacked = self._is_hot_frame_valid(t, allow_stale_collected_idle=True)
@@ -327,6 +348,7 @@ class MarketSnipeRisk:
             planned_remaining_base=remaining_base,
             planned_remaining_usd=amount_usdt * usd,
             pending_target_base_by_ccy=pending_map,
+            pending_order_symbols=self._check_close(t).symbols,
             other_inflight_imr_usd=other_imr,
             other_inflight_mmr_usd=other_mmr,
             other_inflight_cash_usd=other_cash,
@@ -347,6 +369,8 @@ class MarketSnipeRisk:
                 raise AdmissionDenied("已暂停开仓，未自动调整杠杆")
             if self.blocked_provider and self.blocked_provider(t.task_id):
                 raise PreparationBlocked("等待其他任务平仓或核对完成，未自动调整杠杆")
+            if self.close_provider:
+                self._check_close(t, frame.close_activity)
             if has_target_step_down:
                 if plan.target_exceeds_published_tiers:
                     raise AdmissionDenied("完整目标超过交易所公开最高梯度档位，未自动调整杠杆")
@@ -361,7 +385,18 @@ class MarketSnipeRisk:
                         f"优化后 availEq 允许={plan.avail_margin_max_open_after_plan_usd:.2f} USD）"
                     )
             t.set_phase(f"智能匹配全仓杠杆 ({t.ccy})")
+
+            def check_change():
+                live = self._cfg()
+                if t.control != "run" or live.pause_new_tasks or live.reduce_only_mode:
+                    raise AdmissionDenied("已暂停开仓，停止调整杠杆")
+                if self.blocked_provider and self.blocked_provider(t.task_id):
+                    raise PreparationBlocked("等待订单核对完成后重新评估杠杆")
+                if self.close_provider:
+                    self._check_close(t, frame.close_activity)
+
             self._adjusting_leverage = True
+            self.adjusting_symbols = {a.symbol for a in (*plan.step_up_actions, *plan.step_down_actions)}
             try:
                 result = await apply_portfolio_leverage_plan(
                     t.gw,
@@ -369,9 +404,15 @@ class MarketSnipeRisk:
                     allow_increase=callable(setter_bi),
                     allow_decrease=True,
                     require_target_step_down=True,
+                    before_change=check_change,
                 )
+            except PreparationBlocked:
+                # Previous writes in this plan might have been confirmed already.
+                self._invalidate_frames(t.task_id)
+                raise
             finally:
                 self._adjusting_leverage = False
+                self.adjusting_symbols.clear()
                 self._account_generation += 1
             if result["applied"]:
                 existing_changes = list(
@@ -496,6 +537,7 @@ class MarketSnipeRisk:
                 raise AdmissionDenied("在途订单未终结，无法更新 V2 风控快照")
             await asyncio.sleep(0.02)
         for attempt in range(2):
+            closes = self._check_close(t)
             version = t.activity_version
             committed = t.spot_notional
             pre_rev, _ = self._ledger_watermark()
@@ -512,9 +554,13 @@ class MarketSnipeRisk:
                 )
                 break
             except ValueError as exc:
-                if attempt == 0 and "采样期间现货余额、负债或持仓已变化" in str(exc):
-                    await asyncio.sleep(0.2)
-                    continue
+                if "采样期间现货余额、负债或持仓已变化" in str(exc):
+                    self._check_close(t, closes)
+                    if attempt == 0:
+                        await asyncio.sleep(0.2)
+                        continue
+                    if closes.symbols:
+                        raise PreparationBlocked("平仓期间账户变动，等待稳定后重新采样") from exc
                 raise
             finally:
                 if hasattr(t, 'timings'):
@@ -523,6 +569,9 @@ class MarketSnipeRisk:
                     ) // 1_000_000
         if version != t.activity_version:
             raise AdmissionDenied("采样期间本任务成交已变化，暂停等待重新评估")
+        if self.close_provider:
+            self._check_close(t, closes)
+            f = replace(f, close_activity=closes)
         self._check_funding(f, now_ms())
         if not 0 <= now_ms() - f.ts_ms <= 20000:
             elapsed_ms = (time.monotonic_ns() - sample_started_ns) // 1_000_000
@@ -602,6 +651,8 @@ class MarketSnipeRisk:
         )
 
         async with self._admission_lock:
+            if self.close_provider:
+                self._check_close(t, f.close_activity)
             t.set_phase("检查本批 MM(>=500%)、梯度与在途保证金预算")
             ctx_fn = getattr(self.ledger, "burst_read_context", None)
             if callable(ctx_fn):
@@ -758,6 +809,7 @@ class MarketSnipeRisk:
             raise AdmissionDenied("全局已暂停开仓或处于仅减仓模式")
         if self.blocked_provider and self.blocked_provider(t.task_id):
             raise ReconciliationPendingError("其他任务尚有订单或敞口待核对，等待核对通过后自动继续")
+        self._check_close(t)
 
         amount = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
         if batch_usdt > amount or amount <= ZERO:
@@ -827,8 +879,10 @@ class MarketSnipeRisk:
         )
         remaining_base = (amount * usd / c.px) if c.px > ZERO else ZERO
         other_marginal = self.ledger.other_reserved_marginal(owner=t.task_id)
+        closes = self.close_provider() if self.close_provider else CloseActivity()
         lev_plan = plan_portfolio_leverage(
             frame=f,
+            pending_order_symbols=closes.symbols,
             policy=policy,
             target_symbol=t.ccy,
             target_direction=ArbDirection.NEGATIVE,
@@ -844,6 +898,8 @@ class MarketSnipeRisk:
         )
 
         reasons = list(report["reasons"])
+        if t.ccy in closes.symbols or closes.blocked:
+            reasons.append("同币种正在平仓或账户有待核对的平仓操作")
         if cfg.pause_new_tasks or cfg.reduce_only_mode:
             reasons.append("全局已暂停开仓或处于仅减仓模式")
         if callable(getattr(self.gate, "_emergency_closing_provider", None)) and self.gate._emergency_closing_provider():
@@ -859,6 +915,7 @@ class MarketSnipeRisk:
             for cfg_flag in (
                 cfg.pause_new_tasks,
                 cfg.reduce_only_mode,
+                t.ccy in closes.symbols or closes.blocked,
                 bool(self.blocked_provider and self.blocked_provider(t.task_id)),
             )
         ):

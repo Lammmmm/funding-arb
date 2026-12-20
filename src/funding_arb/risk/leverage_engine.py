@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from decimal import ROUND_DOWN, Decimal
-from typing import Any
+from typing import Any, Callable
 
 from loguru import logger
 
@@ -477,6 +477,7 @@ async def apply_portfolio_leverage_plan(
     allow_increase: bool = True,
     allow_decrease: bool = True,
     require_target_step_down: bool = True,
+    before_change: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """
     Execute step-ups first (to release IMR and expand `availEq`) followed by step-downs.
@@ -497,6 +498,8 @@ async def apply_portfolio_leverage_plan(
 
     if allow_increase and callable(setter):
         for act in plan.step_up_actions:
+            if before_change:
+                before_change()
             try:
                 confirmed = await setter(
                     base_ccy=act.symbol,
@@ -547,6 +550,8 @@ async def apply_portfolio_leverage_plan(
 
     if allow_decrease:
         for act in plan.step_down_actions:
+            if before_change:
+                before_change()
             try:
                 if callable(setter):
                     confirmed = await setter(

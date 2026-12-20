@@ -1380,6 +1380,42 @@ class ArbitrageExecutionEngine:
             total += rec.order.remaining_qty_base
         return total
 
+    def blocks_concurrent_entry(self) -> bool:
+        """Only a stable passive close may share the account with new entries."""
+        if (
+            self.fsm.state not in (TaskState.RUNNING, TaskState.PAUSED_BASIS)
+            or self._force_market_mode or self._stopping or self._ws_reconnected_needs_reconcile
+            or self._hedge_lock.locked() or self._maker_cancel_pending
+            or self.accumulator.in_flight_order_ids()
+            or self._taker_meta is None
+        ):
+            return True
+        maker = self._active_maker_order
+        if maker and maker.status not in (OrderStatus.OPEN, OrderStatus.PARTIALLY_FILLED):
+            return True
+        if maker and maker.client_order_id not in self._owned_orders:
+            return True
+        for cid, rec in self._owned_orders.items():
+            if rec.submission_unknown:
+                return True
+            if rec.order.status.is_terminal:
+                continue
+            if (not maker or cid != maker.client_order_id or rec.purpose != OrderPurpose.MAKER
+                    or rec.order.status not in (OrderStatus.OPEN, OrderStatus.PARTIALLY_FILLED)):
+                return True
+        ref = self._get_ref_price()
+        if self._is_hard_exposure_cap_touched(ref):
+            return True
+        delta = abs(self.accumulator.confirmed_net_exposure_base)
+        if not delta:
+            return False
+        if not ref or ref <= 0:
+            return True
+        # A residual smaller than one executable hedge must not deadlock entry.
+        return bool(base_qty_to_exchange_size(
+            delta, self._taker_meta, strict_min_check=False, ref_price=ref,
+        )[1])
+
     def _has_unknown_orders(self) -> bool:
         return bool(self._unknown_order_cids()) or self.accumulator.has_unknown_in_flight()
 

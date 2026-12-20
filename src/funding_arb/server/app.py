@@ -707,17 +707,8 @@ def create_app(
         if v == VenueId.OKX:
             ms_path = Path(v_db_path).with_name(Path(v_db_path).stem + ".market-snipe.sqlite3")
 
-            def _market_entry_blocked(
-                _tid, _sup=v_supervisor, _check=_is_reconcile_blocked, _emergency=_is_emergency_closing
-            ):
-                return (
-                    _check()
-                    or _emergency()
-                    or any(
-                        not m.done and m.config.task.action == ArbAction.CLOSE
-                        for m in _sup._active_tasks.values()
-                    )
-                )
+            def _market_entry_blocked(_tid, _check=_is_reconcile_blocked, _emergency=_is_emergency_closing):
+                return _check() or _emergency()
 
             def _pending_targets_for_leverage(frame, _rt=rt_obj):
                 out: dict[str, Decimal] = {}
@@ -753,6 +744,7 @@ def create_app(
                     reservations=v_res_mgr,
                     risk_config_provider=_live_risk_cfg,
                     blocked_provider=_market_entry_blocked,
+                    close_provider=v_supervisor.market_close_activity,
                     pending_targets_provider=_pending_targets_for_leverage,
                 ),
                 alert=_snipe_alert_cb,
@@ -769,7 +761,8 @@ def create_app(
                 }
 
             v_supervisor.configure_external_open_positions(
-                sources=_market_sources, stop_open=rt_obj.market_snipe.stop_entries
+                sources=_market_sources, stop_open=rt_obj.market_snipe.stop_entries,
+                close_guard=rt_obj.market_snipe.ensure_close_allowed,
             )
             rt_obj.overview_stream = AccountOverviewLiveService(
                 v_portfolio,

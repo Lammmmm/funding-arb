@@ -682,7 +682,8 @@ class MarketSnipeEngine:
                         o
                         for o in reversed(entries)
                         if not (o.rejected and o.error_code in {
-                            "LOCAL_DEPTH_WAIT", "LOCAL_FRAME_INVALIDATED", "LOCAL_FUNDING_WAIT"
+                            "LOCAL_DEPTH_WAIT", "LOCAL_FRAME_INVALIDATED", "LOCAL_FUNDING_WAIT",
+                            "LOCAL_RECONCILIATION_WAIT",
                         })
                     ),
                     None,
@@ -746,6 +747,9 @@ class MarketSnipeEngine:
                         f"最多同时运行 {max_concurrent} 个循环任务；"
                         f"当前运行：{'、'.join(other.ccy for other in active)}"
                     )
+                check_start = getattr(self.risk, "check_start", None)
+                if check_start:
+                    check_start(t)
                 t.control, t.hedge_failed = "run", False
                 t.status, t.error = "preparing", ""
                 t.completed_with_dust, t.completion_note = False, ""
@@ -962,6 +966,16 @@ class MarketSnipeEngine:
             t.snapshot()
             for t in sorted(self.tasks.values(), key=lambda t: t.created_ts_ms, reverse=True)
         ]
+
+    def ensure_close_allowed(self, ccy):
+        """A same-coin entry could have started while close preparation awaited I/O."""
+        if any(t.ccy == ccy and (
+            t.control == "run" or (t.runner and not t.runner.done()) or t.pending
+            or t.status == "reconciling" or t.hedge_failed
+        ) for t in self.tasks.values() if t.status not in {"completed", "stopped", "draft"}):
+            raise ValueError(f"{ccy} 抢币任务仍有在途操作，请等待核对完成")
+        if ccy in self.risk.adjusting_symbols:
+            raise ValueError(f"{ccy} 正在核实杠杆变更，请稍后重试")
 
     async def stop_entries(self, *, action="pause", ccy=None, settle=False):
         selected = [
@@ -1767,6 +1781,7 @@ class MarketSnipeEngine:
                 t.timings['slow_loop_reason'] = slowest if costs[slowest] >= 50 else ''
 
         before_send.timings = o.timings
+        before_send.market_entry = spot
 
         async def post_order():
             try:
