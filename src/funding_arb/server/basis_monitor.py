@@ -14,19 +14,19 @@ from funding_arb.core.enums import ArbDirection, InstrumentType
 from funding_arb.core.events import AsyncEventBus
 from funding_arb.core.types import now_ms
 from funding_arb.gateways.okx.gateway import OkxExchangeGateway
+from funding_arb.server.basis_history import WindowHistory
+from funding_arb.server.basis_review import Reviewer, report
 from funding_arb.server.portfolio import _market_open_records
 from funding_arb.server.position_basis import position_basis_fields
 from funding_arb.storage.basis_paper import read_snapshot, save_snapshot, snapshot_path
+from funding_arb.storage.basis_reviews import ReviewLog
 from funding_arb.storage.market_snipe import MarketSnipeStore
 from funding_arb.storage.state_store import SqliteStateStore
 from funding_arb.strategy.basis_take_profit import (
-    HOUR,
     Entry,
-    calibrate,
-    daily_carry_rates,
     simulate,
 )
-from funding_arb.strategy.premium import build_aligned_premium_points
+from funding_arb.strategy.basis_window import BAR, HOUR, timing
 from funding_arb.strategy.quoter import PREMIUM_BOOK_MAX_AGE_MS
 
 LOG = logging.getLogger(__name__)
@@ -81,7 +81,7 @@ class Observer:
         self.market = market
         self.state = state
         self.capture = MarketSnipeStore(state.with_suffix(".market-snipe.sqlite3"))
-        self.history = {}
+        self.history = WindowHistory(market, snapshot_path(state).parent / "bars")
         self.details = {}
         self.capture_orders = {}
         self.slots = asyncio.Semaphore(2)
@@ -118,16 +118,6 @@ class Observer:
     async def parameters(self, pair, direction):
         symbol, swap = pair["spot_symbol"], pair["perp_symbol"]
         key = (swap, direction)
-        hour = now_ms() // HOUR
-        if key not in self.history or self.history[key][0] != hour:
-            a, b = await asyncio.gather(
-                self.market.get_candles(symbol, bar="1H", limit=169),
-                self.market.get_candles(swap, bar="1H", limit=169),
-            )
-            points = build_aligned_premium_points(
-                [p for p in a if p.confirmed], [p for p in b if p.confirmed]
-            )
-            self.history[key] = (hour, calibrate(points, direction, now_ms()))
         detail = self.details.get(key)
         if (
             not detail
@@ -145,7 +135,7 @@ class Observer:
             if detail["direction"] != direction or detail["perp_symbol"] != swap:
                 raise ValueError("费率方向不匹配")
             self.details[key] = detail
-        return self.history[key][1], detail
+        return detail
 
     async def observe(self, pair, orders, tasks, captures, blocked, account_ts):
         ccy = pair["base_ccy"]
@@ -201,12 +191,13 @@ class Observer:
             entry = audit_entry(pair, records, direction)
             row["paired_qty"] = min(abs(D(pair["spot_base"])), abs(D(pair["perp_base"])))
             row["qty_base"] = entry.qty
+            row["block"] = blocked.get(ccy) or ("敞口预警" if pair["delta_warning"] else "")
+            cut, _, _ = timing(pair, now_ms())
+            stats = self.history.get(pair, direction)
             async with self.slots:
-                stats, detail = await self.parameters(pair, direction)
-                row.update(stats)
+                detail = await self.parameters(pair, direction)
                 if detail["fee_source"] != "account":
                     raise ValueError("等待账户手续费")
-                funding, borrow = daily_carry_rates(pair, detail, now_ms())
                 meta = await self.market.get_instrument_meta(symbol, InstrumentType.SPOT)
                 spot, perp = await asyncio.gather(
                     self.market.get_orderbook(symbol, InstrumentType.SPOT, depth=5),
@@ -214,6 +205,9 @@ class Observer:
                 )
             if not 0 <= now_ms() - account_ts < 30_000:
                 raise ValueError("持仓快照过期")
+            quote_time = now_ms()
+            if timing(pair, quote_time)[0] != cut:
+                raise ValueError("等待最新双腿收盘价")
             row.update(
                 simulate(
                     direction=direction,
@@ -224,14 +218,14 @@ class Observer:
                     meta=meta,
                     maker_bps=D(detail["fee_rates_spot_maker_bps"]),
                     taker_bps=D(detail["fee_rates_swap_taker_bps"]),
-                    funding=funding,
-                    borrow=borrow,
-                    now=now_ms(),
+                    pair=pair,
+                    detail=detail,
+                    now=quote_time,
                 )
             )
-            reason = blocked.get(ccy) or ("敞口预警" if pair["delta_warning"] else "")
+            reason = row["block"]
             row["signal"] = row["hit"] and not reason
-            row["status"] = reason or ("模拟达标" if row["signal"] else "等待回归")
+            row["status"] = reason or row["decision"]
         except ValueError as exc:
             row["status"] = str(exc)
         except Exception as exc:
@@ -275,9 +269,11 @@ class Observer:
                 if row["signal"] and (
                     row["base_ccy"] in latest
                     or now_ms() - row["quote_ms"] > PREMIUM_BOOK_MAX_AGE_MS
+                    or now_ms() >= row["bar_ms"] + BAR
+                    or now_ms() - portfolio["ts_ms"] >= 30_000
                 ):
                     row["signal"] = False
-                    row["status"] = latest.get(row["base_ccy"], "等待双腿实时盘口")
+                    row["block"] = row["status"] = latest.get(row["base_ccy"], "等待双腿实时盘口")
         return rows
 
 
@@ -287,6 +283,9 @@ class PublicReadOnly(httpx.AsyncHTTPTransport):
             "/api/v5/public/time",
             "/api/v5/public/instruments",
             "/api/v5/market/candles",
+            "/api/v5/market/history-candles",
+            "/api/v5/market/history-mark-price-candles",
+            "/api/v5/public/funding-rate-history",
             "/api/v5/market/books",
         }:
             raise RuntimeError("模拟监控只允许公开行情查询")
@@ -306,17 +305,37 @@ async def run():
             base_url="http://127.0.0.1:8787", trust_env=False, timeout=15
         ) as client:
             observer = Observer(client, market, STATE)
-            while True:
-                start = now_ms()
-                try:
-                    rows = await asyncio.wait_for(observer.poll(), timeout=30)
-                    save_snapshot(snapshot_path(STATE), rows)
-                except Exception as exc:
-                    LOG.warning("Paper observation failed (%s)", type(exc).__name__)
-                    save_snapshot(snapshot_path(STATE), [], "等待重新核实持仓及行情")
-                await asyncio.sleep(max(1, INTERVAL - (now_ms() - start) // 1000))
+            path = snapshot_path(STATE)
+            log = ReviewLog(path.with_name("reviews.sqlite3"))
+            worker = asyncio.create_task(Reviewer(log, market).run())
+            try:
+                await monitor(observer, path, log)
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
     finally:
         await market.close()
+
+
+async def monitor(observer, path, log):
+    while True:
+        start = now_ms()
+        error = ""
+        try:
+            rows = await asyncio.wait_for(observer.poll(), timeout=30)
+        except Exception as exc:
+            LOG.warning("Paper observation failed (%s)", type(exc).__name__)
+            rows = []
+            error = "等待重新核实持仓及行情"
+        try:
+            if rows:
+                log.record(rows)
+            review = await asyncio.to_thread(report, log, now_ms())
+        except Exception:
+            LOG.exception("Paper review journal unavailable")
+            review = {"error": "复盘记录暂不可用"}
+        save_snapshot(path, rows, error, review=review)
+        await asyncio.sleep(max(1, INTERVAL - (now_ms() - start) // 1000))
 
 
 if __name__ == "__main__":

@@ -1,11 +1,12 @@
 """Read-only simulation. All percentages use (perpetual - spot) / spot."""
 
 from dataclasses import dataclass
-from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from decimal import Decimal
 
 from funding_arb.config.schema import QuotingConfig
 from funding_arb.core.enums import ArbDirection, OrderSide
-from funding_arb.core.types import InstrumentMeta, OrderBookSnapshot, PremiumPoint
+from funding_arb.core.types import InstrumentMeta, OrderBookSnapshot
+from funding_arb.strategy.basis_window import BAR, HOUR, timing
 from funding_arb.strategy.premium import compute_basis_pnl_usdt
 from funding_arb.strategy.quoter import (
     MakerQuoter,
@@ -15,9 +16,7 @@ from funding_arb.strategy.quoter import (
 )
 
 D = Decimal
-HOUR = 3_600_000
-DAYS = 7
-MIN_NET_RATE = D("0.002")
+BUFFER_BPS = D("2")
 
 
 @dataclass(frozen=True)
@@ -28,51 +27,15 @@ class Entry:
     fee_per_base: Decimal
 
 
-def calibrate(points: tuple[PremiumPoint, ...], direction: ArbDirection, now: int) -> dict:
-    """Use only completed, paired hourly bars. Require >= 80% of each window."""
-    hour = now // HOUR * HOUR
-    samples = {
-        p.ts_ms: p.premium_pct
-        for p in points
-        if hour - 168 * HOUR <= p.ts_ms < hour and p.ts_ms % HOUR == 0
-    }
-    if not samples or max(samples) < hour - 2 * HOUR:
-        raise ValueError("基差历史过期")
-    percentile = 75 if direction == ArbDirection.NEGATIVE else 25
-    result = {"percentile": percentile, "last_bar_ms": max(samples)}
-    for n in (24, 168):
-        values = sorted(v for ts, v in samples.items() if ts >= hour - n * HOUR)
-        if len(values) * 5 < n * 4:
-            raise ValueError("近期基差样本不足")
-        result[f"count_{n}h"] = len(values)
-        result[f"p_{n}h"] = values[(len(values) - 1) * percentile // 100]
-    result["best_7d_pct"] = (max if percentile == 75 else min)(samples.values())
-    result["historical_pct"] = (result["p_24h"] + result["p_168h"]) / 2
-    return result
-
-
-def daily_carry_rates(pair: dict, detail: dict, now: int) -> tuple[Decimal, Decimal]:
-    """Next settlement at the current rate, remaining periods at blended 1d/3d rates."""
-    interval = D(pair["interval_hours"] or "0")
-    until = (pair["next_funding_ts_ms"] or 0) - now
-    if not (0 < interval <= 24 and 0 < until <= interval * HOUR) or pair["funding_rate"] is None:
-        raise ValueError("等待有效资金费率与结算时间")
-    windows = {w["window_days"]: w for w in detail["windows"]}
-    if any(
-        n not in windows
-        or D(windows[n]["covered_days"]) < D("0.8") * n
-        or not windows[n]["settlement_count"]
-        for n in (1, 3)
-    ):
-        raise ValueError("资金费历史不足")
-    hist_daily = sum(D(windows[n]["directional_cumulative_rate_pct"]) / n for n in (1, 3)) / 200
+def carry_rates(pair, detail, now):
+    cut, settle, _ = timing(pair, now)
+    if pair.get("funding_rate") is None:
+        raise ValueError("等待有效资金费率")
     negative = pair["direction"] == ArbDirection.NEGATIVE
-    current = D(pair["funding_rate"]) * (-1 if negative else 1)
-    periods = 1 + (D(DAYS * 24 * HOUR - until) // (interval * HOUR))
-    funding = (current + (periods - 1) * hist_daily * interval / 24) / DAYS
+    funding = D(pair["funding_rate"]) * (-1 if negative else 1)
+    hours = (settle + BAR) // HOUR - now // HOUR if negative else 0
     borrow = D(0)
     if negative:
-        # A missing portfolio rate is serialized as zero. Require a second source in that case.
         apr = D(pair.get("borrow_apr_pct") or "0")
         if apr <= 0:
             if not detail["borrow_rate_confirmed"]:
@@ -80,8 +43,44 @@ def daily_carry_rates(pair: dict, detail: dict, now: int) -> tuple[Decimal, Deci
             apr = D(detail["borrow_apr_pct"])
         if apr < 0:
             raise ValueError("借币利率无效")
-        borrow = apr / 36500
-    return funding, borrow
+        borrow = apr * hours / 876000
+    return dict(
+        funding=funding,
+        borrow=borrow,
+        interest_hours=hours,
+        bar_ms=cut,
+        settle_ms=settle,
+        horizon_ms=settle + BAR,
+    )
+
+
+def decision(hold, carry, change, net, favorable, noise, buffer):
+    if hold > noise:
+        if max(carry, change) <= 0:
+            return "成本占优"
+        return "套利持有" if carry >= change else "等待回归"
+    if hold >= -buffer:
+        return "观望"
+    if net <= 0:
+        return "退出观察"
+    return "止盈候选" if favorable else "未到有利区间"
+
+
+def exit_quote(direction, q, spot, perp, meta, now):
+    """Quote the same base quantity at either end of a paper comparison."""
+    if not all(premium_book_ready(book, now) for book in (spot, perp)):
+        raise ValueError("等待双腿实时盘口")
+    if abs(spot.ts_ms - perp.ts_ms) > 1000:
+        raise ValueError("双腿盘口时间差超过一秒")
+    negative = direction == ArbDirection.NEGATIVE
+    side = OrderSide.BUY if negative else OrderSide.SELL
+    price = MakerQuoter(QuotingConfig()).compute_maker_price(spot, side, meta)
+    if min(q, price) <= 0:
+        raise ValueError("数量、价格或费率无效")
+    value = close_perp_value(perp, side, q)
+    if value is None:
+        raise ValueError("永续深度不足以覆盖核实仓位")
+    return side, price, value
 
 
 def simulate(
@@ -94,24 +93,16 @@ def simulate(
     meta: InstrumentMeta,
     maker_bps: Decimal,
     taker_bps: Decimal,
-    funding: Decimal,
-    borrow: Decimal,
+    pair: dict,
+    detail: dict,
     now: int,
 ) -> dict:
     """Condition on a hypothetical Maker fill and require full hedge depth."""
-    if not all(premium_book_ready(book, now) for book in (spot, perp)):
-        raise ValueError("等待双腿实时盘口")
-    if abs(spot.ts_ms - perp.ts_ms) > 1000:
-        raise ValueError("双腿盘口时间差超过一秒")
-    negative = direction == ArbDirection.NEGATIVE
-    side = OrderSide.BUY if negative else OrderSide.SELL
-    price = MakerQuoter(QuotingConfig()).compute_maker_price(spot, side, meta)
     q = entry.qty
-    if min(q, price, entry.spot, entry.perp) <= 0 or abs(taker_bps) >= 10000:
+    negative = direction == ArbDirection.NEGATIVE
+    if min(entry.spot, entry.perp) <= 0 or max(abs(maker_bps), abs(taker_bps)) >= 10000:
         raise ValueError("数量、价格或费率无效")
-    value = close_perp_value(perp, side, q)
-    if value is None:
-        raise ValueError("永续深度不足以覆盖核实仓位")
+    side, price, value = exit_quote(direction, q, spot, perp, meta, now)
     hedge = value / q
     maker, taker = maker_bps / 10000, taker_bps / 10000
     fees = q * (entry.fee_per_base + price * maker) + value * taker
@@ -126,39 +117,81 @@ def simulate(
         )
         - fees
     )
-    daily = q * (perp.mid_price * funding - price * borrow)
-    floor = max(price * q * MIN_NET_RATE, DAYS * daily)
-    # Solve the exact signed spread equation, including the target-dependent hedge fee.
-    sign = 1 if negative else -1
-    spread = entry.perp - entry.spot
-    needed = floor / q + entry.fee_per_base + price * (maker + taker) + sign * spread
-    min_pct = needed * 100 / ((sign - taker) * price)
-    target = (max if negative else min)(min_pct, stats["historical_pct"])
-    target = target.quantize(D("0.000001"), rounding=ROUND_CEILING if negative else ROUND_FLOOR)
-    required = q * (
-        (sign - taker) * price * target / 100
-        - sign * spread
-        - entry.fee_per_base
-        - price * (maker + taker)
-    )
-    block = close_premium_block_reason(
-        spot_price=price,
-        spot_side=side,
-        perp_book=perp,
-        qty_base=q,
-        target_pct=target,
-    )
+    rates = carry_rates(pair, detail, now)
+    mark = D(pair.get("mark_price") or "0")
+    notional = price * q
+    funding = q * (mark if mark > 0 else perp.mid_price) * rates.pop("funding")
+    interest = notional * rates.pop("borrow")
+    carry = funding - interest
+    bp = notional / 10000
+    # The available amount is an account limit, not guaranteed future liquidity.
+    available = pair.get("borrow_available_base")
+    shortfall = D(0)
+    if negative:
+        shortfall = max(D(0), q - max(D(0), D(available or "0")))
+    reserve = shortfall * price * (max(maker, D(0)) + max(taker, D(0)))
+    noise = BUFFER_BPS * bp
+    buffer = noise + reserve
+    scenarios = {}
+    for mode, sample in stats.items():
+        favorable = (
+            sample["favorable"]
+            and close_premium_block_reason(
+                spot_price=price,
+                spot_side=side,
+                perp_book=perp,
+                qty_base=q,
+                target_pct=sample["threshold_pct"],
+            )
+            is None
+        )
+        estimates = {}
+        for key, change in (sample["rates"] | {"flat": D(0)}).items():
+            contribution = notional * change
+            outcomes = {}
+            for cost in (0, 2, 5, -2, -5):
+                hold = carry + contribution - cost * bp
+                outcomes[str(cost)] = dict(
+                    hold_usdt=hold,
+                    decision=decision(hold, carry, contribution, net, favorable, noise, buffer),
+                )
+            estimates[key] = dict(change_usdt=contribution, outcomes=outcomes)
+        scenarios[mode] = dict(
+            rank=sample["rank"],
+            samples=sample["samples"],
+            favorable=favorable,
+            threshold_pct=sample["threshold_pct"],
+            estimates=estimates,
+        )
+    default = scenarios["smooth"]["estimates"].get("50")
+    outcome = default["outcomes"]["0"] if default else dict(hold_usdt=None, decision="样本不足")
     return dict(
+        **rates,
+        **outcome,
         qty_base=q,
-        entry_pct=spread * 100 / entry.spot,
-        close_premium_pct=target,
+        entry_pct=(entry.perp - entry.spot) * 100 / entry.spot,
         current_pct=(hedge - price) * 100 / price,
         net_usdt=net,
+        exit_spot=price,
+        exit_perp=hedge,
+        maker_bps=maker_bps,
+        taker_bps=taker_bps,
+        indicated_rate=pair["funding_rate"],
+        observed_ms=now,
         fees_usdt=fees,
-        target_usdt=required,
-        daily_usdt=daily,
-        days=net / daily if daily > 0 else None,
-        outside_history=sign * (target - stats["best_7d_pct"]) > 0,
-        hit=block is None and net >= floor,
+        funding_usdt=funding,
+        interest_usdt=interest,
+        carry_usdt=carry,
+        change_usdt=default and default["change_usdt"],
+        scenarios=scenarios,
+        noise_usdt=noise,
+        buffer_usdt=buffer,
+        reserve_usdt=reserve,
+        inventory=(
+            "额度未知" if available is None else "暂无可借" if D(available) <= 0 else "可借不足"
+        )
+        if shortfall
+        else "",
+        hit=outcome["decision"] == "止盈候选",
         quote_ms=min(spot.ts_ms, perp.ts_ms),
     )

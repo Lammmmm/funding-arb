@@ -2248,46 +2248,138 @@
     });
   }
 
+  function renderBasisReview(review) {
+    const section = document.getElementById("basis-review");
+    const title = document.getElementById("basis-review-summary");
+    const target = document.getElementById("basis-review-body");
+    const select = document.getElementById("basis-review-mode");
+    section.classList.toggle("hidden", !review);
+    if (!review) return;
+    if (review.error) {
+      title.textContent = review.error;
+      target.textContent = "";
+      select.disabled = true;
+      return;
+    }
+    select.disabled = false;
+    select.onchange = () => renderBasisReview(review);
+    const next = review.next_ms ? " · 下次 " + formatShortTime(review.next_ms) : "";
+    title.textContent = `近 30 天 · ${review.records} 次判断 · 已复盘 ${review.first.total} 轮 · 待复盘 ${review.pending} 轮${next}`;
+    const money = v => escapeHtml(fmtUsdFixed(v, 2, { signed: true }));
+    const clock = v => escapeHtml(formatShortTime(v));
+    const source = v => v === "book" ? "盘口模拟" : "K 线估算";
+    const mode = select.value;
+    const table = (headers, rows) => `<div class="table-wrap"><table class="data-table">
+      <thead><tr>${headers.map(h => "<th>" + h + "</th>").join("")}</tr></thead>
+      <tbody>${rows.join("")}</tbody></table></div>`;
+    if (mode === "latest") {
+      const rows = (review.latest || []).map(r => `<tr>
+        <td><strong>${escapeHtml(r.base_ccy)}</strong></td><td>${clock(r.quote_ms)}:${String(new Date(r.quote_ms).getSeconds()).padStart(2,"0")}</td>
+        <td>${escapeHtml(r.decision)}<small>${escapeHtml(r.block || (r.signal ? "模拟达标" : "仅观察"))}</small></td>
+        <td>${money(r.net_usdt)}</td><td>${money(r.hold_usdt)}</td>
+        <td>${clock(r.horizon_ms)}</td><td>${r.edge_usdt == null ? "待复盘" : money(r.edge_usdt)}</td></tr>`);
+      target.innerHTML = rows.length ? table(["币种","判断时间","当时判断","提前平仓 (U)","预计持有差额 (U)","复盘时间","复盘差额 (U)"],rows)
+        : '<div class="basis-note">暂无有效判断。</div>';
+      return;
+    }
+    if (mode === "pending") {
+      const rows = review.pending_rows.map(r => `<tr><td><strong>${escapeHtml(r.base_ccy)}</strong></td>
+        <td>${clock(r.first_ms)}</td><td>${escapeHtml(r.decision)}</td><td>${escapeHtml(r.n)}</td>
+        <td>${r.signal_ms ? clock(r.signal_ms) : "—"}</td><td>${clock(r.due)}</td>
+        <td>${escapeHtml(r.issue || "等待复盘")}</td></tr>`);
+      target.innerHTML = rows.length ? table(["币种","首次判断","当时判断","已记录次数","首次止盈信号","复盘时间","状态"],rows)
+        : '<div class="basis-note">暂无待复盘记录。</div>';
+      return;
+    }
+    const group = review[mode];
+    const summaries = group.stats.map(s => {
+      const tie = s.n - s.hold - s.exit;
+      return `<span class="review-stats">${source(s.source)} · ${s.n} 轮
+        <strong class="text-pos">持有占优 ${s.hold}</strong>
+        <strong class="review-early">提前平仓占优 ${s.exit}</strong>
+        ${tie ? "持平 " + tie : ""}　平均持有差额 ${money(s.avg)} U</span>`;
+    }).join("");
+    const rows = group.rows.map(r => {
+      const color = r.winner === "持有" ? "text-pos" : r.winner === "提前平仓" ? "review-early" : "";
+      return `<tr>
+        <td><strong>${escapeHtml(r.base_ccy)}</strong><small>${clock(r.quote_ms)}</small></td>
+        <td>${escapeHtml(r.decision)}<small>${escapeHtml(r.block || (r.signal ? "模拟达标" : "仅观察"))}</small></td>
+        <td>${money(r.early_usdt)}<small>数量 ${escapeHtml(r.qty_base)}</small></td>
+        <td>${money(r.late_usdt)}<small>至 ${clock(r.end_ms)}</small></td>
+        <td>${money(r.net_carry_usdt)}<small>资金费 ${money(r.settled_funding_usdt)} · 利息 ${escapeHtml(fmtUsdFixed(r.interest_usdt, 2))}</small></td>
+        <td>${money(r.basis_change_usdt)}<small>${source(r.source)}${r.legacy ? " · 旧快照" : ""}</small></td>
+        <td class="basis-value"><strong class="${color}">${money(r.edge_usdt)}</strong><small>原估 ${money(r.hold_usdt)}</small></td>
+        <td><strong class="${color}">${escapeHtml(r.winner)}</strong></td>
+      </tr>`;
+    });
+    target.innerHTML = rows.length ? `<div class="review-totals">${summaries}</div>` +
+      table(["币种 / 判断时间","当时判断","提前平仓 (U)","持有至复盘 (U)","期间净套利 (U)","净基差变化 (U)","持有差额 (U)","占优路径"],rows)
+      : '<div class="basis-note">暂无对应的已完成复盘，数据齐全后会自动更新。</div>';
+  }
+
   function renderBasisMonitor(snapshot) {
     const panel = document.getElementById("basis-paper");
     const summary = document.getElementById("basis-paper-summary");
     const body = document.getElementById("basis-paper-body");
+    const controls = document.getElementById("basis-options");
+    const helpOpen = body.querySelector(".basis-help")?.open;
     panel.classList.toggle("hidden", snapshot?.mode !== "paper");
     summary.textContent = "";
     body.textContent = "";
+    controls.classList.add("hidden");
     if (snapshot?.mode !== "paper") return;
-    if (snapshot.error) {
-      summary.textContent = snapshot.error;
+    renderBasisReview(snapshot.review);
+    if (snapshot.error || !snapshot.rows.length) {
+      summary.textContent = snapshot.error || "暂无配对持仓";
       return;
     }
     const rows = snapshot.rows;
     const count = rows.filter(r => r.first_signal_ms).length;
-    summary.textContent = `${rows.length} 个币种 · 本轮持仓已触发 ${count} 个 · ${formatShortTime(snapshot.ts_ms)} 更新`;
+    summary.textContent = `${rows.length} 个币种 · 本轮已模拟止盈 ${count} 个 · ${formatShortTime(snapshot.ts_ms)} 更新`;
+    const money = (v, signed = true) => escapeHtml(fmtUsdFixed(v, 2, { signed }));
     const pct = v => escapeHtml(formatSignedPct(v, 4));
-    const money = v => escapeHtml(fmtUsdFixed(v, 2));
+    const amount = v => `<span class="mono ${v > 0 ? "text-pos" : v < 0 ? "text-neg" : ""}">${money(v)}</span>`;
     const signals = snapshot.recent.map(r =>
       `${escapeHtml(r.base_ccy)}　${formatShortTime(r.quote_ms)}　${money(r.net_usdt)} U`).join("　·　");
+    controls.classList.remove("hidden");
+    controls.onchange = () => renderBasisMonitor(snapshot);
+    const mode = document.getElementById("basis-mode").value;
+    const quantile = document.getElementById("basis-quantile").value;
+    const cost = document.getElementById("basis-cost").value;
+    const preview = mode !== "smooth" || quantile !== "50" || cost !== "0";
+    document.getElementById("basis-view").textContent = preview ? "情景预览 · 不影响后台" : "后台模拟参数";
+    const renderRow = r => {
+      const sample = r.scenarios?.[mode];
+      const coin = `<td><strong>${escapeHtml(r.base_ccy)}</strong><small>核实 ${escapeHtml(r.qty_base ?? "--")} / ${escapeHtml(r.paired_qty ?? "--")}</small></td>`;
+      if (!sample) return `<tr>${coin}<td colspan="5">${escapeHtml([r.block, r.status].filter(Boolean).join(" · "))}</td></tr>`;
+      const estimate = sample.estimates[quantile];
+      const outcome = estimate?.outcomes[cost];
+      const decision = outcome?.decision || "样本不足";
+      const tone = { "套利持有": "carry", "等待回归": "wait", "止盈候选": "take", "退出观察": "watch" }[decision] || "";
+      const notes = [r.block, r.inventory, decision === "退出观察" ? "不止损" : "", preview ? "后台 " + r.decision : ""].filter(Boolean);
+      if (r.first_signal_ms) notes.push("首次模拟 " + formatShortTime(r.first_signal_ms));
+      const limit = (r.direction === "negative" ? "≥ " : "≤ ") + pct(sample.threshold_pct);
+      return `<tr>${coin}
+        <td>${amount(r.net_usdt)}<small title="开仓溢价 → 模拟平仓溢价">${pct(r.entry_pct)} → ${pct(r.current_pct)}</small></td>
+        <td>${amount(r.carry_usdt)}<small title="预计资金费减借币利息，计息 ${escapeHtml(r.interest_hours)} 次">资金费 ${money(r.funding_usdt)}　利息 ${money(r.interest_usdt, false)}</small></td>
+        <td>${amount(estimate?.change_usdt)}<small title="当前 7 天基差分位 · 近 60 天同组样本 · 有利平仓溢价 ${limit}">P${escapeHtml(fmtUsdFixed(sample.rank, 1))} · ${escapeHtml(sample.samples)} 个样本</small></td>
+        <td class="basis-value"><strong>${amount(outcome?.hold_usdt)}</strong><small>至 ${formatShortTime(r.horizon_ms)} · 退出缓冲 ${money(r.buffer_usdt, false)}</small></td>
+        <td><span class="basis-chip ${tone}">${escapeHtml(decision)}</span>
+        <small>${escapeHtml(notes.join(" · ") || (r.signal ? "已记录模拟信号" : "仅模拟"))}</small></td>
+      </tr>`;
+    };
     body.innerHTML = `
-      <p class="panel-desc">仅计算已核实的配对仓位。扣除开平仓手续费后，净利须覆盖 7 天预估净套利收益及 0.20% 底线，同时达到近期有利分位。假设现货挂单成交，永续按盘口深度估算。不会下单。</p>
       <div class="table-wrap"><table class="data-table">
-        <thead><tr><th>币种 / 核实数量</th><th>开仓溢价</th><th>有利分位 (24h / 7d)</th>
-          <th>模拟平仓溢价</th><th>自动目标</th><th>日净套利 (U)</th>
-          <th>基差净利 / 目标 (U)</th><th>状态</th></tr></thead>
-        <tbody>${rows.map(r => `
-          <tr><td><strong>${escapeHtml(r.base_ccy)}</strong>
-            <div class="kpi-label">${escapeHtml(r.qty_base ?? "--")} / ${escapeHtml(r.paired_qty ?? "--")}</div></td>
-            <td>${pct(r.entry_pct)}</td>
-            <td>${r.percentile ? "P" + escapeHtml(r.percentile) : ""}　${pct(r.p_24h)} / ${pct(r.p_168h)}</td>
-            <td>${pct(r.current_pct)}</td>
-            <td>${r.direction === "negative" ? "≥" : "≤"} ${pct(r.close_premium_pct)}
-              ${r.outside_history ? '<div class="kpi-label">超出近 7 天小时范围</div>' : ""}</td>
-            <td>${money(r.daily_usdt)}</td>
-            <td>${money(r.net_usdt)} / ${money(r.target_usdt)}
-              ${r.days == null ? "" : '<div class="kpi-label">折合 ' + money(r.days) + ' 天</div>'}</td>
-            <td class="${r.signal ? "text-pos" : ""}">${escapeHtml(r.status)}
-              ${r.first_signal_ms ? '<div class="kpi-label">首次达标 ' + formatShortTime(r.first_signal_ms) + '</div>' : ""}</td>
-          </tr>`).join("")}</tbody>
+        <thead><tr><th>币种 / 配对数量</th><th>现在平仓基差净利 (U)</th><th>下轮净套利 (U)</th>
+        <th>预计基差变化 (U)</th><th class="basis-value">多等一轮 (U)</th><th>${preview ? "预览判断" : "策略判断"}</th></tr></thead>
+        <tbody>${rows.map(renderRow).join("")}</tbody>
       </table></div>
+      <div class="basis-note">多等一轮 = 下轮净套利 + 基差变化 − 额外退出成本。正值偏向持有，负值偏向现在平仓。按下次结算后 15 分钟比较。</div>
+      <details class="basis-help" ${helpOpen ? "open" : ""}><summary>估算与止盈条件</summary>
+        <p>净基差已扣开平仓费，假设现货挂单成交、永续按盘口深度成交。下轮净套利按当前费率估算，反套扣除期间整点借币利息。资金再利用收益按零计。</p>
+        <p>按本币近 7 天基差分位分组，在过去 60 天里匹配相同结算周期和时间位置。样本少于 20 个时暂停判断。历史收盘价不能保证实际成交。</p>
+        <p>多等一轮的优势超过单腿金额的 2 bp 时，按贡献较大的一项区分套利持有与等待回归。退出缓冲为 2 bp，可借额度不足时加上缺口的估计重开手续费。1 bp = 0.01%。仅当持有劣势超过缓冲、净基差盈利，且分位和盘口均进入有利区间（反套 ≥ P75，正套 ≤ P25）才列为止盈候选。手动任务与敞口预警优先，不会下单。</p>
+      </details>
       ${signals ? '<p class="panel-desc">最近模拟止盈　' + signals + '</p>' : ""}`;
   }
 

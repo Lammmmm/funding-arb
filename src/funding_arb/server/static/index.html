@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Funding-Arb · OKX 低敞口套利控制台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=premium-close-1" />
+  <link rel="stylesheet" href="/static/styles.css?v=basis-review-4" />
 </head>
 <body>
   <header class="topbar">
@@ -389,7 +389,30 @@
 
       <details id="basis-paper" class="hidden" style="margin-bottom:14px">
         <summary style="cursor:pointer">基差回归止盈 · 仅模拟　<span class="kpi-label" id="basis-paper-summary"></span></summary>
+        <div id="basis-options" class="hidden">
+          <label>基差分位<select id="basis-mode"><option value="smooth">1 小时平滑</option><option value="raw">15 分钟原值</option></select></label>
+          <label>变化情景<select id="basis-quantile"><option value="50">中位 P50</option><option value="25">偏弱 P25</option><option value="75">偏强 P75</option><option value="flat">基差不变</option></select></label>
+          <label>晚平成本<select id="basis-cost"><option value="0">成本相同</option><option value="2">多付 2 bp</option><option value="5">多付 5 bp</option><option value="-2">少付 2 bp</option><option value="-5">少付 5 bp</option></select></label>
+          <span id="basis-view"></span>
+        </div>
         <div id="basis-paper-body"></div>
+        <details id="basis-review" class="hidden">
+          <summary>结算复盘 · 仅模拟　<span id="basis-review-summary" class="kpi-label"></span></summary>
+          <div class="review-options">
+            <label>查看记录
+              <select id="basis-review-mode">
+                <option value="first">每轮首次判断</option>
+                <option value="signal">每轮首次止盈信号</option>
+                <option value="pending">待复盘记录</option>
+                <option value="latest">最近 25 次判断</option>
+              </select>
+            </label>
+            <span>同一持仓每次结算计一轮。首判和止盈信号分开统计，展示最近 25 轮。</span>
+          </div>
+          <div id="basis-review-body"></div>
+          <div class="basis-note">持有差额 = 持有至复盘 − 提前平仓。两条路径均按当时核实数量估算，已扣开平仓费，省略判断前共同的资金费和利息。</div>
+          <div class="basis-note">资金费按已结算费率与结算前一分钟末的标记价估算，借币利息沿用原估算。缺少终点盘口时用对应分钟收盘价，旧快照假设平仓手续费金额不变。以上均为模拟结果。</div>
+        </details>
       </details>
       <div id="portfolio-warning" class="inline-alert hidden"></div>
 
@@ -1451,6 +1474,6 @@
       </div>
     </form>
   </dialog>
-  <script src="/static/app.js?v=basis-paper-1"></script>
+  <script src="/static/app.js?v=basis-review-4"></script>
 </body>
 </html>

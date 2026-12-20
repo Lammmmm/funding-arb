@@ -8,7 +8,9 @@ from pathlib import Path
 from funding_arb.core.types import now_ms
 
 
-def save_snapshot(path: Path, rows: list[dict], error: str = "") -> None:
+def save_snapshot(
+    path: Path, rows: list[dict], error: str = "", *, review: dict | None = None
+) -> None:
     """One paper exit per position lifetime, even across restarts and signal flicker."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path)) as db, db:
@@ -25,6 +27,8 @@ def save_snapshot(path: Path, rows: list[dict], error: str = "") -> None:
             hit = db.execute("SELECT ts FROM signals WHERE cycle=?", (row["cycle"],)).fetchone()
             row["first_signal_ms"] = hit[0] if hit else None
         payload = {"mode": "paper", "ts_ms": now_ms(), "rows": rows, "error": error}
+        if review is not None:
+            payload["review"] = review
         db.execute(
             "INSERT OR REPLACE INTO snapshot VALUES(1,?)", (json.dumps(payload, default=str),)
         )
