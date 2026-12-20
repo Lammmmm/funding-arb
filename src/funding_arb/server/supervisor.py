@@ -6,7 +6,7 @@ import json
 import uuid
 from dataclasses import replace
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from decimal import Decimal
 from typing import Any
 
@@ -49,6 +49,8 @@ from funding_arb.core.types import (
     now_ms,
 )
 from funding_arb.execution.accumulator import ExposureAccumulator
+from funding_arb.execution.dust import sweep_after_close
+from funding_arb.gateways.okx.dust import TailBalance, read_tail
 from funding_arb.execution.engine import ArbitrageExecutionEngine
 from funding_arb.execution.hedge_metrics import HedgeLatencyTracker
 from funding_arb.gateways.base import BaseExchangeGateway
@@ -298,6 +300,7 @@ class _ManagedTask:
         self.last_error: str | None = None
         self.runner: asyncio.Task[None] | None = None
         self.done: bool = False
+        self.cleanup_baseline: tuple[Decimal, Decimal] | None = None
         self.stop_requested = False
 
         engine.event_bus.subscribe(FillEvent, self._handle_fill_event)
@@ -393,6 +396,10 @@ class TaskSupervisor:
         self._record_snapshot_cache: dict[str, tuple[Any, Any, TaskSnapshotResponse]] = {}
         self._external_open_sources = None
         self._external_stop_open = None
+        self._cleanup_guard = None
+
+    def configure_cleanup_guard(self, guard):
+        self._cleanup_guard = guard
 
     def configure_external_open_positions(self, *, sources, stop_open):
         """Let the market-entry module share existing close ownership accounting."""
@@ -474,6 +481,9 @@ class TaskSupervisor:
             close_ids = set(await self.state_store.linked_close_task_ids(rec.task_id))
             close_ids.update(tid for tid, _ in await self.state_store.portfolio_close_allocations(rec.task_id))
             for close_id in close_ids:
+                audit = await self.state_store.load_close_audit(close_id)
+                if audit and audit.get("auto_cleanup"):
+                    return "此开仓任务已进入一键平仓复核，请核对账户后新建任务。"
                 orders = await self.state_store.load_task_orders(close_id)
                 if (any(o.order.filled_qty_base > 0 or not o.order.status.is_terminal
                         or o.submission_unknown for o in orders)
@@ -594,9 +604,21 @@ class TaskSupervisor:
                 "Reconcile the existing task before starting another."
             )
 
+    @asynccontextmanager
+    async def reserve_cleanup(self, ccy: str):
+        pair = (f"{ccy}-USDT", f"{ccy}-USDT-SWAP")
+        async with self._lock:
+            await self._check_symbol_available(pair, "")
+            self._symbol_locks[pair] = "manual-cleanup"
+        try:
+            yield
+        finally:
+            self._symbol_locks.pop(pair, None)
+
     async def start_task(
         self, req: TaskCreateRequest, *,
         portfolio_allocations: dict[str, str] | None = None,
+        auto_cleanup: bool = False,
     ) -> TaskSnapshotResponse:
         """Validate, persist, and launch a new OKX arbitrage task in the background."""
         self._validate_request_env(req.env)
@@ -624,6 +646,8 @@ class TaskSupervisor:
             sym_key = _symbol_pair_key(cfg.task.spot_symbol, cfg.task.perp_symbol)
             await self._check_symbol_available(sym_key, task_id)
 
+            owned = None
+            cleanup_baseline = None
             if req.source_open_task_id:
                 source = await self.state_store.load_task_record(req.source_open_task_id)
                 if (
@@ -637,7 +661,8 @@ class TaskSupervisor:
                 if source_cfg is not None and source_cfg.system.env != self.server_env:
                     raise ValueError("Close request belongs to another trading environment.")
                 acc = await self._replay_accumulator(source.task_id, source_cfg, source)
-                available = await self._remaining_close_qty(source.task_id, acc, cfg.task.direction)
+                owned = await self._remaining_legs(source.task_id, acc, cfg.task.direction)
+                available = self._paired_capacity(cfg.task.direction, *owned)
                 if cfg.task.target_base_qty is None or cfg.task.target_base_qty > available:
                     raise ValueError(f"Close target exceeds remaining paired quantity {available}.")
 
@@ -656,7 +681,13 @@ class TaskSupervisor:
                 created_gw = self._create_gateway(cfg.exchange, creds, created_bus)
                 try:
                     await created_gw.connect()
-                    capacity = await self._live_close_capacity(cfg, created_gw)
+                    positions = await self._live_close_positions(cfg, created_gw)
+                    capacity = self._paired_capacity(cfg.task.direction, *positions)
+                    # Account-wide currency operations cannot be scoped to a partial close.
+                    if (auto_cleanup and self.venue == VenueId.OKX
+                            and cfg.task.target_base_qty == capacity
+                            and (portfolio_allocations is not None or owned == positions)):
+                        cleanup_baseline = positions
                     if cfg.task.target_base_qty is None:
                         book = await created_gw.get_orderbook(cfg.task.spot_symbol, InstrumentType.SPOT)
                         price = book.mid_price
@@ -731,6 +762,7 @@ class TaskSupervisor:
                         task_id,
                         scope="portfolio" if portfolio_allocations is not None else "task",
                         allocations=portfolio_allocations or {},
+                        result={"status": "pending", "auto_cleanup": True} if cleanup_baseline else None,
                     )
 
                 managed = self._launch_engine_locked(
@@ -742,6 +774,9 @@ class TaskSupervisor:
                     bus=created_bus,
                     gateway=created_gw,
                 )
+                # Only the original live runner carries permission to write. Restart audits
+                # and resumed tasks always remain read-only.
+                managed.cleanup_baseline = cleanup_baseline
             except Exception:
                 if created_gw is not None:
                     with suppress(Exception):
@@ -1239,8 +1274,11 @@ class TaskSupervisor:
 
     async def _run_managed_task(self, managed: _ManagedTask) -> None:
         task_id = managed.task_id
+        settled = False
         try:
             await managed.engine.start()
+            settled = (managed.engine.fsm.state == TaskState.COMPLETED
+                       or getattr(managed.engine, "settled_below_minimum", False) is True)
         except asyncio.CancelledError:
             logger.info(f"Supervised task {task_id} cancelled")
         except Exception as exc:
@@ -1249,10 +1287,17 @@ class TaskSupervisor:
             self._last_errors[task_id] = str(exc)
         finally:
             if managed.config.task.action == ArbAction.CLOSE:
-                # Verify actual balances even if the engine halted or raised. Keep the symbol
-                # locked until this read-only verification finishes.
-                with suppress(Exception):
-                    await self._verify_close_result(managed.config, managed.engine.fsm.state)
+                # Keep the pair reserved through reconciliation and any authorized sweep.
+                try:
+                    await self._verify_close_result(
+                        managed.config, managed.engine.fsm.state,
+                        cleanup=managed if settled and managed.cleanup_baseline and not managed.stop_requested else None,
+                    )
+                except asyncio.CancelledError:
+                    # Do not leave the symbol permanently reserved after stop/shutdown.
+                    logger.warning("平仓复核被取消 {}，请核对交易所记录", task_id)
+                except Exception:
+                    logger.exception("平仓复核失败 {}", task_id)
             async with self._lock:
                 if managed.engine.fsm.state == TaskState.COMPLETED:
                     self._last_errors.pop(task_id, None)
@@ -1434,7 +1479,7 @@ class TaskSupervisor:
             preview=preview,
         )
 
-    async def close_task_now(self, task_id: str) -> TaskSnapshotResponse:
+    async def close_task_now(self, task_id: str, *, auto_cleanup: bool = False) -> TaskSnapshotResponse:
         """One-click close: stop active open task if needed and immediately start its close task."""
         async with self._lock:
             managed = self._active_tasks.get(task_id)
@@ -1468,17 +1513,17 @@ class TaskSupervisor:
         draft["quoting"] = quoting
 
         req = TaskCreateRequest.model_validate(draft)
-        return await self.start_task(req)
+        return await self.start_task(req, auto_cleanup=auto_cleanup)
 
     async def close_portfolio_position_now(
-        self, payload: PortfolioCloseNowRequest
+        self, payload: PortfolioCloseNowRequest, *, auto_cleanup: bool = False
     ) -> TaskSnapshotResponse:
         """Close the requested account-level paired quantity across all source tasks."""
         async with self._close_request_lock:
-            return await self._close_portfolio_position_now(payload)
+            return await self._close_portfolio_position_now(payload, auto_cleanup=auto_cleanup)
 
     async def _close_portfolio_position_now(
-        self, payload: PortfolioCloseNowRequest
+        self, payload: PortfolioCloseNowRequest, *, auto_cleanup: bool = False
     ) -> TaskSnapshotResponse:
         spot_sym = payload.spot_symbol.strip().upper()
         perp_sym = payload.perp_symbol.strip().upper()
@@ -1581,13 +1626,24 @@ class TaskSupervisor:
                     remaining -= qty
                 if remaining <= 0:
                     break
-        return await self.start_task(req, portfolio_allocations=allocations)
+        return await self.start_task(
+            req, portfolio_allocations=allocations, auto_cleanup=auto_cleanup,
+        )
 
     async def _remaining_close_qty(
         self, task_id: str, acc: ExposureAccumulator, direction: ArbDirection,
     ) -> Decimal:
+        legs = await self._remaining_legs(task_id, acc, direction)
+        return self._paired_capacity(direction, *legs)
+
+    async def _remaining_legs(
+        self, task_id: str, acc: ExposureAccumulator, direction: ArbDirection,
+    ) -> tuple[Decimal, Decimal]:
         closed_spot = closed_perp = Decimal("0")
         for close_id in await self.state_store.linked_close_task_ids(task_id):
+            audit = await self.state_store.load_close_audit(close_id)
+            if audit and audit.get("auto_cleanup") and audit.get("status") == "flat":
+                return Decimal("0"), Decimal("0")
             close_rec = await self.state_store.load_task_record(close_id)
             close_acc = await self._replay_accumulator(
                 close_id, self._resolve_config_for_record(close_rec), close_rec
@@ -1605,14 +1661,15 @@ class TaskSupervisor:
             # Allocate only confirmed paired fills; pending/failed orders consume nothing.
             sign = Decimal("1") if direction == ArbDirection.POSITIVE else Decimal("-1")
             paired = max(Decimal("0"), min(-sign * spot, sign * perp))
-            used = allocation if paired >= cfg.task.target_base_qty else (
+            audit = await self.state_store.load_close_audit(close_id)
+            cleared = audit and audit.get("auto_cleanup") and audit.get("status") == "flat"
+            used = allocation if cleared or paired >= cfg.task.target_base_qty else (
                 allocation * paired / cfg.task.target_base_qty
             )
             closed_spot -= sign * used
             closed_perp += sign * used
-        return acc.paired_close_qty_base(
-            direction, closed_spot=closed_spot, closed_perp=closed_perp
-        )
+        opened_spot, opened_perp = acc.net_leg_positions()
+        return opened_spot + closed_spot, opened_perp + closed_perp
 
     async def _live_close_positions(
         self, cfg: AppConfig, gw: BaseExchangeGateway,
@@ -1626,33 +1683,89 @@ class TaskSupervisor:
 
     async def _live_close_capacity(self, cfg: AppConfig, gw: BaseExchangeGateway) -> Decimal:
         spot, perp = await self._live_close_positions(cfg, gw)
-        sign = Decimal("1") if cfg.task.direction == ArbDirection.POSITIVE else Decimal("-1")
+        return self._paired_capacity(cfg.task.direction, spot, perp)
+
+    @staticmethod
+    def _paired_capacity(direction: ArbDirection, spot: Decimal, perp: Decimal) -> Decimal:
+        sign = Decimal("1") if direction == ArbDirection.POSITIVE else Decimal("-1")
         return max(Decimal("0"), min(sign * spot, -sign * perp))
 
-    async def _verify_close_result(self, cfg: AppConfig, state: TaskState) -> None:
+    async def _cleanup_after_close(self, managed: _ManagedTask, gw, steps: list[str]) -> TailBalance:
+        cfg = managed.config
+        ccy = cfg.task.symbol_base
+        if (self.venue != VenueId.OKX or self._cleanup_guard is None
+                or managed.symbol_key != (f"{ccy}-USDT", f"{ccy}-USDT-SWAP")
+                or self._symbol_locks.get(managed.symbol_key) != managed.task_id):
+            raise ValueError("无法确认清理范围")
+        async with self._cleanup_guard(ccy, after_close=True):
+            rec = await self.state_store.load_task_record(managed.task_id)
+            if (not rec or not managed.cleanup_baseline
+                    or managed.cleanup_baseline != (rec.baseline_spot_base, rec.baseline_perp_base)):
+                raise ValueError("交易前仓位基线发生变化")
+            if (managed.engine.accumulator.in_flight_hedge_qty_base
+                    or await self.state_store.find_unsettled_task(*managed.symbol_key, excluding="")):
+                raise ValueError("仍有订单或对冲待确认")
+            before_spot, before_perp = managed.cleanup_baseline
+            ds, dp = managed.engine.accumulator.net_leg_positions()
+            expected = before_spot + ds
+            # OKX balance and fills can differ in the last significant digits.
+            tolerance = min(abs(before_spot) * Decimal("1e-14"), Decimal("0.00000001"))
+            for delay in (0, 0.4, 1):
+                await asyncio.sleep(delay)
+                actual = await read_tail(gw, ccy)
+                if (actual.perp == before_perp + dp and abs(actual.spot - expected) <= tolerance):
+                    break
+            else:
+                raise ValueError("账户余仓与本次平仓成交不一致，请手动核对")
+            if managed.stop_requested:
+                raise ValueError("收到停止请求")
+            return await sweep_after_close(gw, ccy, cfg.task.direction, actual, steps=steps)
+
+    async def _verify_close_result(
+        self, cfg: AppConfig, state: TaskState, *, cleanup: _ManagedTask | None = None,
+    ) -> None:
         audit = await self.state_store.load_close_audit(cfg.task.task_id)
         if audit is None:
             return
         result: dict[str, object] = {"status": "unknown", "checked_ts_ms": now_ms()}
+        steps: list[str] = []
+        if cleanup:
+            result.update(auto_cleanup=True, cleanup_steps=steps)
         gw = self._create_gateway(cfg.exchange, self._credentials_provider(), AsyncEventBus())
         try:
-            async with asyncio.timeout(12):
+            async with asyncio.timeout(40 if cleanup else 12):
                 await gw.connect()
-                spot, perp = await self._live_close_positions(cfg, gw)
-                book = await gw.get_orderbook(cfg.task.spot_symbol, InstrumentType.SPOT, depth=1)
-                price = book.mid_price
+                debt = Decimal("0")
+                if cleanup:
+                    tail = await self._cleanup_after_close(cleanup, gw, steps)
+                    debt = tail.debt
+                    spot, perp = tail.spot, tail.perp
+                    result["debt_base"] = str(tail.debt)
+                else:
+                    spot, perp = await self._live_close_positions(cfg, gw)
+                price = None
+                if not cleanup or spot or perp:
+                    book = await gw.get_orderbook(cfg.task.spot_symbol, InstrumentType.SPOT, depth=1)
+                    price = book.mid_price
                 net = spot + perp
-                residual = spot != 0 or perp != 0
+                residual = spot != 0 or perp != 0 or debt != 0
                 result.update(
                     status="residual" if residual else "flat",
                     spot_base=str(spot), perp_base=str(perp), net_delta_base=str(net),
-                    net_delta_usdt=str(net * price) if price and price > 0 else None,
+                    net_delta_usdt="0" if not net else str(net * price) if price and price > 0 else None,
                 )
                 message = (
                     f"{cfg.task.symbol_base} 平仓复核：现货 {spot}，永续 {perp}，"
                     f"净敞口 {net} 币（{result['net_delta_usdt'] or '价格未知'} U）。"
                 )
-                if state != TaskState.COMPLETED:
+                if cleanup:
+                    if steps:
+                        message += "已执行" + "、".join(steps) + "。"
+                    message += "仍有余仓，请核对成交记录。" if residual else "已确认现货、负债和永续全部清零。"
+                elif audit.get("auto_cleanup") and residual:
+                    result["status"] = "interrupted"
+                    message += "自动清理未完成，当前仅复核账户，请手动核对。"
+                elif state != TaskState.COMPLETED:
                     result["status"] = "interrupted"
                     message += "平仓任务中断，尚未确认完成。"
                 elif residual:
@@ -1664,10 +1777,23 @@ class TaskSupervisor:
                                     else "本次仅平指定任务，账户仍有其他仓位或尾差。")
                 result["message"] = message
         except Exception as exc:
-            result["message"] = f"{cfg.task.symbol_base} 平仓后账户复核失败，不能确认已清仓：{exc}"
+            cause = str(exc) or type(exc).__name__
+            result["message"] = f"{cfg.task.symbol_base} 平仓后账户复核失败，不能确认已清仓：{cause}"
+            if cleanup:
+                result["message"] = (
+                    f"{cfg.task.symbol_base} 自动清理中止，{cause}。请核对余额与成交，勿重复提交。"
+                )
+                # A previous step may already have settled. Only read after an uncertain write.
+                with suppress(Exception):
+                    async with asyncio.timeout(5):
+                        latest = await read_tail(gw, cfg.task.symbol_base)
+                        result.update(spot_base=str(latest.spot), perp_base=str(latest.perp),
+                                      debt_base=str(latest.debt), net_delta_base=str(latest.spot + latest.perp))
+                        result["message"] += f" 现货 {latest.spot}，负债 {latest.debt}，永续 {latest.perp}。"
         finally:
             with suppress(Exception):
                 await gw.close()
+        result["checked_ts_ms"] = now_ms()
         await self.state_store.save_close_audit(
             cfg.task.task_id, scope=str(audit["scope"]),
             allocations=audit.get("allocations", {}), result=result,

@@ -23,6 +23,7 @@
     authToken: localStorage.getItem("funding_arb_dashboard_token") || "",
     targetMode: "notional", // "notional" | "base"
     tasks: [],
+    activeTaskCardOrderByVenue: Object.create(null),
     expandedTaskFills: new Set(),
     collapsedTaskBooks: new Set(),
     taskFillsCache: new Map(),
@@ -2112,6 +2113,16 @@
     return `<span class="${color}" title="${quantityTitle}">${formatInventoryBalance(pair.borrow_available_base)} ${escapeHtml(pair.base_ccy)}</span><div class="kpi-label" title="${note}">${usd}</div>`;
   }
 
+  function oneClickCloseUrl(path) {
+    return withVenue(state.venue === "okx" ? path + "?auto_cleanup=true" : path);
+  }
+
+  function closeCleanupNote() {
+    return state.venue === "okx"
+      ? "\n\n全平后将自动复核。确认归属且每腿不足 1 USDT 时，按需用 USDT 还币、只减仓平永续，并将余币兑换为 USDT，不再弹窗。还币可能按最小买量成交，实际支出和费用以 OKX 为准。"
+      : "\n\n结束后复核账户余仓。";
+  }
+
   function portfolioClosePayload(p) {
     return {
       spot_symbol: p.spot_symbol, perp_symbol: p.perp_symbol, direction: p.direction,
@@ -2154,7 +2165,7 @@
     el("position").textContent = (p.direction === "negative" ? "反套" : "正套") +
       " · " + p.arb_notional_usdt + " U · " + (task ? "剩余 " + task.remaining_base_qty : "全平 " + p.recommended_close_qty_base) + " " + p.base_ccy;
     el("condition").textContent = "当合约相对现货溢价 " + premiumOperator(p);
-    el("cleanup").textContent = task ? "" : "结束后复核账户余仓。";
+    el("cleanup").textContent = task ? "" : closeCleanupNote().trim();
     el("error").textContent = "";
     input.value = task?.close_premium_pct ?? "";
     submit.textContent = task ? "确认修改" : "确认溢价平仓";
@@ -2185,7 +2196,7 @@
       if (form.inert || submit.disabled || venue !== state.venue) return;
       const target = input.value.trim();
       const url = task ? withVenue("/api/tasks/" + encodeURIComponent(task.task_id) + "/close-premium")
-                       : withVenue("/api/portfolio/close-now");
+                       : oneClickCloseUrl("/api/portfolio/close-now");
       form.inert = true;
       try {
         await apiFetch(url, {
@@ -2246,6 +2257,58 @@
         } catch (err) { showToast(err.message, "error"); }
       };
     });
+  }
+
+  const pendingCleanup = new Set();
+  function cleanupButton(ccy) {
+    return `<button type="button" class="btn btn-warn btn-sm btn-cleanup" data-ccy="${escapeHtml(ccy)}"
+      ${pendingCleanup.has(ccy) ? "disabled" : ""}>清理零头</button>`;
+  }
+
+  async function cleanupAsset(ccy) {
+    if (state.venue !== "okx" || pendingCleanup.has(ccy)) return;
+    const seq = state.venueSwitchSeq;
+    const request = (confirmation) => apiFetch("/api/portfolio/cleanup?venue=okx", {
+      method: "POST", body: JSON.stringify({ ccy, confirmation }),
+    });
+    pendingCleanup.add(ccy);
+    try {
+      for (let step = 0; step < 2; step++) {
+        const plan = await request();
+        if (state.venue !== "okx" || seq !== state.venueSwitchSeq) return;
+        if (!plan.confirmation) throw new Error("未取得清理预览，请刷新页面");
+        if (step && !plan.convert) throw new Error("余额已变化，请重新预览");
+        const lines = [`[${plan.simulated ? "模拟盘" : "实盘"}] 清理 ${ccy} 零头`];
+        if (plan.debt !== "0") {
+          lines.push(`仅用 USDT 偿还该币全部负债 ${plan.debt} ${ccy}。`,
+            `最小买量 ${plan.min_buy} ${ccy}，预计花费约 ${plan.estimated_buy_usdt} USDT。实际可能更多，余币另行确认兑换。`);
+        }
+        if (plan.perp !== "0") {
+          const short = plan.perp.startsWith("-");
+          const close = short ? "买平 " + plan.perp.slice(1) : "卖平 " + plan.perp;
+          lines.push(`${plan.debt === "0" ? "" : "确认负债归零后，"}市价只减仓${close} ${ccy} 永续${short ? "空" : "多"}仓。`);
+        }
+        if (plan.convert) lines.push(`将交易账户全部 ${plan.spot} ${ccy} 小额兑换为 USDT。`);
+        lines.push("实际价格与费用以 OKX 成交为准。确认执行？");
+        if (!window.confirm(lines.join("\n\n"))) return;
+        const res = await request(plan.confirmation);
+        if (res.cleared) {
+          showToast(`${ccy} 已复核，现货、负债和永续均为零`, "success");
+          return;
+        }
+        if (res.offer_convert && !step) {
+          showToast(`${ccy} 已无负债和永续，剩余现货 ${res.spot}，可另行兑换`);
+          continue;
+        }
+        showToast(`${ccy} 尚未清零，现货 ${res.spot}，负债 ${res.debt}，永续 ${res.perp}。请核对成交记录`, "error");
+        return;
+      }
+    } catch (err) {
+      showToast(`${ccy} 清理中止，${err.message}`, "error");
+    } finally {
+      pendingCleanup.delete(ccy);
+      await Promise.allSettled([loadPortfolio(true), loadAccountCapital(true), loadV2ManagedPositions()]);
+    }
   }
 
   function renderBasisReview(review) {
@@ -2421,6 +2484,19 @@
       }
 
       renderBasisMonitor(reqVenue === "okx" ? data.basis_monitor : null);
+      const assets = new Set(reqVenue === "okx" ? data.cleanup_assets || [] : []);
+      const extra = [...assets].filter((ccy) => !data.pairs?.some((p) => p.base_ccy === ccy));
+      const dust = document.getElementById("portfolio-dust");
+      dust.classList.toggle("hidden", !extra.length);
+      dust.innerHTML = extra.length ? "小额单腿余额 · " + extra.map((ccy) =>
+        `<strong>${escapeHtml(ccy)}</strong> ${cleanupButton(ccy)}`).join("　") : "";
+      const bindCleanup = (root) => root.querySelectorAll(".btn-cleanup").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          try { await cleanupAsset(btn.dataset.ccy); } finally { btn.disabled = false; }
+        });
+      });
+      bindCleanup(dust);
       if (!data.pairs || data.pairs.length === 0) {
         tbody.innerHTML = '<tr><td colspan="14" class="empty-cell">当前账户暂无配对套利持仓</td></tr>';
         return;
@@ -2488,7 +2564,7 @@
                     title="${rebalTitle}"
                     ${canRebalance ? "" : "disabled"}
                   >加仓拉平</button>
-                  <button
+                  ${assets.has(p.base_ccy) ? cleanupButton(p.base_ccy) : `<button
                     type="button"
                     class="btn btn-secondary btn-sm btn-portfolio-rebalance"
                     data-spot="${escapeHtml(p.spot_symbol)}"
@@ -2497,7 +2573,7 @@
                     data-mode="reduce"
                     title="${rebalTitle}"
                     ${canRebalance ? "" : "disabled"}
-                  >${p.position_status === "single_leg" ? "清理单腿余仓" : "减仓拉平"}</button>
+                  >${p.position_status === "single_leg" ? "清理单腿余仓" : "减仓拉平"}</button>`}
                   <button
                     type="button"
                     class="btn btn-warn btn-sm btn-portfolio-close-now"
@@ -2506,7 +2582,7 @@
                     data-dir="${escapeHtml(p.direction)}"
                     data-qty="${escapeHtml(p.recommended_close_qty_base)}"
                     ${Number(p.recommended_close_qty_base) > 0 ? "" : "disabled"}
-                    title="按账户总配对仓位平仓，结束后复核余仓；单腿余仓请使用清理按钮"
+                    title="按账户总配对仓位平仓，结束后复核。OKX 全平时自动清理符合条件的零头"
                   >一键平仓</button>
                   <div class="premium-close-slot"></div>
                 </div>
@@ -2518,6 +2594,7 @@
 
       bindPremiumButtons(tbody);
       bindDetailButtons(tbody);
+      bindCleanup(tbody);
       tbody.querySelectorAll(".premium-close-slot").forEach((slot, i) => { slot.pair = data.pairs[i]; });
       renderPremiumCloses();
       tbody.querySelectorAll(".btn-portfolio-close-now").forEach((btn, i) => {
@@ -2533,13 +2610,13 @@
           if (!state.simulated || prior) {
             const ok = window.confirm(
               (prior ? "将先停止溢价平仓并重新核对剩余仓位。\n" : "") +
-              `[${state.simulated ? "模拟盘" : "实盘"}一键平仓] 立即平仓 ${spotSymbol} / ${perpSymbol} (${dirLabel} · 数量 ${qty})？\n\n确认后按账户总配对数量挂单平仓，覆盖多笔开仓任务。结束后复核余仓，尾差或单腿仓位将保留显示并提醒。`
+              `[${state.simulated ? "模拟盘" : "实盘"}一键平仓] 立即平仓 ${spotSymbol} / ${perpSymbol} (${dirLabel} · 数量 ${qty})？\n\n确认后按账户总配对数量挂单平仓，覆盖多笔开仓任务。${closeCleanupNote()}`
             );
             if (!ok) return;
           }
           btn.disabled = true;
           try {
-            const snap = await apiFetch(withVenue("/api/portfolio/close-now"), {
+            const snap = await apiFetch(oneClickCloseUrl("/api/portfolio/close-now"), {
               method: "POST",
               body: JSON.stringify({
                 ...portfolioClosePayload(pair),
@@ -3457,12 +3534,24 @@
       }
     }
 
+    // Live prices and risk events change updated_ts_ms continuously. Keep
+    // existing active cards in place; append newly active cards after them.
+    const previousActiveOrder = state.activeTaskCardOrderByVenue[state.venue] || [];
+    const activeRanks = new Map(previousActiveOrder.map((id, rank) => [id, rank]));
     allEntries.sort((a, b) => {
       if (a.cardIsActive !== b.cardIsActive) {
         return a.cardIsActive ? -1 : 1;
       }
-      return b.latestUpdatedTsMs - a.latestUpdatedTsMs;
+      if (a.cardIsActive) {
+        const rankA = activeRanks.get(a.cardId) ?? Infinity;
+        const rankB = activeRanks.get(b.cardId) ?? Infinity;
+        if (rankA !== rankB) return rankA < rankB ? -1 : 1;
+      }
+      return b.latestUpdatedTsMs - a.latestUpdatedTsMs || a.cardId.localeCompare(b.cardId);
     });
+    state.activeTaskCardOrderByVenue[state.venue] = allEntries
+      .filter((entry) => entry.cardIsActive)
+      .map((entry) => entry.cardId);
     return allEntries;
   }
 
@@ -3566,8 +3655,9 @@
 
     const t = p;
     const closeStatus = t.close_verification;
-    const accountNeedsAttention = closeStatus && !["flat", "ignored_tail"].includes(closeStatus.status);
-    const showHeaderReason = Boolean(t.state_reason && t.state_reason !== t.last_error);
+    const autoFlat = closeStatus?.auto_cleanup && closeStatus.status === "flat";
+    const accountNeedsAttention = closeStatus && !["flat", "pending", "ignored_tail"].includes(closeStatus.status);
+    const showHeaderReason = !autoFlat && Boolean(t.state_reason && t.state_reason !== t.last_error);
     const shortReason =
       showHeaderReason && t.state_reason.length > 48
         ? `${t.state_reason.slice(0, 48)}...`
@@ -3575,7 +3665,7 @@
     return `
       <div class="task-title-group">
         <span class="task-id-label">${escapeHtml(t.task_id)}</span>
-        <span class="tag ${accountNeedsAttention ? "tag-danger" : stateBadgeClass(t.state)}">${escapeHtml(t.state_label || t.state)}</span>
+        <span class="tag ${autoFlat ? "tag-pos" : accountNeedsAttention ? "tag-danger" : stateBadgeClass(t.state)}">${autoFlat ? "已核验清零" : escapeHtml(t.state_label || t.state)}</span>
         ${t.force_market_mode ? '<span class="tag tag-info">双边市价对冲</span>' : ""}
         ${accountNeedsAttention ? '<span class="tag tag-danger">账户余仓 / 待复核</span>' : ""}
         ${
@@ -3695,9 +3785,11 @@
     const liveBooksHtml = showLiveBooks ? renderTaskLiveOrderBooks(t) : "";
 
     const closeCheck = entry.latestClose?.close_verification || t.close_verification;
+    const autoPending = closeCheck?.auto_cleanup && closeCheck.status === "pending";
+    const autoFlat = t.close_verification?.auto_cleanup && t.close_verification.status === "flat";
     const closeCheckHtml = closeCheck
-      ? `<div class="inline-alert ${["flat", "ignored_tail"].includes(closeCheck.status) ? "alert-info" : "alert-danger"}" style="margin-top:8px">
-          <strong>${closeCheck.status === "pending" ? "平仓后待复核：" : "平仓结束时账户复核："}</strong>
+      ? `<div class="inline-alert ${["flat", "ignored_tail", "pending"].includes(closeCheck.status) ? "alert-info" : "alert-danger"}" style="margin-top:8px">
+          <strong>${autoPending ? "全平后自动检查并清理零头" : closeCheck.status === "pending" ? "平仓后待复核" : "平仓结束时账户复核"}</strong>
           ${closeCheck.checked_ts_ms ? escapeHtml(new Date(closeCheck.checked_ts_ms).toLocaleString()) : ""}
           ${escapeHtml(closeCheck.message || "任务成交进度不代表账户已全部清空，请等待交易所余额复核。")}
         </div>` : "";
@@ -3727,7 +3819,7 @@
 
       <div class="task-metrics-grid">
         <div class="metric-cell">
-          <div class="metric-label">剩余待执行${t.target_base_qty != null ? "（币 / U）" : "金额"}</div>
+          <div class="metric-label">${autoFlat ? "原挂单未成交量（余仓已清）" : "剩余待执行"}${t.target_base_qty != null ? "（币 / U）" : "金额"}</div>
           <div class="metric-val">${t.remaining_base_qty != null ? `${escapeHtml(t.remaining_base_qty)} ${escapeHtml(t.symbol_base)} / ` : ""}${escapeHtml(fmtUsdFixed(t.remaining_notional_usdt, 2))} U</div>
         </div>
         <div class="metric-cell exposure-highlight">
@@ -3758,9 +3850,9 @@
       </div>
       ${interruptedSummary}
       ${closeCheckHtml}
-      ${t.resume_block_reason ? `<div class="inline-alert alert-warning" style="margin-top:8px"><strong>暂不能继续：</strong>${escapeHtml(t.resume_block_reason)}</div>` : ""}
+      ${t.resume_block_reason && !autoFlat ? `<div class="inline-alert alert-warning" style="margin-top:8px"><strong>暂不能继续：</strong>${escapeHtml(t.resume_block_reason)}</div>` : ""}
       ${
-        alertText
+        alertText && !autoFlat
           ? `<div class="inline-alert alert-danger" style="margin-top:8px;margin-bottom:0"><strong>${alertPrefix}</strong>${escapeHtml(alertText)}</div>`
           : ""
       }
@@ -3788,6 +3880,8 @@
 
   function taskHistoryCategory(entry) {
     if (entry.cardIsActive) return "active";
+    const audit = entry.latestClose?.close_verification || entry.primary.close_verification;
+    if (audit?.auto_cleanup && audit.status === "flat") return "completed";
     const hasFills = [entry.primary, ...entry.linkedCloses].some((t) =>
       Number(t.fill_count || 0) > 0 ||
       (t.recent_fills || []).length > 0 ||
@@ -3813,7 +3907,7 @@
   }
 
   const TASK_HISTORY_GROUPS = [
-    { key: "completed", label: "已完成成交", hint: "已达到目标的 99% 及以上；保留真实尾差与异常提示", open: false },
+    { key: "completed", label: "已完成成交", hint: "达到目标的 99% 及以上，或一键平仓后已核验清零", open: false },
     { key: "partial", label: "部分成交", hint: "已有成交且低于目标的 99%，或平仓未达该比例", open: true },
     { key: "unfilled", label: "完全未成交", hint: "没有任何成交记录", open: false },
   ];
@@ -4225,18 +4319,19 @@
 
       if (btn.classList.contains("btn-close-now")) {
         const t = state.tasks.find((item) => item.task_id === id);
-        if (!state.simulated && t) {
+        if (!t) return;
+        if (!state.simulated) {
           const dirLabel = t.direction === "positive" ? "正套" : "反套";
           const qty = t.remaining_close_qty_base || t.gross_maker_filled_base;
           const stopNote = t.is_active ? "\n注意：当前建仓任务仍在运行，将先优雅停止再直接平仓。" : "";
           const ok = window.confirm(
-            `[实盘一键平仓] 立即平仓 ${t.spot_symbol} / ${t.perp_symbol} (${dirLabel} · 待平 ${qty} ${t.symbol_base})？${stopNote}\n\n确认后仅平此任务的仓位。同币种其他开仓请在持仓看板按账户总量平仓。`
+            `[实盘一键平仓] 立即平仓 ${t.spot_symbol} / ${t.perp_symbol} (${dirLabel} · 待平 ${qty} ${t.symbol_base})？${stopNote}\n\n确认后仅平此任务的仓位。同币种其他开仓请在持仓看板按账户总量平仓。${closeCleanupNote()}`
           );
           if (!ok) return;
         }
         btn.disabled = true;
         try {
-          await apiFetch(withVenue(`/api/tasks/${encodeURIComponent(id)}/close-now`), {
+          await apiFetch(oneClickCloseUrl(`/api/tasks/${encodeURIComponent(id)}/close-now`), {
             method: "POST",
           });
           state.taskFillsCache.delete(id);

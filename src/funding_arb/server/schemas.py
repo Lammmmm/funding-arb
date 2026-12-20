@@ -483,6 +483,12 @@ class ClosePremiumUpdate(BaseModel):
     close_premium_pct: ClosePremiumPct
 
 
+class CleanupRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ccy: str = Field(pattern=r"^[A-Z0-9]{1,24}$")
+    confirmation: str | None = Field(default=None, min_length=32, max_length=32)
+
+
 class PortfolioRebalanceRequest(BaseModel):
     """REST payload for dual-leg delta rebalance (`add` or `reduce`)."""
 
@@ -767,6 +773,7 @@ class PortfolioSummaryResponse(BaseModel):
     capital_monitor: AccountCapitalMonitorResponse | None = None
     pairs: list[PortfolioPairResponse]
     basis_monitor: dict[str, Any] | None = None
+    cleanup_assets: list[str] = Field(default_factory=list)
     total_arb_notional_usdt: str
     total_net_delta_usdt: str
     total_abs_net_delta_usdt: str

@@ -54,7 +54,7 @@ from funding_arb.gateways.okx.gateway import OkxExchangeGateway
 from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
 from funding_arb.gateways.registry import create_gateway
 from funding_arb.monitor.notifier import AlertSeverity, BaseNotifier, NoopNotifier
-from funding_arb.risk.exposure import SINGLE_LEG_IGNORE_USDT, is_ignored_single_leg
+from funding_arb.risk.exposure import SINGLE_LEG_IGNORE_USDT, is_cleanup_candidate, is_ignored_single_leg
 from funding_arb.storage.state_store import SqliteStateStore
 from funding_arb.storage.market_snipe import MarketSnipeStore
 from funding_arb.risk.capital import (
@@ -486,6 +486,7 @@ def aggregate_arb_portfolio(
             target_bases.add(up_ccy)
 
     pairs: list[PortfolioPairResponse] = []
+    cleanup_assets: list[str] = []
     total_arb_notional = Decimal("0")
     total_net_delta_usdt = Decimal("0")
     total_abs_net_delta_usdt = Decimal("0")
@@ -592,6 +593,10 @@ def aggregate_arb_portfolio(
         total_arb_notional += arb_notional
         total_net_delta_usdt += net_delta_usdt
         total_abs_net_delta_usdt += abs_net_delta_usdt
+        if venue == VenueId.OKX and is_cleanup_candidate(
+            spot_base, spot_liability_base, perp_base, mark_price
+        ):
+            cleanup_assets.append(base_ccy)
         # Keep actual account totals, but omit immaterial single-leg rows and patrol alarms.
         if is_ignored_single_leg(spot_base, perp_base, mark_price):
             continue
@@ -690,6 +695,7 @@ def aggregate_arb_portfolio(
         account_health=health_resp,
         capital_monitor=capital_resp,
         pairs=pairs,
+        cleanup_assets=cleanup_assets,
         total_arb_notional_usdt=quantize_str(total_arb_notional, 2) or "0.00",
         total_net_delta_usdt=quantize_str(total_net_delta_usdt, 2) or "0.00",
         total_abs_net_delta_usdt=quantize_str(total_abs_net_delta_usdt, 2) or "0.00",

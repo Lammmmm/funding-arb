@@ -48,9 +48,10 @@ from funding_arb.core.enums import (
     VenueId,
 )
 from funding_arb.core.events import AsyncEventBus
-from funding_arb.core.exceptions import ConfigValidationError, GatewayError, PreTradeCheckError
+from funding_arb.core.exceptions import ConfigValidationError, GatewayError, PrecisionConstraintError, PreTradeCheckError
 from funding_arb.core.precision import rebalance_market_batches
 from funding_arb.core.types import OrderRequest, SnipeTaskRecord, extract_base_ccy, now_ms
+from funding_arb.execution.dust import CleanupPlan, execute_cleanup, plan_cleanup
 from funding_arb.execution.engine import ArbitrageExecutionEngine
 from funding_arb.execution.rebalance import execute_rebalance_market
 from funding_arb.execution.hedge_metrics import HedgeLatencyTracker, SnipeLatencyTracker
@@ -84,11 +85,12 @@ from funding_arb.server.account_overview import (
     collect_account_overview,
 )
 from funding_arb.storage.basis_paper import read_snapshot, snapshot_path
-from funding_arb.server.portfolio import OkxPortfolioService, VenuePortfolioService
+from funding_arb.server.portfolio import OkxPortfolioService, VenuePortfolioService, _STABLECOINS
 from funding_arb.server.risk_monitor import AccountRiskMonitor
 from funding_arb.server.reporting import collect_daily_report
 from funding_arb.server.schemas import (
     AccountCapitalMonitorResponse,
+    CleanupRequest,
     CloseDraftResponse,
     EmergencyCloseAllRequest,
     EmergencyToggleRequest,
@@ -931,6 +933,20 @@ def create_app(
                 detail="Unauthorized: valid DASHBOARD_TOKEN required.",
             )
 
+    # Task creation persists asynchronously. Keep it mutually exclusive with a
+    # cleanup for that asset, without delaying pause/stop or unrelated markets.
+    busy_assets: set[str] = set()
+
+    @asynccontextmanager
+    async def reserve_asset(ccy: str):
+        if ccy in busy_assets:
+            raise HTTPException(409, f"{ccy} 正在创建任务或清理零头，请稍后复核")
+        busy_assets.add(ccy)
+        try:
+            yield
+        finally:
+            busy_assets.remove(ccy)
+
     def require_spot_borrow_queue() -> SpotBorrowQueue:
         if spot_borrow_queue is None:
             raise HTTPException(403, detail="独立借币需启用 OKX 实盘环境")
@@ -975,7 +991,8 @@ def create_app(
     async def create_spot_borrow_task(request: SpotBorrowRequest) -> dict:
         queue = require_spot_borrow_queue()
         try:
-            task = await queue.add(request.ccy, request.amount)
+            async with reserve_asset(request.ccy.strip().upper()):
+                task = await queue.add(request.ccy, request.amount)
         except (ValueError, ConfigValidationError, PreTradeCheckError) as exc:
             raise HTTPException(400, detail=str(exc)) from exc
         except GatewayError as exc:
@@ -1041,7 +1058,8 @@ def create_app(
     async def create_market_snipe(request: MarketSnipeRequest):
         engine = await require_market_snipe()
         try:
-            return await engine.create(request)
+            async with reserve_asset(request.ccy):
+                return await engine.create(request)
         except ValueError as exc:
             raise HTTPException(409, detail=str(exc)) from exc
 
@@ -1060,6 +1078,9 @@ def create_app(
     async def control_market_snipe(task_id: str, action: Literal["start", "pause", "resume", "stop", "reconcile"]):
         engine = await require_market_snipe()
         try:
+            if action in {"start", "resume"}:
+                async with reserve_asset(engine.tasks[task_id].ccy):
+                    return await engine.control(task_id, action)
             return await engine.control(task_id, action)
         except KeyError as exc:
             raise HTTPException(404, detail="循环抢币任务不存在") from exc
@@ -1934,10 +1955,11 @@ def create_app(
     async def close_task_now(
         task_id: str,
         venue: str | None = Query(default=None),
+        auto_cleanup: bool = Query(default=False),
     ) -> TaskSnapshotResponse:
         rt = _resolve_runtime(venue)
         try:
-            snap = await rt.supervisor.close_task_now(task_id)
+            snap = await rt.supervisor.close_task_now(task_id, auto_cleanup=auto_cleanup)
             rt.ws_hub.notify_change()
             return snap
         except TaskNotFoundError as exc:
@@ -1955,16 +1977,88 @@ def create_app(
     async def close_portfolio_position_now(
         payload: PortfolioCloseNowRequest,
         venue: str | None = Query(default=None),
+        auto_cleanup: bool = Query(default=False),
     ) -> TaskSnapshotResponse:
         rt = _resolve_runtime(venue)
         try:
-            snap = await rt.supervisor.close_portfolio_position_now(payload)
+            snap = await rt.supervisor.close_portfolio_position_now(payload, auto_cleanup=auto_cleanup)
             rt.ws_hub.notify_change()
             return snap
         except (TaskConflictError, SymbolConflictError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ConfigValidationError, PreTradeCheckError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    cleanup_previews: dict[str, tuple[str, float, CleanupPlan]] = {}
+
+    @asynccontextmanager
+    async def cleanup_guard(ccy: str, *, after_close: bool = False):
+        rt = okx_runtime
+        if rt is None or ccy in _STABLECOINS or not rt.portfolio._has_credentials():
+            raise ValueError("仅支持已配置的 OKX 非稳定币零头")
+        async with reserve_asset(ccy), rt.portfolio._gateway_lock:
+            if rt.emergency_closing or ccy in await rt.snipe_engine.active_snipe_ccys():
+                raise ValueError("有紧急平仓或同币种抢币任务，暂不可清理")
+            # A one-click close has already paused and settled same-coin entries.
+            inactive = {"completed", "stopped"}
+            if after_close:
+                inactive.update({"paused", "draft"})
+            if rt.market_snipe and any(
+                t.ccy == ccy and (
+                    t.status not in inactive or t.pending or t.hedge_failed
+                    or t.acc.in_flight_hedge_qty_base or (t.runner and not t.runner.done())
+                )
+                for t in rt.market_snipe.tasks.values()
+            ):
+                raise ValueError("请先停止该币种的循环抢币任务")
+            if spot_borrow_queue and any(
+                t.ccy == ccy and t.status not in {"completed", "stopped", "failed"}
+                for t in await spot_borrow_queue.tasks()
+            ):
+                raise ValueError("请先结束该币种的借币任务")
+            yield
+
+    if okx_runtime:
+        okx_runtime.supervisor.configure_cleanup_guard(cleanup_guard)
+
+    @app.post("/api/portfolio/cleanup", dependencies=[Depends(require_auth)])
+    async def cleanup_portfolio_tail(payload: CleanupRequest, venue: str | None = None):
+        rt = _resolve_runtime(venue)
+        ccy = payload.ccy
+        if rt.venue != VenueId.OKX or ccy in _STABLECOINS or not rt.portfolio._has_credentials():
+            raise HTTPException(400, "仅支持已配置的 OKX 非稳定币零头")
+        try:
+            async with rt.supervisor.reserve_cleanup(ccy), cleanup_guard(ccy):
+                previous = cleanup_previews.pop(ccy, None)
+                if payload.confirmation and (
+                    not previous or previous[0] != payload.confirmation or time.monotonic() > previous[1]
+                ):
+                    raise ValueError("确认已失效，请重新预览")
+                gw = cast(OkxExchangeGateway, await rt.portfolio._get_gateway())
+                plan = await plan_cleanup(gw, ccy)
+                bal = plan.balance
+                if not payload.confirmation:
+                    token = uuid4().hex
+                    cleanup_previews[ccy] = (token, time.monotonic() + 60, plan)
+                    return dict(
+                        confirmation=token, simulated=rt.simulated, spot=dec_to_str(bal.spot),
+                        debt=dec_to_str(bal.debt), perp=dec_to_str(bal.perp), convert=plan.convert,
+                        min_buy=dec_to_str(plan.min_buy),
+                        estimated_buy_usdt=quantize_str(max(plan.min_buy, bal.debt) * plan.price, 6),
+                    )
+                if (not previous or previous[2].balance != bal or previous[2].min_buy != plan.min_buy
+                        or abs(plan.price - previous[2].price) > previous[2].price * Decimal("0.02")):
+                    raise ValueError("预览后数量或价格已变化，请重新确认")
+                after = await execute_cleanup(gw, plan)
+                return dict(
+                    cleared=not (after.spot or after.debt or after.perp),
+                    spot=dec_to_str(after.spot), debt=dec_to_str(after.debt), perp=dec_to_str(after.perp),
+                    offer_convert=not plan.convert and after.spot > 0 and not after.debt and not after.perp,
+                )
+        except (SymbolConflictError, ValueError, PrecisionConstraintError, PreTradeCheckError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(502, f"清理中止，请核对账户和成交记录。{exc}") from exc
 
     @app.post(
         "/api/portfolio/rebalance",

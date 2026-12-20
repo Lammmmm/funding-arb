@@ -264,6 +264,7 @@ class ArbitrageExecutionEngine:
         self._last_state_reason: str = ""
         self._state_metadata: dict[str, Any] = {}
         self._tail_exit_reason: str | None = None
+        self.settled_below_minimum = False
         self._last_admission_reason: str | None = None
         self._last_quote_target_price: Decimal | None = None
         self._last_quote_allowed: bool | None = None
@@ -2946,6 +2947,8 @@ class ArbitrageExecutionEngine:
             ):
                 reason = self._tail_exit_reason or "收尾已结束，但目标尚未完成"
                 await self._transition_to(TaskState.HALTED, reason)
+                # Only this branch passed every settlement gate, including unknown orders.
+                self.settled_below_minimum = self._state_metadata.get("remainder_below_minimum") is True
                 await self._notify(
                     "Arbitrage Task Stopped Before Target",
                     f"任务 {self.config.task.task_id} 未完成目标：{reason}；"
