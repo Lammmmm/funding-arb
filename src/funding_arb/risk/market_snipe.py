@@ -14,6 +14,7 @@ from typing import Any
 from funding_arb.core.enums import ArbDirection, InstrumentType
 from funding_arb.core.exceptions import (
     AccountFrameInvalidated,
+    FundingRefreshPending,
     ReconciliationPendingError,
     StaleMarketDataError,
 )
@@ -32,6 +33,10 @@ D = Decimal
 ZERO = D("0")
 IDLE_REFRESH_MS = 15000
 FRAME_PRE_SEND_HEADROOM_MS = 2500
+
+
+class PreparationBlocked(ReconciliationPendingError, AdmissionDenied):
+    """Deny leverage changes now, but let the entry loop wait for reconciliation."""
 
 
 def _fmt_plain_decimal(val: Decimal) -> str:
@@ -151,7 +156,9 @@ class MarketSnipeRisk:
             if t.task_id in self._invalidated and self.ledger.has_owner(t.task_id):
                 raise AccountFrameInvalidated("其他任务结清后账户快照已失效，未发送订单")
             raise AdmissionDenied("下单前 V2 账户快照缺失，未发送订单")
-        frame_age = now_ms() - cached[0].ts_ms
+        now = now_ms()
+        self._check_funding(cached[0], now)
+        frame_age = now - cached[0].ts_ms
         if frame_age < 0:
             raise AdmissionDenied("下单前 V2 账户快照时间异常，未发送订单")
         if frame_age > 20000:
@@ -192,6 +199,12 @@ class MarketSnipeRisk:
         snap = self.ledger.snapshot()
         return int(snap.get("revision", 0)), int(snap.get("released", 0))
 
+    @staticmethod
+    def _check_funding(frame, now: int) -> None:
+        deadline = getattr(frame, "funding_valid_until_ms", None)
+        if deadline is not None and now >= deadline:
+            raise FundingRefreshPending("账户资金费率已过期，重新采样后再准入")
+
     def _is_hot_frame_valid(self, t, *, allow_stale_collected_idle: bool = False) -> tuple[bool, Any]:
         entry = self._frames.get(t.task_id)
         if entry is None:
@@ -199,6 +212,9 @@ class MarketSnipeRisk:
         f, usd, baseline, collected, sampled_rev = self._unpack_frame(entry)
         now = now_ms()
         if not 0 <= now - f.ts_ms <= 20000:
+            return False, None
+        deadline = getattr(f, "funding_valid_until_ms", None)
+        if deadline is not None and now >= deadline:
             return False, None
         rev, released = self._ledger_watermark()
         same_ms_fresh = sampled_rev is not None and sampled_rev == rev
@@ -241,6 +257,13 @@ class MarketSnipeRisk:
             t.entry_fee_rate = max(ZERO, next(c for c in f.coins if c.symbol == t.ccy).fee)
 
     async def prepare(self, t):
+        # A pending close or reconciliation also blocks startup leverage fitting.
+        # Keep hedges running and retry from a fresh admission after it clears.
+        if self.blocked_provider and self.blocked_provider(t.task_id):
+            cfg = self._cfg()
+            if cfg.pause_new_tasks or cfg.reduce_only_mode:
+                raise AdmissionDenied("全局已暂停开仓或处于仅减仓模式")
+            raise PreparationBlocked("等待其他任务平仓或核对完成后自动继续")
         # Fast path: task already completed initial leverage fitting and holds a warm frame.
         # Refresh only if idle past IDLE_REFRESH_MS, without open orders or burst fills.
         ok, unpacked = self._is_hot_frame_valid(t, allow_stale_collected_idle=True)
@@ -323,7 +346,7 @@ class MarketSnipeRisk:
             if t.control != "run" or cfg.pause_new_tasks or cfg.reduce_only_mode:
                 raise AdmissionDenied("已暂停开仓，未自动调整杠杆")
             if self.blocked_provider and self.blocked_provider(t.task_id):
-                raise AdmissionDenied("存在待核对订单，未自动调整杠杆")
+                raise PreparationBlocked("等待其他任务平仓或核对完成，未自动调整杠杆")
             if has_target_step_down:
                 if plan.target_exceeds_published_tiers:
                     raise AdmissionDenied("完整目标超过交易所公开最高梯度档位，未自动调整杠杆")
@@ -500,6 +523,7 @@ class MarketSnipeRisk:
                     ) // 1_000_000
         if version != t.activity_version:
             raise AdmissionDenied("采样期间本任务成交已变化，暂停等待重新评估")
+        self._check_funding(f, now_ms())
         if not 0 <= now_ms() - f.ts_ms <= 20000:
             elapsed_ms = (time.monotonic_ns() - sample_started_ns) // 1_000_000
             raise AdmissionDenied(

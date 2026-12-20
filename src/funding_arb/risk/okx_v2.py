@@ -8,7 +8,7 @@ from dataclasses import replace
 from decimal import Decimal
 
 from funding_arb.core.enums import ArbDirection, InstrumentType
-from funding_arb.core.exceptions import RateLimitError
+from funding_arb.core.exceptions import FundingRefreshPending, RateLimitError
 from funding_arb.core.precision import exchange_size_to_base_qty, paired_order_increment
 from funding_arb.core.types import now_ms
 from funding_arb.gateways.okx.mapper import parse_okx_funding_snapshot, parse_okx_order_state
@@ -355,6 +355,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
     # Every execution mode samples independent currencies concurrently; dynamic
     # balances, positions and prices always bypass the rule cache.
     coins_by_sym: dict[str, Coin] = {}
+    funding_deadlines: dict[str, int] = {}
     cap = borrow = depth = ZERO
     target_surplus_usd = None
     order_size_cap = None
@@ -460,7 +461,17 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         ):
             raise ValueError(f"{base}: 缺少资金费率时间或结算周期")
         funding = parse_okx_funding_snapshot(raw_funding)
-        if not 0 <= now_ms() - funding.ts_ms <= 180000 or funding.next_funding_ts_ms <= now_ms():
+        sampled_at = now_ms()
+        if funding.ts_ms <= 0 or funding.ts_ms > sampled_at or funding.next_funding_ts_ms <= 0:
+            raise ValueError(f"{base}: 资金费率时间异常")
+        # The 180 s age limit is inclusive. Settlement invalidates the rate
+        # immediately, even if OKX still advertises the following interval.
+        deadline = min(funding.ts_ms + 180001, funding.next_funding_ts_ms)
+        if market_snipe:
+            funding_deadlines[base] = deadline
+            if sampled_at >= deadline:
+                raise FundingRefreshPending(f"{base} 资金费率记录过期，等待交易所更新")
+        elif sampled_at >= deadline:
             raise ValueError(f"{base}: 资金费率记录过期")
         need_borrow = (
             base == symbol and direction == ArbDirection.NEGATIVE or wallet and debt(wallet) > 0
@@ -689,6 +700,12 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
             borrow_limit_source = "account_margin"
         else:
             borrow_limit_source = "pool_liquidity"
+    funding_until = None
+    if funding_deadlines:
+        first = min(funding_deadlines, key=funding_deadlines.__getitem__)
+        funding_until = funding_deadlines[first]
+        if now_ms() >= funding_until:
+            raise FundingRefreshPending(f"{first} 资金费率在采样期间过期，等待交易所更新")
     frame = Frame(
         e,
         avail_eq,
@@ -712,6 +729,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         spot_max_size_usd,
         swap_max_size_usd,
         pending_order_symbols,
+        funding_valid_until_ms=funding_until,
     )
     if owned_pending and not issues and not closing and not market_snipe:
         frame = await _reuse_maker_reservation(

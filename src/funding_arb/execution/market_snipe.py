@@ -35,6 +35,7 @@ from funding_arb.core.enums import (
 )
 from funding_arb.core.exceptions import (
     AccountFrameInvalidated,
+    FundingRefreshPending,
     GatewayError,
     ReconciliationPendingError,
     StaleMarketDataError,
@@ -52,7 +53,8 @@ INITIAL_BATCH = D("500")
 PROGRESS_ALERT_USDT = D("500")
 MAX_CONCURRENT_MARKET_TASKS = 20
 _UNSENT_LOCAL_ABORT_CODES = frozenset(
-    {"LOCAL_DEPTH_WAIT", "LOCAL_RECONCILIATION_WAIT", "LOCAL_SUBMISSION_ABORT", "LOCAL_FRAME_INVALIDATED"}
+    {"LOCAL_DEPTH_WAIT", "LOCAL_RECONCILIATION_WAIT", "LOCAL_SUBMISSION_ABORT",
+     "LOCAL_FRAME_INVALIDATED", "LOCAL_FUNDING_WAIT"}
 )
 
 
@@ -253,6 +255,7 @@ class MarketTask:
         self.retry_deadline_ns: int | None = None
         self.last_spot_terminal_ns: int | None = None
         self.frame_retries = 0
+        self.funding_retries = 0
         self.depth_retry_until_ns = 0
         self.hedge_ready_ns: int | None = None
         self.active_hedge_ns: int | None = None
@@ -678,7 +681,9 @@ class MarketSnipeEngine:
                     (
                         o
                         for o in reversed(entries)
-                        if not (o.rejected and o.error_code in {"LOCAL_DEPTH_WAIT", "LOCAL_FRAME_INVALIDATED"})
+                        if not (o.rejected and o.error_code in {
+                            "LOCAL_DEPTH_WAIT", "LOCAL_FRAME_INVALIDATED", "LOCAL_FUNDING_WAIT"
+                        })
                     ),
                     None,
                 )
@@ -1743,6 +1748,7 @@ class MarketSnipeEngine:
                     t.last_spot_terminal_ns = None
                 o.timings["frame_retries"] = t.frame_retries
                 t.frame_retries = 0
+                t.funding_retries = 0
                 t.depth_retry_until_ns = 0
                 t.last_wire_ns = sent_ns
                 t.wire_history.append(sent_ns)
@@ -1960,6 +1966,25 @@ class MarketSnipeEngine:
         finally:
             t.next_retry_ts_ms = None
 
+    async def _wait_funding(self, t, exc):
+        # Outside both sampling and admission locks. A stale quote cannot
+        # reset the batch or interrupt hedging of already executed entries.
+        await self._settle_and_release_before_wait(t)
+        if t.control != "run" or t.hedge_failed:
+            return
+        delay = max(t.request.retry_interval_ms, min(30000, 1000 << min(t.funding_retries, 5)))
+        t.funding_retries += 1
+        if t.status != "waiting_funding":
+            logger.info("Market snipe {} waiting for funding: {}", t.task_id, exc)
+        t.status, t.error = "waiting_funding", str(exc)
+        t.next_retry_ts_ms = now_ms() + delay
+        self._notify(t)
+        self._queue("tasks", t, t.payload())
+        try:
+            await self._wait(t, delay)
+        finally:
+            t.next_retry_ts_ms = None
+
     async def _wait_reconciliation(self, t, exc):
         if t.control != "run" or t.hedge_failed:
             return
@@ -2160,6 +2185,7 @@ class MarketSnipeEngine:
         control_version = t.control_version
         try:
             t.patrol_history.clear()
+            t.funding_retries = 0
             t.frame_retries = 0
             t.depth_retry_until_ns = 0
             acquire = getattr(self.risk, "acquire_task", None)
@@ -2182,6 +2208,9 @@ class MarketSnipeEngine:
                 t.current_batch = budget
                 try:
                     admission = await self._admit_batch(t, budget)
+                except FundingRefreshPending as exc:
+                    await self._wait_funding(t, exc)
+                    continue
                 except AccountFrameInvalidated as exc:
                     await self._refresh_before_entry(t, exc)
                     continue
@@ -2214,6 +2243,12 @@ class MarketSnipeEngine:
                         await self._wait_depth(t, exc)
                     continue
                 except GatewayError as exc:
+                    if isinstance(exc, FundingRefreshPending):
+                        if exc.outcome_unknown or t.last_wire_ns != previous_wire:
+                            raise
+                        t.attempts = max(0, t.attempts - 1)
+                        await self._wait_funding(t, exc)
+                        continue
                     if exc.code in _UNSENT_LOCAL_ABORT_CODES and not exc.outcome_unknown:
                         t.attempts = max(0, t.attempts - 1)
                     t.last_capture_ms = now_ms() - started

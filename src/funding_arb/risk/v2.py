@@ -1,6 +1,6 @@
 """Account-level policy and OKX cross-currency projections. Monetary inputs are Decimal."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from decimal import ROUND_CEILING, ROUND_DOWN, Decimal
 from typing import Any
 
@@ -221,6 +221,8 @@ class Frame:
     renewal_cash_credit_usd: Decimal = ZERO
     renewal_borrow_credit_usd: Decimal = ZERO
     renewal_imr_credit_usd: Decimal = ZERO
+    # Market entry cache metadata, independent of the financial projection.
+    funding_valid_until_ms: int | None = field(default=None, compare=False)
 
 
 def with_inflight_reservations(

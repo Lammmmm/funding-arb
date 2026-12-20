@@ -115,6 +115,13 @@ class StaleMarketDataError(ValueError):
     """Known pre-send market-data wait; never evidence that an order was submitted."""
 
 
+class FundingRefreshPending(GatewayError):
+    """An otherwise valid funding sample expired before an entry was sent."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="LOCAL_FUNDING_WAIT", retryable=True)
+
+
 class AccountFrameInvalidated(GatewayError):
     """A known local pre-send rejection after a settled reservation changed the account."""
 

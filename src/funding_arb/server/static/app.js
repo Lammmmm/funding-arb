@@ -5284,7 +5284,7 @@
 
   function marketSnipeTaskCategory(task) {
     if (["completed", "stopped", "draft"].includes(task.status)) return task.status;
-    if (["preparing", "running", "waiting_inventory", "waiting_depth", "waiting_hedge", "waiting_reconcile",
+    if (["preparing", "running", "waiting_inventory", "waiting_depth", "waiting_hedge", "waiting_reconcile", "waiting_funding",
       "pausing", "stopping"].includes(task.status)) return "active";
     return "attention";
   }
@@ -5342,7 +5342,7 @@
     if (!root || state.venue !== "okx" || loadingMarketSnipe) return;
     loadingMarketSnipe = true;
     const labels = {draft:"待启动", preparing:"准备与对账", running:"正在抢币", waiting_inventory:"库存不足，循环重试", waiting_depth:"盘口不足，等待恢复后自动继续",
-      waiting_reconcile:"等待其他任务核对，完成后自动继续", waiting_hedge:"等待永续对冲释放敞口", paused:"已暂停", pausing:"暂停中，完成当前对冲", stopping:"停止中，完成当前对冲",
+      waiting_funding:"等待资金费率更新，核验后自动继续", waiting_reconcile:"等待其他任务平仓或核对，完成后自动继续", waiting_hedge:"等待永续对冲释放敞口", paused:"已暂停", pausing:"暂停中，完成当前对冲", stopping:"停止中，完成当前对冲",
       stopped:"已停止，保留仓位", completed:"目标已完成", error:"异常暂停", reconciling:"需核对订单或仓位"};
     const value = (x) => escapeHtml(x == null ? "—" : String(x));
     try {
