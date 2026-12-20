@@ -2,6 +2,8 @@
 
 from abc import ABC, abstractmethod
 import asyncio
+from collections.abc import Sequence
+from dataclasses import dataclass
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -11,6 +13,7 @@ from typing import TYPE_CHECKING
 from funding_arb.core.enums import (
     ArbAction,
     ArbDirection,
+    Environment,
     InstrumentType,
     LegRole,
     LegType,
@@ -35,6 +38,27 @@ from funding_arb.core.types import (
 
 if TYPE_CHECKING:
     from funding_arb.execution.accumulator import ExposureAccumulator
+
+
+@dataclass(slots=True)
+class PremiumCloseWatchRecord:
+    """Durable Stage-1 preset premium close monitor record."""
+
+    watch_id: str
+    venue: VenueId
+    env: Environment
+    spot_symbol: str
+    perp_symbol: str
+    direction: ArbDirection
+    close_premium_pct: Decimal
+    auto_cleanup: bool = False
+    notional_usdt: Decimal | None = None
+    status: str = "watching"  # "watching" | "triggered" | "cancelled"
+    triggered_task_id: str | None = None
+    stop_reason: str = ""
+    created_ts_ms: int = 0
+    updated_ts_ms: int = 0
+    triggered_ts_ms: int | None = None
 
 
 class BaseStateStore(ABC):
@@ -324,6 +348,27 @@ class SqliteStateStore(BaseStateStore):
 
                 CREATE INDEX IF NOT EXISTS idx_hedge_metrics_ts
                     ON hedge_metrics (taker_submit_ts_ms DESC);
+
+                CREATE TABLE IF NOT EXISTS premium_close_watches (
+                    watch_id TEXT PRIMARY KEY,
+                    venue TEXT NOT NULL,
+                    env TEXT NOT NULL,
+                    spot_symbol TEXT NOT NULL,
+                    perp_symbol TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    close_premium_pct TEXT NOT NULL,
+                    auto_cleanup INTEGER NOT NULL DEFAULT 0,
+                    notional_usdt TEXT,
+                    status TEXT NOT NULL DEFAULT 'watching',
+                    triggered_task_id TEXT,
+                    stop_reason TEXT NOT NULL DEFAULT '',
+                    created_ts_ms INTEGER NOT NULL,
+                    updated_ts_ms INTEGER NOT NULL,
+                    triggered_ts_ms INTEGER
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_pcw_venue_env_status
+                    ON premium_close_watches (venue, env, status, updated_ts_ms DESC);
                 """
             )
             self._migrate_schema(self._conn)
@@ -1743,6 +1788,174 @@ class SqliteStateStore(BaseStateStore):
                 )
                 for r in rows
             ]
+
+    @staticmethod
+    def _row_to_premium_watch(row: tuple) -> PremiumCloseWatchRecord:
+        return PremiumCloseWatchRecord(
+            watch_id=str(row[0]),
+            venue=VenueId(str(row[1])),
+            env=Environment(str(row[2])),
+            spot_symbol=str(row[3]),
+            perp_symbol=str(row[4]),
+            direction=ArbDirection(str(row[5])),
+            close_premium_pct=Decimal(str(row[6])),
+            auto_cleanup=bool(row[7]),
+            notional_usdt=Decimal(str(row[8])) if row[8] not in (None, "") else None,
+            status=str(row[9]),
+            triggered_task_id=str(row[10]) if row[10] not in (None, "") else None,
+            stop_reason=str(row[11] or ""),
+            created_ts_ms=int(row[12]),
+            updated_ts_ms=int(row[13]),
+            triggered_ts_ms=int(row[14]) if row[14] is not None else None,
+        )
+
+    async def save_premium_close_watch(self, rec: PremiumCloseWatchRecord) -> None:
+        ts = now_ms()
+        created = rec.created_ts_ms or ts
+        updated = rec.updated_ts_ms or ts
+        async with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                """
+                INSERT INTO premium_close_watches (
+                    watch_id, venue, env, spot_symbol, perp_symbol, direction,
+                    close_premium_pct, auto_cleanup, notional_usdt, status,
+                    triggered_task_id, stop_reason, created_ts_ms, updated_ts_ms,
+                    triggered_ts_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(watch_id) DO UPDATE SET
+                    close_premium_pct=excluded.close_premium_pct,
+                    auto_cleanup=excluded.auto_cleanup,
+                    notional_usdt=excluded.notional_usdt,
+                    status=excluded.status,
+                    triggered_task_id=excluded.triggered_task_id,
+                    stop_reason=excluded.stop_reason,
+                    updated_ts_ms=excluded.updated_ts_ms,
+                    triggered_ts_ms=excluded.triggered_ts_ms
+                """,
+                (
+                    rec.watch_id,
+                    rec.venue.value,
+                    rec.env.value,
+                    rec.spot_symbol,
+                    rec.perp_symbol,
+                    rec.direction.value,
+                    str(rec.close_premium_pct),
+                    1 if rec.auto_cleanup else 0,
+                    str(rec.notional_usdt) if rec.notional_usdt is not None else None,
+                    rec.status,
+                    rec.triggered_task_id,
+                    rec.stop_reason,
+                    created,
+                    updated,
+                    rec.triggered_ts_ms,
+                ),
+            )
+            conn.commit()
+
+    async def load_premium_close_watch(self, watch_id: str) -> PremiumCloseWatchRecord | None:
+        async with self._lock:
+            row = self._require_conn().execute(
+                """
+                SELECT watch_id, venue, env, spot_symbol, perp_symbol, direction,
+                       close_premium_pct, auto_cleanup, notional_usdt, status,
+                       triggered_task_id, stop_reason, created_ts_ms, updated_ts_ms,
+                       triggered_ts_ms
+                FROM premium_close_watches
+                WHERE watch_id = ?
+                """,
+                (watch_id,),
+            ).fetchone()
+            return self._row_to_premium_watch(row) if row is not None else None
+
+    async def list_premium_close_watches(
+        self,
+        *,
+        venue: VenueId | None = None,
+        env: Environment | None = None,
+        statuses: Sequence[str] | None = None,
+    ) -> list[PremiumCloseWatchRecord]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if venue is not None:
+            clauses.append("venue = ?")
+            params.append(venue.value)
+        if env is not None:
+            clauses.append("env = ?")
+            params.append(env.value)
+        if statuses:
+            placeholders = ", ".join("?" for _ in statuses)
+            clauses.append(f"status IN ({placeholders})")
+            params.extend(statuses)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        async with self._lock:
+            rows = self._require_conn().execute(
+                f"""
+                SELECT watch_id, venue, env, spot_symbol, perp_symbol, direction,
+                       close_premium_pct, auto_cleanup, notional_usdt, status,
+                       triggered_task_id, stop_reason, created_ts_ms, updated_ts_ms,
+                       triggered_ts_ms
+                FROM premium_close_watches
+                {where_sql}
+                ORDER BY updated_ts_ms DESC, created_ts_ms DESC
+                """,
+                tuple(params),
+            ).fetchall()
+            return [self._row_to_premium_watch(r) for r in rows]
+
+    async def update_premium_close_watch(
+        self,
+        watch_id: str,
+        *,
+        close_premium_pct: Decimal | None = None,
+        status: str | None = None,
+        triggered_task_id: str | None = None,
+        stop_reason: str | None = None,
+        triggered_ts_ms: int | None = None,
+        notional_usdt: Decimal | None = None,
+    ) -> PremiumCloseWatchRecord | None:
+        sets: list[str] = ["updated_ts_ms = ?"]
+        params: list[object] = [now_ms()]
+        if close_premium_pct is not None:
+            sets.append("close_premium_pct = ?")
+            params.append(str(close_premium_pct))
+        if status is not None:
+            sets.append("status = ?")
+            params.append(status)
+        if triggered_task_id is not None:
+            sets.append("triggered_task_id = ?")
+            params.append(triggered_task_id)
+        if stop_reason is not None:
+            sets.append("stop_reason = ?")
+            params.append(stop_reason)
+        if triggered_ts_ms is not None:
+            sets.append("triggered_ts_ms = ?")
+            params.append(triggered_ts_ms)
+        if notional_usdt is not None:
+            sets.append("notional_usdt = ?")
+            params.append(str(notional_usdt))
+        params.append(watch_id)
+        async with self._lock:
+            conn = self._require_conn()
+            cur = conn.execute(
+                f"UPDATE premium_close_watches SET {', '.join(sets)} WHERE watch_id = ?",
+                tuple(params),
+            )
+            if cur.rowcount == 0:
+                return None
+            conn.commit()
+            row = conn.execute(
+                """
+                SELECT watch_id, venue, env, spot_symbol, perp_symbol, direction,
+                       close_premium_pct, auto_cleanup, notional_usdt, status,
+                       triggered_task_id, stop_reason, created_ts_ms, updated_ts_ms,
+                       triggered_ts_ms
+                FROM premium_close_watches
+                WHERE watch_id = ?
+                """,
+                (watch_id,),
+            ).fetchone()
+            return self._row_to_premium_watch(row) if row is not None else None
 
     @classmethod
     def read_only(cls, path: Path) -> "SqliteStateStore":

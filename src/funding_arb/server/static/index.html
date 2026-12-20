@@ -382,6 +382,7 @@
             <span class="summary-chip">组合名义规模: <strong id="pf-total-notional" class="mono">--</strong> USDT</span>
             <span class="summary-chip">总净偏差: <strong id="pf-total-delta" class="mono">--</strong> USDT</span>
             <span class="summary-chip">加权净 APR: <strong id="pf-weighted-apr" class="mono">--</strong></span>
+            <span class="summary-chip hidden" id="pf-watch-chip">溢价监测中: <strong id="pf-watch-count" class="mono">0</strong></span>
           </div>
           <button id="btn-refresh-portfolio" class="btn btn-secondary btn-sm" type="button">刷新持仓</button>
         </div>
@@ -1466,7 +1467,7 @@
         <span>%</span>
       </div>
       <div id="pc-estimate" aria-live="polite"></div>
-      <div class="panel-desc">按现货挂单价和永续对冲深度逐批判断。条件不满足时撤单等待，已成交部分继续对冲。估算未计手续费、等待成本和滑点，实际成交可能偏离目标。</div>
+      <div class="panel-desc">未达到目标溢价前仅在后台轻量监测双腿实时盘口，不进入运行中平仓队列、不锁仓位；到达目标后按当下实际配对仓位自动启动平仓并进入实时监控。平仓途中若溢价回落将自动撤单暂停，再次达标继续。估算未计手续费、等待成本和滑点。</div>
       <div class="panel-desc" id="pc-cleanup"></div>
       <div role="alert" class="text-neg" id="pc-error"></div>
       <div class="modal-actions">
@@ -1475,6 +1476,6 @@
       </div>
     </form>
   </dialog>
-  <script src="/static/app.js?v=basis-review-4"></script>
+  <script src="/static/app.js?v=premium-watch-1"></script>
 </body>
 </html>

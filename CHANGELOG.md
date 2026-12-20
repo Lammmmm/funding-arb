@@ -2,6 +2,9 @@
 
 ## 持仓看板溢价平仓
 
+- 预设溢价平仓拆分为两阶段：未到达目标溢价前仅在后台通过公有盘口轻量监测并持久化（`premium_close_watches`），仅在持仓看板显示「监测等待」及当前可执行溢价，不创建平仓任务、不写 `close_audits`、不连接私有 WS、不锁仓位；到达目标后按当下实时配对仓位自动启动平仓任务并进入「运行中与历史任务实时监控」。平仓途中若溢价回落继续按目标溢价撤单暂停、达标恢复。
+- 新增 `GET/POST /api/portfolio/premium-watches`、`PATCH/DELETE /api/portfolio/premium-watches/{watch_id}`，`POST /api/portfolio/close-now` 支持 `replace_premium_watch_id` 一键接替监测单；WebSocket `dashboard_snapshot` 同步推送 `premium_watches`。
+- 修复重启后恢复平仓任务时残留旧「平仓结束时账户复核 / 自动清理未完成」告警的问题：恢复平仓任务时将旧 `close_audits` 重置为只读 `pending`，前端对运行中任务隐藏非 `pending` 的结束复核告警。
 - 「溢价平仓」沿用一键平仓的配对数量校验、分批挂单、对冲、平仓复核及 OKX 零头处理。支持固定目标、修改、取消和一键平仓接替。
 - `POST /api/portfolio/close-now` 可传百分数 `close_premium_pct`。省略时沿用原逻辑，传 `0` 表示零溢价目标。修改使用 `PATCH /api/tasks/{task_id}/close-premium`，取消复用任务停止接口。一键接替须传 `replace_premium_task_id`，旧订单未确认结束时拒绝接替。
 

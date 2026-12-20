@@ -23,6 +23,7 @@
     authToken: localStorage.getItem("funding_arb_dashboard_token") || "",
     targetMode: "notional", // "notional" | "base"
     tasks: [],
+    premiumWatches: [],
     activeTaskCardOrderByVenue: Object.create(null),
     expandedTaskFills: new Set(),
     collapsedTaskBooks: new Set(),
@@ -2136,6 +2137,37 @@
       t.spot_symbol === p.spot_symbol && t.perp_symbol === p.perp_symbol && t.direction === p.direction);
   }
 
+  function premiumWatch(p) {
+    return state.premiumWatches.find((w) => w.status === "watching" &&
+      w.spot_symbol === p.spot_symbol && w.perp_symbol === p.perp_symbol && w.direction === p.direction);
+  }
+
+  function renderPremiumWatches(watches) {
+    state.premiumWatches = Array.isArray(watches) ? watches : [];
+    const activeCount = state.premiumWatches.filter((w) => w.status === "watching").length;
+    const chip = document.getElementById("pf-watch-chip");
+    const countEl = document.getElementById("pf-watch-count");
+    if (chip && countEl) {
+      countEl.textContent = String(activeCount);
+      chip.classList.toggle("hidden", activeCount === 0);
+    }
+    renderPremiumCloses();
+  }
+
+  async function loadPremiumWatches() {
+    const reqVenue = state.venue;
+    const reqSeq = state.venueSwitchSeq;
+    try {
+      const watches = await apiFetch(withVenue("/api/portfolio/premium-watches", reqVenue));
+      if (reqVenue !== state.venue || reqSeq !== state.venueSwitchSeq) return;
+      renderPremiumWatches(watches);
+    } catch (err) {
+      if (reqVenue === state.venue && reqSeq === state.venueSwitchSeq) {
+        showToast(err.message, "error");
+      }
+    }
+  }
+
   function premiumOperator(p) {
     return p.direction === "negative" ? "≥" : "≤";
   }
@@ -2153,22 +2185,27 @@
     return "相比当前参考溢价，预计" + (delta < 0n ? "多付 " : "节省 ") + amount + " U";
   }
 
-  function showPremiumClose(p, task) {
+  function showPremiumClose(p, existing) {
     const venue = state.venue;
+    const watch = existing?.watch_id ? existing : null;
+    const task = !watch && existing?.task_id ? existing : null;
+    const isEdit = Boolean(watch || task);
     const dialog = document.getElementById("premium-close");
     const el = (id) => dialog.querySelector("#pc-" + id);
     const input = el("target");
     const submit = el("submit");
-    el("title").textContent = (task ? "修改平仓溢价" : "溢价平仓") + " · " + p.base_ccy;
+    el("title").textContent = (isEdit ? "修改平仓溢价" : "溢价平仓") + " · " + p.base_ccy;
     el("env").textContent = venue.toUpperCase() + (state.simulated ? " 模拟盘" : " 实盘");
     el("env").className = state.simulated ? "tag tag-pos" : "tag tag-danger";
     el("position").textContent = (p.direction === "negative" ? "反套" : "正套") +
-      " · " + p.arb_notional_usdt + " U · " + (task ? "剩余 " + task.remaining_base_qty : "全平 " + p.recommended_close_qty_base) + " " + p.base_ccy;
+      " · " + p.arb_notional_usdt + " U · " +
+      (task ? "剩余 " + task.remaining_base_qty : "触发时按实仓全平（当前 " + p.recommended_close_qty_base + "）") +
+      " " + p.base_ccy;
     el("condition").textContent = "当合约相对现货溢价 " + premiumOperator(p);
-    el("cleanup").textContent = task ? "" : closeCleanupNote().trim();
+    el("cleanup").textContent = isEdit ? "" : closeCleanupNote().trim();
     el("error").textContent = "";
-    input.value = task?.close_premium_pct ?? "";
-    submit.textContent = task ? "确认修改" : "确认溢价平仓";
+    input.value = existing?.close_premium_pct ?? "";
+    submit.textContent = isEdit ? "确认修改" : "开启溢价监测";
     input.oninput = () => {
       const value = input.value.trim();
       const valid = /^[+-]?\d{1,6}(?:\.\d{1,6})?$/.test(value) && Number(value) > -100;
@@ -2195,17 +2232,37 @@
       event.preventDefault();
       if (form.inert || submit.disabled || venue !== state.venue) return;
       const target = input.value.trim();
-      const url = task ? withVenue("/api/tasks/" + encodeURIComponent(task.task_id) + "/close-premium")
-                       : oneClickCloseUrl("/api/portfolio/close-now");
+      const url = task
+        ? withVenue("/api/tasks/" + encodeURIComponent(task.task_id) + "/close-premium")
+        : watch
+          ? withVenue("/api/portfolio/premium-watches/" + encodeURIComponent(watch.watch_id))
+          : oneClickCloseUrl("/api/portfolio/premium-watches");
+      const body = isEdit
+        ? { close_premium_pct: target }
+        : {
+            spot_symbol: p.spot_symbol,
+            perp_symbol: p.perp_symbol,
+            direction: p.direction,
+            notional_usdt: Number(p.arb_notional_usdt) > 0 ? p.arb_notional_usdt : null,
+            close_premium_pct: target,
+          };
       form.inert = true;
       try {
-        await apiFetch(url, {
-          method: task ? "PATCH" : "POST",
-          body: JSON.stringify({ ...(task ? {} : portfolioClosePayload(p)), close_premium_pct: target }),
+        const res = await apiFetch(url, {
+          method: isEdit ? "PATCH" : "POST",
+          body: JSON.stringify(body),
         });
-        await loadTasks();
+        await Promise.all([loadPremiumWatches(), loadTasks()]);
         dialog.close();
-        showToast(task ? "已修改平仓溢价" : "已创建溢价平仓任务");
+        if (task) {
+          showToast("已修改平仓溢价");
+        } else if (res?.status === "triggered") {
+          showToast("当前溢价已达标，已自动启动平仓任务 " + res.triggered_task_id);
+        } else if (watch) {
+          showToast("已修改监测目标溢价");
+        } else {
+          showToast("已开启预设溢价监测，到位后自动进入平仓");
+        }
       } catch (err) {
         el("error").textContent = err.message;
       } finally {
@@ -2219,16 +2276,50 @@
     document.querySelectorAll("#portfolio-tbody .premium-close-slot").forEach((slot) => {
       const p = slot.pair;
       const task = premiumTask(p);
-      const key = JSON.stringify([task?.task_id, task?.state, task?.close_premium_pct, task?.progress_pct]);
+      const watch = task ? null : premiumWatch(p);
+      const key = JSON.stringify([
+        task?.task_id, task?.state, task?.close_premium_pct, task?.progress_pct,
+        watch?.watch_id, watch?.status, watch?.close_premium_pct,
+        watch?.current_premium_pct, watch?.reason, watch?.last_error,
+      ]);
       const status = slot.querySelector(".pc-state span");
-      if (status) status.title = task?.quote_basis_reason || "";
+      if (status) {
+        status.title = task ? (task.quote_basis_reason || "") : (watch?.last_error || watch?.reason || "");
+      }
       if (slot.dataset.key === key) return;
       slot.dataset.key = key;
-      if (!task) {
+      if (!task && !watch) {
         slot.innerHTML = '<button type="button" class="btn btn-secondary btn-sm">溢价平仓</button>';
         const button = slot.querySelector("button");
         button.disabled = !(Number(p.recommended_close_qty_base) > 0);
         button.onclick = () => showPremiumClose(p, null);
+        return;
+      }
+      if (watch) {
+        const subText = watch.last_error
+          ? "待重试：" + watch.last_error
+          : watch.current_premium_pct != null
+            ? "当前可执行 " + formatSignedPct(watch.current_premium_pct)
+            : (watch.reason || "等待双腿有效盘口");
+        slot.innerHTML = `<div class="pc-state">
+          <span class="pc-watch" title="${escapeHtml(watch.last_error || watch.reason || "")}">
+            监测等待 ${premiumOperator(p)} ${escapeHtml(watch.close_premium_pct)}%
+            <small>${escapeHtml(subText)}</small>
+          </span>
+          <button type="button" class="btn btn-secondary pc-edit">修改</button>
+          <button type="button" class="btn btn-ghost pc-cancel">取消</button>
+        </div>`;
+        slot.querySelector(".pc-edit").onclick = () => showPremiumClose(p, premiumWatch(p));
+        slot.querySelector(".pc-cancel").onclick = async () => {
+          if (!window.confirm("取消 " + p.base_ccy + " 预设溢价监测？当前尚未进入平仓，取消后不会下单。")) return;
+          try {
+            await apiFetch(withVenue("/api/portfolio/premium-watches/" + encodeURIComponent(watch.watch_id)), {
+              method: "DELETE",
+            });
+            await Promise.all([loadPremiumWatches(), loadPortfolio(true)]);
+            showToast("已取消预设溢价监测");
+          } catch (err) { showToast(err.message, "error"); }
+        };
         return;
       }
       const waiting = task.state === "PAUSED_BASIS";
@@ -2601,30 +2692,36 @@
         btn.addEventListener("click", async () => {
           if (reqVenue !== state.venue) return;
           const pair = data.pairs[i];
-          const prior = premiumTask(pair);
+          const priorTask = premiumTask(pair);
+          const priorWatch = priorTask ? null : premiumWatch(pair);
           const spotSymbol = btn.dataset.spot;
           const perpSymbol = btn.dataset.perp;
           const direction = btn.dataset.dir;
           const qty = btn.dataset.qty;
           const dirLabel = direction === "positive" ? "正套" : "反套";
-          if (!state.simulated || prior) {
+          if (!state.simulated || priorTask || priorWatch) {
+            const prefix = priorTask
+              ? "将先停止溢价平仓并重新核对剩余仓位。\n"
+              : priorWatch
+                ? "将先取消预设溢价监测并立即按当前配对仓位平仓。\n"
+                : "";
             const ok = window.confirm(
-              (prior ? "将先停止溢价平仓并重新核对剩余仓位。\n" : "") +
+              prefix +
               `[${state.simulated ? "模拟盘" : "实盘"}一键平仓] 立即平仓 ${spotSymbol} / ${perpSymbol} (${dirLabel} · 数量 ${qty})？\n\n确认后按账户总配对数量挂单平仓，覆盖多笔开仓任务。${closeCleanupNote()}`
             );
             if (!ok) return;
           }
           btn.disabled = true;
           try {
+            const body = { ...portfolioClosePayload(pair) };
+            if (priorTask) body.replace_premium_task_id = priorTask.task_id;
+            else if (priorWatch) body.replace_premium_watch_id = priorWatch.watch_id;
             const snap = await apiFetch(oneClickCloseUrl("/api/portfolio/close-now"), {
               method: "POST",
-              body: JSON.stringify({
-                ...portfolioClosePayload(pair),
-                replace_premium_task_id: prior?.task_id,
-              }),
+              body: JSON.stringify(body),
             });
             showToast(`已启动一键平仓 (${perpSymbol}) · 任务 ${snap.task_id}`);
-            await Promise.all([loadTasks(), loadAccountCapital(true), loadPortfolio(true)]);
+            await Promise.all([loadTasks(), loadPremiumWatches(), loadAccountCapital(true), loadPortfolio(true)]);
           } catch (err) {
             showToast(`一键平仓失败: ${err.message}`, "error");
           } finally {
@@ -3656,7 +3753,7 @@
     const t = p;
     const closeStatus = t.close_verification;
     const autoFlat = closeStatus?.auto_cleanup && closeStatus.status === "flat";
-    const accountNeedsAttention = closeStatus && !["flat", "pending", "ignored_tail"].includes(closeStatus.status);
+    const accountNeedsAttention = !t.is_active && closeStatus && !["flat", "pending", "ignored_tail"].includes(closeStatus.status);
     const showHeaderReason = !autoFlat && Boolean(t.state_reason && t.state_reason !== t.last_error);
     const shortReason =
       showHeaderReason && t.state_reason.length > 48
@@ -3787,7 +3884,8 @@
     const closeCheck = entry.latestClose?.close_verification || t.close_verification;
     const autoPending = closeCheck?.auto_cleanup && closeCheck.status === "pending";
     const autoFlat = t.close_verification?.auto_cleanup && t.close_verification.status === "flat";
-    const closeCheckHtml = closeCheck
+    const showCloseCheck = closeCheck && (!t.is_active || closeCheck.status === "pending");
+    const closeCheckHtml = showCloseCheck
       ? `<div class="inline-alert ${["flat", "ignored_tail", "pending"].includes(closeCheck.status) ? "alert-info" : "alert-danger"}" style="margin-top:8px">
           <strong>${autoPending ? "全平后自动检查并清理零头" : closeCheck.status === "pending" ? "平仓后待复核" : "平仓结束时账户复核"}</strong>
           ${closeCheck.checked_ts_ms ? escapeHtml(new Date(closeCheck.checked_ts_ms).toLocaleString()) : ""}
@@ -4123,6 +4221,9 @@
         if (msg.type === "dashboard_snapshot") {
           if (msg.venue && msg.venue !== state.venue) return;
           updateEnvUi(msg.env, msg.simulated);
+          if (Array.isArray(msg.premium_watches)) {
+            renderPremiumWatches(msg.premium_watches);
+          }
           renderTasks(msg.tasks || []);
         } else if (msg.type === "account_overview") {
           if (msg.venue && msg.venue !== state.venue) return;
@@ -4187,6 +4288,7 @@
     state.expandedTaskFills.clear();
     state.collapsedTaskBooks.clear();
     state.taskFillsCache.clear();
+    renderPremiumWatches([]);
     renderTasks([]);
     document.getElementById("f-task-id").value = "";
     document.getElementById("task-form").dataset.sourceOpenTaskId = "";
@@ -4211,7 +4313,7 @@
 
     connectDashboardWs();
     await loadStatus(v);
-    await Promise.all([loadAccountCapital(true), loadAccountOverview(true), loadPortfolio(true), loadTasks()]);
+    await Promise.all([loadAccountCapital(true), loadAccountOverview(true), loadPortfolio(true), loadTasks(), loadPremiumWatches()]);
     showToast(`已切换至 ${venueLabel()} 单所套利控制台`);
   }
 
@@ -4665,6 +4767,7 @@
       loadAccountOverview(false),
       loadPortfolio(true),
       loadTasks(),
+      loadPremiumWatches(),
       loadV2RiskPolicy(),
       loadV2RiskConfig(),
       loadV2LeveragePlan(),

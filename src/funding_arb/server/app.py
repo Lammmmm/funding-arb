@@ -1,7 +1,7 @@
 """FastAPI application, authentication guard, REST endpoints, and live WebSocket dashboard."""
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
@@ -86,6 +86,7 @@ from funding_arb.server.account_overview import (
 )
 from funding_arb.storage.basis_paper import read_snapshot, snapshot_path
 from funding_arb.server.portfolio import OkxPortfolioService, VenuePortfolioService, _STABLECOINS
+from funding_arb.server.premium_watch import PremiumCloseWatcher
 from funding_arb.server.risk_monitor import AccountRiskMonitor
 from funding_arb.server.reporting import collect_daily_report
 from funding_arb.server.schemas import (
@@ -102,6 +103,8 @@ from funding_arb.server.schemas import (
     PortfolioRebalanceRequest,
     PortfolioRebalanceResponse,
     PortfolioSummaryResponse,
+    PremiumCloseWatchCreateRequest,
+    PremiumCloseWatchResponse,
     PremiumHistoryResponse,
     RiskMonitorToggleRequest,
     SpotBorrowRequest,
@@ -213,6 +216,7 @@ class _DashboardWsHub:
         self._simulated = simulated
         self._push_interval_sec = push_interval_sec
         self._overview_provider = overview_provider
+        self._premium_watches_provider: Callable[[], Awaitable[list[PremiumCloseWatchResponse]]] | None = None
         self._clients: set[WebSocket] = set()
         self._wake_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -223,6 +227,11 @@ class _DashboardWsHub:
         self, provider: Callable[[], tuple[int, dict[str, Any] | None]] | None
     ) -> None:
         self._overview_provider = provider
+
+    def set_premium_watches_provider(
+        self, provider: Callable[[], Awaitable[list[PremiumCloseWatchResponse]]] | None
+    ) -> None:
+        self._premium_watches_provider = provider
 
     def notify_change(self) -> None:
         self._wake_event.set()
@@ -244,6 +253,11 @@ class _DashboardWsHub:
 
     async def build_payload(self) -> dict[str, Any]:
         tasks = await self._supervisor.list_tasks()
+        watches = (
+            await self._premium_watches_provider()
+            if self._premium_watches_provider is not None
+            else []
+        )
         return {
             "type": "dashboard_snapshot",
             "server_ts_ms": now_ms(),
@@ -252,6 +266,7 @@ class _DashboardWsHub:
             "simulated": self._simulated,
             "active_task_count": self._supervisor.active_task_count(),
             "tasks": [t.model_dump() for t in tasks],
+            "premium_watches": [w.model_dump() for w in watches],
         }
 
     async def add_client(self, ws: WebSocket) -> None:
@@ -344,6 +359,7 @@ class _VenueRuntime:
     snipe_tracker: SnipeLatencyTracker
     risk_gate: GlobalCapitalRiskGate
     snipe_engine: BorrowSnipeEngine
+    premium_watcher: PremiumCloseWatcher | None = None
     market_snipe: MarketSnipeEngine | None = None
     overview_stream: AccountOverviewLiveService | None = None
     emergency_closing: bool = False
@@ -553,6 +569,19 @@ def create_app(
         )
         v_supervisor.set_on_event(v_ws_hub.notify_change)
 
+        v_premium_watcher = PremiumCloseWatcher(
+            state_store=v_store,
+            supervisor=v_supervisor,
+            venue=v,
+            server_env=v_env,
+            default_account_mode=v_account_mode,
+            credentials_provider=v_creds_fn,
+            notifier=effective_notifier,
+            emergency_closing_provider=_is_emergency_closing,
+            on_change=v_ws_hub.notify_change,
+        )
+        v_ws_hub.set_premium_watches_provider(v_premium_watcher.list_watches)
+
         async def _launch_snipe_batch(
             snipe_rec: SnipeTaskRecord,
             batch_usdt: Decimal,
@@ -672,6 +701,7 @@ def create_app(
             snipe_tracker=v_snipe_tracker,
             risk_gate=v_risk_gate,
             snipe_engine=v_snipe_engine,
+            premium_watcher=v_premium_watcher,
         )
         rt_holder.append(rt_obj)
         if v == VenueId.OKX:
@@ -808,6 +838,8 @@ def create_app(
             if rt.market_snipe:
                 await rt.market_snipe.initialize()
             await rt.portfolio.start()
+            if rt.premium_watcher is not None:
+                await rt.premium_watcher.start()
             with suppress(Exception):
                 rec_res = await rt.snipe_engine.recover_on_startup()
                 rt.risk_config = rt.snipe_engine.risk_config
@@ -838,6 +870,7 @@ def create_app(
         app_instance.state.default_venue = default_venue
         app_instance.state.supervisor = default_rt.supervisor
         app_instance.state.portfolio = default_rt.portfolio
+        app_instance.state.premium_watcher = default_rt.premium_watcher
         try:
             yield
         finally:
@@ -858,6 +891,9 @@ def create_app(
                 if rt.overview_stream is not None:
                     with suppress(Exception):
                         await rt.overview_stream.stop()
+                if rt.premium_watcher is not None:
+                    with suppress(Exception):
+                        await rt.premium_watcher.stop()
                 with suppress(Exception):
                     await rt.supervisor.shutdown()
                 with suppress(Exception):
@@ -1969,6 +2005,85 @@ def create_app(
         except (ConfigValidationError, PreTradeCheckError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get(
+        "/api/portfolio/premium-watches",
+        response_model=list[PremiumCloseWatchResponse],
+        dependencies=[Depends(require_auth)],
+    )
+    async def list_premium_watches(
+        venue: str | None = Query(default=None),
+        include_inactive: bool = Query(default=False),
+    ) -> list[PremiumCloseWatchResponse]:
+        rt = _resolve_runtime(venue)
+        if rt.premium_watcher is None:
+            return []
+        return await rt.premium_watcher.list_watches(include_inactive=include_inactive)
+
+    @app.post(
+        "/api/portfolio/premium-watches",
+        response_model=PremiumCloseWatchResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def create_premium_watch(
+        payload: PremiumCloseWatchCreateRequest,
+        venue: str | None = Query(default=None),
+        auto_cleanup: bool = Query(default=False),
+    ) -> PremiumCloseWatchResponse:
+        rt = _resolve_runtime(venue)
+        if rt.premium_watcher is None:
+            raise HTTPException(status_code=400, detail="当前交易所暂不支持预设溢价监测")
+        try:
+            watch = await rt.premium_watcher.create_watch(payload, auto_cleanup=auto_cleanup)
+            rt.ws_hub.notify_change()
+            return watch
+        except (TaskConflictError, SymbolConflictError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ConfigValidationError, PreTradeCheckError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.patch(
+        "/api/portfolio/premium-watches/{watch_id}",
+        response_model=PremiumCloseWatchResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def update_premium_watch(
+        watch_id: str,
+        payload: ClosePremiumUpdate,
+        venue: str | None = Query(default=None),
+    ) -> PremiumCloseWatchResponse:
+        rt = _resolve_runtime(venue)
+        if rt.premium_watcher is None:
+            raise HTTPException(status_code=404, detail="预设溢价监测不存在")
+        try:
+            watch = await rt.premium_watcher.update_watch(watch_id, payload.close_premium_pct)
+            rt.ws_hub.notify_change()
+            return watch
+        except TaskNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (TaskConflictError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.delete(
+        "/api/portfolio/premium-watches/{watch_id}",
+        response_model=PremiumCloseWatchResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def cancel_premium_watch(
+        watch_id: str,
+        venue: str | None = Query(default=None),
+    ) -> PremiumCloseWatchResponse:
+        rt = _resolve_runtime(venue)
+        if rt.premium_watcher is None:
+            raise HTTPException(status_code=404, detail="预设溢价监测不存在")
+        try:
+            watch = await rt.premium_watcher.cancel_watch(watch_id)
+            rt.ws_hub.notify_change()
+            return watch
+        except TaskNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (TaskConflictError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @app.post(
         "/api/portfolio/close-now",
         response_model=TaskSnapshotResponse,
@@ -1981,7 +2096,24 @@ def create_app(
     ) -> TaskSnapshotResponse:
         rt = _resolve_runtime(venue)
         try:
-            snap = await rt.supervisor.close_portfolio_position_now(payload, auto_cleanup=auto_cleanup)
+            if payload.replace_premium_watch_id:
+                if rt.premium_watcher is None:
+                    raise TaskConflictError("预设溢价监测不存在，请刷新持仓后重试")
+                snap = await rt.premium_watcher.replace_watch_with_close(
+                    payload.replace_premium_watch_id, payload, auto_cleanup=auto_cleanup
+                )
+            else:
+                if (
+                    rt.premium_watcher is not None
+                    and rt.premium_watcher.find_active_watch(
+                        payload.spot_symbol, payload.perp_symbol, payload.direction
+                    )
+                    is not None
+                ):
+                    raise TaskConflictError("该币种已有预设溢价监测，请刷新持仓后确认接替")
+                snap = await rt.supervisor.close_portfolio_position_now(
+                    payload, auto_cleanup=auto_cleanup
+                )
             rt.ws_hub.notify_change()
             return snap
         except (TaskConflictError, SymbolConflictError) as exc:

@@ -100,6 +100,33 @@ def _symbol_pair_key(spot_symbol: str, perp_symbol: str) -> tuple[str, str]:
     return (spot_symbol.strip().upper(), perp_symbol.strip().upper())
 
 
+def compute_portfolio_close_sizing(
+    notional_usdt: Decimal | None,
+) -> tuple[Decimal, Decimal, Decimal]:
+    """Return (hard_max_unhedged_usdt, single_slice_usdt, hedge_threshold_usdt)."""
+    est_notional = (
+        notional_usdt
+        if notional_usdt is not None and notional_usdt > Decimal("0")
+        else Decimal("1000")
+    )
+    hard_max = min(
+        Decimal("1000"),
+        max(Decimal("150"), (est_notional * Decimal("0.30")).quantize(Decimal("1"))),
+    )
+    single_slice = max(
+        Decimal("50"),
+        min(hard_max, (hard_max / Decimal("3")).quantize(Decimal("1"))),
+    )
+    hedge_threshold = max(
+        Decimal("10"),
+        min(
+            (single_slice * Decimal("0.60")).quantize(Decimal("1")),
+            (hard_max * Decimal("0.45")).quantize(Decimal("1")),
+        ),
+    )
+    return hard_max, single_slice, hedge_threshold
+
+
 def _fill_to_response(task_id: str, fill: FillEvent) -> FillItemResponse:
     notional = fill.fill_qty_base * fill.fill_price
     return FillItemResponse(
@@ -914,6 +941,16 @@ class TaskSupervisor:
                             await created_gw.close()
                         raise
 
+            if cfg.task.action == ArbAction.CLOSE:
+                existing_audit = await self.state_store.load_close_audit(task_id)
+                if existing_audit is not None:
+                    await self.state_store.save_close_audit(
+                        task_id,
+                        scope=str(existing_audit.get("scope") or "task"),
+                        allocations=dict(existing_audit.get("allocations") or {}),
+                        result={"status": "pending", "auto_cleanup": False},
+                    )
+
             try:
                 managed = self._launch_engine_locked(
                     cfg,
@@ -1550,25 +1587,8 @@ class TaskSupervisor:
         for managed in matching:
             await self.stop_task(managed.task_id, reason="portfolio_one_click_close")
 
-        est_notional = (
+        hard_max, single_slice, hedge_threshold = compute_portfolio_close_sizing(
             payload.notional_usdt
-            if payload.notional_usdt is not None and payload.notional_usdt > Decimal("0")
-            else Decimal("1000")
-        )
-        hard_max = min(
-            Decimal("1000"),
-            max(Decimal("150"), (est_notional * Decimal("0.30")).quantize(Decimal("1"))),
-        )
-        single_slice = max(
-            Decimal("50"),
-            min(hard_max, (hard_max / Decimal("3")).quantize(Decimal("1"))),
-        )
-        hedge_threshold = max(
-            Decimal("10"),
-            min(
-                (single_slice * Decimal("0.60")).quantize(Decimal("1")),
-                (hard_max * Decimal("0.45")).quantize(Decimal("1")),
-            ),
         )
         req = TaskCreateRequest(
             env=self.server_env,
@@ -1670,6 +1690,41 @@ class TaskSupervisor:
             closed_perp += sign * used
         opened_spot, opened_perp = acc.net_leg_positions()
         return opened_spot + closed_spot, opened_perp + closed_perp
+
+    def has_active_close_task(self, spot_symbol: str, perp_symbol: str) -> bool:
+        sym_key = _symbol_pair_key(spot_symbol, perp_symbol)
+        return any(
+            m.symbol_key == sym_key and m.config.task.action == ArbAction.CLOSE
+            for m in self._active_tasks.values()
+        )
+
+    async def get_live_close_capacity(
+        self, spot_symbol: str, perp_symbol: str, direction: ArbDirection,
+    ) -> Decimal:
+        spot_sym = spot_symbol.strip().upper()
+        perp_sym = perp_symbol.strip().upper()
+        req = TaskCreateRequest(
+            env=self.server_env,
+            spot_symbol=spot_sym,
+            perp_symbol=perp_sym,
+            direction=direction,
+            action=ArbAction.CLOSE,
+            maker_leg=LegType.SPOT,
+            target_base_qty=Decimal("1"),
+        )
+        cfg = req.to_app_config(
+            resolved_env=self.server_env,
+            state_db_path=self.state_db_path,
+            resolved_task_id="portfolio-capacity-check",
+            venue=self.venue,
+            default_account_mode=self.default_account_mode,
+        )
+        gw = self._create_gateway(cfg.exchange, self._credentials_provider(), AsyncEventBus())
+        try:
+            await gw.connect()
+            return await self._live_close_capacity(cfg, gw)
+        finally:
+            await gw.close()
 
     async def _live_close_positions(
         self, cfg: AppConfig, gw: BaseExchangeGateway,

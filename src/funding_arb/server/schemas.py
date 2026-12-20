@@ -470,17 +470,60 @@ class PortfolioCloseNowRequest(BaseModel):
 
     close_premium_pct: ClosePremiumPct | None = None
     replace_premium_task_id: str | None = Field(default=None, min_length=3, max_length=64)
+    replace_premium_watch_id: str | None = Field(default=None, min_length=3, max_length=64)
 
     @model_validator(mode="after")
     def validate_replacement(self) -> "PortfolioCloseNowRequest":
-        if self.replace_premium_task_id and self.close_premium_pct is not None:
+        if (self.replace_premium_task_id or self.replace_premium_watch_id) and self.close_premium_pct is not None:
             raise ValueError("仅一键平仓可接替溢价平仓任务")
+        if self.replace_premium_task_id and self.replace_premium_watch_id:
+            raise ValueError("接替参数冲突，请刷新持仓后重试")
         return self
 
 
 class ClosePremiumUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     close_premium_pct: ClosePremiumPct
+
+
+class PremiumCloseWatchCreateRequest(BaseModel):
+    """REST payload for Stage-1 preset premium close monitoring."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    spot_symbol: str = Field(min_length=3)
+    perp_symbol: str = Field(min_length=3)
+    direction: ArbDirection
+    close_premium_pct: ClosePremiumPct
+    notional_usdt: SafeDecimal | None = Field(default=None, gt=Decimal("0"))
+
+
+class PremiumCloseWatchResponse(BaseModel):
+    """API/WebSocket representation of a Stage-1 preset premium close watch."""
+
+    watch_id: str
+    venue: str
+    env: str
+    spot_symbol: str
+    perp_symbol: str
+    symbol_base: str
+    direction: str
+    close_premium_pct: str
+    auto_cleanup: bool
+    notional_usdt: str | None = None
+    status: str
+    triggered_task_id: str | None = None
+    stop_reason: str = ""
+    created_ts_ms: int
+    updated_ts_ms: int
+    triggered_ts_ms: int | None = None
+    last_checked_ts_ms: int | None = None
+    current_premium_pct: str | None = None
+    spot_price: str | None = None
+    perp_bid: str | None = None
+    perp_ask: str | None = None
+    reason: str = ""
+    last_error: str | None = None
 
 
 class CleanupRequest(BaseModel):
