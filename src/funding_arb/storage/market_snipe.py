@@ -1,6 +1,7 @@
 """Durable market-sniping intents. SQLite work never runs on the trading event loop."""
 
 import asyncio
+import heapq
 import json
 import sqlite3
 import threading
@@ -105,8 +106,8 @@ class MarketSnipeStore:
                 else:
                     db.execute(f"INSERT OR IGNORE INTO {name} VALUES (?,?,?)", (task_id, key, encoded))
 
-    async def load(self):
-        return await asyncio.to_thread(self._load)
+    async def load(self, *, recovery=False):
+        return await asyncio.to_thread(self._load, recovery)
 
     async def save_control_alert(self, task_id, task_payload, event_id, alert_payload):
         encoded_task = json.dumps(task_payload, default=str, ensure_ascii=False)
@@ -227,14 +228,45 @@ class MarketSnipeStore:
                 (task_id, milestone),
             )
 
-    def _load(self):
-        with self._lock, sqlite3.connect(self.path, timeout=5) as db:
+    def _load(self, recovery=False):
+        with self._lock, closing(sqlite3.connect(self.path, timeout=5)) as db:
+            db.execute("BEGIN")
             rows = {
                 name: [
                     json.loads(r[0]) for r in db.execute(f"SELECT payload FROM market_snipe_{name}")
                 ]
-                for name in ("tasks", "orders", "fills")
+                for name in ("tasks", "fills")
             }
+            rows["orders"] = []
+            # Keep the full audit on disk. Hundreds of thousands of definitive
+            # zero-fill rejections otherwise pin asyncio events and callbacks
+            # in every generation of the trading process's garbage collector.
+            filled = {r["fill"]["client_order_id"] for r in rows["fills"]} if recovery else set()
+            recent = {}
+            archived = {}
+            for (payload,) in db.execute("SELECT payload FROM market_snipe_orders"):
+                row = json.loads(payload)
+                if (recovery and row.get("rejected") is True and row.get("unknown") is False
+                        and row.get("state") is None and not row.get("reconciliation")
+                        and row["request"]["side"] == "sell"
+                        and row["request"]["client_order_id"] not in filled
+                        and row.get("error_code", "51008") == "51008"
+                        and "OKX API error [51008]" in row.get("error", "")):
+                    tid = row["task_id"]
+                    cid = row["request"]["client_order_id"]
+                    seq = int(cid[21:], 16)
+                    heap = recent.setdefault(tid, [])
+                    heapq.heappush(heap, (row["sent_ts_ms"], seq, cid, row))
+                    if len(heap) > 128:
+                        _, older_seq, _, _ = heapq.heappop(heap)
+                        count, largest = archived.get(tid, (0, 0))
+                        archived[tid] = (count + 1, max(largest, older_seq))
+                else:
+                    rows["orders"].append(row)
+            for heap in recent.values():
+                rows["orders"].extend(item[-1] for item in sorted(heap))
+            if recovery:
+                rows["archived_rejections"] = archived
             rows["alerts"] = [
                 dict(task_id=r[0], milestone=r[1], sent=bool(r[2]))
                 for r in db.execute("SELECT task_id,milestone,sent FROM market_snipe_alerts")

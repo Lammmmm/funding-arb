@@ -550,12 +550,17 @@ class PositionRiskManager:
     def _matches_market_hedge(self, rep: ManagedPositionReport, hedge: PendingMarketHedge) -> bool:
         # Never defer external exposure, a shrinking leg, forced repayment or a margin breach.
         return (
-            rep.exit_signal == "emergency_exposure" and rep.net_delta_base < _ZERO
+            rep.exit_signal == "emergency_exposure" and rep.net_delta_base != _ZERO
             and not rep.passive_reduction_detected and not rep.forced_repay_risk
             and rep.margin_ratio is not None and rep.margin_ratio >= self.risk_config.min_margin_ratio
             and rep.mark_price > _ZERO
             and abs(hedge.baseline_delta * rep.mark_price) <= _ABNORMAL_DELTA_USDT
-            and rep.spot_net_base == hedge.spot_base and rep.perp_base == hedge.perp_base
+            # The two REST endpoints are independent. Both legs must have
+            # actually existed in this task's short, fill-backed history.
+            and (rep.spot_net_base == hedge.spot_base
+                 or any(rep.spot_net_base == s for s, _ in hedge.previous_legs))
+            and (rep.perp_base == hedge.perp_base
+                 or any(rep.perp_base == p for _, p in hedge.previous_legs))
             and rep.base_ccy not in self._unresolved_blocks
         )
 
@@ -569,37 +574,59 @@ class PositionRiskManager:
         """Wait only in the patrol. Share a fresh account read across all affected coins."""
         deadline = min(h.deadline_ns for h in candidates.values())
         try:
-            quiet_since = None
+            # A new batch can fill *during* verification. Re-read only for
+            # newly proven progress, never extending the first hedge deadline.
+            observed = candidates.copy()
             while True:
-                live = self._pending_hedges()
-                now = time.monotonic_ns()
-                if any(c in live and live[c].task_id == h.task_id for c, h in candidates.items()):
-                    quiet_since = None
-                else:
-                    # Consecutive hedges can briefly be flat between two fills.
-                    quiet_since = quiet_since or now
-                    if now - quiet_since >= 60_000_000:
+                quiet_since = None
+                while True:
+                    live = self._pending_hedges()
+                    now = time.monotonic_ns()
+                    if any(c in live and live[c].active and live[c].task_id == h.task_id
+                           for c, h in candidates.items()):
+                        quiet_since = None
+                    else:
+                        # Consecutive hedges can briefly be flat between two fills.
+                        quiet_since = quiet_since or now
+                        if now - quiet_since >= 60_000_000:
+                            break
+                    if now >= deadline:
+                        # A stalled sibling must not pause coins that have already settled.
+                        # Recheck the account once, retaining every unresolved signal.
                         break
-                if now >= deadline:
-                    # A stalled sibling must not pause coins that have already settled.
-                    # Recheck the account once, retaining every unresolved signal.
-                    break
-                await asyncio.sleep(min(0.02, (deadline - now) / 1_000_000_000))
-            # A stale first sample may outlive the hedge while auxiliary PnL is fetched.
-            # Missing or failed reads must keep the original emergency signal.
-            async with asyncio.timeout(1):
-                (health, balances), positions = await asyncio.gather(
-                    gw.get_account_health_and_balances(), gw.get_all_swap_positions()
+                    await asyncio.sleep(min(0.02, (deadline - now) / 1_000_000_000))
+                # A stale first sample may outlive the hedge while auxiliary PnL is fetched.
+                # Missing or failed reads must keep the original emergency signal.
+                async with asyncio.timeout(1):
+                    (health, balances), positions = await asyncio.gather(
+                        gw.get_account_health_and_balances(), gw.get_all_swap_positions()
+                    )
+                    risk_fn = getattr(gw, "get_account_risk_state", None)
+                    risk = await risk_fn() if callable(risk_fn) else {}
+                if (not self._known_risk_state(risk) or health.margin_ratio is None
+                        or health.margin_ratio < self.risk_config.min_margin_ratio):
+                    return {}, {}
+                fresh = self.evaluate_positions(
+                    health=health, balances=balances, swap_positions=positions, risk_state=risk,
+                    managed_ccys=set(candidates), **inputs,
                 )
-                risk_fn = getattr(gw, "get_account_risk_state", None)
-                risk = await risk_fn() if callable(risk_fn) else {}
-            if (not self._known_risk_state(risk) or health.margin_ratio is None
-                    or health.margin_ratio < self.risk_config.min_margin_ratio):
-                return {}, {}
-            fresh = self.evaluate_positions(
-                health=health, balances=balances, swap_positions=positions, risk_state=risk,
-                managed_ccys=set(candidates), **inputs,
-            )
+                signals = [r for r in fresh if r.exit_signal]
+                if (not signals or time.monotonic_ns() >= deadline
+                        or {r.base_ccy for r in fresh} != set(candidates)):
+                    break
+                latest = self._pending_hedges()
+                progressed = {}
+                for report in signals:
+                    ccy = report.base_ccy
+                    prev, current = observed[ccy], latest.get(ccy)
+                    if (current is None or current.task_id != prev.task_id
+                            or current.spot_base >= prev.spot_base
+                            or not self._matches_market_hedge(report, current)):
+                        break
+                    progressed[ccy] = current
+                if len(progressed) != len(signals):
+                    break
+                observed.update(progressed)
             return {r.base_ccy: r for r in fresh
                     if r.exit_signal or (not r.forced_repay_risk and r.mark_price > _ZERO
                                          and r.base_ccy in balances)}, risk
@@ -691,9 +718,12 @@ class PositionRiskManager:
                 managed_ccys=managed_ccys,
             )
 
+            # A fill may reach the local WS after both REST calls, while
+            # auxiliary data is loading. Never use it to waive a fresh read.
+            latest = self._hedge_snapshot() if self._known_risk_state(risk_state) else {}
             candidates = {}
             for rep in reports:
-                for snapshot in (before, after):
+                for snapshot in (before, after, latest):
                     hedge = snapshot.get(rep.base_ccy)
                     if hedge and self._matches_market_hedge(rep, hedge):
                         candidates[rep.base_ccy] = hedge
@@ -716,6 +746,8 @@ class PositionRiskManager:
                         if latest_risk:
                             # Keep newly observed forced-repayment alerts through verification.
                             risk_state = latest_risk
+                    if ccy in checked and checked[ccy].exit_signal is None:
+                        logger.info("Market hedge patrol verified settled legs: {}", ccy)
                     rep = checked.get(ccy, rep)
                 action_taken = self._action_taken_by_ccy.get(ccy, "")
 

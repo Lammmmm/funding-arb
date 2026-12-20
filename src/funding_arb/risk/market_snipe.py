@@ -64,6 +64,8 @@ class MarketSnipeRisk:
         self._admission_lock = asyncio.Lock()
         self._sample_lock = asyncio.Lock()
         self._sampling_owner = None
+        self._account_generation = 0
+        self._adjusting_leverage = False
         self._tasks = {}
 
     def _cfg(self):
@@ -114,6 +116,7 @@ class MarketSnipeRisk:
         return cap_usdt
 
     def _invalidate_frames(self, owner):
+        self._account_generation += 1
         # A missing frame alone is not evidence of a concurrent settlement.
         self._invalidated.update(key for key in self._frames if key != owner)
         self._frames.clear()
@@ -216,8 +219,8 @@ class MarketSnipeRisk:
     async def prepare_retry(self, t, remaining_ms: int):
         """Refresh an idle frame before it crosses its TTL during a known wait.
 
-        No validity window is extended. Sampling still uses the same account
-        fence, revision/watermark checks and unsettled-order protection.
+        No validity window is extended. Only a clean periodic refresh can
+        overlap another currency's inventory probes.
         """
         ok, unpacked = self._is_hot_frame_valid(t, allow_stale_collected_idle=True)
         if not ok or t.task_id not in self._fitted_tasks:
@@ -227,7 +230,14 @@ class MarketSnipeRisk:
             return
         horizon = now_ms() + max(0, remaining_ms) + FRAME_PRE_SEND_HEADROOM_MS
         if horizon > min(collected + IDLE_REFRESH_MS, f.ts_ms + 20000):
-            f, _, _ = await self._frame(t, force=True)
+            # Don't queue multiple speculative refreshes behind a slow GET.
+            # prepare() and authorize() still enforce both original limits.
+            if (self._sample_lock.locked()
+                    and now_ms() + max(0, remaining_ms) < min(
+                        collected + IDLE_REFRESH_MS, f.ts_ms + 20000 - FRAME_PRE_SEND_HEADROOM_MS
+                    )):
+                return
+            f, _, _ = await self._frame(t, force=True, periodic=True)
             t.entry_fee_rate = max(ZERO, next(c for c in f.coins if c.symbol == t.ccy).fee)
 
     async def prepare(self, t):
@@ -242,7 +252,7 @@ class MarketSnipeRisk:
                 now - collected > IDLE_REFRESH_MS
                 or now - f.ts_ms > 20000 - FRAME_PRE_SEND_HEADROOM_MS
             ):
-                f, usd, _ = await self._frame(t, force=True)
+                f, usd, _ = await self._frame(t, force=True, periodic=True)
                 target = next(c for c in f.coins if c.symbol == t.ccy)
                 t.entry_fee_rate = max(ZERO, target.fee)
             return
@@ -328,13 +338,18 @@ class MarketSnipeRisk:
                         f"优化后 availEq 允许={plan.avail_margin_max_open_after_plan_usd:.2f} USD）"
                     )
             t.set_phase(f"智能匹配全仓杠杆 ({t.ccy})")
-            result = await apply_portfolio_leverage_plan(
-                t.gw,
-                plan,
-                allow_increase=callable(setter_bi),
-                allow_decrease=True,
-                require_target_step_down=True,
-            )
+            self._adjusting_leverage = True
+            try:
+                result = await apply_portfolio_leverage_plan(
+                    t.gw,
+                    plan,
+                    allow_increase=callable(setter_bi),
+                    allow_decrease=True,
+                    require_target_step_down=True,
+                )
+            finally:
+                self._adjusting_leverage = False
+                self._account_generation += 1
             if result["applied"]:
                 existing_changes = list(
                     (t.rates.get("leverage_adjustment") or {}).get("changes") or []
@@ -361,7 +376,28 @@ class MarketSnipeRisk:
                 return
             await asyncio.sleep(0.02)
 
-    async def _frame(self, t, *, force: bool = False):
+    def _quiet_versions(self):
+        """Unfilled inventory rejections leave these account versions unchanged."""
+        if self._adjusting_leverage:
+            return None
+        versions = {}
+        for key, task in self._tasks.items():
+            if (task.pending or task.acc.in_flight_hedge_qty_base or task.hedge_failed
+                    or self.has_unsettled_burst_fills(task)):
+                return None
+            versions[key] = (task, task.activity_version, task.control_version)
+        return self._account_generation, versions
+
+    async def _settled_versions(self):
+        # A concurrent 51008 reply normally settles within a few tens of ms.
+        # Never accept the sample with an unresolved order at either boundary.
+        for _ in range(10):
+            if not any(t.pending for t in self._tasks.values()):
+                break
+            await asyncio.sleep(0.01)
+        return self._quiet_versions()
+
+    async def _frame(self, t, *, force: bool = False, periodic: bool = False):
         if not force:
             ok, unpacked = self._is_hot_frame_valid(t)
             if ok:
@@ -375,6 +411,25 @@ class MarketSnipeRisk:
                 t.timings["sample_lock_ms"] = t.timings.get("sample_lock_ms", 0) + (
                     time.monotonic_ns() - lock_started_ns
                 ) // 1_000_000
+            # Keep samples serialized, but do not fence healthy siblings for a
+            # slow periodic GET. Only publish if all legs are still settled,
+            # task identities and fills are unchanged and no capital was freed.
+            # A conflict restarts under the exclusive startup fence below.
+            if (periodic and force and t.task_id in self._fitted_tasks
+                    and self._tasks.get(t.task_id) is t
+                    and self._is_hot_frame_valid(t, allow_stale_collected_idle=True)[0]):
+                versions = await self._settled_versions()
+                if versions is not None:
+                    released = self._ledger_watermark()[1]
+                    self._frames.pop(t.task_id, None)
+                    frame = await self._collect_frame(t)
+                    if (versions == self._quiet_versions()
+                            and released == self._ledger_watermark()[1]
+                            and self._is_hot_frame_valid(t)[0]):
+                        return frame
+                    self._frames.pop(t.task_id, None)
+                    if hasattr(t, "timings"):
+                        t.timings["sample_conflicts"] = t.timings.get("sample_conflicts", 0) + 1
             self._sampling_owner = t.task_id
             try:
                 deadline = now_ms() + 15000

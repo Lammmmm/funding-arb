@@ -153,7 +153,7 @@ class MarketOrder:
     error_code: str = ""
     timings: dict[str, int] = field(default_factory=dict)
     reconciliation: dict = field(default_factory=dict)
-    terminal_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    _terminal_event: asyncio.Event | None = field(default=None, init=False, repr=False, compare=False)
     _on_change: Any = field(default=None, repr=False, compare=False)
 
     def __setattr__(self, name, value):
@@ -162,6 +162,12 @@ class MarketOrder:
             callback = getattr(self, '_on_change', None)
             if callback is not None:
                 callback(self)
+
+    @property
+    def terminal_event(self):
+        if self._terminal_event is None:
+            self._terminal_event = asyncio.Event()
+        return self._terminal_event
 
     @property
     def pending(self):
@@ -216,6 +222,7 @@ class MarketTask:
         self._deep_book_fetches: dict = {}
         self.rates: dict = {}
         self.orders: dict[str, MarketOrder] = {}
+        self._durable_misses: deque[str] = deque()
         self._pending_orders: dict[str, MarketOrder] = {}
         self._unaudited_orders: dict[str, MarketOrder] = {}
         self._accepted_ids: set[str] = set()
@@ -249,6 +256,8 @@ class MarketTask:
         self.depth_retry_until_ns = 0
         self.hedge_ready_ns: int | None = None
         self.active_hedge_ns: int | None = None
+        # REST balance and position reads can land on different fills of a burst.
+        self.patrol_history: deque[tuple[int, Decimal, Decimal]] = deque(maxlen=128)
         self.wire_history: deque = deque()
         self.timings: dict[str, int | str] = {}
         self.request_timings: dict[str, int] = {}
@@ -296,6 +305,22 @@ class MarketTask:
         for order in self.orders.values():
             self.track_order(order)
         self._indexed_order_count = len(self.orders)
+
+    def archive_miss(self, cid):
+        """Bound resident inventory misses only after their rejection is durable."""
+        order = self.orders.get(cid)
+        if not order or order.error_code != "51008" or not order.rejected or order.unknown:
+            return
+        self._durable_misses.append(cid)
+        if len(self._durable_misses) > 256:
+            old = self._durable_misses.popleft()
+            item = self.orders.get(old)
+            if (item and item.rejected and not item.unknown and item.state is None
+                    and item.request.side == OrderSide.SELL and not item.reconciliation
+                    and not item.real_fills and not item.audit_queued and item.error_code == "51008"):
+                self._ensure_order_indexes()
+                del self.orders[old]
+                self._indexed_order_count = len(self.orders)
 
     def _ensure_order_indexes(self):
         # Compatibility for bulk imports. Production inserts use track_order.
@@ -478,28 +503,43 @@ class MarketSnipeEngine:
         self._reconciliation_locks: dict[str, asyncio.Lock] = {}
 
     def patrol_hedges(self) -> dict[str, PendingMarketHedge]:
-        """Only a live, fill-backed hedge can justify a bounded account recheck."""
+        """Expose exact leg values while a hedge is active or just settled."""
         result = {}
+        now = time.monotonic_ns()
+        window = min(2000, self.confirmation_timeout_ms) * 1_000_000
         for t in self.tasks.values():
             if (not t.runner or t.runner.done() or t.control != "run" or t.hedge_failed
                     or t.baseline_spot is None or t.baseline_perp is None
-                    or t.acc.confirmed_net_exposure_base >= ZERO or t.spot_notional <= ZERO):
+                    or t.spot_notional <= ZERO):
                 continue
             # Keep the original trigger across the handoff to the HTTP/WS confirmation.
             # A later batch cannot extend the window of an earlier unfilled hedge.
             started = t.active_hedge_ns or t.hedge_ready_ns
-            if (started is None or t.acc.has_unknown_in_flight()
-                    or any(o.error for o in t.pending)):
+            if t.acc.has_unknown_in_flight() or any(o.error for o in t.pending):
                 continue
-            deadline = started + min(2000, self.confirmation_timeout_ms) * 1_000_000
-            if time.monotonic_ns() >= deadline:
+            history = tuple((s, p) for stamp, s, p in t.patrol_history if stamp + window > now)
+            active = started is not None and t.acc.confirmed_net_exposure_base < ZERO
+            if not active and (not history or t.acc.gross_taker_filled_base <= ZERO):
                 continue
+            deadline = started + window if active else t.patrol_history[-1][0] + window
+            if now >= deadline:
+                continue
+            spot = t.baseline_spot - t.reconciled_interest_base
             result[t.ccy] = PendingMarketHedge(
-                t.task_id, t.baseline_spot + t.acc._maker_signed_base,
+                t.task_id, spot + t.acc._maker_signed_base,
                 t.baseline_perp + t.acc._taker_signed_base,
-                t.baseline_spot + t.baseline_perp, deadline,
+                spot + t.baseline_perp, deadline, history, active,
             )
         return result
+
+    def _remember_leg_change(self, t, previous):
+        if (self._initialized and t.baseline_spot is not None and t.baseline_perp is not None
+                and previous != (t.acc._maker_signed_base, t.acc._taker_signed_base)):
+            t.patrol_history.append((
+                time.monotonic_ns(),
+                t.baseline_spot - t.reconciled_interest_base + previous[0],
+                t.baseline_perp + previous[1],
+            ))
 
     @property
     def reconcile_blocked(self):
@@ -539,7 +579,7 @@ class MarketSnipeEngine:
         if self._initialized:
             return
         await self.store.initialize()
-        rows = await self.store.load()
+        rows = await self.store.load(recovery=True)
         for row in rows["tasks"]:
             task = MarketTask(MarketSnipeRequest.model_validate(row["request"]))
             task.task_id = row["task_id"]
@@ -616,7 +656,9 @@ class MarketSnipeEngine:
                 (o for o in t.orders.values() if o.request.side == OrderSide.SELL),
                 key=lambda o: (o.sent_ts_ms, int(o.request.client_order_id.rsplit("s", 1)[-1], 16)),
             )
-            t.attempts = sum(
+            archived, largest = rows["archived_rejections"].get(t.task_id, (0, 0))
+            t.sequence = max(t.sequence, largest)
+            t.attempts = archived + sum(
                 1
                 for o in entries
                 if not (
@@ -1126,6 +1168,9 @@ class MarketSnipeEngine:
                             row_payload = current.payload()
                         records.append((row_table, row_tid, row_payload, row_key))
                     await self.store.put_many(records)
+                    for row_table, row_tid, row_payload, row_key in records:
+                        if row_table == "orders" and row_payload.get("error_code") == "51008":
+                            self.tasks[row_tid].archive_miss(row_key)
             except Exception as exc:
                 for failed_tid in {row[1] for row in batch}:
                     t = self.tasks[failed_tid]
@@ -1201,7 +1246,9 @@ class MarketSnipeEngine:
                     t.last_spot_terminal_ns = time.monotonic_ns()
         role = LegRole.MAKER if o.request.side == OrderSide.SELL else LegRole.TAKER
         leg = LegType.SPOT if role == LegRole.MAKER else LegType.PERP
+        previous = (t.acc._maker_signed_base, t.acc._taker_signed_base)
         t.acc.apply_order_snapshot(o.state, leg_type=leg, leg_role=role)
+        self._remember_leg_change(t, previous)
         self._schedule_progress_alert(t)
         self._execution_guard(t, o, state.avg_fill_price)
         if role == LegRole.TAKER and state.status.is_terminal:
@@ -1232,8 +1279,10 @@ class MarketSnipeEngine:
             leg_role=role,
             leg_type=LegType.SPOT if role == LegRole.MAKER else LegType.PERP,
         )
+        previous = (t.acc._maker_signed_base, t.acc._taker_signed_base)
         is_new = t.acc.record_fill(fill)
         if is_new:
+            self._remember_leg_change(t, previous)
             if self._initialized:
                 o.timings.setdefault('first_fill_seen_ts_ms', now_ms())
             o.real_fills[fill.dedup_key] = fill
@@ -1611,6 +1660,7 @@ class MarketSnipeEngine:
             'admission_ms', 'risk_prepare_ms', 'risk_admit_ms',
             'account_sample_ms', 'book_read_ms', 'book_rest_requests',
             'sample_lock_ms', 'sibling_wait_ms',
+            'sample_conflicts',
         ) if key in t.timings})
         o.timings['intent_persist_ms'] = (time.monotonic_ns() - intent_started_ns) // 1_000_000
         o.timings['intent_durable_ts_ms'] = now_ms()
@@ -1940,6 +1990,7 @@ class MarketSnipeEngine:
         t.timings['book_rest_requests'] = 0
         t.timings['account_sample_ms'] = 0
         t.timings['sample_lock_ms'] = 0
+        t.timings['sample_conflicts'] = 0
         t.request_timings = {'rest_requests': 0}
         request_timings.set(t.request_timings)
         wait_entry = getattr(self.risk, "wait_entry", None)
@@ -2108,6 +2159,7 @@ class MarketSnipeEngine:
         dust_candidate, tail_batch = False, False
         control_version = t.control_version
         try:
+            t.patrol_history.clear()
             t.frame_retries = 0
             t.depth_retry_until_ns = 0
             acquire = getattr(self.risk, "acquire_task", None)

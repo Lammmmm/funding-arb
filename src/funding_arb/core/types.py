@@ -465,6 +465,8 @@ class PendingMarketHedge:
     perp_base: Decimal
     baseline_delta: Decimal
     deadline_ns: int
+    previous_legs: tuple[tuple[Decimal, Decimal], ...] = ()
+    active: bool = True
 
 
 @dataclass(frozen=True, slots=True)
