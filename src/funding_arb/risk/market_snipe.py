@@ -20,6 +20,7 @@ from funding_arb.core.exceptions import (
     StaleMarketDataError,
 )
 from funding_arb.core.precision import base_qty_to_exchange_size, truncate_to_step
+from funding_arb.core.snipe_batches import BatchLimits
 from funding_arb.core.types import now_ms
 from funding_arb.risk.admission import Simulation, assess
 from funding_arb.risk.ledger import AdmissionDenied, ReleasedFrame
@@ -27,7 +28,7 @@ from funding_arb.risk.leverage_engine import (
     apply_portfolio_leverage_plan,
     plan_portfolio_leverage,
 )
-from funding_arb.risk.okx_v2 import read_frame
+from funding_arb.risk.okx_v2 import public_snipe_limits, read_frame
 from funding_arb.risk.v2 import CloseActivity, Evaluator
 
 D = Decimal
@@ -45,6 +46,24 @@ def _fmt_plain_decimal(val: Decimal) -> str:
     if val == ZERO:
         return "0"
     return format(val.normalize(), "f")
+
+
+def _batch_limits(step_usd, minimum_usd, cap_usd, usd):
+    if cap_usd is None:
+        return BatchLimits()
+    if cap_usd <= ZERO or usd <= ZERO:
+        raise AdmissionDenied("交易所单笔交易限额或汇率无效")
+    step = (step_usd or ZERO) / usd
+    cap = cap_usd / usd
+    if step > ZERO:
+        cap = min(cap, truncate_to_step(cap, step))
+        if cap <= ZERO:
+            raise AdmissionDenied("交易所单笔限额低于双腿最小下单步长，未发送订单")
+    return BatchLimits(cap, step, minimum_usd / usd)
+
+
+async def preview_batch_limits(gateway, ccy):
+    return _batch_limits(*await public_snipe_limits(gateway, ccy))
 
 
 class MarketSnipeRisk:
@@ -119,22 +138,20 @@ class MarketSnipeRisk:
                 out[other.ccy.upper()] = max(out.get(other.ccy.upper(), ZERO), rem_base)
         return out
 
-    def order_size_cap_usdt(self, t) -> Decimal | None:
-        """Return single-order exchange notional cap in USDT so oversized batches auto-split."""
+    def batch_limits(self, t) -> BatchLimits:
         cached = self._frames.get(t.task_id)
-        if not cached:
-            return None
-        f, usd = cached[0], cached[1]
-        cap_usd = f.order_size_cap_usd
-        if cap_usd is None or cap_usd <= ZERO or usd <= ZERO:
-            return None
-        cap_usdt = cap_usd / usd
-        if f.step_usd and f.step_usd > ZERO:
-            step_usdt = f.step_usd / usd
-            floored = truncate_to_step(cap_usdt, step_usdt)
-            if floored > ZERO:
-                return floored
-        return cap_usdt
+        return self._frame_limits(*cached[:2]) if cached else BatchLimits()
+
+    def order_size_cap_usdt(self, t) -> Decimal | None:
+        return self.batch_limits(t).cap
+
+    @staticmethod
+    def _frame_limits(f, usd):
+        return _batch_limits(f.step_usd, getattr(f, "minimum_usd", ZERO), f.order_size_cap_usd, usd)
+
+    @classmethod
+    def _frame_order_cap(cls, f, usd):
+        return cls._frame_limits(f, usd).cap
 
     def _invalidate_frames(self, owner):
         self._account_generation += 1
@@ -800,6 +817,20 @@ class MarketSnipeRisk:
             )
             return report
 
+    @staticmethod
+    def _check_order_limit(frame, usd, budget, *, refreshed):
+        limit = frame.order_size_cap_usd
+        if limit is None:
+            limit = frame.exchange_cap
+        if usd <= ZERO or limit <= ZERO:
+            raise AdmissionDenied("交易所单笔交易限额或汇率无效，未发送订单")
+        if budget * usd > limit:
+            if refreshed and frame.order_size_cap_usd is not None:
+                raise AccountFrameInvalidated("单笔限额已更新，按新上限重新拆批，未发送订单")
+            raise AdmissionDenied(
+                f"本批 {budget} USDT 超过交易所单笔交易限额 {limit / usd} USDT，未发送订单"
+            )
+
     async def authorize(self, t, batch_usdt, unhedged_usdt, spot_price, perp_price):
         del unhedged_usdt
         if self.ledger is None:
@@ -818,10 +849,11 @@ class MarketSnipeRisk:
         if net_basis < -cfg.basis_alert_adverse_pct * D("100"):
             raise AdmissionDenied("跨腿基差超过全局不利基差限制")
 
+        previous = self._frames.get(t.task_id)
         f, usd, baseline_spot = await self._frame(t)
-        order_limit = f.order_size_cap_usd if f.order_size_cap_usd is not None else f.exchange_cap
-        if batch_usdt * usd > order_limit:
-            raise AdmissionDenied("本批超过交易所单笔交易限额")
+        self._check_order_limit(
+            f, usd, batch_usdt, refreshed=previous is not self._frames.get(t.task_id)
+        )
 
         admitted = await self._admit_with_frame(
             t,
@@ -845,6 +877,7 @@ class MarketSnipeRisk:
             await asyncio.sleep(0.02)
         f = await self._fit_leverage(t, f, usd, spot_price=spot_price)
         f, usd, baseline_spot = await self._frame(t, force=True)
+        self._check_order_limit(f, usd, batch_usdt, refreshed=True)
         return await self._admit_with_frame(
             t,
             f,
@@ -921,9 +954,13 @@ class MarketSnipeRisk:
         ):
             maximum = ZERO
 
+        plan = self._frame_limits(f, usd).plan(amount, t.next_batch)
         report.update(
             task_id=t.task_id,
             execution_mode="market_snipe",
+            order_cap_usdt=plan["order_cap_usdt"],
+            next_batch_usdt=plan["next_batch_usdt"],
+            batch_plan=plan,
             requested_usdt=amount,
             target_usdt=t.request.target_notional_usdt,
             max_open_usdt=maximum,

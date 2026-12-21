@@ -68,7 +68,7 @@ from funding_arb.risk.admission import Simulation, assess
 from funding_arb.risk.advisor import analyze_capital_efficiency, run_capital_efficiency_advisor
 from funding_arb.risk.ledger import RiskLedger
 from funding_arb.risk.leverage_engine import apply_portfolio_leverage_plan, plan_portfolio_leverage
-from funding_arb.risk.market_snipe import MarketSnipeRisk
+from funding_arb.risk.market_snipe import MarketSnipeRisk, preview_batch_limits
 from funding_arb.risk.okx_v2 import read_frame
 from funding_arb.storage.market_snipe import MarketSnipeStore
 from funding_arb.risk.v2 import PRESETS, RiskPolicy
@@ -1054,6 +1054,39 @@ def create_app(
         return rt.market_snipe
 
 
+    # Public preview cache is deliberately independent of the execution risk frames.
+    plan_cache = {}
+    plan_lock = asyncio.Lock()
+
+    @app.get("/api/v2/market-snipe/plan", dependencies=[Depends(require_auth)])
+    async def market_snipe_plan(
+        ccy: str = Query(pattern=r"^[A-Z0-9]{1,24}$"),
+        target_notional_usdt: Decimal = Query(gt=0, le=Decimal("100000000"), decimal_places=12),
+        refresh: bool = False,
+    ):
+        rt = runtimes.get(VenueId.OKX)
+        if rt is None or rt.market_snipe is None:
+            raise HTTPException(403, detail="循环市价抢币仅支持 OKX")
+        try:
+            async with asyncio.timeout(8), plan_lock:
+                cached = plan_cache.get(ccy)
+                if refresh or not cached or not 0 <= now_ms() - cached[0] < 10000:
+                    plan_cache.pop(ccy, None)
+                    gw = await rt.portfolio._get_market_gateway()
+                    limits = await preview_batch_limits(gw, ccy)
+                    if len(plan_cache) >= 64:
+                        plan_cache.pop(next(iter(plan_cache)))
+                    plan_cache[ccy] = (now_ms(), limits)
+                ts, limits = plan_cache[ccy]
+            plan = limits.plan(target_notional_usdt)
+            return TypeAdapter(dict).dump_python(
+                dict(ccy=ccy, ts_ms=ts, target_usdt=target_notional_usdt, **plan), mode="json"
+            )
+        except ValueError as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
+        except (GatewayError, TimeoutError, KeyError, ArithmeticError) as exc:
+            raise HTTPException(503, detail="未取得完整 OKX 公开限额，请核对币种后刷新") from exc
+
     @app.get("/api/v2/market-snipe/tasks", dependencies=[Depends(require_auth)])
     async def list_market_snipes():
         return (await require_market_snipe()).list_tasks()
@@ -1148,6 +1181,7 @@ def create_app(
             status="ok",
             venue=rt.venue.value,
             available_venues=available_venue_values,
+            market_snipe_plan_enabled=VenueId.OKX in runtimes and runtimes[VenueId.OKX].market_snipe is not None,
             env=rt.env.value,
             simulated=rt.simulated,
             auth_required=bool(auth_token),

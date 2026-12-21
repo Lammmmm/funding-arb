@@ -11,7 +11,7 @@ from funding_arb.core.enums import ArbDirection, InstrumentType
 from funding_arb.core.exceptions import FundingRefreshPending, RateLimitError
 from funding_arb.core.precision import exchange_size_to_base_qty, paired_order_increment
 from funding_arb.core.types import now_ms
-from funding_arb.gateways.okx.mapper import parse_okx_funding_snapshot, parse_okx_order_state
+from funding_arb.gateways.okx.mapper import parse_okx_funding_snapshot, parse_okx_instrument_meta, parse_okx_order_state
 from funding_arb.risk.v2 import ONE, ZERO, Coin, Frame, Tier
 
 D = Decimal
@@ -40,6 +40,66 @@ def number(row, key, *, signed=False):
     if not n.is_finite() or (not signed and n < 0):
         raise ValueError(f"OKX 字段 {key} 无效")
     return n
+
+
+def _order_limits_usd(spot_meta, meta, raw_spot, raw_inst, px, usd, *, market_snipe):
+    step_usd = paired_order_increment(spot_meta, meta) * px
+    minimum_usd = max(
+        exchange_size_to_base_qty(meta.min_size, meta) * px,
+        spot_meta.min_size * px,
+        meta.min_notional * usd,
+        spot_meta.min_notional * usd,
+    )
+    order_size_cap = min(
+        exchange_size_to_base_qty(number(raw_inst, "maxMktSz"), meta) * px,
+        exchange_size_to_base_qty(number(raw_inst, "maxLmtSz"), meta) * px,
+        number(raw_spot, "maxLmtSz") * px,
+        number(raw_spot, "maxMktSz") * usd,
+    )
+    for inst in (raw_inst, raw_spot):
+        for key in ("maxLmtAmt", "maxMktAmt"):
+            if inst.get(key) not in (None, "", "0"):
+                order_size_cap = min(order_size_cap, number(inst, key))
+    if market_snipe and raw_spot.get("maxMktAmt") not in (None, "", "0"):
+        # A quote_ccy sell can also be rejected with 51201 at the literal
+        # USDT amount. A sub-par USD index must not inflate that ceiling.
+        order_size_cap = min(order_size_cap, number(raw_spot, "maxMktAmt") * usd)
+    return step_usd, minimum_usd, order_size_cap
+
+
+async def public_snipe_limits(gw, ccy: str):
+    """Use public instruments and indices only. No account sampling or reservations."""
+    pair = ccy + "-USDT"
+    swap = pair + "-SWAP"
+
+    async def one(path, inst_id, **params):
+        rows = await gw.http.get(
+            "/api/v5/" + path, params=dict(instId=inst_id, **params), auth=False
+        )
+        if len(rows) != 1 or rows[0].get("instId") != inst_id:
+            raise ValueError(f"未取得 {inst_id} 公开交易规则或指数价格")
+        return rows[0]
+
+    spot, perp, index, fx = await asyncio.gather(
+        one("public/instruments", pair, instType="SPOT"),
+        one("public/instruments", swap, instType="SWAP"),
+        one("market/index-tickers", pair),
+        one("market/index-tickers", "USDT-USD"),
+    )
+    if any(row.get("state") != "live" for row in (spot, perp)):
+        raise ValueError("交易对暂停交易")
+    if perp.get("ctType") != "linear" or perp.get("ctValCcy") != ccy or number(perp, "ctVal") <= ZERO:
+        raise ValueError("合约面值币种或类型不支持")
+    usd = number(fx, "idxPx")
+    px = number(index, "idxPx") * usd
+    if usd <= ZERO or px <= ZERO:
+        raise ValueError("指数价格无效")
+    step, minimum, cap = _order_limits_usd(
+        parse_okx_instrument_meta(spot, InstrumentType.SPOT),
+        parse_okx_instrument_meta(perp, InstrumentType.PERP),
+        spot, perp, px, usd, market_snipe=True,
+    )
+    return step, minimum, cap, usd
 
 
 def debt(row):
@@ -527,13 +587,6 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         if base != symbol:
             return
         spot_meta = await gw.get_instrument_meta(pair, InstrumentType.SPOT)
-        step_usd = paired_order_increment(spot_meta, meta) * px
-        minimum_usd = max(
-            exchange_size_to_base_qty(meta.min_size, meta) * px,
-            spot_meta.min_size * px,
-            meta.min_notional * usd,
-            spot_meta.min_notional * usd,
-        )
         spot_book, perp_book, swap_size, spot_size, raw_inst, raw_spot = await asyncio.gather(
             gw.get_orderbook(pair, InstrumentType.SPOT, depth=20),
             gw.get_orderbook(swap, InstrumentType.PERP, depth=20),
@@ -584,16 +637,9 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
             exchange_size_to_base_qty(number(swap_size, "maxBuy" if neg else "maxSell"), meta)
             * px
         )
-        order_size_cap = min(
-            exchange_size_to_base_qty(number(raw_inst, "maxMktSz"), meta) * px,
-            exchange_size_to_base_qty(number(raw_inst, "maxLmtSz"), meta) * px,
-            number(raw_spot, "maxLmtSz") * px,
-            number(raw_spot, "maxMktSz") * usd,
+        step_usd, minimum_usd, order_size_cap = _order_limits_usd(
+            spot_meta, meta, raw_spot, raw_inst, px, usd, market_snipe=market_snipe
         )
-        for inst in (raw_inst, raw_spot):
-            for key in ("maxLmtAmt", "maxMktAmt"):
-                if inst.get(key) not in (None, "", "0"):
-                    order_size_cap = min(order_size_cap, number(inst, key))
         cap = min(spot_max_size_usd, swap_max_size_usd, order_size_cap)
         if neg and not closing and not market_snipe:
             loans = await gw.get_max_borrowable_batch([pair])

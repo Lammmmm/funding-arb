@@ -3072,6 +3072,7 @@
         if (state.venue === "okx" && loopCcy && tr.dataset.ccy) {
           if (loopCcy.value !== tr.dataset.ccy) marketSnipeDraftId = null;
           loopCcy.value = tr.dataset.ccy;
+          loopCcy.dispatchEvent(new Event("input"));
         }
         showToast(`已填充 ${tr.dataset.perp} (${tr.dataset.dir === "positive" ? "正套" : "反套"})`);
       });
@@ -5111,6 +5112,11 @@
       return;
     }
 
+    const planPanel = document.getElementById("market-plan");
+    if (initial.market_snipe_plan_enabled && planPanel?.hidden) {
+      planPanel.hidden = false;
+      bindMarketPlan(document.getElementById("market-snipe-form"));
+    }
     const serverDefault = String(initial.venue || "okx").toLowerCase();
     const avail =
       Array.isArray(initial.available_venues) && initial.available_venues.length > 0
@@ -5642,7 +5648,7 @@
               ${t.status === "reconciling" ? `<button class="btn btn-secondary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="reconcile">只核对原订单</button>` : ""}
               ${!done ? `<button class="btn btn-secondary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="stop">停止</button>` : ""}</div></div>
           <div class="market-snipe-grid">
-            ${metric("当前 / 下一批 (USDT)", `${t.current_batch_usdt} / ${t.next_batch_usdt}`)}
+            ${metric("当前 / 下批计划（拆批前，USDT）", `${t.current_batch_usdt} / ${done ? "已结束" : t.next_batch_usdt}`)}
             ${metric("实际配对 / 目标 (USDT)", `${t.completed_notional_usdt} / ${t.target_notional_usdt}`)}
             ${metric("剩余配对目标 (USDT)", t.remaining_notional_usdt)}
             ${metric("现货已成交 / 永续已对冲 (币)", `${t.spot_filled_base} / ${t.perp_filled_base}`)}
@@ -5671,6 +5677,76 @@
     } finally { loadingMarketSnipe = false; }
   }
 
+  function renderMarketPlan(out, plan) {
+    // Keep quote amounts as strings. Shorten only for display, retaining exact values on hover.
+    const display = (amount) => String(amount)
+      .replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "").replace(/(\.\d{6})\d+$/, "$1…");
+    const summary = document.createElement("strong");
+    const cap = plan.order_cap_usdt;
+    summary.textContent = [plan.ccy, plan.target_usdt && `目标 ${display(plan.target_usdt)} U`, `单笔上限 ${display(cap)} U`, `预计 ${plan.batch_count} 批`,
+      plan.tail_balanced && "尾批已均衡", plan.ts_ms && new Date(plan.ts_ms).toLocaleTimeString("zh-CN", {hour12: false})].filter(Boolean).join(" · ");
+    summary.title = `双腿限额按共同下单步长向下取整后为 ${cap} USDT`;
+    const steps = document.createElement("div");
+    steps.className = "snipe-plan-steps";
+    for (const {amount_usdt: amount, count} of plan.segments) {
+      const item = document.createElement("span");
+      item.textContent = display(amount) + " U" + (count > 1 ? ` × ${count}` : "");
+      item.title = `${amount} USDT × ${count}`;
+      steps.append(item);
+    }
+    const note = document.createElement("div");
+    note.textContent = "按当前限额、连续足额成交估算。启动时重新核验，每批仍检查盘口与风控。";
+    if (plan.tail_balanced) note.textContent += " 尾批低于 500 U 且不足前一批的四分之一，已按步长平衡最后两批。";
+    out.replaceChildren(summary, steps, note);
+    if (!/^0(?:\.0+)?(?:E[+-]?\d+)?$/i.test(plan.residual_usdt)) {
+      const warning = document.createElement("div");
+      warning.className = "snipe-plan-warning";
+      warning.textContent = `约 ${display(plan.residual_usdt)} U 低于双腿最小可执行量，未计入预计批次。`;
+      out.append(warning);
+    }
+  }
+
+  function bindMarketPlan(form) {
+    const out = document.getElementById("market-plan-result");
+    const refresh = document.getElementById("market-plan-refresh");
+    if (!form || !out || !refresh) return;
+    const symbol = form.elements.namedItem("ccy");
+    const target = form.elements.namedItem("target_notional_usdt");
+    let timer, controller;
+    function schedule(force = false) {
+      clearTimeout(timer);
+      controller?.abort();
+      const ccy = symbol.value.trim().toUpperCase();
+      const amount = target.value.trim();
+      refresh.disabled = true;
+      if (!ccy || !amount) {
+        out.textContent = "输入币种和目标金额后自动预览，无需创建任务。";
+        return;
+      }
+      if (!/^[A-Z0-9]{1,24}$/.test(ccy) || !/^\d+(?:\.\d{1,12})?$/.test(amount) || !/[1-9]/.test(amount)) {
+        out.textContent = "请填写有效币种和正数金额，最多 12 位小数。";
+        return;
+      }
+      out.textContent = "正在读取 OKX 公开限额…";
+      timer = setTimeout(async () => {
+        controller = new AbortController();
+        const {signal} = controller;
+        const params = new URLSearchParams({ccy, target_notional_usdt: amount, refresh: String(force)});
+        try {
+          const plan = await apiFetch(`/api/v2/market-snipe/plan?${params}`, {signal});
+          if (!signal.aborted) renderMarketPlan(out, plan);
+        } catch (err) {
+          if (!signal.aborted) out.textContent = `暂时无法预览，${err.message === "Not Found" ? "主服务尚未加载预览接口" : err.message}`;
+        } finally {
+          if (!signal.aborted) refresh.disabled = false;
+        }
+      }, force ? 0 : 350);
+    }
+    for (const field of [symbol, target]) field.addEventListener("input", () => schedule());
+    refresh.addEventListener("click", () => schedule(true));
+    schedule();
+  }
+
   function renderMarketSnipeRisk(r, out) {
     out.replaceChildren();
     const title = document.createElement("h3");
@@ -5684,6 +5760,12 @@
     }
     status.textContent = `${r.allowed ? "通过资金与仓位准入" : "尚未通过准入"} · 本次剩余目标 ${fmtRisk(r.requested_usdt)} USDT / 账户允许新增 ${fmtRisk(r.max_open_usdt)} USDT · ${(r.reasons || []).join("；")} · 评估时间 ${new Date(r.ts_ms).toLocaleString()}`;
     out.append(status);
+    if (r.batch_plan?.order_cap_usdt && !["completed", "stopped"].includes(marketSnipeTasks.get(r.task_id)?.status)) {
+      const plan = document.createElement("div");
+      plan.className = "snipe-plan";
+      renderMarketPlan(plan, r.batch_plan);
+      out.append(plan);
+    }
     const p = r.policy || {};
     const b = r.opening_margin_budget || {};
     const c = r.constraints || {};
@@ -5692,6 +5774,9 @@
     const toUsdt = (v) => v == null ? "—" : `${fmtRisk(Number(v) / usdPerUsdt)} USDT`;
     out.append(riskTable(["核心风控口径与容量分解", "实际值"], [
       ["原始累计目标 / 剩余待抢 (USDT)", `${fmtRisk(r.target_usdt)} / ${fmtRisk(r.requested_usdt)}`],
+      ["单笔上限 / 预计下批 (USDT)", r.order_cap_usdt != null
+        ? `${r.order_cap_usdt} / ${["completed","stopped"].includes(marketSnipeTasks.get(r.task_id)?.status) ? "已结束" : r.next_batch_usdt}（按最新限额自动拆批，每批独立风控）`
+        : "等待最新交易规则"],
       ["唯一开仓硬底线 (开仓后最低 MM)", `${fmtRisk(p.post_open, 100)}%（当前 MM ${r.current_mm != null ? `${fmtRisk(r.current_mm, 100)}%` : "—"} → 预计 ${r.projected_mm != null ? `${fmtRisk(r.projected_mm, 100)}%` : "—"}）`],
       ["1. MM 底线允许最大新增规模", toUsdt(c.MM)],
       ["2. 梯度对齐后物理可用保证金允许规模", lp.avail_margin_max_open_after_plan_usd != null ? `${fmtRisk(lp.avail_margin_max_open_after_plan_usd)} USDT（现杠杆 ${toUsdt(c.available)}）` : toUsdt(c.available)],

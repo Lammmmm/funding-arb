@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Funding-Arb · OKX 低敞口套利控制台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=basis-review-4" />
+  <link rel="stylesheet" href="/static/styles.css?v=snipe-plan-2" />
 </head>
 <body>
   <header class="topbar">
@@ -335,9 +335,12 @@
 <div class="workspace-section-heading" data-venue-only="okx"><h2>循环任务 · 创建与跟踪</h2><p>创建循环市价抢币任务，在下方任务列表查看状态、失败原因并进行维护。</p></div>
 
 <section class="panel loop-create-panel" data-venue-only="okx"><div class="workspace-section-heading"><h3>循环市价抢币套利 · 创建</h3></div>
-<p class="panel-desc">最多同时运行 3 个不同币种的循环任务，共享账户保证金预算；同币种保持互斥。新任务启动采样时，其余任务短暂等待新增订单，已成交敞口继续对冲。未知订单须完成核对后解除拦截。目标仓位受杠杆档位限制时，自动匹配对应杠杆并重新复核保证金后继续。</p>
-<p class="panel-desc">现货杠杆市价卖出自动借币，按实际成交币数立即永续市价做多。500 → 1,000 → 2,000 → 4,000…；仅借币池库存不足重置为 500 重试。临时盘口深度不足时保留当前批次自动等待，恢复后继续，末笔按剩余目标执行。金额均为单边配对本金。</p>
-<p class="panel-desc">启动时一次性检查账户并预占全部剩余目标金额，循环期间不重复采样账户；继续或重启时重新校验。启动／恢复、暂停／停止及异常暂停均推送 Telegram；每个币累计现货实际成交每满 500 USDT 推送，目标完成及对冲异常另行通知。尾部低于最小可执行量且对账通过时，标记已完成并保留真实尾差。独立敞口上限已禁用；每批仍检查盘口、滑点和交易限额，对冲失败立即暂停新增抢币。暂停／停止会先确认已受理订单并完成可执行对冲，保留已建仓位。费率和收益估算使用启动快照。</p>
+<p class="panel-desc">500 U 起步，完整成交后翻倍，单批不超过交易所限额和剩余目标。只有借币池库存不足才重置为 500 U，盘口深度不足时保留批次等待。金额均为单边本金。</p>
+<details class="panel-desc"><summary>执行、风控与通知说明</summary>
+  <p>现货杠杆市价卖出自动借币，按实际成交币数立即永续市价做多。不同币种共享保证金预算，同币种互斥。新任务启动采样时，其余任务短暂等待开仓，已成交敞口继续对冲。启动及恢复时校验账户，必要时匹配杠杆并复核保证金。</p>
+  <p>每批检查盘口、滑点和交易限额。对冲失败即暂停新增抢币，未知订单须核对后解除拦截。暂停或停止会确认已受理订单并完成可执行对冲，保留已建仓位。尾差低于最小可执行量且对账通过时，保留真实尾差并标记完成。</p>
+  <p>Telegram 推送启停、异常、累计现货成交每满 500 U 及目标完成通知。费率和收益按启动快照估算。</p>
+</details>
 <form id="market-snipe-form" class="inline-filter-bar">
         <label>币种<input name="ccy" placeholder="如 ZETA" maxlength="24" required /></label>
         <label>累计目标金额（USDT）<input name="target_notional_usdt" inputmode="decimal" required /></label>
@@ -346,6 +349,13 @@
         <label>未对冲敞口上限<input value="已禁用" disabled aria-label="本模块独立敞口上限已禁用" /></label>
         <button class="btn btn-primary" type="submit">创建任务</button>
       </form>
+      <div class="snipe-plan" id="market-plan" hidden>
+        <div class="snipe-plan-heading">
+          <strong>拆批预览</strong>
+          <button class="btn btn-secondary" type="button" id="market-plan-refresh" disabled>刷新限额</button>
+        </div>
+        <div id="market-plan-result" aria-live="polite">输入币种和目标金额后自动预览，无需创建任务。</div>
+      </div>
 </section>
 
 <div class="workspace-section-heading" data-venue-only="okx"><h2>循环市价抢币任务</h2></div>
@@ -1478,6 +1488,6 @@
       </div>
     </form>
   </dialog>
-  <script src="/static/app.js?v=smart-fill-1"></script>
+  <script src="/static/app.js?v=snipe-plan-2"></script>
 </body>
 </html>

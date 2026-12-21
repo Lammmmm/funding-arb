@@ -1,0 +1,66 @@
+"""Quote-currency budgets shared by market-snipe execution and read-only planning."""
+
+from dataclasses import dataclass
+from decimal import Decimal
+
+from funding_arb.core.precision import truncate_to_step
+
+ZERO = Decimal("0")
+INITIAL_BATCH = Decimal("500")
+
+
+@dataclass(frozen=True, slots=True)
+class BatchLimits:
+    cap: Decimal | None = None
+    step: Decimal = ZERO
+    minimum: Decimal = ZERO
+
+    def next_budget(self, remaining: Decimal, desired: Decimal) -> Decimal:
+        """One constant-time decision. Never reduce a probe or add an order."""
+        budget = min(remaining, desired)
+        if self.cap is not None:
+            if self.cap <= ZERO:
+                raise ValueError("交易所单笔交易限额无效，未发送订单")
+            budget = min(budget, self.cap)
+        tail = remaining - budget
+        if budget == desired == INITIAL_BATCH or not ZERO < tail < min(INITIAL_BATCH, budget / 4):
+            return budget
+        # Only the last two orders change. The second uses the exact quote
+        # remainder, and must fit even after doubling the smaller first fill.
+        first = remaining / 2
+        if self.step:
+            first = truncate_to_step(first, self.step)
+        second = remaining - first
+        if first >= self.minimum and second <= min(budget, first * 2):
+            return first
+        return budget
+
+    def plan(self, remaining: Decimal, desired: Decimal = INITIAL_BATCH) -> dict:
+        """Project full fills with stable rules. Compress long runs at the cap."""
+        segments = []
+        count = 0
+        balanced = False
+        while remaining > ZERO:
+            amount = self.next_budget(remaining, desired)
+            if amount <= ZERO or amount < max(self.minimum, self.step):
+                break
+            balanced |= amount < min(remaining, desired, self.cap or remaining)
+            repeats = 1
+            if amount == self.cap:
+                # Leave the final full slice and its possible tail to next_budget.
+                repeats = max(1, int(remaining // amount) - 1)
+            if segments and segments[-1]["amount_usdt"] == amount:
+                segments[-1]["count"] += repeats
+            else:
+                segments.append(dict(amount_usdt=amount, count=repeats))
+            count += repeats
+            remaining -= amount * repeats
+            desired = amount * 2
+        return dict(
+            order_cap_usdt=self.cap,
+            next_batch_usdt=segments[0]["amount_usdt"] if segments else ZERO,
+            segments=segments,
+            batch_count=count,
+            tail_balanced=balanced,
+            residual_usdt=remaining,
+        )

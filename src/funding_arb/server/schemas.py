@@ -313,6 +313,7 @@ class AccountHealthResponse(BaseModel):
 
 
 class ServiceStatusResponse(BaseModel):
+    market_snipe_plan_enabled: bool = False
     status: str = "ok"
     venue: str = "okx"
     available_venues: list[str] = Field(default_factory=lambda: ["okx"])

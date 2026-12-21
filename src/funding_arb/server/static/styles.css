@@ -2158,3 +2158,28 @@ input[type="number"], input[inputmode="decimal"],
 #basis-review .review-totals { margin: 0 0 12px; }
 #basis-review .review-stats { padding: 7px 12px; background: var(--surface-alt); border-radius: 6px; }
 #basis-review .review-early { color: #ffcb68; }
+
+.snipe-plan {
+  margin-top: 14px;
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.snipe-plan-heading, .snipe-plan-steps { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.snipe-plan-heading { justify-content: space-between; margin-bottom: 6px; color: var(--text); }
+.snipe-plan-heading .btn { padding: 5px 10px; font-size: 12px; }
+.snipe-plan-steps:not(:empty) { margin: 8px 0; }
+.snipe-plan-steps span {
+  padding: 4px 10px;
+  color: var(--accent);
+  background: var(--surface-alt);
+  border-radius: 6px;
+  font: 600 14px/1.6 var(--mono);
+}
+.snipe-plan-steps span + span::before { content: "→ "; color: var(--text-muted); }
+.snipe-plan-warning { color: var(--amber); }

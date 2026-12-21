@@ -41,6 +41,7 @@ from funding_arb.core.exceptions import (
     StaleMarketDataError,
 )
 from funding_arb.core.precision import base_qty_to_exchange_size
+from funding_arb.core.snipe_batches import INITIAL_BATCH, BatchLimits
 from funding_arb.core.types import FillEvent, OrderBookSnapshot, OrderRequest, OrderState, PendingMarketHedge, now_ms
 from funding_arb.execution.accumulator import ExposureAccumulator
 from funding_arb.gateways.okx.order_evidence import verify_empty_entry
@@ -49,7 +50,6 @@ from funding_arb.storage.market_snipe import MarketSnipeStore
 
 D = Decimal
 ZERO = D("0")
-INITIAL_BATCH = D("500")
 PROGRESS_ALERT_USDT = D("500")
 MAX_CONCURRENT_MARKET_TASKS = 20
 _UNSENT_LOCAL_ABORT_CODES = frozenset(
@@ -1725,6 +1725,9 @@ class MarketSnipeEngine:
                             sb = self._cached_book(t, t.spot_symbol, InstrumentType.MARGIN, sbook, prefer_depth=True) or sb
                             pb = self._cached_book(t, t.perp_symbol, InstrumentType.PERP, pbook, prefer_depth=True) or pb
                             self._entry_depth(t, budget, sb, pb)
+                        cap = self._batch_limits(t).cap
+                        if cap is not None and budget > cap:
+                            raise AccountFrameInvalidated("发送前单笔限额已降低，重新拆批，未发送订单")
                         validator = getattr(self.risk, "validate_entry", None)
                         if validator:
                             validator(t, sb, pb)
@@ -2024,6 +2027,13 @@ class MarketSnipeEngine:
         finally:
             t.next_retry_ts_ms = None
 
+    def _batch_limits(self, t):
+        get_limits = getattr(self.risk, "batch_limits", None)
+        if get_limits:
+            return get_limits(t)
+        get_cap = getattr(self.risk, "order_size_cap_usdt", None)
+        return BatchLimits(get_cap(t) if callable(get_cap) else None)
+
     async def _admit_batch(self, t, budget):
         admission_started_ns = time.monotonic_ns()
         t.book_changed.clear()
@@ -2051,6 +2061,12 @@ class MarketSnipeEngine:
         except TimeoutError as exc:
             raise ValueError("V2 账户资料采集超时，本批尚未发送") from exc
         self._require_entry_enabled(t)
+        # Startup, resume and periodic sampling can populate or replace the
+        # frame *after* the producer chose a budget. Re-enter sizing before
+        # depth, admission or intent creation, keeping the retry deadline.
+        remaining = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
+        if self._batch_limits(t).next_budget(remaining, t.next_batch) != budget:
+            return None
         if t.retry_deadline_ns is not None:
             remaining_ms = max(0, (t.retry_deadline_ns - time.monotonic_ns()) // 1_000_000)
             # Place necessary book reads inside the already-required inventory
@@ -2213,12 +2229,7 @@ class MarketSnipeEngine:
                 remaining = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
                 if remaining <= ZERO:
                     break
-                budget = min(t.next_batch, remaining)
-                cap_fn = getattr(self.risk, "order_size_cap_usdt", None)
-                if callable(cap_fn):
-                    order_cap = cap_fn(t)
-                    if order_cap is not None and order_cap > ZERO:
-                        budget = min(budget, order_cap)
+                budget = self._batch_limits(t).next_budget(remaining, t.next_batch)
                 tail_batch = budget == remaining
                 t.current_batch = budget
                 try:
@@ -2304,9 +2315,8 @@ class MarketSnipeEngine:
                     raise RuntimeError("现货市价单未完整成交；已成交部分继续对冲，不自动重下")
                 if t.spot_notional > t.request.target_notional_usdt + self._quote_rounding_tolerance(t):
                     raise RuntimeError("实际成交名义本金超出目标，停止新增订单并保留成交证据")
-                # Keep warm burst frame & cumulative reservation active; background _hedger(t)
-                # hedges in parallel while we immediately escalate t.next_batch *= 2.
-                t.next_batch *= 2
+                # Double the executed slice, consistent with restart recovery.
+                t.next_batch = budget * 2
                 self._queue("tasks", t, t.payload())
                 self._notify(t)
             await self._audit.join()
