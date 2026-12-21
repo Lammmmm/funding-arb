@@ -90,6 +90,7 @@ from funding_arb.server.schemas import (
     PremiumHistoryResponse,
     ScanOpportunityResponse,
     StressScenarioResponse,
+    TaskParamRecommendationResponse,
     V2ScanOpportunityResponse,
     V2ScanResponse,
     dec_to_str,
@@ -99,8 +100,15 @@ from funding_arb.server.position_basis import position_basis_fields
 from funding_arb.core.exceptions import GatewayError
 from funding_arb.risk.capital import run_extreme_stress_suite
 from funding_arb.risk.global_risk import GlobalRiskConfig
+from funding_arb.risk.leverage_engine import plan_portfolio_leverage
+from funding_arb.risk.okx_v2 import read_frame
 from funding_arb.risk.position_manager import PositionRiskManager
+from funding_arb.risk.v2 import RiskPolicy
 from funding_arb.strategy.delta_neutral_research import analyze_delta_neutral_strategy
+from funding_arb.strategy.param_recommender import (
+    recommend_task_params,
+    summarize_historical_hedge_metrics,
+)
 from funding_arb.strategy.funding_analysis import (
     analyze_funding_dynamics,
     compute_breakeven_scenarios,
@@ -1893,6 +1901,172 @@ class VenuePortfolioService:
             meets_min_coverage=dynamics.meets_min_coverage,
             decay_rate_pct_per_day=quantize_str(dynamics.decay_rate_pct_per_day, 2),
             basis_analytics=basis_resp,
+        )
+
+    async def recommend_task_params(
+        self,
+        *,
+        perp_symbol: str,
+        spot_symbol: str | None = None,
+        direction: ArbDirection = ArbDirection.POSITIVE,
+        action: ArbAction = ArbAction.OPEN,
+        maker_leg: LegType = LegType.SPOT,
+        target_notional_usdt: Decimal | None = None,
+        target_base_qty: Decimal | None = None,
+        state_store: SqliteStateStore | None = None,
+        risk_policy: RiskPolicy | None = None,
+    ) -> TaskParamRecommendationResponse:
+        perp_sym = perp_symbol.strip().upper()
+        if not perp_sym:
+            raise ValueError("perp_symbol is required")
+        base_ccy = extract_base_ccy(perp_sym)
+        spot_sym = (
+            spot_symbol.strip().upper()
+            if spot_symbol and spot_symbol.strip()
+            else format_spot_symbol(self.venue, base_ccy)
+        )
+        spot_inst_type = (
+            InstrumentType.MARGIN if direction == ArbDirection.NEGATIVE else InstrumentType.SPOT
+        )
+        taker_symbol = perp_sym if maker_leg == LegType.SPOT else spot_sym
+
+        market = await self._get_market_gateway()
+
+        async def _safe_book(symbol: str, inst_type: InstrumentType) -> OrderBookSnapshot | None:
+            with suppress(Exception):
+                return await market.get_orderbook(symbol, inst_type, depth=20)
+            return None
+
+        async def _safe_meta(symbol: str, inst_type: InstrumentType) -> Any:
+            with suppress(Exception):
+                return await market.get_instrument_meta(symbol, inst_type)
+            return None
+
+        async def _safe_hist() -> list[Any]:
+            if state_store is None:
+                return []
+            with suppress(Exception):
+                since_ms = now_ms() - 30 * 86400 * 1000
+                return await state_store.query_hedge_metrics_for_symbol(
+                    taker_symbol, since_ts_ms=since_ms, limit=300
+                )
+            return []
+
+        spot_book, perp_book, spot_meta, perp_meta, hist_samples = await asyncio.gather(
+            _safe_book(spot_sym, spot_inst_type),
+            _safe_book(perp_sym, InstrumentType.PERP),
+            _safe_meta(spot_sym, spot_inst_type),
+            _safe_meta(perp_sym, InstrumentType.PERP),
+            _safe_hist(),
+        )
+        if spot_book is None and spot_inst_type == InstrumentType.MARGIN:
+            spot_book = await _safe_book(spot_sym, InstrumentType.SPOT)
+        if spot_meta is None and spot_inst_type == InstrumentType.MARGIN:
+            spot_meta = await _safe_meta(spot_sym, InstrumentType.SPOT)
+
+        hist_stats = summarize_historical_hedge_metrics(
+            hist_samples, symbol=taker_symbol, now_ts_ms=now_ms()
+        )
+
+        ref_price: Decimal | None = None
+        if perp_book is not None and perp_book.mid_price is not None and perp_book.mid_price > Decimal("0"):
+            ref_price = perp_book.mid_price
+        elif spot_book is not None and spot_book.mid_price is not None and spot_book.mid_price > Decimal("0"):
+            ref_price = spot_book.mid_price
+
+        tier_perp_lev: int | None = None
+        tier_margin_lev: int | None = None
+        if (
+            self.venue == VenueId.OKX
+            and self._has_credentials()
+            and action == ArbAction.OPEN
+            and ref_price is not None
+            and ref_price > Decimal("0")
+        ):
+            eff_target_usdt = (
+                target_notional_usdt
+                if target_notional_usdt is not None and target_notional_usdt > Decimal("0")
+                else (
+                    target_base_qty * ref_price
+                    if target_base_qty is not None and target_base_qty > Decimal("0")
+                    else Decimal("500")
+                )
+            )
+            planned_base = eff_target_usdt / ref_price
+            with suppress(Exception):
+                async def _fit_tier() -> tuple[int | None, int | None]:
+                    async with self._gateway_lock:
+                        gw = await self._get_gateway()
+                        frame, usd = await read_frame(gw, base_ccy, direction, Decimal("20"))
+                    plan = plan_portfolio_leverage(
+                        frame=frame,
+                        policy=risk_policy or RiskPolicy(),
+                        target_symbol=base_ccy,
+                        target_direction=direction,
+                        planned_remaining_base=planned_base,
+                        planned_remaining_usd=eff_target_usdt * usd,
+                        allow_increase=True,
+                        allow_decrease=True,
+                    )
+                    p_lev: int | None = None
+                    m_lev: int | None = None
+                    for item in plan.legs:
+                        if item.symbol.upper() != base_ccy.upper():
+                            continue
+                        val = int(item.optimal_leverage)
+                        if item.leg == "perp" and val >= 1:
+                            p_lev = min(10, val)
+                        elif item.leg == "borrow" and val >= 1:
+                            m_lev = min(10, val)
+                    return p_lev, m_lev
+
+                tier_perp_lev, tier_margin_lev = await asyncio.wait_for(_fit_tier(), timeout=2.5)
+
+        rec = recommend_task_params(
+            direction=direction,
+            action=action,
+            maker_leg=maker_leg,
+            target_notional_usdt=target_notional_usdt,
+            target_base_qty=target_base_qty,
+            spot_book=spot_book,
+            perp_book=perp_book,
+            spot_meta=spot_meta,
+            perp_meta=perp_meta,
+            historical_stats=hist_stats,
+            tier_perp_leverage=tier_perp_lev,
+            tier_margin_leverage=tier_margin_lev,
+        )
+        return TaskParamRecommendationResponse(
+            spot_symbol=spot_sym,
+            perp_symbol=perp_sym,
+            direction=direction.value,
+            action=action.value,
+            maker_leg=rec.maker_leg.value,
+            target_notional_usdt=quantize_str(rec.target_notional_usdt, 2) or "0",
+            ref_price=dec_to_str(rec.ref_price),
+            hard_max_unhedged_usdt=dec_to_str(rec.hard_max_unhedged_usdt) or "150",
+            single_slice_usdt=dec_to_str(rec.single_slice_usdt) or "50",
+            hedge_threshold_usdt=dec_to_str(rec.hedge_threshold_usdt) or "20",
+            max_unhedged_sec=rec.max_unhedged_sec,
+            adverse_move_bps=quantize_str(rec.adverse_move_bps, 1) or "12.0",
+            min_acceptable_basis_bps=quantize_str(rec.min_acceptable_basis_bps, 1) or "-5.0",
+            taker_order_type=rec.taker_order_type.value,
+            max_slippage_bps=quantize_str(rec.max_slippage_bps, 1) or "20.0",
+            leverage=rec.leverage,
+            margin_leverage=rec.margin_leverage,
+            liquidity_tier=rec.liquidity_tier,
+            estimated_slices=rec.estimated_slices,
+            taker_depth_5bps_usdt=quantize_str(rec.taker_depth_5bps_usdt, 2),
+            taker_depth_10bps_usdt=quantize_str(rec.taker_depth_10bps_usdt, 2),
+            taker_spread_bps=quantize_str(rec.taker_spread_bps, 2),
+            live_basis_bps=quantize_str(rec.live_basis_bps, 2),
+            est_slice_slippage_bps=quantize_str(rec.est_slice_slippage_bps, 2),
+            history_sample_count=rec.history_sample_count,
+            history_p90_slippage_bps=quantize_str(rec.history_p90_slippage_bps, 2),
+            history_timeout_rate_pct=quantize_str(rec.history_timeout_rate_pct, 1),
+            tier_leverage_applied=rec.tier_leverage_applied,
+            basis_warning=rec.basis_warning,
+            summary_notes=rec.summary_notes,
         )
 
     async def scan_v2_opportunities(

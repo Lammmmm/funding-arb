@@ -1758,6 +1758,22 @@ class SqliteStateStore(BaseStateStore):
             )
             conn.commit()
 
+    @staticmethod
+    def _row_to_hedge_metric(r: tuple) -> HedgeLatencySample:
+        return HedgeLatencySample(
+            task_id=str(r[0]),
+            symbol=str(r[1]),
+            maker_fill_ts_ms=int(r[2]),
+            taker_submit_ts_ms=int(r[3]),
+            taker_done_ts_ms=int(r[4]) if r[4] is not None else None,
+            submit_latency_ms=int(r[5]),
+            total_latency_ms=int(r[6]) if r[6] is not None else None,
+            slippage_bps=Decimal(str(r[7])),
+            unhedged_usdt=Decimal(str(r[8])),
+            succeeded=bool(r[9]),
+            timed_out=bool(r[10]),
+        )
+
     async def query_hedge_metrics(self, *, limit: int = 500) -> list[HedgeLatencySample]:
         async with self._lock:
             conn = self._require_conn()
@@ -1772,22 +1788,47 @@ class SqliteStateStore(BaseStateStore):
                 """,
                 (limit,),
             ).fetchall()
-            return [
-                HedgeLatencySample(
-                    task_id=str(r[0]),
-                    symbol=str(r[1]),
-                    maker_fill_ts_ms=int(r[2]),
-                    taker_submit_ts_ms=int(r[3]),
-                    taker_done_ts_ms=int(r[4]) if r[4] is not None else None,
-                    submit_latency_ms=int(r[5]),
-                    total_latency_ms=int(r[6]) if r[6] is not None else None,
-                    slippage_bps=Decimal(str(r[7])),
-                    unhedged_usdt=Decimal(str(r[8])),
-                    succeeded=bool(r[9]),
-                    timed_out=bool(r[10]),
-                )
-                for r in rows
-            ]
+            return [self._row_to_hedge_metric(r) for r in rows]
+
+    async def query_hedge_metrics_for_symbol(
+        self,
+        symbol: str,
+        *,
+        since_ts_ms: int | None = None,
+        limit: int = 300,
+    ) -> list[HedgeLatencySample]:
+        sym = symbol.strip().upper()
+        if not sym:
+            return []
+        async with self._lock:
+            conn = self._require_conn()
+            if since_ts_ms is not None:
+                rows = conn.execute(
+                    """
+                    SELECT task_id, symbol, maker_fill_ts_ms, taker_submit_ts_ms, taker_done_ts_ms,
+                           submit_latency_ms, total_latency_ms, slippage_bps, unhedged_usdt,
+                           succeeded, timed_out
+                    FROM hedge_metrics
+                    WHERE UPPER(symbol) = ? AND maker_fill_ts_ms >= ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (sym, int(since_ts_ms), int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT task_id, symbol, maker_fill_ts_ms, taker_submit_ts_ms, taker_done_ts_ms,
+                           submit_latency_ms, total_latency_ms, slippage_bps, unhedged_usdt,
+                           succeeded, timed_out
+                    FROM hedge_metrics
+                    WHERE UPPER(symbol) = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (sym, int(limit)),
+                ).fetchall()
+            return [self._row_to_hedge_metric(r) for r in rows]
 
     @staticmethod
     def _row_to_premium_watch(row: tuple) -> PremiumCloseWatchRecord:

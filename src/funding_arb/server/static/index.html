@@ -220,13 +220,15 @@
           </div>
 
           <div class="hardmax-card">
-            <label title="单腿未对冲敞口的绝对上限；切片规模与对冲阈值会按此自动联动并保证满足安全不变量">
+            <label title="单腿未对冲敞口的绝对上限；默认按目标规模与盘口深度自动联动并保证满足安全不变量">
               敞口硬顶 / 硬熔断上限 (USDT)
               <input id="f-hard-max" type="text" value="300" required />
             </label>
-            <span class="hardmax-hint">单腿净暴露绝对上限，防极端单边</span>
+            <span class="hardmax-hint">按目标规模与盘口深度自动联动，可手动调整</span>
           </div>
         </div>
+
+        <div id="task-recommend-meta" class="recommend-meta hidden" aria-live="polite"></div>
 
         <details id="advanced-options" class="advanced-drawer">
           <summary class="advanced-summary">
@@ -236,8 +238,8 @@
 
           <div class="advanced-body">
             <div class="advanced-toolbar">
-              <span class="kpi-label">已按“金额与敞口硬顶”自动填入推荐参数，需要微调时再展开修改</span>
-              <button type="button" id="btn-reset-advanced" class="btn btn-ghost btn-xs">按金额/硬顶自动填充</button>
+              <span class="kpi-label">已按目标规模、实时盘口与历史滑点智能填入推荐参数，需要微调时再展开修改</span>
+              <button type="button" id="btn-reset-advanced" class="btn btn-ghost btn-xs">智能重算全部参数</button>
             </div>
 
             <div id="account-mode-wrap" class="hidden">
@@ -1476,6 +1478,6 @@
       </div>
     </form>
   </dialog>
-  <script src="/static/app.js?v=premium-watch-1"></script>
+  <script src="/static/app.js?v=smart-fill-1"></script>
 </body>
 </html>

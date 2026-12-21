@@ -366,6 +366,39 @@ class TaskPreviewResponse(BaseModel):
     max_slippage_bps: str
 
 
+class TaskParamRecommendationResponse(BaseModel):
+    spot_symbol: str
+    perp_symbol: str
+    direction: str
+    action: str
+    maker_leg: str
+    target_notional_usdt: str
+    ref_price: str | None = None
+    hard_max_unhedged_usdt: str
+    single_slice_usdt: str
+    hedge_threshold_usdt: str
+    max_unhedged_sec: int
+    adverse_move_bps: str
+    min_acceptable_basis_bps: str
+    taker_order_type: str
+    max_slippage_bps: str
+    leverage: int
+    margin_leverage: int
+    liquidity_tier: Literal["deep", "medium", "thin"]
+    estimated_slices: int
+    taker_depth_5bps_usdt: str | None = None
+    taker_depth_10bps_usdt: str | None = None
+    taker_spread_bps: str | None = None
+    live_basis_bps: str | None = None
+    est_slice_slippage_bps: str | None = None
+    history_sample_count: int = 0
+    history_p90_slippage_bps: str | None = None
+    history_timeout_rate_pct: str | None = None
+    tier_leverage_applied: bool = False
+    basis_warning: str | None = None
+    summary_notes: list[str] = Field(default_factory=list)
+
+
 class FillItemResponse(BaseModel):
     fill_id: str
     task_id: str

@@ -14,8 +14,22 @@
       errorByVenue: {},
     },
     advancedManual: {
+      hardMax: false,
       singleSlice: false,
       hedgeThreshold: false,
+      maxUnhedgedSec: false,
+      adverseBps: false,
+      minBasisBps: false,
+      takerMode: false,
+      maxSlippage: false,
+      leverage: false,
+      marginLeverage: false,
+    },
+    taskRecommend: {
+      timer: null,
+      seq: 0,
+      byKey: Object.create(null),
+      lastData: null,
     },
     spotManual: false,
     env: "demo",
@@ -3161,22 +3175,141 @@
 
   function roundCleanUsdt(val) {
     if (!Number.isFinite(val) || val <= 0) return "10";
+    if (val >= 500) return String(Math.round(val / 50) * 50);
+    if (val >= 200) return String(Math.round(val / 25) * 25);
     if (val >= 100) return String(Math.round(val / 10) * 10);
     if (val >= 20) return String(Math.round(val / 5) * 5);
     if (val >= 2) return String(Math.round(val));
     return (Math.round(val * 100) / 100).toFixed(2);
   }
 
+  function resetAdvancedManualFlags() {
+    Object.keys(state.advancedManual).forEach((k) => {
+      state.advancedManual[k] = false;
+    });
+  }
+
+  function getTaskRecommendKey() {
+    const perp = (document.getElementById("f-perp-symbol")?.value || "").trim().toUpperCase();
+    const dir = document.getElementById("f-direction")?.value || "positive";
+    const action = document.getElementById("f-action")?.value || "open";
+    const makerLeg = document.getElementById("f-maker-leg")?.value || "spot";
+    return `${state.venue}|${perp}|${dir}|${action}|${makerLeg}`;
+  }
+
+  function renderTaskRecommendMeta(data, { loading = false, errorText = "" } = {}) {
+    const el = document.getElementById("task-recommend-meta");
+    if (!el) return;
+    if (loading && !data) {
+      el.classList.remove("hidden");
+      el.innerHTML = `<div class="recommend-meta-row"><span class="recommend-meta-notes">正在结合实时盘口与历史成交计算推荐参数…</span></div>`;
+      return;
+    }
+    if (errorText && !data) {
+      el.classList.remove("hidden");
+      el.innerHTML = `<div class="recommend-meta-row"><span class="recommend-meta-notes">已按规模公式即时填值（实时盘口暂不可用：${escapeHtml(errorText)}）</span></div>`;
+      return;
+    }
+    if (!data) {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+      return;
+    }
+    const tierMap = { deep: "深盘口", medium: "中盘口", thin: "薄盘口" };
+    const tierClass = data.liquidity_tier === "deep" || data.liquidity_tier === "thin" ? data.liquidity_tier : "medium";
+    const tierLabel = tierMap[tierClass] || "中盘口";
+    const notesText = Array.isArray(data.summary_notes) ? data.summary_notes.join(" · ") : "";
+    const warnHtml = data.basis_warning
+      ? `<div class="recommend-meta-warn">${escapeHtml(data.basis_warning)}</div>`
+      : "";
+    el.classList.remove("hidden");
+    el.innerHTML = `
+      <div class="recommend-meta-row">
+        <span class="recommend-tier-pill ${tierClass}">${escapeHtml(tierLabel)}</span>
+        <span class="recommend-meta-notes mono">${escapeHtml(notesText)}${loading ? "（更新中…）" : ""}</span>
+      </div>
+      ${warnHtml}
+    `;
+  }
+
+  function applyTaskRecommendationToForm(data, { force = false } = {}) {
+    if (!data) return;
+    const hardMaxEl = document.getElementById("f-hard-max");
+    const sliceEl = document.getElementById("f-single-slice");
+    const threshEl = document.getElementById("f-hedge-threshold");
+    const maxSecEl = document.getElementById("f-max-unhedged-sec");
+    const advEl = document.getElementById("f-adverse-bps");
+    const minBasisEl = document.getElementById("f-min-basis-bps");
+    const takerModeEl = document.getElementById("f-taker-mode");
+    const maxSlipEl = document.getElementById("f-max-slippage");
+    const levEl = document.getElementById("f-leverage");
+    const marginLevEl = document.getElementById("f-margin-leverage");
+    if (!hardMaxEl || !sliceEl || !threshEl) return;
+
+    if (force || !state.advancedManual.hardMax) {
+      hardMaxEl.value = data.hard_max_unhedged_usdt;
+    }
+    const activeHardMax = Number(hardMaxEl.value);
+    if (force || !state.advancedManual.singleSlice) {
+      const recSlice = Number(data.single_slice_usdt);
+      if (Number.isFinite(activeHardMax) && activeHardMax > 0 && recSlice > activeHardMax) {
+        sliceEl.value = roundCleanUsdt(activeHardMax);
+      } else {
+        sliceEl.value = data.single_slice_usdt;
+      }
+    }
+    const activeSlice = Number(sliceEl.value);
+    if (force || !state.advancedManual.hedgeThreshold) {
+      let recThresh = Number(data.hedge_threshold_usdt);
+      if (Number.isFinite(activeHardMax) && activeHardMax > 0 && recThresh >= activeHardMax) {
+        recThresh = Math.max(0.01, Number((activeHardMax * 0.45).toFixed(2)));
+        threshEl.value = recThresh >= 1 ? roundCleanUsdt(recThresh) : recThresh.toFixed(2);
+      } else if (Number.isFinite(activeSlice) && activeSlice > 0 && recThresh > activeSlice) {
+        threshEl.value = roundCleanUsdt(activeSlice * 0.6);
+      } else {
+        threshEl.value = data.hedge_threshold_usdt;
+      }
+    }
+    if (maxSecEl && (force || !state.advancedManual.maxUnhedgedSec)) {
+      maxSecEl.value = String(data.max_unhedged_sec);
+    }
+    if (advEl && (force || !state.advancedManual.adverseBps)) {
+      advEl.value = String(data.adverse_move_bps);
+    }
+    if (minBasisEl && (force || !state.advancedManual.minBasisBps)) {
+      minBasisEl.value = String(data.min_acceptable_basis_bps);
+    }
+    if (takerModeEl && (force || !state.advancedManual.takerMode)) {
+      takerModeEl.value = data.taker_order_type || "market";
+    }
+    if (maxSlipEl && (force || !state.advancedManual.maxSlippage)) {
+      maxSlipEl.value = String(data.max_slippage_bps);
+    }
+    if (levEl && (force || !state.advancedManual.leverage)) {
+      levEl.value = String(data.leverage);
+    }
+    if (marginLevEl && (force || !state.advancedManual.marginLeverage)) {
+      marginLevEl.value = String(data.margin_leverage);
+    }
+    updateAdvancedSummaryText();
+    updateTaskBorrowWarning();
+  }
+
   function updateAdvancedSummaryText() {
     const el = document.getElementById("advanced-summary-text");
     if (!el) return;
+    const hardMax = document.getElementById("f-hard-max")?.value.trim() || "--";
     const slice = document.getElementById("f-single-slice")?.value.trim() || "--";
     const thresh = document.getElementById("f-hedge-threshold")?.value.trim() || "--";
     const maxSec = document.getElementById("f-max-unhedged-sec")?.value.trim() || "--";
     const advBps = document.getElementById("f-adverse-bps")?.value.trim() || "--";
+    const minBasis = document.getElementById("f-min-basis-bps")?.value.trim() || "--";
     const makerLeg = document.getElementById("f-maker-leg")?.value || "spot";
     const lev = document.getElementById("f-leverage")?.value.trim() || "--";
-    let text = `切片 ${slice}U · 满 ${thresh}U 对冲 · ${maxSec}s/${advBps}bps · ${makerLeg} 挂单 · ${lev}x`;
+    const marginLev = document.getElementById("f-margin-leverage")?.value.trim() || lev;
+    const dir = document.getElementById("f-direction")?.value || "positive";
+    const levText = dir === "negative" ? `${lev}x/${marginLev}x` : `${lev}x`;
+    let text = `硬顶 ${hardMax}U · 切片 ${slice}U · 满 ${thresh}U 对冲 · ${maxSec}s/${advBps}bps · 基差 ${minBasis} · ${makerLeg} · ${levText}`;
     if (state.venue === "binance") {
       const modeVal = document.getElementById("f-account-mode")?.value || "portfolio_margin";
       text += modeVal === "classic_split" ? " · Classic" : " · PAPI";
@@ -3184,54 +3317,176 @@
     el.textContent = text;
   }
 
-  function syncSmartAdvancedDefaults({ force = false } = {}) {
-    const hardMax = Number(document.getElementById("f-hard-max")?.value);
-    const targetUsdt =
+  function syncSmartAdvancedDefaults({ force = false, hardMaxEdited = false } = {}) {
+    const hardMaxEl = document.getElementById("f-hard-max");
+    const sliceEl = document.getElementById("f-single-slice");
+    const threshEl = document.getElementById("f-hedge-threshold");
+    const minBasisEl = document.getElementById("f-min-basis-bps");
+    if (!hardMaxEl || !sliceEl || !threshEl) return;
+
+    const action = document.getElementById("f-action")?.value || "open";
+    const cached = state.taskRecommend.byKey[getTaskRecommendKey()] || null;
+    let targetUsdt =
       state.targetMode === "notional"
         ? Number(document.getElementById("f-target-notional")?.value)
         : 0;
-    const sliceEl = document.getElementById("f-single-slice");
-    const threshEl = document.getElementById("f-hedge-threshold");
-    if (!sliceEl || !threshEl) return;
+    if (
+      state.targetMode === "base" &&
+      cached &&
+      Number(cached.ref_price) > 0
+    ) {
+      const baseQty = Number(document.getElementById("f-target-base")?.value);
+      if (Number.isFinite(baseQty) && baseQty > 0) {
+        targetUsdt = baseQty * Number(cached.ref_price);
+      }
+    }
 
-    if (Number.isFinite(hardMax) && hardMax > 0) {
-      const drawerClosed = !document.getElementById("advanced-options")?.open;
-      const rawSlice = targetUsdt > 0 ? Math.min(hardMax / 3, targetUsdt) : hardMax / 3;
-      let effSlice = Number(roundCleanUsdt(rawSlice));
-      if (!Number.isFinite(effSlice) || effSlice <= 0 || effSlice > hardMax) {
-        effSlice = hardMax >= 2 ? Math.floor(hardMax) : hardMax;
+    if (hardMaxEdited) {
+      // User manually changed hard_max: keep it and only clamp slice/threshold for safety invariants.
+      const hm = Number(hardMaxEl.value);
+      if (Number.isFinite(hm) && hm > 0) {
+        const curSlice = Number(sliceEl.value);
+        if (!state.advancedManual.singleSlice || !Number.isFinite(curSlice) || curSlice <= 0 || curSlice > hm) {
+          sliceEl.value = roundCleanUsdt(Math.min(hm, Math.max(1, hm / 2.5)));
+        }
+        const activeSlice = Number(sliceEl.value);
+        const curThresh = Number(threshEl.value);
+        const safeCap = Math.max(0.01, Number((hm * 0.45).toFixed(2)));
+        if (!state.advancedManual.hedgeThreshold || !Number.isFinite(curThresh) || curThresh <= 0 || curThresh >= hm) {
+          const desired = Math.min(activeSlice * 0.35, safeCap);
+          threshEl.value = desired >= 1 ? roundCleanUsdt(desired) : desired.toFixed(2);
+        }
+      }
+      updateAdvancedSummaryText();
+      updateTaskBorrowWarning();
+      return;
+    }
+
+    if (Number.isFinite(targetUsdt) && targetUsdt > 0) {
+      // Causal order: target -> single_slice -> hedge_threshold -> hard_max
+      const sizeFloor = Math.min(targetUsdt, 50);
+      const sizeCeil = Math.min(targetUsdt, 1000);
+      let rawSlice = Math.max(sizeFloor, Math.min(sizeCeil, 4.5 * Math.sqrt(targetUsdt)));
+      if (cached && Number(cached.single_slice_usdt) > 0 && cached.liquidity_tier === "thin") {
+        rawSlice = Math.min(rawSlice, Number(cached.single_slice_usdt));
+      }
+      let effSlice = Math.min(targetUsdt, Number(roundCleanUsdt(rawSlice)));
+      if (!Number.isFinite(effSlice) || effSlice <= 0) {
+        effSlice = Math.max(0.01, Math.min(targetUsdt, 50));
       }
       const effSliceStr = effSlice >= 1 ? String(effSlice) : effSlice.toFixed(2);
 
-      const curSlice = Number(sliceEl.value);
-      if (
-        force ||
-        !state.advancedManual.singleSlice ||
-        (drawerClosed && (!Number.isFinite(curSlice) || curSlice <= 0 || curSlice > hardMax))
-      ) {
-        sliceEl.value = effSliceStr;
-      }
-
-      const activeSlice = Number(sliceEl.value);
-      const safeCap = Number((hardMax * 0.5).toFixed(2));
-      const rawThresh = Math.min((Number.isFinite(activeSlice) && activeSlice > 0 ? activeSlice : effSlice) * 0.6, safeCap);
-      let effThresh = Number(roundCleanUsdt(rawThresh));
-      if (!Number.isFinite(effThresh) || effThresh <= 0 || effThresh >= hardMax) {
-        effThresh = Math.max(0.01, safeCap);
+      const tierRatio = cached?.liquidity_tier === "deep" ? 0.45 : cached?.liquidity_tier === "thin" ? 0.30 : 0.35;
+      let rawThresh = Math.max(Math.min(effSlice, 20), effSlice * tierRatio);
+      if (effSlice > 20) rawThresh = Math.min(rawThresh, effSlice * 0.6);
+      let effThresh = Math.min(effSlice, Number(roundCleanUsdt(rawThresh)));
+      if (!Number.isFinite(effThresh) || effThresh <= 0) {
+        effThresh = Math.max(0.01, Math.min(effSlice, 1));
       }
       const effThreshStr = effThresh >= 1 ? String(effThresh) : effThresh.toFixed(2);
 
-      const curThresh = Number(threshEl.value);
-      if (
-        force ||
-        !state.advancedManual.hedgeThreshold ||
-        (drawerClosed && (!Number.isFinite(curThresh) || curThresh <= 0 || curThresh >= hardMax))
-      ) {
-        threshEl.value = effThreshStr;
+      const rawHm = Math.max(effSlice * 2.5, (effSlice + effThresh) * 1.6, 150);
+      const effHm = Math.min(2500, Number(roundCleanUsdt(rawHm)));
+      const effHmStr = String(effHm);
+
+      if (force || !state.advancedManual.hardMax) {
+        hardMaxEl.value = effHmStr;
       }
+      const activeHm = Number(hardMaxEl.value);
+      if (force || !state.advancedManual.singleSlice) {
+        sliceEl.value = Number.isFinite(activeHm) && activeHm > 0 && effSlice > activeHm
+          ? roundCleanUsdt(activeHm)
+          : effSliceStr;
+      }
+      const activeSlice = Number(sliceEl.value);
+      if (force || !state.advancedManual.hedgeThreshold) {
+        let safeThresh = effThresh;
+        if (Number.isFinite(activeHm) && activeHm > 0 && safeThresh >= activeHm) {
+          safeThresh = Math.max(0.01, Number((activeHm * 0.45).toFixed(2)));
+        }
+        if (Number.isFinite(activeSlice) && activeSlice > 0 && safeThresh > activeSlice) {
+          safeThresh = activeSlice * 0.6;
+        }
+        threshEl.value = safeThresh >= 1 ? roundCleanUsdt(safeThresh) : safeThresh.toFixed(2);
+      }
+    }
+
+    if (minBasisEl && (force || !state.advancedManual.minBasisBps) && !cached) {
+      minBasisEl.value = action === "close" ? "-50.0" : "-5.0";
     }
     updateAdvancedSummaryText();
     updateTaskBorrowWarning();
+  }
+
+  function scheduleTaskParamRecommend({ force = false, immediate = false } = {}) {
+    clearTimeout(state.taskRecommend.timer);
+    state.taskRecommend.timer = null;
+
+    const perp = (document.getElementById("f-perp-symbol")?.value || "").trim().toUpperCase();
+    if (!perp || perp.length < 3) {
+      renderTaskRecommendMeta(null);
+      return;
+    }
+
+    const spot = (document.getElementById("f-spot-symbol")?.value || "").trim().toUpperCase();
+    const dir = document.getElementById("f-direction")?.value || "positive";
+    const action = document.getElementById("f-action")?.value || "open";
+    const makerLeg = document.getElementById("f-maker-leg")?.value || "spot";
+    const notionalRaw = state.targetMode === "notional"
+      ? (document.getElementById("f-target-notional")?.value || "").trim()
+      : "";
+    const baseRaw = state.targetMode === "base"
+      ? (document.getElementById("f-target-base")?.value || "").trim()
+      : "";
+    if (notionalRaw && (!Number.isFinite(Number(notionalRaw)) || Number(notionalRaw) <= 0)) {
+      return;
+    }
+    if (baseRaw && (!Number.isFinite(Number(baseRaw)) || Number(baseRaw) <= 0)) {
+      return;
+    }
+    if (!notionalRaw && !baseRaw) {
+      return;
+    }
+
+    const reqKey = getTaskRecommendKey();
+    const cached = state.taskRecommend.byKey[reqKey] || null;
+    renderTaskRecommendMeta(cached, { loading: true });
+
+    const run = async () => {
+      const reqSeq = ++state.taskRecommend.seq;
+      const reqVenueSeq = state.venueSwitchSeq;
+      const params = new URLSearchParams({
+        perp_symbol: perp,
+        direction: dir,
+        action,
+        maker_leg: makerLeg,
+      });
+      if (spot) params.set("spot_symbol", spot);
+      if (notionalRaw) params.set("target_notional_usdt", notionalRaw);
+      else if (baseRaw) params.set("target_base_qty", baseRaw);
+
+      try {
+        const data = await apiFetch(withVenue(`/api/tasks/recommend-params?${params.toString()}`));
+        if (reqSeq !== state.taskRecommend.seq || reqVenueSeq !== state.venueSwitchSeq) {
+          return;
+        }
+        state.taskRecommend.byKey[reqKey] = data;
+        state.taskRecommend.lastData = data;
+        applyTaskRecommendationToForm(data, { force });
+        renderTaskRecommendMeta(data, { loading: false });
+      } catch (err) {
+        if (reqSeq !== state.taskRecommend.seq || reqVenueSeq !== state.venueSwitchSeq) {
+          return;
+        }
+        renderTaskRecommendMeta(cached, { loading: false, errorText: err.message });
+      }
+    };
+
+    if (immediate) {
+      run();
+    } else {
+      state.taskRecommend.timer = setTimeout(run, 350);
+    }
   }
 
   function deriveSpotFromPerp(perpRaw) {
@@ -3331,6 +3586,12 @@
     if (direction) document.getElementById("f-direction").value = direction;
     if (action) document.getElementById("f-action").value = action;
     if (makerLeg) document.getElementById("f-maker-leg").value = makerLeg;
+
+    resetAdvancedManualFlags();
+    if (hardMaxUsdt != null) {
+      document.getElementById("f-hard-max").value = hardMaxUsdt;
+      state.advancedManual.hardMax = true;
+    }
     if (singleSliceUsdt != null) {
       document.getElementById("f-single-slice").value = singleSliceUsdt;
       state.advancedManual.singleSlice = true;
@@ -3339,13 +3600,30 @@
       document.getElementById("f-hedge-threshold").value = hedgeThresholdUsdt;
       state.advancedManual.hedgeThreshold = true;
     }
-    if (maxUnhedgedSec != null) document.getElementById("f-max-unhedged-sec").value = maxUnhedgedSec;
-    if (adverseMoveBps != null) document.getElementById("f-adverse-bps").value = adverseMoveBps;
-    if (minBasisBps != null) document.getElementById("f-min-basis-bps").value = minBasisBps;
-    if (takerMode) document.getElementById("f-taker-mode").value = takerMode;
-    if (maxSlippageBps != null) document.getElementById("f-max-slippage").value = maxSlippageBps;
-    if (hardMaxUsdt != null) document.getElementById("f-hard-max").value = hardMaxUsdt;
-    if (leverage != null) document.getElementById("f-leverage").value = leverage;
+    if (maxUnhedgedSec != null) {
+      document.getElementById("f-max-unhedged-sec").value = maxUnhedgedSec;
+      state.advancedManual.maxUnhedgedSec = true;
+    }
+    if (adverseMoveBps != null) {
+      document.getElementById("f-adverse-bps").value = adverseMoveBps;
+      state.advancedManual.adverseBps = true;
+    }
+    if (minBasisBps != null) {
+      document.getElementById("f-min-basis-bps").value = minBasisBps;
+      state.advancedManual.minBasisBps = true;
+    }
+    if (takerMode) {
+      document.getElementById("f-taker-mode").value = takerMode;
+      state.advancedManual.takerMode = true;
+    }
+    if (maxSlippageBps != null) {
+      document.getElementById("f-max-slippage").value = maxSlippageBps;
+      state.advancedManual.maxSlippage = true;
+    }
+    if (leverage != null) {
+      document.getElementById("f-leverage").value = leverage;
+      state.advancedManual.leverage = true;
+    }
 
     if (targetBaseQty) {
       setTargetMode("base");
@@ -3356,11 +3634,8 @@
     }
     document.getElementById("f-task-id").value = taskId || "";
     document.getElementById("task-form").dataset.sourceOpenTaskId = sourceOpenTaskId || "";
-    if (singleSliceUsdt == null && hedgeThresholdUsdt == null) {
-      syncSmartAdvancedDefaults();
-    } else {
-      updateAdvancedSummaryText();
-    }
+    syncSmartAdvancedDefaults();
+    scheduleTaskParamRecommend({ immediate: true });
     if (!sourceOpenTaskId) {
       document.getElementById("preview-box")?.classList.add("hidden");
     }
@@ -4552,68 +4827,74 @@
     });
     document.getElementById("tab-target-notional").addEventListener("click", () => {
       setTargetMode("notional");
+      scheduleTaskParamRecommend({ immediate: true });
     });
     document.getElementById("tab-target-base").addEventListener("click", () => {
       setTargetMode("base");
+      scheduleTaskParamRecommend({ immediate: true });
     });
     document.getElementById("f-target-notional").addEventListener("input", () => {
       syncSmartAdvancedDefaults();
+      scheduleTaskParamRecommend();
+    });
+    document.getElementById("f-target-base").addEventListener("input", () => {
+      syncSmartAdvancedDefaults();
+      scheduleTaskParamRecommend();
     });
     document.getElementById("f-hard-max").addEventListener("input", () => {
-      syncSmartAdvancedDefaults();
+      state.advancedManual.hardMax = true;
+      syncSmartAdvancedDefaults({ hardMaxEdited: true });
     });
     document.getElementById("f-perp-symbol").addEventListener("input", (e) => {
       if (!state.spotManual) {
         document.getElementById("f-spot-symbol").value = deriveSpotFromPerp(e.target.value);
       }
       updateTaskBorrowWarning();
+      scheduleTaskParamRecommend();
     });
-    ["f-direction", "f-action"].forEach((id) => {
-      document.getElementById(id)?.addEventListener("change", updateTaskBorrowWarning);
+    ["f-direction", "f-action", "f-maker-leg"].forEach((id) => {
+      document.getElementById(id)?.addEventListener("change", () => {
+        syncSmartAdvancedDefaults();
+        updateTaskBorrowWarning();
+        scheduleTaskParamRecommend({ immediate: true });
+      });
     });
     document.getElementById("f-spot-symbol").addEventListener("input", () => {
       state.spotManual = true;
+      scheduleTaskParamRecommend();
     });
-    document.getElementById("f-single-slice").addEventListener("input", () => {
-      state.advancedManual.singleSlice = true;
-      updateAdvancedSummaryText();
-    });
-    document.getElementById("f-hedge-threshold").addEventListener("input", () => {
-      state.advancedManual.hedgeThreshold = true;
-      updateAdvancedSummaryText();
-    });
-    [
-      "f-maker-leg",
-      "f-max-unhedged-sec",
-      "f-adverse-bps",
-      "f-min-basis-bps",
-      "f-taker-mode",
-      "f-max-slippage",
-      "f-leverage",
-      "f-margin-leverage",
-      "f-account-mode",
-    ].forEach((id) => {
+    const manualFlagByInput = [
+      ["f-single-slice", "singleSlice"],
+      ["f-hedge-threshold", "hedgeThreshold"],
+      ["f-max-unhedged-sec", "maxUnhedgedSec"],
+      ["f-adverse-bps", "adverseBps"],
+      ["f-min-basis-bps", "minBasisBps"],
+      ["f-taker-mode", "takerMode"],
+      ["f-max-slippage", "maxSlippage"],
+      ["f-leverage", "leverage"],
+      ["f-margin-leverage", "marginLeverage"],
+    ];
+    manualFlagByInput.forEach(([id, flag]) => {
       const el = document.getElementById(id);
       if (el) {
-        el.addEventListener("change", updateAdvancedSummaryText);
-        el.addEventListener("input", updateAdvancedSummaryText);
+        const handler = () => {
+          state.advancedManual[flag] = true;
+          updateAdvancedSummaryText();
+        };
+        el.addEventListener("input", handler);
+        el.addEventListener("change", handler);
       }
     });
+    const accountModeEl = document.getElementById("f-account-mode");
+    if (accountModeEl) {
+      accountModeEl.addEventListener("change", updateAdvancedSummaryText);
+      accountModeEl.addEventListener("input", updateAdvancedSummaryText);
+    }
     document.getElementById("btn-reset-advanced").addEventListener("click", () => {
-      state.advancedManual.singleSlice = false;
-      state.advancedManual.hedgeThreshold = false;
-      document.getElementById("f-maker-leg").value = "spot";
-      document.getElementById("f-max-unhedged-sec").value = "12";
-      document.getElementById("f-adverse-bps").value = "12.0";
-      document.getElementById("f-min-basis-bps").value = "-5.0";
-      document.getElementById("f-taker-mode").value = "market";
-      document.getElementById("f-max-slippage").value = "20.0";
-      document.getElementById("f-leverage").value = "10";
-      if (document.getElementById("f-margin-leverage")) {
-        document.getElementById("f-margin-leverage").value = "10";
-      }
+      resetAdvancedManualFlags();
       syncSmartAdvancedDefaults({ force: true });
-      showToast("已恢复推荐默认参数");
+      scheduleTaskParamRecommend({ force: true, immediate: true });
+      showToast("已按当前盘口与历史成交重算全部推荐参数");
     });
     document.getElementById("btn-refresh-portfolio").addEventListener("click", () => {
       loadPortfolio(true);
@@ -5878,6 +6159,7 @@
     syncSmartAdvancedDefaults({ force: true });
     updateTaskBorrowWarning();
     bootstrap();
+    setTimeout(() => scheduleTaskParamRecommend({ immediate: true }), 400);
     setInterval(refreshCountdowns, 1000);
     setInterval(loadStatus, 15000);
     setInterval(() => { if (!document.hidden) loadPortfolio(false); }, 15000);

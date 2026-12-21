@@ -114,6 +114,7 @@ from funding_arb.server.schemas import (
     SnipeBatchCreateRequest,
     SnipeTaskResponse,
     TaskCreateRequest,
+    TaskParamRecommendationResponse,
     TaskPreviewResponse,
     TaskSnapshotResponse,
     TaskStopRequest,
@@ -1841,6 +1842,77 @@ def create_app(
                 state_store=rt.store,
                 market_snipe_store=rt.market_snipe.store if rt.market_snipe else None,
                 force_refresh=refresh,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GatewayError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get(
+        "/api/tasks/recommend-params",
+        response_model=TaskParamRecommendationResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def recommend_task_params_route(
+        perp_symbol: str = Query(..., min_length=3),
+        spot_symbol: str | None = Query(default=None),
+        direction: str = Query(default="positive"),
+        action: str = Query(default="open"),
+        maker_leg: str = Query(default="spot"),
+        target_notional_usdt: str | None = Query(default=None),
+        target_base_qty: str | None = Query(default=None),
+        venue: str | None = Query(default=None),
+    ) -> TaskParamRecommendationResponse:
+        rt = _resolve_runtime(venue)
+        dir_norm = direction.strip().lower()
+        if dir_norm not in {"positive", "negative"}:
+            raise HTTPException(
+                status_code=400, detail="direction must be one of: positive, negative"
+            )
+        act_norm = action.strip().lower()
+        if act_norm not in {"open", "close"}:
+            raise HTTPException(
+                status_code=400, detail="action must be one of: open, close"
+            )
+        leg_norm = maker_leg.strip().lower()
+        if leg_norm not in {"spot", "perp"}:
+            raise HTTPException(
+                status_code=400, detail="maker_leg must be one of: spot, perp"
+            )
+        notional_dec: Decimal | None = None
+        base_dec: Decimal | None = None
+        try:
+            if target_notional_usdt is not None and target_notional_usdt.strip():
+                notional_dec = Decimal(target_notional_usdt.strip())
+            if target_base_qty is not None and target_base_qty.strip():
+                base_dec = Decimal(target_base_qty.strip())
+        except (InvalidOperation, ValueError) as exc:
+            raise HTTPException(
+                status_code=400, detail=f"Invalid numeric parameter: {exc}"
+            ) from exc
+        if notional_dec is not None and (not notional_dec.is_finite() or notional_dec <= Decimal("0")):
+            raise HTTPException(
+                status_code=400, detail="target_notional_usdt must be a finite number > 0"
+            )
+        if base_dec is not None and (not base_dec.is_finite() or base_dec <= Decimal("0")):
+            raise HTTPException(
+                status_code=400, detail="target_base_qty must be a finite number > 0"
+            )
+        risk_policy: RiskPolicy | None = None
+        if rt.venue == VenueId.OKX:
+            with suppress(Exception):
+                risk_policy = RiskLedger().snapshot()["policy"]
+        try:
+            return await rt.portfolio.recommend_task_params(
+                perp_symbol=perp_symbol,
+                spot_symbol=spot_symbol,
+                direction=ArbDirection(dir_norm),
+                action=ArbAction(act_norm),
+                maker_leg=LegType(leg_norm),
+                target_notional_usdt=notional_dec,
+                target_base_qty=base_dec,
+                state_store=rt.store,
+                risk_policy=risk_policy,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

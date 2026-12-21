@@ -548,6 +548,63 @@ body {
   color: var(--text-muted);
 }
 
+.recommend-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: rgba(56, 189, 248, 0.06);
+  border: 1px solid rgba(56, 189, 248, 0.22);
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.recommend-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.recommend-tier-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.recommend-tier-pill.deep {
+  background: rgba(16, 185, 129, 0.16);
+  color: #45dbad;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+}
+
+.recommend-tier-pill.medium {
+  background: rgba(56, 189, 248, 0.15);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+}
+
+.recommend-tier-pill.thin {
+  background: rgba(245, 158, 11, 0.16);
+  color: #ffcb68;
+  border: 1px solid rgba(245, 158, 11, 0.38);
+}
+
+.recommend-meta-notes {
+  color: var(--text-muted);
+}
+
+.recommend-meta-warn {
+  color: #ffcb68;
+  font-size: 11px;
+}
+
 .advanced-drawer {
   background: var(--surface-alt);
   border: 1px solid var(--border);
