@@ -38,6 +38,7 @@ from funding_arb.core.events import AsyncEventBus
 from funding_arb.core.precision import paired_order_increment, truncate_to_step
 from funding_arb.core.exceptions import ConfigValidationError
 from funding_arb.core.types import (
+    ActiveExecutionAllowance,
     FillEvent,
     LegSpec,
     OrderBookSnapshot,
@@ -497,6 +498,38 @@ class TaskSupervisor:
                              acc.confirmed_net_exposure_base,
                              (maker.client_order_id, maker.qty_base, maker.price) if maker else None))
         return CloseActivity(self._close_generation, frozenset(symbols), tuple(progress), blocked)
+
+    def active_execution_allowances(self) -> dict[str, ActiveExecutionAllowance]:
+        """Expose hard-max exposure allowances for healthy active Maker+Taker tasks."""
+        allowed_states = {
+            TaskState.RUNNING,
+            TaskState.HEDGING,
+            TaskState.PAUSED_BASIS,
+            TaskState.TAIL_SWEEPING,
+        }
+        out: dict[str, ActiveExecutionAllowance] = {}
+        for m in self._active_tasks.values():
+            if m.done:
+                continue
+            engine = m.engine
+            if engine.fsm.state not in allowed_states:
+                continue
+            if getattr(engine, "_hard_cap_breached", False) or getattr(
+                engine, "_emergency_triggered", False
+            ):
+                continue
+            if engine.accumulator.has_unknown_in_flight():
+                continue
+            ccy = m.config.task.symbol_base.upper()
+            allowance = ActiveExecutionAllowance(
+                task_id=m.task_id,
+                action=m.config.task.action,
+                hard_max_unhedged_usdt=m.config.risk.hard_max_unhedged_usdt,
+            )
+            prev = out.get(ccy)
+            if prev is None or allowance.hard_max_unhedged_usdt > prev.hard_max_unhedged_usdt:
+                out[ccy] = allowance
+        return out
 
     async def startup(self) -> None:
         """Initialize SQLite WAL store and load persisted task metadata/configs."""

@@ -680,6 +680,7 @@ def create_app(
             ),
             alert_callback=_snipe_alert_cb,
             emergency_closing_checker=_is_emergency_closing,
+            active_tasks_provider=v_supervisor.active_execution_allowances,
             on_patrol_change=v_ws_hub.notify_change,
         )
 

@@ -14,6 +14,7 @@ import uuid
 from loguru import logger
 
 from funding_arb.core.enums import (
+    ArbAction,
     ArbDirection,
     InstrumentType,
     MarginMode,
@@ -23,6 +24,7 @@ from funding_arb.core.enums import (
 )
 from funding_arb.core.types import (
     AccountHealth,
+    ActiveExecutionAllowance,
     OrderRequest,
     PendingMarketHedge,
     PerpPositionSnapshot,
@@ -122,6 +124,7 @@ class PositionRiskManager:
         self._patrol_task: asyncio.Task[None] | None = None
         self._patrol_lock = asyncio.Lock()
         self._pending_hedges: Callable[[], dict[str, PendingMarketHedge]] = dict
+        self._active_tasks_provider: Callable[[], dict[str, ActiveExecutionAllowance]] = dict
         self._running = False
 
     def update_risk_config(self, risk_config: GlobalRiskConfig) -> None:
@@ -169,6 +172,7 @@ class PositionRiskManager:
         | None = None,
         on_patrol_change: Callable[[], None] | None = None,
         pending_hedges_provider: Callable[[], dict[str, PendingMarketHedge]] | None = None,
+        active_tasks_provider: Callable[[], dict[str, ActiveExecutionAllowance]] | None = None,
     ) -> None:
         if gateway_provider is not None:
             self._gateway_provider = gateway_provider
@@ -194,6 +198,8 @@ class PositionRiskManager:
             self._emergency_reduce_executor = emergency_reduce_executor
         if pending_hedges_provider is not None:
             self._pending_hedges = pending_hedges_provider
+        if active_tasks_provider is not None:
+            self._active_tasks_provider = active_tasks_provider
         if on_patrol_change is not None:
             self._on_patrol_change = on_patrol_change
 
@@ -242,6 +248,7 @@ class PositionRiskManager:
         managed_ccys: set[str] | None = None,
         est_exit_fee_bps: Decimal = Decimal("12"),
         action_taken_by_ccy: dict[str, str] | None = None,
+        active_tasks_by_ccy: dict[str, ActiveExecutionAllowance] | None = None,
     ) -> list[ManagedPositionReport]:
         ts = now_ms()
         if entry_basis_by_ccy:
@@ -285,6 +292,12 @@ class PositionRiskManager:
             )
             net_delta_base = spot_net + perp_base
             net_delta_usdt = net_delta_base * mark_px
+            active = (active_tasks_by_ccy or {}).get(ccy)
+            delta_limit = (
+                max(_ABNORMAL_DELTA_USDT, active.hard_max_unhedged_usdt)
+                if active is not None
+                else _ABNORMAL_DELTA_USDT
+            )
 
             # Detect passive leg reduction (forced repay / liquidation / ADL)
             passive_reduced = False
@@ -294,16 +307,22 @@ class PositionRiskManager:
                 prev_spot, prev_perp = prev
                 spot_drop = abs(prev_spot) - abs(spot_net)
                 perp_drop = abs(prev_perp) - abs(perp_base)
-                if spot_drop > _DUST_BASE and abs(perp_drop) < spot_drop * Decimal("0.2"):
-                    passive_reduced = True
-                    passive_detail = (
-                        f"现货/借币负债被动减少 {spot_drop} {ccy}（疑似强制还币），永续未同步减仓"
-                    )
-                elif perp_drop > _DUST_BASE and abs(spot_drop) < perp_drop * Decimal("0.2"):
-                    passive_reduced = True
-                    passive_detail = (
-                        f"永续仓位被动减少 {perp_drop} {ccy}（疑似 ADL/强平），现货腿未同步减仓"
-                    )
+                is_expected_close_slice = (
+                    active is not None
+                    and active.action == ArbAction.CLOSE
+                    and abs(net_delta_usdt) <= delta_limit
+                )
+                if not is_expected_close_slice:
+                    if spot_drop > _DUST_BASE and abs(perp_drop) < spot_drop * Decimal("0.2"):
+                        passive_reduced = True
+                        passive_detail = (
+                            f"现货/借币负债被动减少 {spot_drop} {ccy}（疑似强制还币），永续未同步减仓"
+                        )
+                    elif perp_drop > _DUST_BASE and abs(spot_drop) < perp_drop * Decimal("0.2"):
+                        passive_reduced = True
+                        passive_detail = (
+                            f"永续仓位被动减少 {perp_drop} {ccy}（疑似 ADL/强平），现货腿未同步减仓"
+                        )
             self._last_leg_snapshot[ccy] = (spot_net, perp_base)
 
             adl_level = pos.adl_level if pos is not None else None
@@ -380,10 +399,10 @@ class PositionRiskManager:
             elif forced_repay_global:
                 exit_sig = "forced_repay_risk"
                 exit_reason = "账户处于风险预警状态 (atRisk=true)"
-            elif abs(net_delta_usdt) > _ABNORMAL_DELTA_USDT or (
+            elif abs(net_delta_usdt) > delta_limit or (
                 abs(net_delta_base) > _DUST_BASE
                 and (
-                    (spot_liab > _DUST_BASE and perp_base == _ZERO)
+                    (active is None and spot_liab > _DUST_BASE and perp_base == _ZERO)
                     or mark_px <= _ZERO
                 )
             ):
@@ -547,6 +566,13 @@ class PositionRiskManager:
             logger.warning("Market hedge evidence unavailable: {}", type(exc).__name__)
             return {}
 
+    def _active_tasks_snapshot(self) -> dict[str, ActiveExecutionAllowance]:
+        try:
+            return dict(self._active_tasks_provider() or {})
+        except Exception as exc:
+            logger.warning("Active task allowances unavailable: {}", type(exc).__name__)
+            return {}
+
     def _matches_market_hedge(self, rep: ManagedPositionReport, hedge: PendingMarketHedge) -> bool:
         # Never defer external exposure, a shrinking leg, forced repayment or a margin breach.
         return (
@@ -655,11 +681,14 @@ class PositionRiskManager:
 
             # Account reads and PnL collection can straddle a complete hedge.
             before = self._hedge_snapshot()
+            active_before = self._active_tasks_snapshot()
             (health, balances), swap_positions = await asyncio.gather(
                 gw.get_account_health_and_balances(),
                 gw.get_all_swap_positions(),
             )
             after = self._hedge_snapshot()
+            active_after = self._active_tasks_snapshot()
+            active_tasks = {**active_before, **active_after}
             risk_state: dict[str, Any] = {}
             risk_fn = getattr(gw, "get_account_risk_state", None)
             if callable(risk_fn):
@@ -716,6 +745,7 @@ class PositionRiskManager:
                 risk_state=risk_state,
                 spot_prices=sp_prices,
                 managed_ccys=managed_ccys,
+                active_tasks_by_ccy=active_tasks,
             )
 
             # A fill may reach the local WS after both REST calls, while
@@ -763,10 +793,12 @@ class PositionRiskManager:
                         await self._stop_open_tasks_fn(ccy, rep.exit_signal)
 
                 # 2. Re-verify fresh REST account state before taking action
+                re_active_before = self._active_tasks_snapshot()
                 (fresh_health, fresh_bals), fresh_pos = await asyncio.gather(
                     gw.get_account_health_and_balances(),
                     gw.get_all_swap_positions(),
                 )
+                re_active_after = self._active_tasks_snapshot()
                 re_eval = self.evaluate_positions(
                     health=fresh_health,
                     balances=fresh_bals,
@@ -779,6 +811,7 @@ class PositionRiskManager:
                     risk_state=risk_state,
                     spot_prices=sp_prices,
                     managed_ccys={ccy},
+                    active_tasks_by_ccy={**re_active_before, **re_active_after},
                 )
                 fresh_rep = re_eval[0] if re_eval else rep
 

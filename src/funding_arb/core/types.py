@@ -470,6 +470,15 @@ class PendingMarketHedge:
 
 
 @dataclass(frozen=True, slots=True)
+class ActiveExecutionAllowance:
+    """Transient exposure allowance for a healthy active Maker+Taker arbitrage task."""
+
+    task_id: str
+    action: ArbAction
+    hard_max_unhedged_usdt: Decimal
+
+
+@dataclass(frozen=True, slots=True)
 class HedgeDecision:
     """Output decision from ExposureAccumulator indicating whether to fire a Taker hedge."""
 
