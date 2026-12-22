@@ -85,6 +85,11 @@ from funding_arb.server.account_overview import (
     collect_account_overview,
 )
 from funding_arb.storage.basis_paper import read_snapshot, snapshot_path
+from funding_arb.strategy.entry_basis import (
+    compute_net_apr_pct,
+    estimate_entry_basis_preview,
+    serialize_entry_basis_preview,
+)
 from funding_arb.server.portfolio import OkxPortfolioService, VenuePortfolioService, _STABLECOINS
 from funding_arb.server.premium_watch import PremiumCloseWatcher
 from funding_arb.server.risk_monitor import AccountRiskMonitor
@@ -1070,6 +1075,7 @@ def create_app(
         try:
             async with asyncio.timeout(8), plan_lock:
                 cached = plan_cache.get(ccy)
+                gw = None
                 if refresh or not cached or not 0 <= now_ms() - cached[0] < 10000:
                     plan_cache.pop(ccy, None)
                     gw = await rt.portfolio._get_market_gateway()
@@ -1079,8 +1085,74 @@ def create_app(
                     plan_cache[ccy] = (now_ms(), limits)
                 ts, limits = plan_cache[ccy]
             plan = limits.plan(target_notional_usdt)
+            preview_fields: dict[str, Any] = {}
+            if gw is None:
+                with suppress(Exception):
+                    gw = await rt.portfolio._get_market_gateway()
+            if gw is not None and callable(getattr(gw, "get_orderbook", None)):
+                spot_sym = f"{ccy}-USDT"
+                perp_sym = f"{ccy}-USDT-SWAP"
+                spot_book = perp_book = None
+                funding_snap = borrow_snap = None
+                fee_rates = None
+
+                async def _safe_plan_book(sym: str, inst_type: InstrumentType):
+                    with suppress(Exception):
+                        return await gw.get_orderbook(sym, inst_type, depth=20)
+                    return None
+
+                async def _safe_plan_funding():
+                    with suppress(Exception):
+                        fn = getattr(gw, "get_funding_snapshot", None)
+                        if callable(fn):
+                            return await fn(perp_sym)
+                    return None
+
+                async def _safe_plan_borrow():
+                    cached_b = rt.portfolio._cached_borrow_map.get(ccy)
+                    if cached_b is not None:
+                        return cached_b
+                    with suppress(Exception):
+                        fn = getattr(gw, "get_all_borrow_rates", None)
+                        if callable(fn):
+                            return (await fn()).get(ccy)
+                    return None
+
+                async def _safe_plan_fees():
+                    with suppress(Exception):
+                        return await rt.portfolio._get_effective_fee_rates(
+                            use_account_fees=True, symbol=perp_sym
+                        )
+                    return None
+
+                spot_book, perp_book, funding_snap, borrow_snap, fee_rates = await asyncio.gather(
+                    _safe_plan_book(spot_sym, InstrumentType.MARGIN),
+                    _safe_plan_book(perp_sym, InstrumentType.PERP),
+                    _safe_plan_funding(),
+                    _safe_plan_borrow(),
+                    _safe_plan_fees(),
+                )
+                if spot_book is None:
+                    spot_book = await _safe_plan_book(spot_sym, InstrumentType.SPOT)
+                if fee_rates is not None:
+                    batch_clip = plan.get("next_batch_usdt") or min(target_notional_usdt, Decimal("500"))
+                    net_apr_pct = compute_net_apr_pct(funding_snap, borrow_snap, ArbDirection.NEGATIVE)
+                    preview_fields = serialize_entry_basis_preview(
+                        estimate_entry_basis_preview(
+                            direction=ArbDirection.NEGATIVE,
+                            action=ArbAction.OPEN,
+                            notional_usdt=target_notional_usdt,
+                            clip_usdt=batch_clip,
+                            spot_book=spot_book,
+                            perp_book=perp_book,
+                            fee_rates=fee_rates,
+                            mode="dual_taker",
+                            net_apr_pct=net_apr_pct,
+                        )
+                    )
             return TypeAdapter(dict).dump_python(
-                dict(ccy=ccy, ts_ms=ts, target_usdt=target_notional_usdt, **plan), mode="json"
+                dict(ccy=ccy, ts_ms=ts, target_usdt=target_notional_usdt, **plan, **preview_fields),
+                mode="json",
             )
         except ValueError as exc:
             raise HTTPException(422, detail=str(exc)) from exc
@@ -1208,6 +1280,8 @@ def create_app(
             summary = await rt.portfolio.get_portfolio_snapshot(
                 force_refresh=refresh,
                 active_open_tasks_remaining_usdt=active_rem,
+                state_store=rt.store,
+                market_snipe_store=rt.market_snipe.store if rt.market_snipe else None,
             )
             if rt.venue == VenueId.OKX and not rt.simulated:
                 path = snapshot_path(rt.store.db_path)

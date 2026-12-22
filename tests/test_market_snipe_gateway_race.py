@@ -213,6 +213,7 @@ async def test_coherent_rest_supplements_depth_without_relabeling_ws(kind, offse
 @pytest.mark.parametrize('adverse', [False, True], ids=['coherent-depth', 'final-send-conflict'])
 async def test_market_snipe_uses_real_gateway_cache_at_final_send(tmp_path, monkeypatch, adverse):
     engine, gw, task, _ = await real_pipeline(tmp_path, monkeypatch, '500')
+    task.request = task.request.model_copy(update={"min_acceptable_basis_bps": D("-50")})
 
     def forbidden(*args, **kwargs):
         raise AssertionError('Unexpected external I/O')

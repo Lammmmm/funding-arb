@@ -202,6 +202,53 @@ class MarketSnipeStore:
                 )
             return result
 
+    async def load_pairs_history(self, ccys: set[str] | list[str]) -> dict[str, dict]:
+        """Batch-load audited executions for multiple coins in a single read-only snapshot."""
+        clean_ccys = sorted({c.strip().upper() for c in ccys if c and c.strip()})
+        if not clean_ccys:
+            return {}
+        return await asyncio.to_thread(self._load_pairs_history, clean_ccys)
+
+    def _load_pairs_history(self, clean_ccys: list[str]) -> dict[str, dict]:
+        if not self.path.exists():
+            return {}
+        uri = self.path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+            db.execute("BEGIN")
+            ccy_ph = ", ".join("?" for _ in clean_ccys)
+            tasks_rows = db.execute(
+                f"SELECT payload FROM market_snipe_tasks "
+                f"WHERE UPPER(json_extract(payload,'$.request.ccy')) IN ({ccy_ph})",
+                tuple(clean_ccys),
+            ).fetchall()
+            grouped: dict[str, dict] = {}
+            task_to_ccy: dict[str, str] = {}
+            for (raw,) in tasks_rows:
+                task = json.loads(raw)
+                ccy = str(task.get("request", {}).get("ccy", "")).strip().upper()
+                tid = str(task.get("task_id", ""))
+                if not ccy or not tid:
+                    continue
+                bucket = grouped.setdefault(ccy, {"tasks": [], "orders": [], "fills": []})
+                bucket["tasks"].append(task)
+                task_to_ccy[tid] = ccy
+            if not task_to_ccy:
+                return grouped
+            task_ids = list(task_to_ccy.keys())
+            tid_ph = ", ".join("?" for _ in task_ids)
+            for tid, raw in db.execute(
+                f"SELECT task_id, payload FROM market_snipe_orders "
+                f"WHERE task_id IN ({tid_ph}) AND json_extract(payload,'$.state') IS NOT NULL",
+                tuple(task_ids),
+            ):
+                grouped[task_to_ccy[tid]]["orders"].append(json.loads(raw))
+            for tid, raw in db.execute(
+                f"SELECT task_id, payload FROM market_snipe_fills WHERE task_id IN ({tid_ph})",
+                tuple(task_ids),
+            ):
+                grouped[task_to_ccy[tid]]["fills"].append(json.loads(raw))
+            return grouped
+
     async def queue_progress_alert(self, task_id, milestone, payload):
         encoded = json.dumps(payload, ensure_ascii=False)
         return await asyncio.to_thread(self._queue_progress_alert, task_id, milestone, encoded)

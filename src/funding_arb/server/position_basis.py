@@ -30,6 +30,11 @@ def position_basis_fields(
     allocate entry fees over remaining inventory for the read-only observer.
     """
     fields = {
+        "entry_spot_vwap": None,
+        "entry_perp_vwap": None,
+        "entry_premium_pct": None,
+        "entry_premium_bps": None,
+        "entry_basis_pnl_usdt": None,
         "basis_floating_pnl_usd": None,
         "basis_pnl_scope": "unavailable",
         "basis_verified_qty_base": "0",
@@ -114,6 +119,12 @@ def position_basis_fields(
         return fields
     open_spot = costs["spot"] / quantities["spot"]
     open_perp = costs["perp"] / quantities["perp"]
+    entry_prem_rate = (open_perp - open_spot) / open_spot
+    entry_basis_pnl = (
+        (open_spot - open_perp) * verified_qty
+        if direction == ArbDirection.NEGATIVE
+        else (open_perp - open_spot) * verified_qty
+    )
     pnl = compute_basis_pnl_usdt(
         qty_base=verified_qty, direction=direction,
         open_spot_price=open_spot, open_perp_price=open_perp,
@@ -124,6 +135,11 @@ def position_basis_fields(
     coverage = verified_qty / paired_qty * Decimal("100")
     partial = verified_qty < paired_qty
     fields.update(
+        entry_spot_vwap=dec_to_str(open_spot),
+        entry_perp_vwap=dec_to_str(open_perp),
+        entry_premium_pct=quantize_str(entry_prem_rate * Decimal("100"), 4),
+        entry_premium_bps=quantize_str(entry_prem_rate * Decimal("10000"), 2),
+        entry_basis_pnl_usdt=quantize_str(entry_basis_pnl, 4),
         basis_floating_pnl_usd=quantize_str(pnl, 4),
         basis_pnl_scope="partial" if partial else "full",
         basis_verified_qty_base=dec_to_str(verified_qty),

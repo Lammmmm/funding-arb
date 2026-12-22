@@ -1160,25 +1160,260 @@
     return `+${str} bps`;
   }
 
-  function premiumColorClass(val) {
+  function signedRateColorClass(val) {
     if (val == null || val === "") return "";
     const n = Number(val);
     if (!Number.isFinite(n) || n === 0) return "";
     return n > 0 ? "text-pos" : "text-neg";
   }
 
-  function renderPremiumCell(item) {
+  function resolveBasisVisual(premiumPct, { direction = null, action = "open", basisFloatingPnlUsd = null } = {}) {
+    if (premiumPct == null || premiumPct === "") {
+      return { cls: "", word: "平水", shortWord: "平水", tag: "", favorable: null };
+    }
+    const n = Number(premiumPct);
+    if (!Number.isFinite(n)) {
+      return { cls: "", word: "--", shortWord: "--", tag: "", favorable: null };
+    }
+    const word = n < 0 ? "永续贴水" : n > 0 ? "永续升水" : "平水";
+    const shortWord = n < 0 ? "贴水" : n > 0 ? "升水" : "平水";
+
+    if (action === "holding" || basisFloatingPnlUsd != null) {
+      const floatN = basisFloatingPnlUsd != null ? Number(basisFloatingPnlUsd) : NaN;
+      const cls = !Number.isFinite(floatN) || floatN === 0 ? "" : floatN > 0 ? "text-pos" : "text-neg";
+      return { cls, word, shortWord, tag: word, favorable: Number.isFinite(floatN) ? floatN >= 0 : null };
+    }
+
+    if (n === 0 || (direction !== "positive" && direction !== "negative")) {
+      return { cls: "", word, shortWord, tag: word, favorable: null };
+    }
+    const isNeg = direction === "negative";
+    const isOpen = action !== "close";
+    const favorable = isOpen
+      ? (isNeg ? n < 0 : n > 0)
+      : (isNeg ? n > 0 : n < 0);
+    const dirText = isNeg ? "反套" : "正套";
+    const actText = isOpen ? "开" : "平";
+    const outcomeText = favorable ? "有利" : "亏损";
+    return {
+      cls: favorable ? "text-pos" : "text-neg",
+      word,
+      shortWord,
+      tag: `${shortWord} · ${actText}${dirText}${outcomeText}`,
+      favorable,
+    };
+  }
+
+  function formatSignedUsdAmount(val) {
+    if (val == null || val === "") return "--";
+    const num = Number(val);
+    if (!Number.isFinite(num)) return String(val);
+    const fixed = Math.abs(num).toFixed(2);
+    if (num > 0) return `+${fixed} U`;
+    if (num < 0) return `-${fixed} U`;
+    return "0.00 U";
+  }
+
+  function formatBpsCompact(val) {
+    if (val == null || val === "") return "--";
+    const num = Number(val);
+    if (!Number.isFinite(num)) return String(val);
+    const sign = num > 0 ? "+" : "";
+    return `${sign}${num.toFixed(1)}bp`;
+  }
+
+  function renderPortfolioBasisCell(p) {
+    const scope = p.basis_pnl_scope || "unavailable";
+    const hasEntry = (scope === "full" || scope === "partial") && p.entry_premium_pct != null;
+    const hasCurrent = p.premium_pct != null;
+    const curVis = resolveBasisVisual(p.premium_pct, {
+      direction: p.direction,
+      action: "holding",
+      basisFloatingPnlUsd: hasEntry ? p.basis_floating_pnl_usd : null,
+    });
+    const curText = hasCurrent
+      ? `${formatSignedPct(p.premium_pct, 2)} (${formatBpsCompact(p.premium_bps)})`
+      : "--";
+    const tipParts = [];
+    if (p.entry_spot_vwap != null || p.entry_perp_vwap != null) {
+      tipParts.push(`开仓现均 ${p.entry_spot_vwap ?? "--"} / 约均 ${p.entry_perp_vwap ?? "--"}`);
+    }
+    if (p.spot_price != null || p.perp_price != null) {
+      tipParts.push(`当前现价 ${p.spot_price ?? "--"} / 约价 ${p.perp_price ?? "--"}`);
+    }
+    if (p.basis_pnl_note) {
+      tipParts.push(p.basis_pnl_note);
+    }
+    const tip = tipParts.join(" ｜ ");
+
+    if (!hasEntry) {
+      const grayNote = scope === "unpaired" ? "无配对仓位" : "开仓成本未核实";
+      return `
+        <div class="portfolio-basis-cell" title="${escapeHtml(tip)}">
+          <div class="portfolio-basis-line1">
+            <span class="kpi-label">开: 未核实 → 现:</span>
+            <span class="${curVis.cls}">${escapeHtml(curText)}</span>
+          </div>
+          <div class="portfolio-basis-line2 kpi-label">${escapeHtml(grayNote)}</div>
+        </div>
+      `;
+    }
+
+    const entryText = `${formatSignedPct(p.entry_premium_pct, 2)} (${formatBpsCompact(p.entry_premium_bps)})`;
+    const partialTag =
+      scope === "partial" && p.basis_coverage_pct != null
+        ? `<span class="basis-partial-tag">⚠️ 核实 ${escapeHtml(p.basis_coverage_pct)}%</span>`
+        : "";
+    const floatCls = signedRateColorClass(p.basis_floating_pnl_usd);
+    const entryPnlCls = signedRateColorClass(p.entry_basis_pnl_usdt);
+    const showHint =
+      Number(p.entry_basis_pnl_usdt) > 0 &&
+      !p.is_rate_inverted &&
+      p.net_apr_pct != null &&
+      Number(p.net_apr_pct) > 0 &&
+      Number(p.basis_floating_pnl_usd) < 0;
+    const hintText = p.direction === "negative"
+      ? "贴水扩大浮亏 · 待费率收敛可回血"
+      : "升水扩大浮亏 · 待费率收敛可回血";
+
+    return `
+      <div class="portfolio-basis-cell" title="${escapeHtml(tip)}">
+        <div class="portfolio-basis-line1">
+          <span>开: ${escapeHtml(entryText)} → 现: <span class="${curVis.cls}">${escapeHtml(curText)}</span></span>${partialTag}
+        </div>
+        <div class="portfolio-basis-line2">
+          当前基差: <strong class="${floatCls}">${escapeHtml(formatSignedUsdAmount(p.basis_floating_pnl_usd))}</strong>
+          ｜ 平水(0%)可赚: <strong class="${entryPnlCls}">${escapeHtml(formatSignedUsdAmount(p.entry_basis_pnl_usdt))}</strong>
+        </div>
+        ${showHint ? `<div class="basis-micro-hint">${escapeHtml(hintText)}</div>` : ""}
+      </div>
+    `;
+  }
+
+  function renderPremiumCell(item, opts = {}) {
     if (item.premium_pct == null) {
       return '<span class="kpi-label">--</span>';
     }
-    const cls = premiumColorClass(item.premium_pct);
+    const vis = resolveBasisVisual(item.premium_pct, {
+      direction: opts.direction ?? item.direction,
+      action: opts.action ?? "open",
+      basisFloatingPnlUsd: opts.basisFloatingPnlUsd ?? null,
+    });
     const tip = `现货参考价: ${item.spot_price ?? "--"} / 合约参考价: ${item.perp_price ?? "--"}`;
     return `
-      <div class="${cls}" title="${escapeHtml(tip)}">
+      <div class="${vis.cls}" title="${escapeHtml(tip)}">
         <strong>${escapeHtml(formatSignedPct(item.premium_pct))}</strong>
       </div>
       <div class="premium-sub">${escapeHtml(formatSignedBps(item.premium_bps))}</div>
+      ${vis.tag ? `<div class="basis-polarity-sub ${vis.cls}">${escapeHtml(vis.tag)}</div>` : ""}
     `;
+  }
+
+  let taskEntryBasisConfirmed = false;
+  let marketSnipeBasisConfirmed = false;
+
+  function renderEntryBasisBanner(containerEl, submitBtnEl, data, {
+    action = "open",
+    checkboxId = "entry-basis-confirm-check",
+    confirmed = false,
+    onToggle = null,
+  } = {}) {
+    if (!containerEl) return;
+    const isClose = action === "close";
+    if (!data || data.est_effective_basis_bps == null || data.est_net_open_start_usdt == null) {
+      containerEl.className = "entry-basis-banner hidden";
+      containerEl.innerHTML = "";
+      if (submitBtnEl) submitBtnEl.disabled = false;
+      return;
+    }
+
+    const effBps = Number(data.est_effective_basis_bps);
+    const premBps = Number(data.est_market_premium_bps ?? 0);
+    const spreadU = Number(data.est_entry_spread_pnl_usdt ?? 0);
+    const feeU = Number(data.est_open_fee_usdt ?? 0);
+    const netStartU = Number(data.est_net_open_start_usdt);
+    const hours = data.est_open_breakeven_hours != null ? Number(data.est_open_breakeven_hours) : null;
+    const netApr = data.est_net_apr_pct != null ? Number(data.est_net_apr_pct) : null;
+    const inverted = (netApr != null && netApr <= 0) || data.est_open_breakeven_note === "息差倒挂无法回本";
+
+    const premWord = premBps < 0 ? "贴水" : premBps > 0 ? "升水" : "平水";
+    const premBpsText = `${premBps > 0 ? "+" : ""}${premBps.toFixed(2)} bps`;
+    const absSpreadText = Math.abs(spreadU).toFixed(2);
+    const signedSpreadText = `${spreadU >= 0 ? "+" : "-"}${absSpreadText}`;
+    const feeText = feeU.toFixed(2);
+    const absNetText = Math.abs(netStartU).toFixed(2);
+    const signedNetText = `${netStartU >= 0 ? "+" : "-"}${absNetText}`;
+
+    const isDanger = !isClose && (effBps < -10 || (hours != null && hours > 36) || inverted);
+    const isGood = effBps > 0 && netStartU >= 0;
+
+    let cls = "banner-warn";
+    let html = "";
+    if (isGood) {
+      cls = "banner-good";
+      html = `<strong>🟢 ${isClose ? "平仓基差有利" : "开仓基差有利"}：</strong>永续${premWord} ${escapeHtml(premBpsText)}（高卖低买锁盈 +${escapeHtml(absSpreadText)} U，已覆盖手续费 ${escapeHtml(feeText)} U，净赚 +${escapeHtml(absNetText)} U 起步）`;
+    } else if (isDanger) {
+      cls = "banner-danger";
+      const backText = inverted
+        ? "息差倒挂无法回本"
+        : hours != null
+          ? `需白打工 ${(hours / 24).toFixed(1)} 天回本`
+          : "回本周期暂不可用";
+      html = `<strong>🔴 逆向基差警告：</strong>当前永续${premWord} ${escapeHtml(premBpsText)}！此时建仓入场即先亏 ${escapeHtml(absSpreadText)} U 基差 + ${escapeHtml(feeText)} U 手续费（合计净起步 ${escapeHtml(signedNetText)} U，${escapeHtml(backText)}）！`;
+      html += `<div><label class="basis-confirm-check"><input type="checkbox" id="${escapeHtml(checkboxId)}" ${confirmed ? "checked" : ""} />我已知晓当前逆向基差损耗，确认强行建仓</label></div>`;
+    } else {
+      cls = "banner-warn";
+      const backText = inverted
+        ? "息差倒挂无法回本"
+        : hours != null
+          ? `按当前净息差约 ${hours.toFixed(1)} 小时回本`
+          : "净息差暂不可用";
+      html = `<strong>🟡 ${isClose ? "平仓起步磨损" : "开仓起步磨损"}：</strong>预计永续${premWord} ${escapeHtml(premBpsText)}（入场价差 ${escapeHtml(signedSpreadText)} U − 手续费 ${escapeHtml(feeText)} U = 净成本 ${escapeHtml(absNetText)} U，${escapeHtml(backText)}）`;
+    }
+
+    containerEl.className = `entry-basis-banner ${cls}`;
+    containerEl.innerHTML = html;
+
+    if (isDanger) {
+      const box = containerEl.querySelector(`#${checkboxId}`);
+      if (box) {
+        box.addEventListener("change", () => {
+          if (typeof onToggle === "function") onToggle(box.checked);
+          if (submitBtnEl) submitBtnEl.disabled = !box.checked;
+        });
+      }
+      if (submitBtnEl) submitBtnEl.disabled = !confirmed;
+    } else if (submitBtnEl) {
+      submitBtnEl.disabled = false;
+    }
+  }
+
+  function renderLockedEntryBasisBadge(item) {
+    if (!item || item.locked_basis_status == null) return "";
+    if (item.locked_basis_status !== "locked" || item.locked_entry_spread_pnl_usdt == null) {
+      return `<div class="locked-basis-badge locked-pending">⏳ 开仓基差：${escapeHtml(item.locked_basis_note || "待双腿成交后确认")}</div>`;
+    }
+    const premBps = Number(item.locked_entry_premium_bps ?? 0);
+    const premText = `${premBps > 0 ? "+" : ""}${premBps.toFixed(2)} bps`;
+    const spotText = item.locked_spot_vwap ?? "--";
+    const perpText = item.locked_perp_vwap ?? "--";
+    const spreadU = Number(item.locked_entry_spread_pnl_usdt);
+    const isGood = spreadU >= 0;
+    const spreadText = `${isGood ? "+" : "-"}${Math.abs(spreadU).toFixed(2)} U`;
+    let tail = "";
+    if (item.locked_open_fee_usdt != null && item.locked_net_open_start_usdt != null) {
+      const feeText = Number(item.locked_open_fee_usdt).toFixed(2);
+      const netU = Number(item.locked_net_open_start_usdt);
+      const netText = `${netU >= 0 ? "+" : "-"}${Math.abs(netU).toFixed(2)} U`;
+      tail = isGood
+        ? `（扣手续费 ${feeText} U 后净起步 ${netText}）`
+        : `（含手续费 ${feeText} U 后净起步 ${netText}）`;
+    } else {
+      tail = `（${item.locked_basis_note || "手续费暂未折算"}）`;
+    }
+    const label = isGood ? `🎯 开仓基差已锁定：${premText}` : `⚠️ 开仓基差损耗：${premText}`;
+    const pnlLabel = isGood ? `入场锁盈 ${spreadText}` : `入场损耗 ${spreadText}`;
+    return `<div class="locked-basis-badge ${isGood ? "locked-good" : "locked-bad"}">${escapeHtml(`${label}（现均 ${spotText} / 约均 ${perpText}）｜${pnlLabel}${tail}`)}</div>`;
   }
 
   function renderHistoricalPremiumCell(item) {
@@ -1215,7 +1450,7 @@
     root.querySelectorAll(".btn-open-premium").forEach((btn) => {
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
-        openPremiumModal(btn.dataset.spot, btn.dataset.perp, "7d");
+        openPremiumModal(btn.dataset.spot, btn.dataset.perp, "7d", btn.dataset.dir || null);
       });
     });
   }
@@ -1389,25 +1624,29 @@
       document.getElementById("pm-subtitle").textContent =
         `${data.perp_symbol} vs ${data.spot_symbol} · 周期 ${data.window.toUpperCase()} (${data.bar}, ${data.sample_count} 根对齐 K 线)`;
 
+      const pmDir = state.premiumModal.direction || null;
+      const curVis = resolveBasisVisual(data.current_premium_pct, { direction: pmDir, action: "open" });
       const curEl = document.getElementById("pm-kpi-current");
-      curEl.className = `metric-val ${premiumColorClass(data.current_premium_pct)}`;
+      curEl.className = `metric-val ${curVis.cls}`;
       curEl.textContent =
         data.current_premium_pct != null
-          ? `${formatSignedPct(data.current_premium_pct)} (${formatSignedBps(data.current_premium_bps)})`
+          ? `${curVis.word} ${formatSignedPct(data.current_premium_pct)} (${formatSignedBps(data.current_premium_bps)})`
           : "--";
 
       document.getElementById("pm-kpi-prices").textContent =
         `${data.current_spot_price ?? "--"} / ${data.current_perp_price ?? "--"}`;
 
+      const avgVis = resolveBasisVisual(data.avg_premium_pct, { direction: pmDir, action: "open" });
       const avgEl = document.getElementById("pm-kpi-avg");
-      avgEl.className = `metric-val ${premiumColorClass(data.avg_premium_pct)}`;
+      avgEl.className = `metric-val ${avgVis.cls}`;
       avgEl.textContent =
         data.avg_premium_pct != null
           ? `${formatSignedPct(data.avg_premium_pct)} (${formatSignedBps(data.avg_premium_bps)})`
           : "--";
 
+      const medVis = resolveBasisVisual(data.median_premium_pct, { direction: pmDir, action: "open" });
       const medEl = document.getElementById("pm-kpi-median");
-      medEl.className = `metric-val ${premiumColorClass(data.median_premium_pct)}`;
+      medEl.className = `metric-val ${medVis.cls}`;
       medEl.textContent =
         data.median_premium_pct != null
           ? `${formatSignedPct(data.median_premium_pct)} (${formatSignedBps(data.median_premium_bps)})`
@@ -1442,8 +1681,8 @@
               <td class="mono">${escapeHtml(new Date(p.ts_ms).toLocaleString())}</td>
               <td class="num">${escapeHtml(p.spot_price)}</td>
               <td class="num">${escapeHtml(p.perp_price)}</td>
-              <td class="num ${premiumColorClass(p.premium_pct)}">${escapeHtml(formatSignedPct(p.premium_pct))}</td>
-              <td class="num ${premiumColorClass(p.premium_pct)}">${escapeHtml(formatSignedBps(p.premium_bps))}</td>
+              <td class="num ${resolveBasisVisual(p.premium_pct, { direction: pmDir, action: "open" }).cls}">${escapeHtml(formatSignedPct(p.premium_pct))}</td>
+              <td class="num ${resolveBasisVisual(p.premium_pct, { direction: pmDir, action: "open" }).cls}">${escapeHtml(formatSignedBps(p.premium_bps))}</td>
             </tr>
           `
           )
@@ -1457,11 +1696,12 @@
     }
   }
 
-  function openPremiumModal(spotSymbol, perpSymbol, initialWindow = "7d") {
+  function openPremiumModal(spotSymbol, perpSymbol, initialWindow = "7d", direction = null) {
     state.premiumModal.open = true;
     state.premiumModal.spotSymbol = spotSymbol;
     state.premiumModal.perpSymbol = perpSymbol;
     state.premiumModal.window = initialWindow;
+    state.premiumModal.direction = direction || null;
     document.getElementById("pm-title").textContent = `${perpSymbol} vs ${spotSymbol} 溢价走势`;
     document.getElementById("premium-modal").classList.remove("hidden");
     loadPremiumHistory(false);
@@ -1661,7 +1901,7 @@
       }
 
       const rateEl = document.getElementById("dm-kpi-rate");
-      rateEl.className = `metric-val ${premiumColorClass(data.current_funding_rate_pct)}`;
+      rateEl.className = `metric-val ${signedRateColorClass(data.current_funding_rate_pct)}`;
       rateEl.textContent = `${formatSignedPct(data.current_funding_rate_pct)} / ${
         data.predicted_funding_rate_pct != null ? formatSignedPct(data.predicted_funding_rate_pct) : "--"
       }`;
@@ -1816,8 +2056,8 @@
             (pt) => `
             <tr>
               <td class="mono">${escapeHtml(new Date(pt.ts_ms).toLocaleString())}</td>
-              <td class="num ${premiumColorClass(pt.funding_rate_pct)}">${escapeHtml(formatSignedPct(pt.funding_rate_pct))}</td>
-              <td class="num ${premiumColorClass(pt.realized_rate_pct)}">${escapeHtml(formatSignedPct(pt.realized_rate_pct))}</td>
+              <td class="num ${signedRateColorClass(pt.funding_rate_pct)}">${escapeHtml(formatSignedPct(pt.funding_rate_pct))}</td>
+              <td class="num ${signedRateColorClass(pt.realized_rate_pct)}">${escapeHtml(formatSignedPct(pt.realized_rate_pct))}</td>
             </tr>
           `
           )
@@ -2654,7 +2894,7 @@
               <td class="num ${deltaCls}" title="${escapeHtml(p.net_delta_base)} ${escapeHtml(p.base_ccy)}">
                 ${escapeHtml(p.net_delta_usdt)} U
               </td>
-              <td class="num">${renderPremiumCell(p)}</td>
+              <td class="num">${renderPortfolioBasisCell(p)}</td>
               <td class="num">${renderHistoricalPremiumCell(p)}</td>
               <td class="num">${escapeHtml(frStr)}</td>
               <td class="num" data-next-funding-ts="${escapeHtml(p.next_funding_ts_ms || "")}">
@@ -3032,8 +3272,14 @@
                 <div class="scan-line scan-secondary"><span class="scan-label">周期</span> ${escapeHtml(r.interval_hours)}h</div>
               </td>
               <td data-label="当前溢价" class="num">
-                <div class="scan-line ${premiumColorClass(r.premium_pct)}" title="${escapeHtml(`现货参考价: ${r.spot_price ?? "--"} / 合约参考价: ${r.perp_price ?? "--"}`)}">${escapeHtml(formatSignedPct(r.premium_pct))}</div>
-                <div class="scan-line scan-secondary">${escapeHtml(formatSignedBps(r.premium_bps))}</div>
+                ${(() => {
+                  const vis = resolveBasisVisual(r.premium_pct, { direction: r.direction, action: "open" });
+                  return `
+                    <div class="scan-line ${vis.cls}" title="${escapeHtml(`现货参考价: ${r.spot_price ?? "--"} / 合约参考价: ${r.perp_price ?? "--"}`)}">${escapeHtml(formatSignedPct(r.premium_pct))}</div>
+                    <div class="scan-line scan-secondary">${escapeHtml(formatSignedBps(r.premium_bps))}</div>
+                    ${vis.tag ? `<div class="scan-line basis-polarity-sub ${vis.cls}">${escapeHtml(vis.tag)}</div>` : ""}
+                  `;
+                })()}
               </td>
               <td data-label="历史溢价" class="num">${renderScanHistory(r)}</td>
               <td data-label="年化明细" class="num">
@@ -3200,6 +3446,9 @@
 
   function renderTaskRecommendMeta(data, { loading = false, errorText = "" } = {}) {
     const el = document.getElementById("task-recommend-meta");
+    const bannerEl = document.getElementById("task-entry-basis-banner");
+    const submitBtnEl = document.getElementById("btn-start-task");
+    const curAction = document.getElementById("f-action")?.value || "open";
     if (!el) return;
     if (loading && !data) {
       el.classList.remove("hidden");
@@ -3209,11 +3458,13 @@
     if (errorText && !data) {
       el.classList.remove("hidden");
       el.innerHTML = `<div class="recommend-meta-row"><span class="recommend-meta-notes">已按规模公式即时填值（实时盘口暂不可用：${escapeHtml(errorText)}）</span></div>`;
+      renderEntryBasisBanner(bannerEl, submitBtnEl, null, { action: curAction });
       return;
     }
     if (!data) {
       el.classList.add("hidden");
       el.innerHTML = "";
+      renderEntryBasisBanner(bannerEl, submitBtnEl, null, { action: curAction });
       return;
     }
     const tierMap = { deep: "深盘口", medium: "中盘口", thin: "薄盘口" };
@@ -3231,6 +3482,12 @@
       </div>
       ${warnHtml}
     `;
+    renderEntryBasisBanner(bannerEl, submitBtnEl, data, {
+      action: curAction,
+      checkboxId: "task-basis-confirm-check",
+      confirmed: taskEntryBasisConfirmed,
+      onToggle: (checked) => { taskEntryBasisConfirmed = checked; },
+    });
   }
 
   function applyTaskRecommendationToForm(data, { force = false } = {}) {
@@ -4272,7 +4529,9 @@
         ? `<div class="task-phase-chip mono" style="margin-top:8px">上次平仓进度：${escapeHtml(lc.gross_maker_filled_base)} / ${escapeHtml(lc.target_display)} · 剩余待平 ${escapeHtml(p.remaining_close_qty_base ?? "--")} ${escapeHtml(p.symbol_base)}</div>`
         : "";
 
+    const lockedBasisHtml = p.action === "open" ? renderLockedEntryBasisBadge(p) : "";
     return `
+      ${lockedBasisHtml}
       <div class="progress-row">
         <div class="progress-track">
           <div class="progress-fill" style="width: ${Math.min(100, Number(t.progress_pct || 0))}%"></div>
@@ -4835,10 +5094,12 @@
       scheduleTaskParamRecommend({ immediate: true });
     });
     document.getElementById("f-target-notional").addEventListener("input", () => {
+      taskEntryBasisConfirmed = false;
       syncSmartAdvancedDefaults();
       scheduleTaskParamRecommend();
     });
     document.getElementById("f-target-base").addEventListener("input", () => {
+      taskEntryBasisConfirmed = false;
       syncSmartAdvancedDefaults();
       scheduleTaskParamRecommend();
     });
@@ -4847,6 +5108,7 @@
       syncSmartAdvancedDefaults({ hardMaxEdited: true });
     });
     document.getElementById("f-perp-symbol").addEventListener("input", (e) => {
+      taskEntryBasisConfirmed = false;
       if (!state.spotManual) {
         document.getElementById("f-spot-symbol").value = deriveSpotFromPerp(e.target.value);
       }
@@ -4855,12 +5117,14 @@
     });
     ["f-direction", "f-action", "f-maker-leg"].forEach((id) => {
       document.getElementById(id)?.addEventListener("change", () => {
+        taskEntryBasisConfirmed = false;
         syncSmartAdvancedDefaults();
         updateTaskBorrowWarning();
         scheduleTaskParamRecommend({ immediate: true });
       });
     });
     document.getElementById("f-spot-symbol").addEventListener("input", () => {
+      taskEntryBasisConfirmed = false;
       state.spotManual = true;
       scheduleTaskParamRecommend();
     });
@@ -5571,7 +5835,7 @@
 
   function marketSnipeTaskCategory(task) {
     if (["completed", "stopped", "draft"].includes(task.status)) return task.status;
-    if (["preparing", "running", "waiting_inventory", "waiting_depth", "waiting_hedge", "waiting_reconcile", "waiting_funding",
+    if (["preparing", "running", "waiting_inventory", "waiting_depth", "waiting_basis", "waiting_hedge", "waiting_reconcile", "waiting_funding",
       "pausing", "stopping"].includes(task.status)) return "active";
     return "attention";
   }
@@ -5629,7 +5893,7 @@
     if (!root || state.venue !== "okx" || loadingMarketSnipe) return;
     loadingMarketSnipe = true;
     const labels = {draft:"待启动", preparing:"准备与对账", running:"正在抢币", waiting_inventory:"库存不足，循环重试", waiting_depth:"盘口不足，等待恢复后自动继续",
-      waiting_funding:"等待资金费率更新，核验后自动继续", waiting_reconcile:"等待其他任务平仓或核对，完成后自动继续", waiting_hedge:"等待永续对冲释放敞口", paused:"已暂停", pausing:"暂停中，完成当前对冲", stopping:"停止中，完成当前对冲",
+      waiting_basis:"等待有利基差", waiting_funding:"等待资金费率更新，核验后自动继续", waiting_reconcile:"等待其他任务平仓或核对，完成后自动继续", waiting_hedge:"等待永续对冲释放敞口", paused:"已暂停", pausing:"暂停中，完成当前对冲", stopping:"停止中，完成当前对冲",
       stopped:"已停止，保留仓位", completed:"目标已完成", error:"异常暂停", reconciling:"需核对订单或仓位"};
     const value = (x) => escapeHtml(x == null ? "—" : String(x));
     try {
@@ -5647,6 +5911,7 @@
               ${!done && !idle ? `<button class="btn btn-secondary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="pause">暂停</button>` : ""}
               ${t.status === "reconciling" ? `<button class="btn btn-secondary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="reconcile">只核对原订单</button>` : ""}
               ${!done ? `<button class="btn btn-secondary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="stop">停止</button>` : ""}</div></div>
+          ${renderLockedEntryBasisBadge(t)}
           <div class="market-snipe-grid">
             ${metric("当前 / 下批计划（拆批前，USDT）", `${t.current_batch_usdt} / ${done ? "已结束" : t.next_batch_usdt}`)}
             ${metric("实际配对 / 目标 (USDT)", `${t.completed_notional_usdt} / ${t.target_notional_usdt}`)}
@@ -5660,6 +5925,8 @@
             ${t.depth_wait_count ? metric("盘口等待次数 / 重试间隔 (ms)", `${t.depth_wait_count} / ${t.retry_interval_ms}`) : ""}
             ${metric("最近抢币 / 对冲耗时 (ms)", `${t.last_capture_ms ?? "—"} / ${t.last_hedge_ms ?? "—"}`)}
             ${metric("现货 / 永续成交均价", `${t.spot_avg_price ?? "—"} / ${t.perp_avg_price ?? "—"}`)}
+            ${metric("最小准入基差 (bps)", t.min_acceptable_basis_bps ?? "-5")}
+            ${t.basis_wait_count ? metric("基差等待次数", t.basis_wait_count) : ""}
             ${metric("累计交易手续费", fees)}
             ${rates.leverage_adjustment ? metric("智能梯度匹配杠杆", (rates.leverage_adjustment.changes || []).map((c) => `${c.symbol || t.ccy} ${c.leg === "borrow" ? "借币" : "永续"} ${c.direction === "up" ? "↑" : "↓"} ${c.previous}x → ${c.confirmed}x`).join("；")) : ""}
             ${metric(`启动资金费率 % / ${rates.funding_interval_hours ?? "—"} 小时`, rates.funding_rate_pct)}
@@ -5709,6 +5976,8 @@
   function bindMarketPlan(form) {
     const out = document.getElementById("market-plan-result");
     const refresh = document.getElementById("market-plan-refresh");
+    const bannerEl = document.getElementById("market-snipe-basis-banner");
+    const submitBtnEl = document.getElementById("market-snipe-submit") || form?.querySelector('button[type="submit"]');
     if (!form || !out || !refresh) return;
     const symbol = form.elements.namedItem("ccy");
     const target = form.elements.namedItem("target_notional_usdt");
@@ -5721,10 +5990,12 @@
       refresh.disabled = true;
       if (!ccy || !amount) {
         out.textContent = "输入币种和目标金额后自动预览，无需创建任务。";
+        renderEntryBasisBanner(bannerEl, submitBtnEl, null, { action: "open" });
         return;
       }
       if (!/^[A-Z0-9]{1,24}$/.test(ccy) || !/^\d+(?:\.\d{1,12})?$/.test(amount) || !/[1-9]/.test(amount)) {
         out.textContent = "请填写有效币种和正数金额，最多 12 位小数。";
+        renderEntryBasisBanner(bannerEl, submitBtnEl, null, { action: "open" });
         return;
       }
       out.textContent = "正在读取 OKX 公开限额…";
@@ -5734,15 +6005,29 @@
         const params = new URLSearchParams({ccy, target_notional_usdt: amount, refresh: String(force)});
         try {
           const plan = await apiFetch(`/api/v2/market-snipe/plan?${params}`, {signal});
-          if (!signal.aborted) renderMarketPlan(out, plan);
+          if (!signal.aborted) {
+            renderMarketPlan(out, plan);
+            renderEntryBasisBanner(bannerEl, submitBtnEl, plan, {
+              action: "open",
+              checkboxId: "market-snipe-basis-confirm-check",
+              confirmed: marketSnipeBasisConfirmed,
+              onToggle: (checked) => { marketSnipeBasisConfirmed = checked; },
+            });
+          }
         } catch (err) {
-          if (!signal.aborted) out.textContent = `暂时无法预览，${err.message === "Not Found" ? "主服务尚未加载预览接口" : err.message}`;
+          if (!signal.aborted) {
+            out.textContent = `暂时无法预览，${err.message === "Not Found" ? "主服务尚未加载预览接口" : err.message}`;
+            renderEntryBasisBanner(bannerEl, submitBtnEl, null, { action: "open" });
+          }
         } finally {
           if (!signal.aborted) refresh.disabled = false;
         }
       }, force ? 0 : 350);
     }
-    for (const field of [symbol, target]) field.addEventListener("input", () => schedule());
+    for (const field of [symbol, target]) field.addEventListener("input", () => {
+      marketSnipeBasisConfirmed = false;
+      schedule();
+    });
     refresh.addEventListener("click", () => schedule(true));
     schedule();
   }
@@ -5827,6 +6112,7 @@
         target_notional_usdt: String(fields.get("target_notional_usdt")).trim(),
         retry_interval_ms: Number(fields.get("retry_interval_ms")),
         max_slippage_bps: String(fields.get("max_slippage_bps")).trim(),
+        min_acceptable_basis_bps: String(fields.get("min_acceptable_basis_bps") ?? "-5").trim(),
       };
       editError.hidden = true;
       const positive = compareTaskAmounts(parameters.target_notional_usdt, "0");
@@ -5888,7 +6174,7 @@
     });
     document.getElementById("market-snipe-form")?.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const button = event.currentTarget.querySelector("button");
+      const button = document.getElementById("market-snipe-submit") || event.currentTarget.querySelector('button[type="submit"]');
       const fields = new FormData(event.currentTarget);
       marketSnipeDraftId ||= "ms" + crypto.randomUUID().replaceAll("-", "").slice(0, 24);
       button.disabled = true;
@@ -5898,9 +6184,11 @@
           target_notional_usdt:String(fields.get("target_notional_usdt")).trim(),
           retry_interval_ms:Number(fields.get("retry_interval_ms")),
           max_slippage_bps:String(fields.get("max_slippage_bps")),
+          min_acceptable_basis_bps:String(fields.get("min_acceptable_basis_bps") ?? "-5").trim(),
           max_unhedged_usdt:null,
         })});
         marketSnipeDraftId = null;
+        marketSnipeBasisConfirmed = false;
         showToast("任务已创建，点击启动后执行实盘双腿市价套利");
         await loadMarketSnipeTasks();
       } catch (err) { showToast(err.message, "error"); }
@@ -5915,6 +6203,10 @@
         document.getElementById("market-snipe-edit-title").textContent = `修改 ${task.ccy} 循环任务参数`;
         for (const name of ["target_notional_usdt", "retry_interval_ms", "max_slippage_bps"]) {
           editForm.elements.namedItem(name).value = task[name];
+        }
+        const minBasisField = editForm.elements.namedItem("min_acceptable_basis_bps");
+        if (minBasisField) {
+          minBasisField.value = task.min_acceptable_basis_bps ?? "-5";
         }
         editStatus.textContent = `已成交 ${task.spot_notional_usdt || "0"} USDT；任务 ${task.task_id}`;
         editError.hidden = true;

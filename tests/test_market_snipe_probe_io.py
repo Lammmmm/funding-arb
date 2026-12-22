@@ -293,6 +293,7 @@ async def test_bulk_retains_original_market_timestamps():
 @pytest.mark.parametrize("thin_kind", [InstrumentType.MARGIN, InstrumentType.PERP])
 async def test_deep_query_only_for_insufficient_leg_with_real_ws_cache(tmp_path, thin_kind):
     engine, fake, task, _ = await setup(tmp_path, "500")
+    task.request = task.request.model_copy(update={"min_acceptable_basis_bps": D("-50")})
     gw, state = sample_gateway(["SOL"])
     state["book_quantity"] = "0.3"
     original = fake.get_instrument_meta
@@ -351,6 +352,7 @@ async def sample_pipeline(
     from test_market_snipe_latency import real_pipeline
 
     engine, fake, task, _ = await real_pipeline(tmp_path, monkeypatch, target)
+    task.request = task.request.model_copy(update={"min_acceptable_basis_bps": D("-50")})
     books, state = sample_gateway(
         symbols or ("SOL", "BTC", "ETH", "APE", "BABY", "WLFI"), delay=delay, limited=limited
     )

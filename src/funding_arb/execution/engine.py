@@ -88,6 +88,10 @@ from funding_arb.risk.leverage_engine import (
 )
 from funding_arb.risk.okx_v2 import read_frame
 from funding_arb.risk.guards import RuntimeRiskGuard
+from funding_arb.strategy.entry_basis import (
+    compute_locked_entry_basis,
+    format_locked_entry_basis_line,
+)
 from funding_arb.risk.pre_trade import PreTradeChecker
 from funding_arb.risk.unwind import EmergencyUnwinder, compute_safe_unwind_delta
 from funding_arb.storage.state_store import BaseStateStore
@@ -3530,13 +3534,28 @@ class ArbitrageExecutionEngine:
                 self._done_event.set()
                 return
             await self._transition_to(TaskState.COMPLETED, "tail_sweep_completed")
+            msg = (
+                f"Task {self.config.task.task_id} completed. "
+                f"MakerFilled={self.accumulator.gross_maker_filled_base}, "
+                f"NetDelta={self.accumulator.confirmed_net_exposure_base}"
+            )
+            if self.config.task.action == ArbAction.OPEN:
+                locked = compute_locked_entry_basis(
+                    direction=self.config.task.direction,
+                    maker_leg=self.config.task.maker_leg,
+                    symbol_base=self.config.task.symbol_base,
+                    gross_maker_filled_base=self.accumulator.gross_maker_filled_base,
+                    maker_filled_notional_usdt=self.accumulator.maker_filled_notional_usdt,
+                    gross_taker_filled_base=self.accumulator.gross_taker_filled_base,
+                    taker_filled_notional_usdt=self.accumulator.taker_filled_notional_usdt,
+                    maker_net_base=abs(self.accumulator._maker_signed_base),
+                    taker_net_base=abs(self.accumulator._taker_signed_base),
+                    total_fees_by_ccy=self.accumulator.total_fees_by_ccy,
+                )
+                msg += f"\n{format_locked_entry_basis_line(locked)}"
             await self._notify(
                 "Arbitrage Task Completed",
-                (
-                    f"Task {self.config.task.task_id} completed. "
-                    f"MakerFilled={self.accumulator.gross_maker_filled_base}, "
-                    f"NetDelta={self.accumulator.confirmed_net_exposure_base}"
-                ),
+                msg,
                 AlertSeverity.INFO,
             )
             self._done_event.set()

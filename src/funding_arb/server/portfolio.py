@@ -105,6 +105,11 @@ from funding_arb.risk.okx_v2 import read_frame
 from funding_arb.risk.position_manager import PositionRiskManager
 from funding_arb.risk.v2 import RiskPolicy
 from funding_arb.strategy.delta_neutral_research import analyze_delta_neutral_strategy
+from funding_arb.strategy.entry_basis import (
+    compute_net_apr_pct,
+    estimate_entry_basis_preview,
+    serialize_entry_basis_preview,
+)
 from funding_arb.strategy.param_recommender import (
     recommend_task_params,
     summarize_historical_hedge_metrics,
@@ -761,6 +766,7 @@ class VenuePortfolioService:
         premium_history_cache_ttl_sec: float = 60.0,
         rate_limiter: OkxRateLimiter | None = None,
         state_store: SqliteStateStore | None = None,
+        market_snipe_store: MarketSnipeStore | None = None,
     ) -> None:
         self.venue = venue
         self.account_mode = account_mode or (
@@ -775,6 +781,7 @@ class VenuePortfolioService:
         self._gateway_factory = gateway_factory or create_gateway
         self.rate_limiter = rate_limiter
         self.state_store = state_store
+        self.market_snipe_store = market_snipe_store
         self.risk_alert_enabled = risk_alert_enabled
         self.risk_check_interval_sec = risk_check_interval_sec
         self.min_margin_ratio_alert = min_margin_ratio_alert
@@ -1042,6 +1049,8 @@ class VenuePortfolioService:
         *,
         force_refresh: bool = True,
         active_open_tasks_remaining_usdt: Decimal = Decimal("0"),
+        state_store: SqliteStateStore | None = None,
+        market_snipe_store: MarketSnipeStore | None = None,
     ) -> PortfolioSummaryResponse:
         venue_label = self.venue.value.upper()
         if not self._has_credentials():
@@ -1213,12 +1222,103 @@ class VenuePortfolioService:
                 instrument_min_usdt_map=instrument_min_usdt_map,
             )
             await self._enrich_portfolio_borrow_inventory(summary, gw)
+            await self._enrich_portfolio_entry_basis(
+                summary,
+                state_store=state_store or self.state_store,
+                market_snipe_store=market_snipe_store or self.market_snipe_store,
+            )
             self._cached_portfolio = summary
             summary.external_alerts_configured = not isinstance(self.notifier, NoopNotifier)
             self._cached_portfolio_mono = time.monotonic()
             self._cached_health = summary.account_health
             self._cached_health_mono = self._cached_portfolio_mono
             return summary
+
+    async def _enrich_portfolio_entry_basis(
+        self,
+        summary: PortfolioSummaryResponse,
+        *,
+        state_store: SqliteStateStore | None,
+        market_snipe_store: MarketSnipeStore | None,
+    ) -> None:
+        """Batch-load audited entry orders once (zero N+1) and inject read-only basis fields."""
+        pairs = summary.pairs
+        if not pairs or (state_store is None and market_snipe_store is None):
+            return
+        all_symbols = {s for p in pairs for s in (p.spot_symbol, p.perp_symbol)}
+        all_ccys = {p.base_ccy.upper() for p in pairs}
+        base_tasks: list[TaskRecord] = []
+        base_orders: list[PersistedOrderRecord] = []
+        snipe_histories: dict[str, dict[str, Any]] = {}
+        history_error: str | None = None
+
+        try:
+            if state_store is not None:
+                base_tasks, base_orders = await asyncio.gather(
+                    state_store.list_task_records(limit=10001),
+                    state_store.load_all_managed_orders(symbols=all_symbols, limit=10001),
+                )
+                if len(base_tasks) >= 10001 or len(base_orders) >= 10001:
+                    raise ValueError("历史成交超过读取上限，开仓成本待核对")
+            if market_snipe_store is not None:
+                snipe_histories = await market_snipe_store.load_pairs_history(all_ccys)
+        except Exception as exc:
+            history_error = f"开仓账本读取失败：{exc}"
+
+        for p in pairs:
+            try:
+                if history_error:
+                    raise ValueError(history_error)
+                pair_tasks = list(base_tasks)
+                pair_orders = {r.order.client_order_id: r for r in base_orders}
+                snipe_hist = snipe_histories.get(p.base_ccy.upper())
+                if snipe_hist:
+                    mt, mo, _, _, _ = _market_open_records(snipe_hist)
+                    pair_tasks.extend(mt)
+                    pair_orders.update({r.order.client_order_id: r for r in mo})
+                direction = ArbDirection(p.direction)
+                symbols = {p.spot_symbol, p.perp_symbol}
+                task_ids = {
+                    t.task_id
+                    for t in pair_tasks
+                    if (t.spot_symbol in symbols or t.perp_symbol in symbols)
+                    and t.direction in (None, direction)
+                }
+                spot_px = Decimal(p.spot_price) if p.spot_price else None
+                perp_px = Decimal(p.perp_price) if p.perp_price else None
+                fields = position_basis_fields(
+                    orders=[
+                        r
+                        for r in pair_orders.values()
+                        if r.task_id in task_ids and r.order.symbol in symbols
+                    ],
+                    direction=direction,
+                    spot_qty=Decimal(p.spot_base),
+                    perp_qty=Decimal(p.perp_base),
+                    spot_price=spot_px,
+                    perp_price=perp_px,
+                )
+            except Exception as exc:
+                fields = {
+                    "entry_spot_vwap": None,
+                    "entry_perp_vwap": None,
+                    "entry_premium_pct": None,
+                    "entry_premium_bps": None,
+                    "entry_basis_pnl_usdt": None,
+                    "basis_floating_pnl_usd": None,
+                    "basis_pnl_scope": "unavailable",
+                    "basis_coverage_pct": None,
+                    "basis_pnl_note": f"开仓成本待核对：{exc}",
+                }
+            p.entry_spot_vwap = fields.get("entry_spot_vwap")
+            p.entry_perp_vwap = fields.get("entry_perp_vwap")
+            p.entry_premium_pct = fields.get("entry_premium_pct")
+            p.entry_premium_bps = fields.get("entry_premium_bps")
+            p.entry_basis_pnl_usdt = fields.get("entry_basis_pnl_usdt")
+            p.basis_floating_pnl_usd = fields.get("basis_floating_pnl_usd")
+            p.basis_pnl_scope = str(fields.get("basis_pnl_scope") or "unavailable")
+            p.basis_coverage_pct = fields.get("basis_coverage_pct")
+            p.basis_pnl_note = str(fields.get("basis_pnl_note") or "")
 
     async def _enrich_portfolio_borrow_inventory(self, summary, gateway):
         """Read account max-loan once for the displayed holdings, separately from debt.
@@ -1627,6 +1727,28 @@ class VenuePortfolioService:
             maker_fee_bps_override=maker_fee_bps,
             taker_fee_bps_override=taker_fee_bps,
         )
+        eff_fee_rates_preview = AccountFeeRates(
+            spot_maker_bps=cost_est.maker_fee_bps if maker_leg == LegType.SPOT else fee_rates.spot_maker_bps,
+            spot_taker_bps=cost_est.taker_fee_bps if maker_leg == LegType.PERP else fee_rates.spot_taker_bps,
+            swap_maker_bps=cost_est.maker_fee_bps if maker_leg == LegType.PERP else fee_rates.swap_maker_bps,
+            swap_taker_bps=cost_est.taker_fee_bps if maker_leg == LegType.SPOT else fee_rates.swap_taker_bps,
+            source=cost_est.fee_source,
+        )
+        instant_net_apr = compute_net_apr_pct(funding_snap, borrow_snap, eff_dir)
+        entry_preview = serialize_entry_basis_preview(
+            estimate_entry_basis_preview(
+                direction=eff_dir,
+                action=ArbAction.OPEN,
+                notional_usdt=notional_usdt,
+                clip_usdt=cost_est.clip_usdt,
+                spot_book=spot_book,
+                perp_book=perp_book,
+                fee_rates=eff_fee_rates_preview,
+                mode="maker_taker",
+                maker_leg=maker_leg,
+                net_apr_pct=instant_net_apr,
+            )
+        )
 
         scenarios = compute_breakeven_scenarios(
             current_funding_rate=funding_snap.funding_rate,
@@ -1813,6 +1935,7 @@ class VenuePortfolioService:
                     cost_est.round_trip_with_basis_usdt, 2
                 ),
                 warning=cost_est.warning,
+                **entry_preview,
             ),
             breakeven_scenarios=[
                 BreakevenScenarioResponse(
@@ -1952,12 +2075,42 @@ class VenuePortfolioService:
                 )
             return []
 
-        spot_book, perp_book, spot_meta, perp_meta, hist_samples = await asyncio.gather(
+        async def _safe_funding() -> FundingSnapshot | None:
+            with suppress(Exception):
+                fn = getattr(market, "get_funding_snapshot", None)
+                if callable(fn):
+                    return await fn(perp_sym)
+            return None
+
+        async def _safe_borrow() -> BorrowRateSnapshot | None:
+            if direction != ArbDirection.NEGATIVE:
+                return None
+            cached_b = self._cached_borrow_map.get(base_ccy)
+            if cached_b is not None:
+                return cached_b
+            with suppress(Exception):
+                if self.venue == VenueId.BINANCE:
+                    if self._has_credentials():
+                        async with self._gateway_lock:
+                            gw = await self._get_gateway()
+                            bmap = await gw.get_all_borrow_rates(assets=[base_ccy])  # type: ignore[call-arg]
+                            return bmap.get(base_ccy)
+                    return None
+                fn = getattr(market, "get_all_borrow_rates", None)
+                if callable(fn):
+                    bmap = await fn()
+                    return bmap.get(base_ccy)
+            return None
+
+        spot_book, perp_book, spot_meta, perp_meta, hist_samples, funding_snap, borrow_snap, fee_rates = await asyncio.gather(
             _safe_book(spot_sym, spot_inst_type),
             _safe_book(perp_sym, InstrumentType.PERP),
             _safe_meta(spot_sym, spot_inst_type),
             _safe_meta(perp_sym, InstrumentType.PERP),
             _safe_hist(),
+            _safe_funding(),
+            _safe_borrow(),
+            self._get_effective_fee_rates(use_account_fees=True, symbol=perp_sym),
         )
         if spot_book is None and spot_inst_type == InstrumentType.MARGIN:
             spot_book = await _safe_book(spot_sym, InstrumentType.SPOT)
@@ -2036,6 +2189,21 @@ class VenuePortfolioService:
             tier_perp_leverage=tier_perp_lev,
             tier_margin_leverage=tier_margin_lev,
         )
+        net_apr_pct = compute_net_apr_pct(funding_snap, borrow_snap, direction)
+        entry_preview = serialize_entry_basis_preview(
+            estimate_entry_basis_preview(
+                direction=direction,
+                action=action,
+                notional_usdt=rec.target_notional_usdt,
+                clip_usdt=rec.single_slice_usdt,
+                spot_book=spot_book,
+                perp_book=perp_book,
+                fee_rates=fee_rates,
+                mode="maker_taker",
+                maker_leg=rec.maker_leg,
+                net_apr_pct=net_apr_pct,
+            )
+        )
         return TaskParamRecommendationResponse(
             spot_symbol=spot_sym,
             perp_symbol=perp_sym,
@@ -2067,6 +2235,7 @@ class VenuePortfolioService:
             tier_leverage_applied=rec.tier_leverage_applied,
             basis_warning=rec.basis_warning,
             summary_notes=rec.summary_notes,
+            **entry_preview,
         )
 
     async def scan_v2_opportunities(

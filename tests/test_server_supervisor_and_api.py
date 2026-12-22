@@ -837,7 +837,7 @@ def test_dashboard_html_contains_premium_elements(tmp_path: Path) -> None:
     with TestClient(app) as client:
         res = client.get("/")
         assert res.status_code == 200
-        assert "合约-现货溢价" in res.text
+        assert "开仓 → 当前基差 / 损益" in res.text
         assert "历史溢价 (24h / 7d)" in res.text
         assert 'id="premium-modal"' in res.text
         assert 'id="btn-view-form-premium"' in res.text

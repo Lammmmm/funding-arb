@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from funding_arb.config.schema import HedgingConfig
 from funding_arb.core.enums import (
+    ArbDirection,
     InstrumentType,
     LegRole,
     LegType,
@@ -47,13 +48,19 @@ from funding_arb.execution.accumulator import ExposureAccumulator
 from funding_arb.gateways.okx.order_evidence import verify_empty_entry
 from funding_arb.gateways.okx.http_client import request_timings
 from funding_arb.storage.market_snipe import MarketSnipeStore
+from funding_arb.strategy.entry_basis import (
+    compute_locked_entry_basis as _compute_locked_entry_basis,
+    format_locked_entry_basis_line,
+    serialize_locked_entry_basis,
+)
+from funding_arb.strategy.quoter import compute_effective_basis_bps
 
 D = Decimal
 ZERO = D("0")
 PROGRESS_ALERT_USDT = D("500")
 MAX_CONCURRENT_MARKET_TASKS = 20
 _UNSENT_LOCAL_ABORT_CODES = frozenset(
-    {"LOCAL_DEPTH_WAIT", "LOCAL_RECONCILIATION_WAIT", "LOCAL_SUBMISSION_ABORT",
+    {"LOCAL_DEPTH_WAIT", "LOCAL_BASIS_WAIT", "LOCAL_RECONCILIATION_WAIT", "LOCAL_SUBMISSION_ABORT",
      "LOCAL_FRAME_INVALIDATED", "LOCAL_FUNDING_WAIT"}
 )
 
@@ -73,6 +80,10 @@ class MinimumSizeRemainder(ValueError):
     pass
 
 
+class UnfavorableBasisWait(ValueError):
+    pass
+
+
 class MarketSnipeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     task_id: str | None = Field(default=None, pattern=r"^ms[a-zA-Z0-9]{6,28}$")
@@ -80,6 +91,7 @@ class MarketSnipeRequest(BaseModel):
     target_notional_usdt: Decimal = Field(gt=0, le=D("100000000"))
     retry_interval_ms: int = Field(default=1000, ge=100, le=60000)
     max_slippage_bps: Decimal = Field(default=D("20"), ge=1, le=200, multiple_of=1)
+    min_acceptable_basis_bps: Decimal = Field(default=D("-5"), ge=D("-500"), le=D("500"))
     # None disables this task's independent cap. Shared V2 risk and hedge-failure
     # interlocks still apply; existing explicit numeric requests remain valid.
     max_unhedged_usdt: Decimal | None = Field(default=None, ge=1, le=D("1000000"))
@@ -91,6 +103,7 @@ class MarketSnipeUpdate(BaseModel):
     target_notional_usdt: Decimal = Field(gt=0, le=D("100000000"))
     retry_interval_ms: int = Field(ge=100, le=60000)
     max_slippage_bps: Decimal = Field(ge=1, le=200, multiple_of=1)
+    min_acceptable_basis_bps: Decimal = Field(default=D("-5"), ge=D("-500"), le=D("500"))
 
 
 def inventory_exhausted(exc: Exception) -> bool:
@@ -248,6 +261,8 @@ class MarketTask:
         self.control_version = 0
         self.depth_wait_count = 0
         self.last_depth_wait_ts_ms: int | None = None
+        self.basis_wait_count = 0
+        self.last_basis_wait_ts_ms: int | None = None
         self.next_retry_ts_ms: int | None = None
         self.book_changed = asyncio.Event()
         self.last_wire_ns: int | None = None
@@ -376,7 +391,22 @@ class MarketTask:
             ref_price=self.ref_price if self.ref_price > ZERO else None,
         )[1] <= ZERO
 
+    def compute_locked_entry_basis(self):
+        return _compute_locked_entry_basis(
+            direction=ArbDirection.NEGATIVE,
+            maker_leg=LegType.SPOT,
+            symbol_base=self.ccy,
+            gross_maker_filled_base=self.acc.gross_maker_filled_base,
+            maker_filled_notional_usdt=self.spot_notional,
+            gross_taker_filled_base=self.acc.gross_taker_filled_base,
+            taker_filled_notional_usdt=self.acc.taker_filled_notional_usdt,
+            maker_net_base=self.spot_net,
+            taker_net_base=abs(self.acc._taker_signed_base),
+            total_fees_by_ccy=self.acc.total_fees_by_ccy,
+        )
+
     def payload(self):
+        locked = serialize_locked_entry_basis(self.compute_locked_entry_basis())
         return dict(
             request=self.request.model_dump(mode="json"),
             task_id=self.task_id,
@@ -397,8 +427,11 @@ class MarketTask:
             completion_note=self.completion_note,
             depth_wait_count=self.depth_wait_count,
             last_depth_wait_ts_ms=self.last_depth_wait_ts_ms,
+            basis_wait_count=self.basis_wait_count,
+            last_basis_wait_ts_ms=self.last_basis_wait_ts_ms,
             created_ts_ms=self.created_ts_ms,
             sequence=self.sequence,
+            **locked,
         )
 
     def snapshot(self):
@@ -412,6 +445,7 @@ class MarketTask:
         available = max(ZERO, self.request.target_notional_usdt - self.spot_notional - outstanding)
         if self.status == "completed":
             available = ZERO
+        locked = serialize_locked_entry_basis(self.compute_locked_entry_basis())
         return dict(
             task_id=self.task_id,
             ccy=self.ccy,
@@ -420,6 +454,9 @@ class MarketTask:
             completion_note=self.completion_note,
             depth_wait_count=self.depth_wait_count,
             last_depth_wait_ts_ms=self.last_depth_wait_ts_ms,
+            basis_wait_count=self.basis_wait_count,
+            last_basis_wait_ts_ms=self.last_basis_wait_ts_ms,
+            min_acceptable_basis_bps=str(self.request.min_acceptable_basis_bps),
             next_retry_ts_ms=self.next_retry_ts_ms,
             timings=self.timings.copy(),
             wire_attempts_last_minute=sum(ns >= time.monotonic_ns() - 60_000_000_000
@@ -473,6 +510,7 @@ class MarketTask:
                 else None,
             },
             created_ts_ms=self.created_ts_ms,
+            **locked,
         )
 
 
@@ -605,6 +643,8 @@ class MarketSnipeEngine:
             task.completion_note = row.get("completion_note", "")
             task.depth_wait_count = row.get("depth_wait_count", 0)
             task.last_depth_wait_ts_ms = row.get("last_depth_wait_ts_ms")
+            task.basis_wait_count = row.get("basis_wait_count", 0)
+            task.last_basis_wait_ts_ms = row.get("last_basis_wait_ts_ms")
             task.control = "stop" if task.status in {"stopped", "completed"} else "pause"
             if task.status not in {"draft", "stopped", "completed"}:
                 task.status, task.error = (
@@ -682,8 +722,8 @@ class MarketSnipeEngine:
                         o
                         for o in reversed(entries)
                         if not (o.rejected and o.error_code in {
-                            "LOCAL_DEPTH_WAIT", "LOCAL_FRAME_INVALIDATED", "LOCAL_FUNDING_WAIT",
-                            "LOCAL_RECONCILIATION_WAIT",
+                            "LOCAL_DEPTH_WAIT", "LOCAL_BASIS_WAIT", "LOCAL_FRAME_INVALIDATED",
+                            "LOCAL_FUNDING_WAIT", "LOCAL_RECONCILIATION_WAIT",
                         })
                     ),
                     None,
@@ -819,7 +859,7 @@ class MarketSnipeEngine:
             if update.target_notional_usdt < t.spot_notional:
                 raise ValueError(f"累计目标不能低于已成交金额 {t.spot_notional} USDT")
             request = MarketSnipeRequest.model_validate({
-                **t.request.model_dump(), **update.model_dump(),
+                **t.request.model_dump(), **update.model_dump(exclude_unset=True),
             })
             payload = t.payload()
             payload["request"] = request.model_dump(mode="json")
@@ -1079,6 +1119,7 @@ class MarketSnipeEngine:
                         f"永续已对冲数量 {t.acc.gross_taker_filled_base} {t.ccy}\n"
                         f"双腿已配对金额 {t.hedged_notional} USDT\n"
                         f"未对冲敞口 {t.acc.confirmed_net_exposure_base} {t.ccy}\n"
+                        f"{format_locked_entry_basis_line(t.compute_locked_entry_basis())}\n"
                         "成交金额为单边本金；抢币成交不代表永续已全部对冲"
                     ),
                 )
@@ -1520,7 +1561,7 @@ class MarketSnipeEngine:
         base, avg = self.quote_sell_depth(spot.bids, budget, t.request.max_slippage_bps)
         hedge = base * (1 + t.entry_fee_rate) + abs(t.acc.confirmed_net_exposure_base)
         try:
-            self.check_depth(perp.asks, hedge, t.request.max_slippage_bps, True)
+            perp_avg = self.check_depth(perp.asks, hedge, t.request.max_slippage_bps, True)
         except InsufficientDepth as exc:
             raise InsufficientDepth(
                 f"永续买入预计 {hedge} {t.ccy}：允许滑点内可见卖盘深度不足；不缩小批次"
@@ -1528,6 +1569,11 @@ class MarketSnipeEngine:
         validator = getattr(self.risk, "validate_execution_basis", None)
         if validator:
             validator(t, avg, perp.best_ask.price)
+        eff_basis_bps = compute_effective_basis_bps(buy_leg_price=perp_avg, sell_leg_price=avg)
+        if eff_basis_bps < t.request.min_acceptable_basis_bps:
+            raise UnfavorableBasisWait(
+                f"等待有利基差（当前可执行 {eff_basis_bps:.2f} bps < 门槛 {t.request.min_acceptable_basis_bps:.2f} bps）"
+            )
         return avg
 
     def _entry_book_gaps(self, t, budget, spot, perp):
@@ -1732,6 +1778,8 @@ class MarketSnipeEngine:
                         if validator:
                             validator(t, sb, pb)
                         t.ref_price, o.reference_price = ref, sb.best_bid.price
+                    except UnfavorableBasisWait as exc:
+                        raise GatewayError(str(exc), code="LOCAL_BASIS_WAIT") from exc
                     except (InsufficientDepth, StaleMarketDataError) as exc:
                         raise GatewayError(str(exc), code="LOCAL_DEPTH_WAIT") from exc
                     except GatewayError:
@@ -1743,7 +1791,9 @@ class MarketSnipeEngine:
             except Exception as exc:
                 o.unknown, o.rejected, o.error = False, True, str(exc)
                 o.error_code = (
-                    "LOCAL_DEPTH_WAIT"
+                    "LOCAL_BASIS_WAIT"
+                    if isinstance(exc, UnfavorableBasisWait)
+                    else "LOCAL_DEPTH_WAIT"
                     if isinstance(exc, (InsufficientDepth, StaleMarketDataError))
                     else getattr(exc, "code", "") or ""
                 )
@@ -1975,6 +2025,35 @@ class MarketSnipeEngine:
         # WS depth recovery wakes this wait immediately; a bounded fallback
         # serves quiet feeds without REST storms or inventory's fixed delay.
         delay_ms = min(250, t.request.retry_interval_ms)
+        t.next_retry_ts_ms = now_ms() + delay_ms
+        self._notify(t)
+        if changed:
+            self._queue("tasks", t, t.payload())
+        try:
+            await self._wait(t, delay_ms)
+        finally:
+            t.next_retry_ts_ms = None
+
+    async def _wait_basis(self, t, exc):
+        if t.control != "run" or t.hedge_failed:
+            return
+        had_burst_fills = (
+            callable(getattr(self.risk, "has_unsettled_burst_fills", None))
+            and self.risk.has_unsettled_burst_fills(t)
+        )
+        if not had_burst_fills and not t.pending and not t.acc.in_flight_hedge_qty_base:
+            unfilled_fn = getattr(self.risk, "release_unfilled_inflight", None)
+            if callable(unfilled_fn):
+                await unfilled_fn(t)
+            else:
+                await self._release_inflight_if_settled(t, positions_changed=False)
+        else:
+            await self._release_inflight_if_settled(t, positions_changed=had_burst_fills)
+        changed = t.status != "waiting_basis" or t.error != str(exc)
+        t.status, t.error = "waiting_basis", str(exc)
+        t.basis_wait_count += 1
+        t.last_basis_wait_ts_ms = now_ms()
+        delay_ms = t.request.retry_interval_ms
         t.next_retry_ts_ms = now_ms() + delay_ms
         self._notify(t)
         if changed:
@@ -2243,6 +2322,9 @@ class MarketSnipeEngine:
                 except ReconciliationPendingError as exc:
                     await self._wait_reconciliation(t, exc)
                     continue
+                except UnfavorableBasisWait as exc:
+                    await self._wait_basis(t, exc)
+                    continue
                 except (InsufficientDepth, StaleMarketDataError) as exc:
                     if self._is_sibling_sampling_wait(exc):
                         await self._wait_sampling(t)
@@ -2260,6 +2342,11 @@ class MarketSnipeEngine:
                     result = await self._submit(
                         t, spot=True, qty=qty, budget=budget, reference_price=reference_price
                     )
+                except UnfavorableBasisWait as exc:
+                    t.attempts = max(0, t.attempts - 1)
+                    t.last_capture_ms = now_ms() - started
+                    await self._wait_basis(t, exc)
+                    continue
                 except (InsufficientDepth, StaleMarketDataError) as exc:
                     t.attempts = max(0, t.attempts - 1)
                     t.last_capture_ms = now_ms() - started
@@ -2282,6 +2369,9 @@ class MarketSnipeEngine:
                         if exc.outcome_unknown or t.last_wire_ns != previous_wire:
                             raise
                         await self._refresh_before_entry(t, exc)
+                        continue
+                    if exc.code == "LOCAL_BASIS_WAIT" and not exc.outcome_unknown:
+                        await self._wait_basis(t, exc)
                         continue
                     if exc.code == "LOCAL_RECONCILIATION_WAIT" and not exc.outcome_unknown:
                         await self._wait_reconciliation(t, exc)
@@ -2380,6 +2470,11 @@ class MarketSnipeEngine:
                     and not self._closing):
                 await self._queue_control_alert(t, 'auto_paused')
             if self.alert and t.status in {"completed", "error", "reconciling"}:
+                basis_line = (
+                    f"\n{format_locked_entry_basis_line(t.compute_locked_entry_basis())}"
+                    if t.status == "completed"
+                    else ""
+                )
                 await self._send_alert(
                     t,
                     t.status,
@@ -2387,6 +2482,7 @@ class MarketSnipeEngine:
                     f"\n现货成交 {t.acc.gross_maker_filled_base}，永续对冲 {t.acc.gross_taker_filled_base}"
                     f"\n未对冲 {t.acc.confirmed_net_exposure_base} {t.ccy}"
                     f"\n已核实入账借币利息 {t.reconciled_interest_base} {t.ccy}"
+                    f"{basis_line}"
                     f"\n{t.completion_note or t.error}",
                 )
 

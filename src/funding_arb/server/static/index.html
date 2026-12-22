@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Funding-Arb · OKX 低敞口套利控制台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=snipe-plan-2" />
+  <link rel="stylesheet" href="/static/styles.css?v=entry-basis-1" />
 </head>
 <body>
   <header class="topbar">
@@ -309,6 +309,8 @@
 
         <div id="task-borrow-warning" class="inline-alert hidden"></div>
 
+        <div id="task-entry-basis-banner" class="entry-basis-banner hidden" aria-live="polite"></div>
+
         <div id="preview-box" class="preview-box hidden"></div>
         <div class="form-actions">
           <button id="btn-view-form-detail" class="btn btn-ghost" type="button">费率与开仓成本测算</button>
@@ -346,8 +348,12 @@
         <label>累计目标金额（USDT）<input name="target_notional_usdt" inputmode="decimal" required /></label>
         <label>库存不足重试间隔（毫秒）<input name="retry_interval_ms" type="number" min="100" max="60000" value="1000" required /></label>
         <label>最大预估滑点（bps）<input name="max_slippage_bps" type="number" min="1" max="200" value="20" required /></label>
+        <label title="按方向性可执行基差 (现货卖价VWAP - 永续买价VWAP)/永续买价VWAP * 10000 校验，默认 -5 最多容忍微亏 5 bps">最小准入基差（bps）<input name="min_acceptable_basis_bps" type="number" step="0.5" min="-500" max="500" value="-5" required /></label>
         <label>未对冲敞口上限<input value="已禁用" disabled aria-label="本模块独立敞口上限已禁用" /></label>
-        <button class="btn btn-primary" type="submit">创建任务</button>
+        <div class="snipe-submit-row">
+          <div id="market-snipe-basis-banner" class="entry-basis-banner hidden" aria-live="polite"></div>
+          <button id="market-snipe-submit" class="btn btn-primary" type="submit">创建任务</button>
+        </div>
       </form>
       <div class="snipe-plan" id="market-plan" hidden>
         <div class="snipe-plan-heading">
@@ -373,6 +379,7 @@
     <label>累计目标金额（USDT）<input name="target_notional_usdt" inputmode="decimal" required /></label>
     <label>库存不足重试间隔（毫秒）<input name="retry_interval_ms" type="number" min="100" max="60000" step="1" required /></label>
     <label>最大预估滑点（bps）<input name="max_slippage_bps" type="number" min="1" max="200" step="1" required /></label>
+    <label>最小准入基差（bps）<input name="min_acceptable_basis_bps" type="number" min="-500" max="500" step="0.5" value="-5" required /></label>
     <p id="market-snipe-edit-status" role="status" class="panel-desc"></p>
     <p id="market-snipe-edit-error" role="alert" class="text-neg" hidden></p>
     <div class="row-actions"><button type="button" id="market-snipe-edit-cancel" class="btn btn-secondary">取消</button><button type="submit" class="btn btn-primary">暂停并保存参数</button></div>
@@ -441,7 +448,7 @@
               <th class="num" title="当前账户可借数量及 USDT 折算额；受借币池、保证金和账户限额影响，非平台借币池总库存">当前借币库存</th>
               <th class="num">永续持仓 (USDT)</th>
               <th class="num">双腿净偏差 (USDT)</th>
-              <th class="num">合约-现货溢价 (%)</th>
+              <th class="num">开仓 → 当前基差 / 损益</th>
               <th class="num">历史溢价 (24h / 7d) (%)</th>
               <th class="num">当期 / 预测费率 (%)</th>
               <th class="num">下次结算倒计时</th>
@@ -1488,6 +1495,6 @@
       </div>
     </form>
   </dialog>
-  <script src="/static/app.js?v=snipe-plan-2"></script>
+  <script src="/static/app.js?v=entry-basis-1"></script>
 </body>
 </html>

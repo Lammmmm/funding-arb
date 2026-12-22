@@ -398,6 +398,19 @@ class TaskParamRecommendationResponse(BaseModel):
     tier_leverage_applied: bool = False
     basis_warning: str | None = None
     summary_notes: list[str] = Field(default_factory=list)
+    est_spot_price: str | None = None
+    est_perp_price: str | None = None
+    est_market_premium_pct: str | None = None
+    est_market_premium_bps: str | None = None
+    est_effective_basis_bps: str | None = None
+    est_entry_spread_pnl_usdt: str | None = None
+    est_open_fee_bps: str | None = None
+    est_open_fee_usdt: str | None = None
+    est_net_open_start_usdt: str | None = None
+    est_net_apr_pct: str | None = None
+    est_open_breakeven_hours: str | None = None
+    est_open_breakeven_note: str | None = None
+    est_depth_sufficient: bool = False
 
 
 class FillItemResponse(BaseModel):
@@ -508,6 +521,16 @@ class TaskSnapshotResponse(BaseModel):
     parent_snipe_task_id: str | None = None
     remaining_close_qty_base: str | None = None
     close_verification: dict[str, Any] | None = None
+    locked_spot_vwap: str | None = None
+    locked_perp_vwap: str | None = None
+    locked_entry_premium_pct: str | None = None
+    locked_entry_premium_bps: str | None = None
+    locked_effective_basis_bps: str | None = None
+    locked_entry_spread_pnl_usdt: str | None = None
+    locked_open_fee_usdt: str | None = None
+    locked_net_open_start_usdt: str | None = None
+    locked_basis_status: str | None = None
+    locked_basis_note: str | None = None
 
 
 class PortfolioCloseNowRequest(BaseModel):
@@ -689,6 +712,15 @@ class ScanOpportunityResponse(BaseModel):
     premium_7d_min_pct: str | None = None
     premium_7d_max_pct: str | None = None
     premium_7d_percentile: str | None = None
+    entry_spot_vwap: str | None = None
+    entry_perp_vwap: str | None = None
+    entry_premium_pct: str | None = None
+    entry_premium_bps: str | None = None
+    entry_basis_pnl_usdt: str | None = None
+    basis_floating_pnl_usd: str | None = None
+    basis_pnl_scope: str = "unavailable"
+    basis_coverage_pct: str | None = None
+    basis_pnl_note: str = ""
 
 
 class PortfolioPairResponse(BaseModel):
@@ -740,6 +772,15 @@ class PortfolioPairResponse(BaseModel):
     premium_7d_min_pct: str | None = None
     premium_7d_max_pct: str | None = None
     premium_7d_percentile: str | None = None
+    entry_spot_vwap: str | None = None
+    entry_perp_vwap: str | None = None
+    entry_premium_pct: str | None = None
+    entry_premium_bps: str | None = None
+    entry_basis_pnl_usdt: str | None = None
+    basis_floating_pnl_usd: str | None = None
+    basis_pnl_scope: str = "unavailable"
+    basis_coverage_pct: str | None = None
+    basis_pnl_note: str = ""
 
 
 class PremiumHistoryPointResponse(BaseModel):
@@ -963,6 +1004,19 @@ class ExecutionCostResponse(BaseModel):
     round_trip_with_basis_bps: str | None = None
     round_trip_with_basis_usdt: str | None = None
     warning: str | None = None
+    est_spot_price: str | None = None
+    est_perp_price: str | None = None
+    est_market_premium_pct: str | None = None
+    est_market_premium_bps: str | None = None
+    est_effective_basis_bps: str | None = None
+    est_entry_spread_pnl_usdt: str | None = None
+    est_open_fee_bps: str | None = None
+    est_open_fee_usdt: str | None = None
+    est_net_open_start_usdt: str | None = None
+    est_net_apr_pct: str | None = None
+    est_open_breakeven_hours: str | None = None
+    est_open_breakeven_note: str | None = None
+    est_depth_sufficient: bool = False
 
 
 class BreakevenScenarioResponse(BaseModel):

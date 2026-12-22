@@ -83,6 +83,10 @@ from funding_arb.server.schemas import (
     dec_to_str,
     quantize_str,
 )
+from funding_arb.strategy.entry_basis import (
+    compute_locked_entry_basis,
+    serialize_locked_entry_basis,
+)
 from funding_arb.storage.state_store import SqliteStateStore
 from funding_arb.strategy.leg_planner import ArbitrageLegPlan, build_leg_plan
 
@@ -2583,6 +2587,30 @@ class TaskSupervisor:
         return acc
 
     @staticmethod
+    def _locked_entry_basis_fields(
+        action: ArbAction,
+        direction: ArbDirection,
+        maker_leg: LegType,
+        symbol_base: str,
+        acc: ExposureAccumulator,
+    ) -> dict[str, Any]:
+        if action != ArbAction.OPEN:
+            return {}
+        summary = compute_locked_entry_basis(
+            direction=direction,
+            maker_leg=maker_leg,
+            symbol_base=symbol_base,
+            gross_maker_filled_base=acc.gross_maker_filled_base,
+            maker_filled_notional_usdt=acc.maker_filled_notional_usdt,
+            gross_taker_filled_base=acc.gross_taker_filled_base,
+            taker_filled_notional_usdt=acc.taker_filled_notional_usdt,
+            maker_net_base=abs(acc._maker_signed_base),
+            taker_net_base=abs(acc._taker_signed_base),
+            total_fees_by_ccy=acc.total_fees_by_ccy,
+        )
+        return serialize_locked_entry_basis(summary)
+
+    @staticmethod
     def _compute_live_basis_bps(engine: ArbitrageExecutionEngine) -> Decimal | None:
         maker_meta = engine._maker_meta
         if maker_meta is None:
@@ -2752,6 +2780,13 @@ class TaskSupervisor:
             parent_snipe_task_id=parent_snipe_id,
             remaining_close_qty_base=rem_close_str,
             close_verification=await self.state_store.load_close_audit(cfg.task.task_id),
+            **self._locked_entry_basis_fields(
+                cfg.task.action,
+                cfg.task.direction,
+                cfg.task.maker_leg,
+                cfg.task.symbol_base,
+                engine.accumulator,
+            ),
         )
 
     async def _snapshot_from_record(self, rec: TaskRecord) -> TaskSnapshotResponse:
@@ -2898,4 +2933,11 @@ class TaskSupervisor:
             parent_snipe_task_id=parent_snipe_id,
             remaining_close_qty_base=rem_close_str,
             close_verification=await self.state_store.load_close_audit(rec.task_id),
+            **self._locked_entry_basis_fields(
+                ArbAction(action_val),
+                ArbDirection(direction_val),
+                LegType(maker_leg_val),
+                base_ccy,
+                acc,
+            ),
         )
