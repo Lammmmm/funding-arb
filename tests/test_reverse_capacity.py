@@ -104,7 +104,16 @@ async def test_unconfirmed_borrow_keeps_mm_only_and_refresh_rechecks_policy():
     service._holding.return_value = holding()
     r = await service.estimate(gw, pf, raw, {"post_open": "8"}, D(0))
     assert r.estimated_usdt == "250.00" and r.projected_mm_pct == "800.00"
-    assert (await service.estimate(gw, pf, raw, {}, D(3))).estimated_usdt is None
+    # Inventory wait without a pending order must not blank the whole account.
+    waiting = await service.estimate(gw, pf, raw, {"busy_symbols": ["BARD"]}, D(5000))
+    assert waiting.estimated_usdt == "1000.00"
+    assert "5000.00 USDT" in waiting.note and "BARD" in waiting.note
+    # OKX availEq is already net of ordFroz. Charging it twice understates room.
+    frozen = replace(account(), order_frozen_margin_usd=D(20), available_margin_usd=D(100))
+    r = await service.estimate(gw, pf, (frozen, *raw[1:]), {}, D(0))
+    assert r.estimated_usdt == "497.00" and "20.00 USD" in r.note
+    r = await service.estimate(gw, pf, raw, {"busy_symbols": ["A"]}, D(10))
+    assert r.estimated_usdt == "0.00" and not r.allocations_usdt
     assert (
         await service.estimate(gw, pf, raw, {"reserved_notional_usd": "10"}, D(0))
     ).estimated_usdt is None

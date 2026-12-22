@@ -919,6 +919,7 @@ class AccountCapitalMonitorResponse(BaseModel):
 
 class ReverseCapacityResponse(BaseModel):
     floor_pct: str
+    budget_fallback: bool = False
     mm_room_usdt: str | None = None
     mm_constraint: str | None = None
     estimated_usdt: str | None = None

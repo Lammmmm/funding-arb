@@ -400,7 +400,7 @@
           <div class="portfolio-summary-pills">
             <span class="summary-chip" id="pf-mm-chip" title="OKX 账户维持保证金率">账户 MM <strong id="pf-mm" class="mono">--</strong></span>
             <button type="button" id="pf-capacity-chip" class="summary-chip" aria-expanded="false" aria-controls="pf-capacity-detail">
-              反套可加约 <strong id="pf-capacity" class="mono">--</strong> USDT <span aria-hidden="true">▾</span>
+              <span id="pf-capacity-label">反套可加约</span> <strong id="pf-capacity" class="mono">加载中</strong> <span id="pf-capacity-unit" hidden>USDT</span> <span aria-hidden="true">▾</span>
             </button>
             <button id="btn-refresh-portfolio" class="btn btn-secondary btn-sm" type="button">刷新持仓</button>
           </div>
@@ -416,7 +416,7 @@
       <div id="pf-capacity-detail" hidden>
         <strong id="pf-capacity-result"></strong>
         <div id="pf-capacity-split" class="mono"></div>
-        <div>按现有反套配对量同比例加仓，触及上限后仅分配给其余币种。两种情景的币种占比可能不同。按单腿名义额计，双腿均按较高的 Taker 费率估算。实际成交还受库存、盘口、滑点和下单风控限制。</div>
+        <div id="pf-capacity-method">按现有反套配对量同比例加仓，触及上限后仅分配给其余币种。两种情景的币种占比可能不同。按单腿名义额计，双腿均按较高的 Taker 费率估算。实际成交还受库存、盘口、滑点和下单风控限制。</div>
       </div>
       <details id="basis-paper" class="hidden" style="margin-bottom:14px">
         <summary style="cursor:pointer">基差回归止盈 · 仅模拟　<span class="kpi-label" id="basis-paper-summary"></span></summary>
@@ -1498,6 +1498,6 @@
       </div>
     </form>
   </dialog>
-  <script src="/static/app.js?v=pf-mm-1"></script>
+  <script src="/static/app.js?v=pf-mm-2"></script>
 </body>
 </html>

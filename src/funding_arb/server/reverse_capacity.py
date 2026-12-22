@@ -145,19 +145,31 @@ class OkxReverseCapacity:
         ]
         if not pairs:
             return unavailable("暂无已配对反套仓位，无法确定加仓比例")
-        if active_remaining > ZERO or health.order_frozen_margin_usd:
-            return unavailable("存在在途任务或委托冻结，待成交对账后重算")
         try:
             health, reserved = _account_after_reservations(health, execution_policy)
         except (KeyError, TypeError, ArithmeticError, ValueError):
             return unavailable("在途预占信息不完整，待对账后重算")
+        # availEq and mgnRatio already reflect exchange order freezes. The
+        # unfilled task target is a different quantity and may be waiting for
+        # inventory with no orders. Never subtract it from margin as cash.
+        notes = []
+        if active_remaining > ZERO:
+            notes.append(f"任务剩余目标 {active_remaining:.2f} USDT，未下单部分未预扣")
+        if health.order_frozen_margin_usd:
+            notes.append(f"账户可用保证金已反映委托冻结 {health.order_frozen_margin_usd:.2f} USD")
         if reserved:
-            result.note = "已扣除风控预占，暂不分配给 " + "、".join(sorted(reserved))
-            pairs = [p for p in pairs if p.base_ccy not in reserved]
-            if not pairs:
-                return unavailable("所有反套币种均有预占，待对账后重算")
+            notes.append("已扣除风控预占")
+        blocked = reserved | set(execution_policy.get("busy_symbols", ()))
+        if blocked:
+            notes.append("暂不分配给 " + "、".join(sorted(blocked)))
+            pairs = [p for p in pairs if p.base_ccy not in blocked]
+        result.note = " · ".join(notes) or None
+        if not pairs:
+            result.mm_room_usdt = result.estimated_usdt = "0.00"
+            result.mm_constraint = result.constraint = "现有反套币种均被任务占用"
+            return result
         try:
-            async with asyncio.timeout(8), self._lock:
+            async with asyncio.timeout(12), self._lock:
                 profile, fx, rates = await asyncio.gather(
                     gw.get_account_config(),
                     gw.get_usdt_usd_rate(),
@@ -209,5 +221,6 @@ class OkxReverseCapacity:
             result.constraint = estimate.constraint
             return result
         except Exception as exc:
+            result.budget_fallback = isinstance(exc, TimeoutError)
             logger.warning("持仓反套额度暂不可用: {}", type(exc).__name__)
             return unavailable("保证金档位或账户数据暂不可用，请刷新持仓")

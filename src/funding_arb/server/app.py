@@ -1315,6 +1315,9 @@ def create_app(
             return _compute_active_open_tasks_remaining_usdt(tasks), None
         held = await rt.reservation_manager.snapshot()
         groups = {}
+        # A waiting task is a plan, not a margin debit. Keep its coin out of
+        # the extra basket while leaving the capital tab's target total intact.
+        busy = {t.symbol_base for t in tasks if t.is_active and t.symbol_base}
         parents = {t.task_id: t.parent_snipe_task_id or t.task_id for t in tasks}
         for owner, amount in held['reserved_usdt_by_task'].items():
             key = parents.get(owner, owner)
@@ -1326,11 +1329,13 @@ def create_app(
         if rt.market_snipe:
             for t in rt.market_snipe.tasks.values():
                 if t.control == 'run':
+                    busy.add(t.request.ccy)
                     remaining = max(Decimal('0'), t.request.target_notional_usdt - t.spot_notional)
                     groups[t.task_id] = max(groups.get(t.task_id, Decimal('0')), remaining)
         state = rt.risk_gate.v2_risk_ledger.snapshot()
         policy = state['policy'].model_dump(mode='json')
-        policy.update(reserved_notional_usd=state['total_reserved_usd'], reservations=state['reservations'],
+        policy.update(busy_symbols=sorted(busy), reserved_notional_usd=state['total_reserved_usd'],
+                      reservations=state['reservations'],
                       source='V2 实际执行阈值；逐币容量以任务实际风控评估为准')
         return sum(groups.values(), Decimal('0')), policy
 

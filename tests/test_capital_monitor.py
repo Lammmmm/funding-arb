@@ -772,6 +772,7 @@ def test_capital_active_open_tasks_deduction_via_api(tmp_path: Path, live) -> No
             assert Decimal(capital['params']['reserve_margin_pct']) == Decimal('0')
             assert Decimal(capital['active_open_tasks_remaining_usdt']) == Decimal('2400')
             assert capital['execution_policy']['post_open'] == '5.0'
+            assert capital['execution_policy']['busy_symbols'] == ['BTC', 'UMA']
             # The task and its manager reservation are counted together once.
             assert Decimal(capital['negative_capacity']['gross_max_new_usdt']) - Decimal(capital['negative_capacity']['net_max_new_usdt']) == Decimal('2400')
             rt.market_snipe.tasks['mstestuma'].control = 'pause'

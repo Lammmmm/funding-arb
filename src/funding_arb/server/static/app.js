@@ -2858,12 +2858,29 @@
       capacityDetail.hidden = true;
       capacityChip.setAttribute("aria-expanded", "false");
     }
-    document.getElementById("pf-capacity").textContent = cap?.estimated_usdt ?? "--";
+    // The capital monitor is an account budget, never a loan quote. Older
+    // servers suppress the basket whenever any open target is outstanding.
+    const capital = data?.capital_monitor;
+    const budget = capital?.negative_capacity?.net_max_new_usdt;
+    const legacyBusy = cap?.note === "存在在途任务或委托冻结，待成交对账后重算";
+    const useBudget = cap?.estimated_usdt == null && (legacyBusy || cap?.budget_fallback)
+      && ratio != null && !capital?.error && capital?.credentials_configured
+      && capital?.execution_policy?.post_open != null && /^\d+(?:\.\d+)?$/.test(budget ?? "")
+      && Math.abs(Date.now() - data.account_health.ts_ms) <= 30000;
+    const amount = useBudget ? budget : cap?.estimated_usdt;
+    document.getElementById("pf-capacity-label").textContent =
+      useBudget ? "反套预算参考" : amount == null ? "反套额度" : "反套可加约";
+    document.getElementById("pf-capacity").textContent = amount ?? "待核实";
+    document.getElementById("pf-capacity-unit").hidden = amount == null;
+    document.getElementById("pf-capacity-method").hidden = cap?.estimated_usdt == null;
     const parts = [];
     if (floor) parts.push(`开仓后 MM 底线 ${floor}%`);
     if (cap?.mm_room_usdt != null) parts.push(`仅按保证金与杠杆档位约 ${cap.mm_room_usdt} USDT（${cap.mm_constraint}）`);
     if (cap?.projected_mm_pct != null) parts.push(`按可借量重新分配后预计 MM ${cap.projected_mm_pct}%（受限于${cap.constraint}）`);
-    if (cap?.note) parts.push(cap.note);
+    if (useBudget) {
+      parts.push(`账户预算已减去未成交开仓目标 ${capital.active_open_tasks_remaining_usdt} USDT`);
+      parts.push("逐币测算暂不可用。预算未核对借币库存、逐币档位和额外风控预占，不能作为下单额度。");
+    } else if (cap?.note) parts.push(cap.note);
     const info = parts.join(" · ") || "暂无可核实的反套额度";
     capacityChip.title = info + " · 点击查看测算明细";
     document.getElementById("pf-capacity-result").textContent = info;
