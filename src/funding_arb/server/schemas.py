@@ -731,6 +731,17 @@ class ScanOpportunityResponse(BaseModel):
 
 
 class PortfolioPairResponse(BaseModel):
+    maintenance_pct: str | None = None
+    loan_mm_pct: str | None = None
+    swap_mm_pct: str | None = None
+    maintenance_usd: str | None = None
+    maintenance_share_pct: str | None = None
+    paired_annual_income_usdt: str | None = None
+    combined_apr_pct: str | None = None
+    close_mm_pct: str | None = None
+    close_mm_gain_pp: str | None = None
+    close_mm_unbounded: bool = False
+    margin_note: str = ""
     base_ccy: str
     spot_symbol: str
     perp_symbol: str

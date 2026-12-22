@@ -105,6 +105,7 @@ class InstrumentMeta:
     # Quote notional limit, separate from native quantity (contracts or base).
     max_market_notional: Decimal | None = None
     inst_id_code: int | None = None
+    fee_group_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -619,6 +620,8 @@ class AccountFeeRates:
     swap_taker_bps: Decimal
     source: str = "okx_default_lv1"
     ts_ms: int = field(default_factory=now_ms)
+    spot_group_taker_bps: tuple[tuple[str, Decimal], ...] = ()
+    swap_group_taker_bps: tuple[tuple[str, Decimal], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

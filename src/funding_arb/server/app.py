@@ -1286,8 +1286,7 @@ def create_app(
             )
             if rt.venue == VenueId.OKX and not rt.simulated:
                 if execution_policy:
-                    capacity = await rt.portfolio.reverse_capacity(summary, execution_policy, active_rem)
-                    summary = summary.model_copy(update={"reverse_capacity": capacity})
+                    summary = await rt.portfolio.portfolio_dashboard(summary, execution_policy, active_rem)
                 path = snapshot_path(rt.store.db_path)
                 if path.is_file():
                     snapshot = await asyncio.to_thread(read_snapshot, path)

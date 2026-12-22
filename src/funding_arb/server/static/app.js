@@ -403,8 +403,10 @@
       document.getElementById("scan-margin-heading").textContent = v === "okx" ? "维持保证金比例" : "历史溢价";
     }
     syncCollateralFilter();
+    document.getElementById("portfolio-table").classList.toggle("pf-no-margin", v !== "okx");
     const pfEmpty = document.getElementById("portfolio-empty-cell");
     if (pfEmpty) {
+      pfEmpty.colSpan = v === "okx" ? 12 : 8;
       pfEmpty.textContent =
         v === "binance" ? "正在加载 Binance 账户持仓..." : "正在加载 OKX 统一账户持仓...";
     }
@@ -2910,11 +2912,37 @@
     return (x < y ? -1 : x > y ? 1 : 0) * (portfolioDescending ? -1 : 1);
   }
 
+  function renderPositionMargin(p) {
+    if (state.venue !== "okx") return "";
+    const missing = "待核实";
+    const pct = value => value == null ? missing : escapeHtml(value) + "%";
+    const cell = (value, sub, title, cls = "") =>
+      `<td class="num pf-margin" title="${escapeHtml(title)}"><strong class="${cls}">${value}</strong><small>${sub}</small></td>`;
+    const annual = p.paired_annual_income_usdt;
+    const income = annual == null ? "" : fmtUsdFixed(annual, 2, { signed: true }) + " U/年";
+    const rates = p.maintenance_pct == null ? "" : `借 ${pct(p.loan_mm_pct)} · 约 ${pct(p.swap_mm_pct)}`;
+    const share = p.maintenance_share_pct == null ? "" : "占 " + pct(p.maintenance_share_pct);
+    const gain = p.close_mm_gain_pp;
+    const delta = gain == null ? "" : (Number(gain) > 0 ? "+" : "") + escapeHtml(gain) + " 个百分点";
+    const note = p.margin_note || "账户或保证金档位未核实";
+    return cell(pct(p.combined_apr_pct), escapeHtml(income),
+      "当前已配对仓位对账户的年化收益贡献，未计交易手续费", p.combined_apr_pct == null ? "" : aoSignedClass(p.combined_apr_pct))
+      + cell(pct(p.maintenance_pct), rates, rates ? "借币档位 + 永续档位，按当前实际持仓计算" : note)
+      + cell(escapeHtml(p.maintenance_usd ?? missing), share, share ? "占账户全部维持保证金的比例，金额单位 USD" : note)
+      + cell(p.close_mm_unbounded ? "∞" : pct(p.close_mm_pct), p.close_mm_unbounded ? "无剩余占用" : delta,
+        note, gain == null ? "" : aoSignedClass(gain));
+  }
+
   function sortPortfolioRows() {
     if (!portfolioSort) return;
     const tbody = document.getElementById("portfolio-tbody");
     const rows = [...tbody.querySelectorAll(".pf-row")];
-    rows.sort((a, b) => comparePortfolioValues(a.pair[portfolioSort], b.pair[portfolioSort])
+    if (state.venue !== "okx" && !rows.some(r => r.pair[portfolioSort] != null)) return;
+    const unlimited = r => portfolioSort === "close_mm_pct" && r.pair.close_mm_unbounded ? 1 : 0;
+    const missing = r => !unlimited(r) && r.pair[portfolioSort] == null ? 1 : 0;
+    rows.sort((a, b) => missing(a) - missing(b)
+      || (unlimited(b) - unlimited(a)) * (portfolioDescending ? -1 : 1)
+      || comparePortfolioValues(a.pair[portfolioSort], b.pair[portfolioSort])
       || a.pair.perp_symbol.localeCompare(b.pair.perp_symbol));
     // Move the whole row so its close/rebalance handlers always follow its symbol.
     tbody.append(...rows);
@@ -3096,7 +3124,7 @@
       bindCleanup(dust);
       if (!data.pairs || data.pairs.length === 0) {
         positionEarnings.clear();
-        tbody.innerHTML = '<tr><td colspan="8" class="empty-cell">当前账户暂无配对套利持仓</td></tr>';
+        tbody.innerHTML = `<tr><td colspan="${reqVenue === "okx" ? 12 : 8}" class="empty-cell">当前账户暂无配对套利持仓</td></tr>`;
         return;
       }
 
@@ -3159,6 +3187,7 @@
                   </div>
                 </div>
               </td>
+              ${renderPositionMargin(p)}
               <td class="pf-col-borrow num">${renderPortfolioBorrowInventory(p)}</td>
               <td class="pf-col-basis num">${renderPortfolioBasisCell(p)}</td>
               <td class="pf-col-yield num">
@@ -3383,7 +3412,7 @@
         renderBasisMonitor(null);
         renderPortfolioCapacity(null);
         updateExposureBanner(`持仓读取失败，无法确认已清仓或已对冲：${err.message}`);
-        tbody.innerHTML = `<tr><td colspan="8" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="${reqVenue === "okx" ? 12 : 8}" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
       }
     } finally {
       portfolioRequests.delete(reqVenue);
@@ -5222,7 +5251,7 @@
     applyVenueUi(v, true);
 
     document.getElementById("portfolio-tbody").innerHTML =
-      `<tr><td id="portfolio-empty-cell" colspan="8" class="empty-cell">正在加载 ${escapeHtml(venueLabel())} 账户持仓...</td></tr>`;
+      `<tr><td id="portfolio-empty-cell" colspan="${state.venue === "okx" ? 12 : 8}" class="empty-cell">正在加载 ${escapeHtml(venueLabel())} 账户持仓...</td></tr>`;
 
     const cachedScan = state.scanCacheByVenue[v];
     if (Array.isArray(cachedScan) && cachedScan.length > 0) {

@@ -840,10 +840,11 @@ def test_dashboard_html_contains_premium_elements(tmp_path: Path) -> None:
         assert "开仓 → 当前基差 / 损益" in res.text
         assert "历史溢价 (24h / 7d)" in res.text
         portfolio = res.text.split('id="portfolio-table"', 1)[1].split("</table>", 1)[0]
-        for field in ("arb_notional_usdt", "premium_pct", "net_apr_pct"):
+        for field in ("arb_notional_usdt", "premium_pct", "net_apr_pct", "combined_apr_pct",
+                      "maintenance_pct", "maintenance_usd", "close_mm_pct"):
             assert f'data-pf-sort="{field}"' in portfolio
         assert "开仓时间" in portfolio and "累计盈利 (USDT)" in portfolio
-        assert 'colspan="8"' in portfolio
+        assert 'colspan="12"' in portfolio
         assert 'id="premium-modal"' in res.text
         assert 'id="btn-view-form-premium"' in res.text
         assert 'id="detail-modal"' in res.text

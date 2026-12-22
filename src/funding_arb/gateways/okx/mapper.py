@@ -300,6 +300,7 @@ def parse_okx_instrument_meta(raw: dict[str, Any], inst_type: InstrumentType) ->
         max_market_size=market_size if is_contract else None,
         max_market_notional=min(market_amounts) if market_amounts else None,
         inst_id_code=inst_id_code,
+        fee_group_id=str(raw.get("groupId") or ""),
     )
 
 
@@ -999,11 +1000,23 @@ def parse_okx_trade_fee_rates(
     swap_maker, p1 = _negate_okx_fee_to_bps(swap_maker_raw, Decimal("2"))
     swap_taker, p2 = _negate_okx_fee_to_bps(swap_taker_raw, Decimal("5"))
 
+    def taker_groups(row):
+        groups = []
+        for entry in (row or {}).get("feeGroup") or ():
+            if not isinstance(entry, dict) or not entry.get("groupId"):
+                continue
+            bps, valid = _negate_okx_fee_to_bps(entry.get("taker"), Decimal(0))
+            if valid and bps.is_finite():
+                groups.append((str(entry["groupId"]), bps))
+        return tuple(groups)
+
     source = "account" if (s1 or s2 or p1 or p2) else "okx_default_lv1"
     return AccountFeeRates(
         spot_maker_bps=spot_maker,
         spot_taker_bps=spot_taker,
         swap_maker_bps=swap_maker,
         swap_taker_bps=swap_taker,
+        spot_group_taker_bps=taker_groups(spot_raw),
+        swap_group_taker_bps=taker_groups(swap_raw),
         source=source,
     )

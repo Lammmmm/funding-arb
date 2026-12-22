@@ -14,6 +14,7 @@ from funding_arb.risk.ledger import _dedup_reservation_rows
 from funding_arb.risk.okx_v2 import ladder, number
 from funding_arb.risk.reverse_capacity import ReverseHolding, size_reverse_basket
 from funding_arb.risk.v2 import Coin, Frame, RiskPolicy, ZERO, with_inflight_reservations
+from funding_arb.server.position_margin import annotate_position, project_closes
 from funding_arb.server.schemas import ReverseCapacityResponse
 
 D = Decimal
@@ -62,31 +63,80 @@ class OkxReverseCapacity:
         self._rules = {}
         self._lock = asyncio.Lock()
 
+    async def _tiers(self, gw, pair, *, need_loan=True, need_swap=True):
+        base = pair.base_ccy
+        key = (base, need_loan, need_swap)
+        cached = self._rules.get(key)
+        if cached and time.monotonic() - cached[0] < 180:
+            return cached[1]
+
+        async def leg(symbol, kind, required, **params):
+            if not required:
+                return None, ()
+            meta, rows = await asyncio.gather(
+                gw.get_instrument_meta(symbol, kind),
+                gw.http.get("/api/v5/public/position-tiers", auth=False,
+                            params=dict(tdMode="cross", **params)),
+            )
+            return meta, ladder(rows, meta if kind == InstrumentType.PERP else None)
+
+        (spot, loans), (swap, swaps) = await asyncio.gather(
+            leg(pair.spot_symbol, InstrumentType.SPOT, need_loan, instType="MARGIN", ccy=base),
+            leg(pair.perp_symbol, InstrumentType.PERP, need_swap, instType="SWAP", instFamily=pair.spot_symbol),
+        )
+        if not need_loan and D(pair.spot_base):
+            spot = await gw.get_instrument_meta(pair.spot_symbol, InstrumentType.SPOT)
+        rules = spot, swap, loans, swaps
+        self._rules[key] = time.monotonic(), rules
+        return rules
+
+    @staticmethod
+    async def _inputs(gw):
+        return await asyncio.gather(
+            gw.get_account_config(), gw.get_usdt_usd_rate(), gw.get_account_trade_fee_rates(),
+        )
+
+    async def dashboard(self, gw, summary, account, execution_policy, active_remaining):
+        """Share account inputs and tier lookups with the reverse-capacity chip."""
+        inputs = None
+        if account and summary.pairs:
+            health, balances, positions = account
+            by_base = {p.base_ccy: p for p in positions}
+
+            async def measure(pair):
+                try:
+                    balance = balances.get(pair.base_ccy)
+                    position = by_base.get(pair.base_ccy)
+                    rules = await self._tiers(
+                        gw, pair, need_loan=bool(balance and balance.liability_base), need_swap=bool(position)
+                    )
+                    return annotate_position(pair, health, balance, position, rules, fx, rates)
+                except Exception as exc:
+                    pair.margin_note = "持仓档位或估值未核实"
+                    logger.warning("持仓保证金 {}: {}", pair.base_ccy, type(exc).__name__)
+
+            try:
+                async with asyncio.timeout(12), self._lock:
+                    inputs = await self._inputs(gw)
+                    profile, fx, rates = inputs
+                    if (profile.acct_lv == "3" and profile.pos_mode == "net_mode" and fx and fx > 0
+                            and 0 <= now_ms() - health.ts_ms <= 20000):
+                        results = await asyncio.gather(*(measure(pair) for pair in summary.pairs))
+                        rows = [r for r in results if r is not None]
+                        if 0 <= now_ms() - health.ts_ms <= 20000:
+                            project_closes(health, rows, complete=len(rows) == len(summary.pairs))
+            except Exception as exc:
+                logger.warning("持仓保证金快照暂不可用: {}", type(exc).__name__)
+        summary.reverse_capacity = await self.estimate(
+            gw, summary, account, execution_policy, active_remaining, inputs=inputs
+        )
+        return summary
+
     async def _holding(self, gw, pair, pos, bal, fx, fee):
         base = pair.base_ccy
         if pos.margin_mode != "cross" or not pos.leverage or pos.leverage < 1:
             raise ValueError("missing cross leverage")
-        # Only public tier ladders are cached here. Quantities, prices, loan
-        # availability and leverage always come from the current refresh.
-        cached = self._rules.get(base)
-        if not cached or time.monotonic() - cached[0] >= 180:
-            spot, perp, loans, swaps = await asyncio.gather(
-                gw.get_instrument_meta(pair.spot_symbol, InstrumentType.SPOT),
-                gw.get_instrument_meta(pair.perp_symbol, InstrumentType.PERP),
-                gw.http.get(
-                    "/api/v5/public/position-tiers",
-                    auth=False,
-                    params=dict(instType="MARGIN", tdMode="cross", ccy=base),
-                ),
-                gw.http.get(
-                    "/api/v5/public/position-tiers",
-                    auth=False,
-                    params=dict(instType="SWAP", tdMode="cross", instFamily=pair.spot_symbol),
-                ),
-            )
-            cached = time.monotonic(), spot, perp, ladder(loans), ladder(swaps, perp)
-            self._rules[base] = cached
-        _, spot, perp, margin_tiers, perp_tiers = cached
+        spot, perp, margin_tiers, perp_tiers = await self._tiers(gw, pair)
         (lever,) = await gw.http.get(
             "/api/v5/account/leverage-info", auth=True, params=dict(ccy=base, mgnMode="cross")
         )
@@ -119,7 +169,7 @@ class OkxReverseCapacity:
         borrow = D(pair.borrow_available_base) if pair.borrow_available_base is not None else None
         return ReverseHolding(coin, paired_order_increment(spot, perp), minimum, borrow)
 
-    async def estimate(self, gw, summary, account, execution_policy, active_remaining):
+    async def estimate(self, gw, summary, account, execution_policy, active_remaining, *, inputs=None):
         policy = RiskPolicy.model_validate(
             {k: execution_policy[k] for k in RiskPolicy.model_fields if k in execution_policy}
         )
@@ -170,11 +220,7 @@ class OkxReverseCapacity:
             return result
         try:
             async with asyncio.timeout(12), self._lock:
-                profile, fx, rates = await asyncio.gather(
-                    gw.get_account_config(),
-                    gw.get_usdt_usd_rate(),
-                    gw.get_account_trade_fee_rates(),
-                )
+                profile, fx, rates = inputs or await self._inputs(gw)
                 if (
                     profile.acct_lv != "3"
                     or profile.pos_mode != "net_mode"

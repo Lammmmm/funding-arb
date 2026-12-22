@@ -762,6 +762,12 @@ def aggregate_arb_portfolio(
                 is_rate_inverted=is_rate_inverted,
                 arb_notional_usdt=quantize_str(arb_notional, 2) or "0.00",
                 recommended_close_qty_base=dec_to_str(close_qty) or "0",
+                paired_annual_income_usdt=(
+                    dec_to_str(close_qty * mark_price * net_apr / 100)
+                    if close_qty > 0 and mark_price > 0 and net_apr is not None
+                    and (not spot_liability_base or (borrow is not None and borrow.rate_confirmed))
+                    else None
+                ),
                 position_created_ts_ms=(pos.created_ts_ms if pos is not None else None),
                 **prem_fields,
             )
@@ -1323,12 +1329,13 @@ class VenuePortfolioService:
             self._cached_health_mono = self._cached_portfolio_mono
             return summary
 
-    async def reverse_capacity(self, summary, execution_policy, active_remaining):
+    async def portfolio_dashboard(self, summary, execution_policy, active_remaining):
         # Capture the exact unrounded portfolio inputs before any await. The
         # capital tab can refresh the raw account cache independently.
         account = self._portfolio_account if summary is self._cached_portfolio else None
-        return await self._reverse_capacity.estimate(
-            self._gateway, summary, account, execution_policy, active_remaining
+        # Do not attach per-request projections to snapshots shared with the risk patrol.
+        return await self._reverse_capacity.dashboard(
+            self._gateway, summary.model_copy(deep=True), account, execution_policy, active_remaining
         )
 
     async def _enrich_portfolio_entry_basis(

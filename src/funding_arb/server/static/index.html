@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Funding-Arb · OKX 低敞口套利控制台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=pf-positions-1" />
+  <link rel="stylesheet" href="/static/styles.css?v=pf-mm-1" />
 </head>
 <body>
   <header class="topbar">
@@ -455,6 +455,10 @@
               <th>标的 / 方向</th>
               <th class="num" title="当前合约仓位的创建时间（北京时间）">开仓时间</th>
               <th class="num"><button type="button" class="pf-sort" data-pf-sort="arb_notional_usdt" title="按两腿中较大的名义金额排序，点击切换降序和升序">仓位与对冲 (USDT)</button></th>
+              <th class="num pf-margin"><button type="button" class="pf-sort" data-pf-sort="combined_apr_pct" title="当前已配对单边名义金额 × 净年化 ÷ 账户有效权益，按同一币种折算，未扣交易手续费">综合年化</button></th>
+              <th class="num pf-margin"><button type="button" class="pf-sort" data-pf-sort="maintenance_pct" title="当前借币和永续持仓各自所在档位的维持保证金比例之和">维持保证金比例</button></th>
+              <th class="num pf-margin"><button type="button" class="pf-sort" data-pf-sort="maintenance_usd" title="当前借币和永续各自按实际数量、估值和档位计算的维持保证金，单位 USD">实际占用 (USD)</button></th>
+              <th class="num pf-margin"><button type="button" class="pf-sort" data-pf-sort="close_mm_pct" title="仅全平本行现货及永续、偿还负债后预计的账户 MM。按当前价格和吃单手续费估算，未计滑点。下方为变化的百分点">全平后 MM</button></th>
               <th class="num" title="当前账户可借数量及 USDT 折算额；受借币池、保证金和账户限额影响，非平台借币池总库存">借币库存</th>
               <th class="num"><button type="button" class="pf-sort" data-pf-sort="premium_pct" title="按带正负号的当前基差排序，点击切换降序和升序。列内展示开仓均价基差、当前基差浮盈亏、平水可赚及历史溢价 (24h / 7d)">开仓 → 当前基差 / 损益</button></th>
               <th class="num"><button type="button" class="pf-sort" data-pf-sort="net_apr_pct" title="按净年化收益率排序，点击切换降序和升序">净年化 / 费率</button></th>
@@ -463,7 +467,7 @@
             </tr>
           </thead>
           <tbody id="portfolio-tbody">
-            <tr><td id="portfolio-empty-cell" colspan="8" class="empty-cell">正在加载账户持仓...</td></tr>
+            <tr><td id="portfolio-empty-cell" colspan="12" class="empty-cell">正在加载账户持仓...</td></tr>
           </tbody>
         </table>
       </div>
@@ -1500,6 +1504,6 @@
       </div>
     </form>
   </dialog>
-  <script src="/static/app.js?v=scan-margin-1"></script>
+  <script src="/static/app.js?v=pf-mm-1"></script>
 </body>
 </html>
