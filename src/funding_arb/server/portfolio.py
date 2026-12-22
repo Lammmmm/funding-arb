@@ -243,6 +243,85 @@ def _market_open_records(history):
     return tasks, orders, fills_by_order, references, incomplete
 
 
+def _orders_from_local_cycles(
+    tasks: list[TaskRecord],
+    by_task: dict[str, list[PersistedOrderRecord]],
+) -> list[PersistedOrderRecord]:
+    """Fallback for venues without a position creation timestamp."""
+    def start(t: TaskRecord) -> tuple[int, int]:
+        first = min((r.order.created_ts_ms for r in by_task.get(t.task_id, [])), default=t.updated_ts_ms)
+        return first, t.updated_ts_ms
+
+    active: list[PersistedOrderRecord] = []
+    opened = closed = Decimal("0")
+    for task in sorted(tasks, key=start):
+        records = by_task.get(task.task_id, [])
+        spot = perp = Decimal("0")
+        for rec in records:
+            if rec.order.inst_type == InstrumentType.PERP:
+                perp += rec.order.filled_qty_base
+            else:
+                spot += rec.order.filled_qty_base
+        if task.action == ArbAction.CLOSE:
+            closed += max(spot, perp)
+            if task.state == TaskState.COMPLETED or (opened and closed >= opened * Decimal("0.95")):
+                active.clear()
+                opened = closed = Decimal("0")
+        elif task.action == ArbAction.OPEN and records:
+            if task.baseline_perp_base == 0 and task.baseline_captured_ts_ms:
+                active.clear()
+                opened = closed = Decimal("0")
+            active.extend(records)
+            opened += max(spot, perp)
+    return active
+
+
+def _orders_for_live_position(
+    orders: list[PersistedOrderRecord],
+    opened_ms: int,
+    first_fill: dict[str, int],
+) -> list[PersistedOrderRecord]:
+    """Restrict both legs to this exchange position, even without a local CLOSE."""
+    # An order may rest before the first fill or be cancelled long after it.
+    def executed(rec: PersistedOrderRecord) -> int:
+        return first_fill.get(rec.order.client_order_id, rec.order.created_ts_ms)
+
+    # OKX can timestamp the first swap trade 1 ms before position creation.
+    # Only that opening hedge may bring its preceding spot maker into scope.
+    perps = [rec for rec in orders if rec.order.inst_type == InstrumentType.PERP]
+    opening = [rec for rec in perps if executed(rec) == opened_ms]
+    if not opening:
+        opening = [
+            rec for rec in perps
+            if executed(rec) == opened_ms - 1 and rec.order.updated_ts_ms >= opened_ms
+        ]
+    if not opening:
+        # Without individual fills, require the opening order to span creation.
+        opening = [
+            rec for rec in perps
+            if rec.order.client_order_id not in first_fill
+            and rec.order.created_ts_ms <= opened_ms <= rec.order.updated_ts_ms
+        ]
+    opening_tasks = {rec.task_id for rec in opening}
+    opening_ids = {rec.order.client_order_id for rec in opening}
+    prior_swap = max(
+        (executed(rec) for rec in perps
+         if executed(rec) < opened_ms and rec.order.client_order_id not in opening_ids),
+        default=0,
+    )
+    return [
+        rec for rec in orders
+        if executed(rec) >= opened_ms
+        or rec.order.client_order_id in opening_ids
+        or (
+            rec.order.inst_type != InstrumentType.PERP
+            and rec.task_id in opening_tasks
+            and executed(rec) > prior_swap
+            and executed(rec) >= opened_ms - 60_000
+        )
+    ]
+
+
 def _serialize_premium_fields(stats: PremiumStats | None) -> dict[str, str | None]:
     if stats is None:
         return {
@@ -1265,14 +1344,16 @@ class VenuePortfolioService:
         all_ccys = {p.base_ccy.upper() for p in pairs}
         base_tasks: list[TaskRecord] = []
         base_orders: list[PersistedOrderRecord] = []
+        base_fills: dict[str, int] = {}
         snipe_histories: dict[str, dict[str, Any]] = {}
         history_error: str | None = None
 
         try:
             if state_store is not None:
-                base_tasks, base_orders = await asyncio.gather(
+                base_tasks, base_orders, base_fills = await asyncio.gather(
                     state_store.list_task_records(limit=10001),
                     state_store.load_all_managed_orders(symbols=all_symbols, limit=10001),
+                    state_store.first_fill_times(all_symbols),
                 )
                 if len(base_tasks) >= 10001 or len(base_orders) >= 10001:
                     raise ValueError("历史成交超过读取上限，开仓成本待核对")
@@ -1287,9 +1368,11 @@ class VenuePortfolioService:
                     raise ValueError(history_error)
                 pair_tasks = list(base_tasks)
                 pair_orders = {r.order.client_order_id: r for r in base_orders}
+                first_fill = base_fills
                 snipe_hist = snipe_histories.get(p.base_ccy.upper())
                 if snipe_hist:
-                    mt, mo, _, _, _ = _market_open_records(snipe_hist)
+                    mt, mo, fills, _, _ = _market_open_records(snipe_hist)
+                    first_fill = base_fills | {cid: min(f.ts_ms for f in fs) for cid, fs in fills.items()}
                     pair_tasks.extend(mt)
                     pair_orders.update({r.order.client_order_id: r for r in mo})
                 direction = ArbDirection(p.direction)
@@ -1302,12 +1385,14 @@ class VenuePortfolioService:
                 }
                 spot_px = Decimal(p.spot_price) if p.spot_price else None
                 perp_px = Decimal(p.perp_price) if p.perp_price else None
+                records = [
+                    r for r in pair_orders.values()
+                    if r.task_id in task_ids and r.order.symbol in symbols and r.order.filled_qty_base
+                ]
+                if p.position_created_ts_ms:
+                    records = _orders_for_live_position(records, p.position_created_ts_ms, first_fill)
                 fields = position_basis_fields(
-                    orders=[
-                        r
-                        for r in pair_orders.values()
-                        if r.task_id in task_ids and r.order.symbol in symbols
-                    ],
+                    orders=records,
                     direction=direction,
                     spot_qty=Decimal(p.spot_base),
                     perp_qty=Decimal(p.perp_base),
@@ -2776,7 +2861,14 @@ class VenuePortfolioService:
 
         # 2. Local SQLite open orders, fees, VWAPs & slippage
         eff_store = state_store or self.state_store
-        opened_since_ts_ms: int | None = None
+        # The exchange position lifetime wins over local task state. Manual
+        # closes may be missing locally, and partial closes may be COMPLETED.
+        position_start = matched_pair.position_created_ts_ms if matched_pair else None
+        opened_since_ts_ms = (
+            position_start
+            if position_start and 0 < position_start <= now_ts and perp_pos_base
+            else None
+        )
         open_orders_found = False
         open_spot_order_count = 0
         open_perp_order_count = 0
@@ -2819,66 +2911,29 @@ class VenuePortfolioService:
                     and (t.direction is None or t.direction == eff_dir)
                 ]
                 task_by_id = {t.task_id: t for t in pair_tasks}
-                filled_orders_by_task: dict[str, list[Any]] = {}
+                filled_orders_by_task: dict[str, list[PersistedOrderRecord]] = {}
                 for rec in all_orders:
-                    if rec.task_id in task_by_id and rec.order.filled_qty_base > Decimal("0"):
+                    if (rec.task_id in task_by_id and rec.order.symbol in {spot_clean, perp_clean}
+                            and rec.order.filled_qty_base > Decimal("0")):
                         filled_orders_by_task.setdefault(rec.task_id, []).append(rec)
 
-                # Determine the active open-task cycle (reset if an earlier CLOSE completed >=95% of open qty).
-                ordered_tasks = sorted(
-                    pair_tasks,
-                    key=lambda t: (
-                        min(
-                            (r.order.created_ts_ms for r in filled_orders_by_task.get(t.task_id, [])),
-                            default=t.updated_ts_ms,
-                        ),
-                        t.updated_ts_ms,
-                    ),
-                )
-                active_open_task_ids: list[str] = []
-                cum_open_qty = Decimal("0")
-                cum_close_qty = Decimal("0")
-                for task_rec in ordered_tasks:
-                    t_orders = filled_orders_by_task.get(task_rec.task_id, [])
-                    perp_filled = sum(
-                        (
-                            r.order.filled_qty_base
-                            for r in t_orders
-                            if r.order.inst_type == InstrumentType.PERP
-                        ),
-                        Decimal("0"),
+                if matched_pair and matched_pair.direction != eff_dir.value:
+                    open_orders = []
+                elif opened_since_ts_ms is not None:
+                    first_fill = await eff_store.first_fill_times({spot_clean, perp_clean}) if eff_store else {}
+                    first_fill.update({cid: min(f.ts_ms for f in fs) for cid, fs in market_fills.items()})
+                    open_orders = _orders_for_live_position(
+                        [rec for tid, records in filled_orders_by_task.items()
+                         if task_by_id[tid].action == ArbAction.OPEN for rec in records],
+                        opened_since_ts_ms, first_fill,
                     )
-                    spot_filled = sum(
-                        (
-                            r.order.filled_qty_base
-                            for r in t_orders
-                            if r.order.inst_type != InstrumentType.PERP
-                        ),
-                        Decimal("0"),
-                    )
-                    task_qty = max(perp_filled, spot_filled)
-                    if task_rec.action == ArbAction.CLOSE:
-                        cum_close_qty += task_qty
-                        if (
-                            task_rec.state == TaskState.COMPLETED
-                            or (cum_open_qty > Decimal("0") and cum_close_qty >= cum_open_qty * Decimal("0.95"))
-                        ):
-                            active_open_task_ids = []
-                            cum_open_qty = Decimal("0")
-                            cum_close_qty = Decimal("0")
-                    elif task_rec.action == ArbAction.OPEN and t_orders:
-                        active_open_task_ids.append(task_rec.task_id)
-                        cum_open_qty += task_qty
-
-                open_task_set = set(active_open_task_ids)
-                open_orders = [
-                    rec
-                    for tid in active_open_task_ids
-                    for rec in filled_orders_by_task.get(tid, [])
-                ]
+                else:
+                    open_orders = _orders_from_local_cycles(pair_tasks, filled_orders_by_task)
+                open_task_set = {rec.task_id for rec in open_orders}
                 if open_orders:
                     open_orders_found = True
-                    opened_since_ts_ms = min(r.order.created_ts_ms for r in open_orders)
+                    if opened_since_ts_ms is None:
+                        opened_since_ts_ms = min(r.order.created_ts_ms for r in open_orders)
                     spot_fee_acc = Decimal("0")
                     perp_fee_acc = Decimal("0")
                     fees_known = True
@@ -2946,6 +3001,7 @@ class VenuePortfolioService:
                         s
                         for s in (await eff_store.query_hedge_metrics(limit=2000) if eff_store else [])
                         if s.task_id in open_task_set and s.succeeded
+                        and (s.taker_done_ts_ms or s.taker_submit_ts_ms) >= opened_since_ts_ms
                     ]
                     if hm_samples:
                         slip_acc = sum(
@@ -2961,9 +3017,10 @@ class VenuePortfolioService:
                         open_slippage_source = "hedge_metrics"
                     else:
                         fills_by_order: dict[str, list[Any]] = {}
-                        for tid in active_open_task_ids:
+                        current_ids = {r.order.client_order_id for r in open_orders}
+                        for tid in open_task_set:
                             for f in (await eff_store.load_task_fills(tid) if eff_store else []):
-                                if f.client_order_id not in market_refs and (
+                                if f.client_order_id in current_ids and f.client_order_id not in market_refs and (
                                     f.leg_role == LegRole.TAKER or f.inst_type == InstrumentType.PERP
                                 ):
                                     fills_by_order.setdefault(f.client_order_id, []).append(f)
@@ -3023,7 +3080,7 @@ class VenuePortfolioService:
                         if len(market_orders) == len(open_orders):
                             warnings = [w for w in warnings if w != "本地成交明细缺失，无法精确计算吃单滑点"]
                 else:
-                    warnings.append("本地任务数据库未找到该品种的开仓成交记录")
+                    warnings.append("本地任务数据库未找到该品种本轮的开仓成交记录")
             except Exception as exc:
                 open_spot_fee_usdt = open_perp_fee_usdt = open_total_fee_usdt = None
                 open_slippage_usdt = open_slippage_bps = None

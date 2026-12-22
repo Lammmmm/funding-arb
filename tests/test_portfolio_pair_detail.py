@@ -949,3 +949,71 @@ async def test_capture_history_resets_after_legacy_close_and_deduplicates_orders
         assert not opposite.open_orders_found and opposite.open_total_cost_usdt is None
     finally:
         await legacy.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("skew_ms", [0, 1])
+@pytest.mark.parametrize("has_current", [True, False])
+async def test_position_creation_excludes_prior_cycle_without_local_close(tmp_path, skew_ms, has_current):
+    opened = now_ms() - 3600000
+    market = MarketSnipeStore(tmp_path / "cycles.sqlite3")
+    await market.initialize()
+    # A manual close and immediate reopen are absent from the local task log.
+    await _capture_history(market, opened=opened - 5000, tid="old", spot_price="0.50")
+    if has_current:
+        await _capture_history(market, opened=opened - 10 - skew_ms, tid="current")
+        await _capture_history(market, opened=opened + 3000, tid="add")
+    gw = _DetailMockGateway(
+        ExchangeConfig(venue=VenueId.OKX),
+        ExchangeCredentials("k", "s", "p", simulated=False),
+        AsyncEventBus(),
+        balances={"ALGO": SpotBalanceSnapshot(
+            VenueId.OKX, "ALGO", Decimal("-10000"), Decimal("-10000"), Decimal("10000")
+        )},
+        positions=[PerpPositionSnapshot(
+            VenueId.OKX, "ALGO-USDT-SWAP", "ALGO", "USDT", Decimal("10000"),
+            mark_price=Decimal("0.1"), created_ts_ms=opened,
+        )],
+        funding=FundingSnapshot(
+            VenueId.OKX, "ALGO-USDT-SWAP", Decimal("-0.001"), None,
+            next_funding_ts_ms=now_ms() + 10000, mark_price=Decimal("0.1"),
+        ),
+        borrow=BorrowRateSnapshot(VenueId.OKX, "ALGO", Decimal("0.0001"), Decimal("10000")),
+        interest_bills=[
+            dict(billId="before", ts=str(opened - 1), ccy="ALGO", interest="90"),
+            dict(billId="current", ts=str(opened), ccy="ALGO", interest="1"),
+        ],
+        funding_bills=[
+            dict(billId="previous", ts=str(opened - 1), instId="ALGO-USDT-SWAP", pnl="999"),
+            dict(billId="settled", ts=str(opened + 100), instId="ALGO-USDT-SWAP", pnl="20"),
+        ],
+    )
+    svc = OkxPortfolioService(
+        env=Environment.LIVE, simulated=False,
+        credentials_provider=lambda: ExchangeCredentials("k", "s", "p", simulated=False),
+        gateway_factory=lambda *_: gw,
+    )
+    d = await svc.get_portfolio_pair_detail(perp_symbol="ALGO-USDT-SWAP", market_snipe_store=market)
+    assert d.opened_since_ts_ms == opened
+    assert d.funding_bill_count == d.interest_bill_count == 1
+    assert Decimal(d.realized_funding_usdt) == 20
+    assert Decimal(d.paid_interest_usdt) == Decimal("0.1")
+    if has_current:
+        assert d.open_spot_order_count == d.open_perp_order_count == 2
+        assert Decimal(d.open_total_fee_usdt) == Decimal("1.30")
+        assert Decimal(d.entry_basis_pnl_usdt) == -10
+        assert Decimal(d.net_realized_carry_usdt) == Decimal("8.60")
+    else:
+        assert not d.open_orders_found
+        assert d.net_realized_carry_usdt is None
+
+    # The table's entry VWAP and detail's fees must refer to the same cycle.
+    summary = await svc.get_portfolio_snapshot()
+    pair = summary.pairs[0]
+    pair.spot_price = pair.perp_price = "0.1"
+    await svc._enrich_portfolio_entry_basis(summary, state_store=None, market_snipe_store=market)
+    assert pair.entry_basis_pnl_usdt == d.entry_basis_pnl_usdt
+    if has_current:
+        assert Decimal(pair.entry_spot_vwap) == Decimal(d.spot_open_vwap)
+    else:
+        assert pair.entry_spot_vwap is d.spot_open_vwap is None

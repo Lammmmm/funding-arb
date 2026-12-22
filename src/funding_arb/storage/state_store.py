@@ -1414,6 +1414,19 @@ class SqliteStateStore(BaseStateStore):
             ).fetchall()
             return [self._row_to_snipe_child_batch(r) for r in rows]
 
+    async def first_fill_times(self, symbols: set[str]) -> dict[str, int]:
+        """Batch execution timestamps for the read-only position ledger."""
+        if not symbols:
+            return {}
+        async with self._lock:
+            placeholders = ", ".join("?" for _ in symbols)
+            rows = self._require_conn().execute(
+                f"""SELECT client_order_id, MIN(ts_ms) FROM fills
+                    WHERE symbol IN ({placeholders}) GROUP BY client_order_id""",
+                tuple(symbols),
+            ).fetchall()
+            return {str(cid): int(ts) for cid, ts in rows}
+
     async def load_all_managed_orders(
         self, *, symbols: set[str] | None = None, limit: int = 2000
     ) -> list[PersistedOrderRecord]:

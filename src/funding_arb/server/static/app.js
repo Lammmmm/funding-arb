@@ -2143,7 +2143,7 @@
       }
 
       const openTimeText = d.opened_since_ts_ms
-        ? `${new Date(d.opened_since_ts_ms).toLocaleString()} (已持 ${d.holding_hours || "--"}h)`
+        ? `${portfolioTime(d.opened_since_ts_ms)} 北京时间 (已持 ${d.holding_hours || "--"}h)`
         : "未定位到开仓时间戳";
       document.getElementById("dm-pos-scope").textContent =
         `统计口径：${d.bill_scope_label} · 现/借币持仓 ${d.spot_position_base} ${d.base_ccy} · 永续 ${d.perp_position_base} ${d.base_ccy} · 参考价 ${d.ref_price}`;
@@ -2965,15 +2965,13 @@
       cell.title = earnings.error || d?.warnings?.join(" · ") || "等待开仓记录及资金费、利息账单";
       return;
     }
-    const differentPeriod = exchange && Math.abs(pair.position_created_ts_ms - d.opened_since_ts_ms) > 60000;
     const amount = fmtUsdFixed(value, 4, { signed: true });
-    const note = earnings.failed ? "上次数据" : differentPeriod ? "自 " + since.slice(5, 10) + " 起 ⚠" : "未计平仓";
+    const note = earnings.failed ? "上次数据" : "未计平仓";
     cell.innerHTML = `<strong class="${aoSignedClass(value)}">${escapeHtml(amount)}</strong>
-      <small class="${differentPeriod || earnings.failed ? "pf-caution" : ""}">${note}</small>`;
+      <small class="${earnings.failed ? "pf-caution" : ""}">${note}</small>`;
     cell.title = [
-      differentPeriod ? "账单起点与当前合约开仓时间不同，可能包含其他持仓期间" : "",
       "账单自 " + since + " 至 " + portfolioTime(d.ts_ms) + "（北京时间）",
-      "累计盈利 = 已结资金费 − 已付利息 − 开仓净成本，未计平仓",
+      "本轮累计盈利 = 已结资金费 − 已付利息 − 开仓净成本，未计平仓",
       earnings.error,
     ].filter(Boolean).join("\n");
   }
@@ -3014,7 +3012,9 @@
       const d = await apiFetch(withVenue("/api/portfolio/pair-detail?" + params), {
         signal: AbortSignal.timeout(30000),
       });
-      if (d.venue !== state.venue || d.perp_symbol !== p.perp_symbol || d.direction !== p.direction) {
+      if (d.venue !== state.venue || d.perp_symbol !== p.perp_symbol || d.direction !== p.direction ||
+          (p.position_created_ts_ms && d.opened_since_ts_ms !== p.position_created_ts_ms)) {
+        entry.detail = null;
         throw new Error("持仓已变动，请等待重新核算");
       }
       if (d.net_realized_carry_usdt == null && d.warnings?.some(w => w.includes("查询失败"))) {
