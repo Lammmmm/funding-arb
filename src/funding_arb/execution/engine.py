@@ -83,6 +83,7 @@ from funding_arb.gateways.base import BaseExchangeGateway
 from funding_arb.monitor.notifier import AlertSeverity, BaseNotifier, NoopNotifier
 from funding_arb.risk.admission import Simulation, assess
 from funding_arb.risk.ledger import AdmissionDenied, RiskLedger
+from funding_arb.risk.settlement import terminal_reservation_settled
 from funding_arb.risk.leverage_engine import (
     apply_portfolio_leverage_plan,
     plan_portfolio_leverage,
@@ -2051,16 +2052,24 @@ class ArbitrageExecutionEngine:
             return
         try:
             report = await self.reconciler.reconcile_once(verify_in_flight=True)
-            for leg in (self.leg_plan.spot_leg, self.leg_plan.perp_leg):
-                if await self.gateway.get_open_orders(leg.symbol, leg.inst_type):
+            if getattr(self, "state_store", None) is not None:
+                # Live V2 always has a durable store. Apply the same two-leg
+                # checks here and on recovery after a restart or transient error.
+                if not await terminal_reservation_settled(self.gateway, self.state_store, owner):
                     return
-            if not self._taker_meta:
-                return
-            _, tradeable = base_qty_to_exchange_size(abs(report.exchange_net_delta_base),
-                                                      self._taker_meta, strict_min_check=False)
-            if not tradeable and not report.discrepancy_base:
-                ledger.release(owner, self._clock_ms())
-                ledger.clear_wait(owner)
+            else:
+                for leg in (self.leg_plan.spot_leg, self.leg_plan.perp_leg):
+                    if await self.gateway.get_open_orders(leg.symbol, leg.inst_type):
+                        return
+                if not self._taker_meta:
+                    return
+                _, tradeable = base_qty_to_exchange_size(
+                    abs(report.exchange_net_delta_base), self._taker_meta, strict_min_check=False
+                )
+                if tradeable or report.discrepancy_base:
+                    return
+            ledger.release(owner, self._clock_ms())
+            ledger.clear_wait(owner)
         except Exception as exc:
             self._record_event("error", "risk_reservation", f"对账未完成，保留预占：{type(exc).__name__}")
 

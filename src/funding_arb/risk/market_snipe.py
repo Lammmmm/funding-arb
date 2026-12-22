@@ -22,6 +22,7 @@ from funding_arb.core.exceptions import (
 from funding_arb.core.precision import base_qty_to_exchange_size, truncate_to_step
 from funding_arb.core.snipe_batches import BatchLimits
 from funding_arb.core.types import now_ms
+from funding_arb.gateways.okx.interest import cross_interest_since
 from funding_arb.risk.admission import Simulation, assess
 from funding_arb.risk.ledger import AdmissionDenied, ReleasedFrame
 from funding_arb.risk.leverage_engine import (
@@ -1038,26 +1039,11 @@ class MarketSnipeRisk:
             # Cross-account hourly interest is capitalized into cashBal/liab;
             # balance.interest may already be zero. Accept only an exact match
             # to official positive interest debits since the captured baseline.
-            getter = getattr(t.gw, "get_interest_accrued", None)
-            if getter:
-                rows = await getter(t.ccy, limit=100)
-                since = t.baseline_ts_ms or t.created_ts_ms
-                verified = {}
-                for row in rows:
-                    if (
-                        str(row.get("ccy", "")).upper() == t.ccy
-                        and row.get("type") == "2"
-                        and row.get("mgnMode") == "cross"
-                        and not row.get("instId")
-                        and since <= int(row.get("ts", "0")) <= now_ms()
-                    ):
-                        amount = D(row.get("interest", "0"))
-                        if amount > ZERO:
-                            verified[(str(row["ts"]), str(row.get("liab")), str(amount))] = amount
-                interest = sum(verified.values(), ZERO)
-                if abs(expected_spot - actual_spot - interest) <= tol:
-                    expected_spot -= interest
-                    t.reconciled_interest_base = interest
+            since = t.baseline_ts_ms or t.created_ts_ms
+            interest = await cross_interest_since(t.gw, t.ccy, since, now_ms())
+            if interest and abs(expected_spot - actual_spot - interest) <= tol:
+                expected_spot -= interest
+                t.reconciled_interest_base = interest
         if abs(actual_spot - expected_spot) > tol or abs(actual_perp - expected_perp) > tol:
             raise AdmissionDenied("实盘仓位增量与成交账本不一致")
         residual = abs(t.acc.confirmed_net_exposure_base)

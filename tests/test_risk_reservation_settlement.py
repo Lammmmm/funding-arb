@@ -160,3 +160,92 @@ def test_nonprimary_engine_owner_settles_its_own_reservation(tmp_path):
         assert case.ledger.has_owner("old-zk")
     finally:
         case.ledger.unlock_executor()
+
+
+def posted_bill(stamp, amount, key="101"):
+    return dict(billId=key, ccy="ZK", type="7", subType="9", mgnMode="cross", instType="MARGIN",
+                instId="", ts=str(stamp), interest=str(amount), balChg=str(-amount))
+
+
+@pytest.mark.parametrize("mode", ["engine", "recovery"])
+def test_debit_posted_after_baseline_settles_even_if_accrual_predates_it(tmp_path, mode):
+    case = setup_case(tmp_path)
+    rec = replace(case.rec, state=TaskState.HALTED, baseline_spot_base=D("-6904.797587544398"),
+                  baseline_perp_base=D("6904.5"))
+    case.store.load_task_record.return_value = rec
+    case.orders[0].order.filled_qty_base = D("4133.6529")
+    case.orders[1].order.filled_qty_base = D("4133.6")
+    case.balances[rec.spot_symbol] = D("-11042.218694030114")
+    case.balances[rec.perp_symbol] = D("11038.1")
+    step = replace(case.perp, contract_val=D(".1"))
+    case.gateway.get_instrument_meta.side_effect = lambda symbol, kind: (
+        step if kind == InstrumentType.PERP else replace(step, is_contract=False, lot_size=D(".0001"))
+    )
+    since = rec.baseline_captured_ts_ms
+    case.rows[0].update(ts=str(since - 23622), interest="0.2830276531134463")
+    case.gateway.get_account_bills = AsyncMock(return_value=[
+        posted_bill(since + 3600000, D("3.4851788326025631"), "102"),
+        posted_bill(since + 66851, D("0.2830276531134463")),
+    ])
+    try:
+        if mode == "engine":
+            engine = SimpleNamespace(
+                _risk_ledger=case.ledger, config=SimpleNamespace(task=SimpleNamespace(task_id="old-zk")),
+                state_store=case.store, gateway=case.gateway, _clock_ms=now_ms, _admission_job=None,
+                _unresolved_maker_cids=set, _unresolved_taker_cids=set, _unresolved_unwind_cids=set,
+                accumulator=SimpleNamespace(in_flight_hedge_qty_base=D(0)),
+                reconciler=SimpleNamespace(reconcile_once=AsyncMock()),
+            )
+            asyncio.run(ArbitrageExecutionEngine._settle_admission(engine))
+        else:
+            asyncio.run(case.monitor.reconcile_terminal_owner(case.gateway, "old-zk"))
+        assert not case.ledger.has_owner("old-zk") and case.ledger.has_owner("other-eth")
+        assert case.gateway.get_account_bills.await_args.kwargs["begin"] == since + 1
+        case.gateway.get_interest_accrued.assert_not_called()
+        assert case.gateway.get_open_orders.await_count == 4
+    finally:
+        case.ledger.unlock_executor()
+
+
+@pytest.mark.parametrize("problem", [
+    "wrong_debit", "before", "duplicate", "credit", "wrong_symbol", "empty", "bad_kind", "late_order",
+])
+def test_invalid_postings_never_fall_back_to_accrual_or_release(tmp_path, problem):
+    case = setup_case(tmp_path)
+    row = posted_bill(now_ms() - 1000, D(case.rows[0]["interest"]))
+    rows = [row]
+    if problem == "wrong_debit":
+        row["balChg"] = "-0.1"
+    elif problem == "before":
+        row["ts"] = str(case.rec.baseline_captured_ts_ms - 1)
+    elif problem == "duplicate":
+        rows.append(row)
+    elif problem == "credit":
+        row.update(interest="-1", balChg="1")
+    elif problem == "wrong_symbol":
+        row["ccy"] = "ETH"
+    elif problem == "empty":
+        rows.clear()
+    elif problem == "bad_kind":
+        row["type"] = "2"
+    elif problem == "late_order":
+        case.gateway.get_open_orders.side_effect = [[], [], [], [object()]]
+    case.gateway.get_account_bills = AsyncMock(return_value=rows)
+    try:
+        asyncio.run(case.monitor.reconcile_terminal_owner(case.gateway, "old-zk"))
+        assert case.ledger.has_owner("old-zk")
+        case.gateway.get_interest_accrued.assert_not_called()
+    finally:
+        case.ledger.unlock_executor()
+
+
+def test_paginate_official_debits_by_bill_id():
+    from funding_arb.gateways.okx.interest import cross_interest_since
+
+    stamp = now_ms()
+    rows = [posted_bill(stamp - i * 3600000, D(".01"), str(200 - i)) for i in range(101)]
+    bills = AsyncMock(side_effect=[rows[:100], rows[100:]])
+    result = asyncio.run(cross_interest_since(
+        SimpleNamespace(get_account_bills=bills), "ZK", stamp - 101 * 3600000, stamp
+    ))
+    assert result == D("1.01") and bills.await_args.kwargs["after"] == "101"

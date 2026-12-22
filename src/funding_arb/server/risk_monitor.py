@@ -8,14 +8,13 @@ from uuid import uuid4
 
 from loguru import logger
 
-from funding_arb.core.enums import ArbAction, ArbDirection, InstrumentType, OrderSide, TaskState
-from funding_arb.core.precision import (
-    base_qty_to_exchange_size, exchange_size_to_base_qty, truncate_to_step,
-)
+from funding_arb.core.enums import ArbDirection, TaskState
+from funding_arb.core.precision import truncate_to_step
 from funding_arb.core.types import now_ms
 from funding_arb.monitor.notifier import AlertSeverity
 from funding_arb.risk.ledger import RiskLedger
 from funding_arb.risk.okx_v2 import read_frame
+from funding_arb.risk.settlement import terminal_reservation_settled
 from funding_arb.risk.v2 import ZERO, Evaluator
 from funding_arb.server.schemas import TaskCreateRequest
 from funding_arb.server.supervisor import TaskNotFoundError
@@ -202,83 +201,6 @@ class AccountRiskMonitor:
                     f"借币 APR={c.borrow_apr}%，上涨={jump} 个百分点。" + metrics,
                 )
 
-    async def _verified_interest_adjustment(self, gw, rec, orders, balances, meta):
-        """Explain a completed short's balance drift with complete official interest history.
-
-        Interest remains in live liabilities and in every risk projection. This only
-        distinguishes already-booked interest from an unsettled execution reservation.
-        Missing history, changed positions or unmatched legs retain the reservation.
-        """
-        baseline_ts = rec.baseline_captured_ts_ms
-        now = now_ms()
-        if (
-            rec.state not in {TaskState.COMPLETED, TaskState.HALTED}
-            or rec.direction != ArbDirection.NEGATIVE
-            or rec.action != ArbAction.OPEN
-            or not baseline_ts
-            or not 0 <= now - baseline_ts < 365 * 24 * 3600 * 1000
-            or not orders
-        ):
-            return None
-        rows = await gw.get_interest_accrued(meta.base_ccy, limit=100)
-        # A full page might omit older charges; never infer complete coverage from it.
-        if not rows or len(rows) >= 100:
-            return None
-        interest = ZERO
-        seen = set()
-        for row in rows:
-            stamp = int(row["ts"])
-            cost = D(str(row["interest"]))
-            if (
-                row["ccy"] != meta.base_ccy
-                or row["mgnMode"] != "cross"
-                or row.get("instId")
-                or str(row["type"]) != "2"
-                or stamp in seen
-                or not 0 < stamp <= now
-                or not cost.is_finite()
-                or cost < ZERO
-            ):
-                return None
-            seen.add(stamp)
-            if stamp > baseline_ts:
-                interest += cost
-        if interest <= ZERO:
-            return None
-        expected = [rec.baseline_spot_base, rec.baseline_perp_base]
-        for record in orders:
-            order = record.order
-            if order.symbol == rec.spot_symbol and order.inst_type in {
-                InstrumentType.SPOT, InstrumentType.MARGIN,
-            }:
-                leg = 0
-            elif order.symbol == rec.perp_symbol and order.inst_type == InstrumentType.PERP:
-                leg = 1
-            else:
-                return None
-            expected[leg] += order.filled_qty_base * (1 if order.side == OrderSide.BUY else -1)
-            if order.fee_ccy == meta.base_ccy:
-                expected[0] -= order.fee_paid
-        spot_meta = await gw.get_instrument_meta(rec.spot_symbol, InstrumentType.SPOT)
-        tolerance = exchange_size_to_base_qty(spot_meta.min_size, spot_meta)
-        if (
-            abs(balances[0] + interest - expected[0]) >= tolerance
-            or balances[1] != expected[1]
-        ):
-            return None
-        health = await gw.get_account_health()
-        last_order_ts = max(r.order.updated_ts_ms for r in orders)
-        if not (
-            0 <= now_ms() - health.ts_ms <= 20000
-            and health.ts_ms >= max(rec.updated_ts_ms, last_order_ts, max(seen))
-        ):
-            return None
-        for value, symbol, kind in zip(balances, (rec.spot_symbol, rec.perp_symbol),
-                                       (InstrumentType.SPOT, InstrumentType.PERP), strict=True):
-            if await gw.get_net_position_base(symbol, kind) != value:
-                return None
-        return interest
-
     async def reconcile_terminal_owner(self, gw, owner):
         """Recover a crash after a task committed its terminal state but before budget release."""
         rt = self.rt
@@ -292,48 +214,9 @@ class AccountRiskMonitor:
         except ValueError:
             return
         try:
-            orders = await rt.store.load_task_orders(owner)
-            if any(r.submission_unknown or not r.order.status.is_terminal for r in orders):
-                return
-            parts = ((rec.spot_symbol, InstrumentType.SPOT), (rec.perp_symbol, InstrumentType.PERP))
-            balances = []
-            for symbol, kind in parts:
-                if await gw.get_open_orders(symbol, kind):
-                    return
-                balances.append(await gw.get_net_position_base(symbol, kind))
-            delta = sum(balances) - rec.baseline_spot_base - rec.baseline_perp_base
-            meta = await gw.get_instrument_meta(rec.perp_symbol, InstrumentType.PERP)
-            expected = [rec.baseline_spot_base, rec.baseline_perp_base]
-            for record in orders:
-                order = record.order
-                if order.symbol == rec.spot_symbol and order.inst_type in {InstrumentType.SPOT, InstrumentType.MARGIN}:
-                    leg = 0
-                elif order.symbol == rec.perp_symbol and order.inst_type == InstrumentType.PERP:
-                    leg = 1
-                else:
-                    return
-                expected[leg] += order.filled_qty_base * (1 if order.side == OrderSide.BUY else -1)
-                if order.fee_ccy == meta.base_ccy:
-                    expected[0] -= order.fee_paid
-            spot_meta = await gw.get_instrument_meta(rec.spot_symbol, InstrumentType.SPOT)
-            tolerance = exchange_size_to_base_qty(spot_meta.lot_size, spot_meta)
-            if balances[1] != expected[1]:
-                return
-            if abs(balances[0] - expected[0]) > tolerance:
-                interest = await self._verified_interest_adjustment(gw, rec, orders, balances, meta)
-                if interest is None:
-                    return
-                delta += interest
-            _, residual = base_qty_to_exchange_size(abs(delta), meta, strict_min_check=False)
-            if not residual:
-                health = await gw.get_account_health()
-                last_order_ts = max((r.order.updated_ts_ms for r in orders), default=rec.updated_ts_ms)
-                if not (0 <= now_ms() - health.ts_ms <= 20000 and health.ts_ms >= max(rec.updated_ts_ms, last_order_ts)):
-                    return
-                for value, (symbol, kind) in zip(balances, parts, strict=True):
-                    if await gw.get_net_position_base(symbol, kind) != value or await gw.get_open_orders(symbol, kind):
-                        return
+            if self.ledger.has_owner(owner) and await terminal_reservation_settled(gw, rt.store, owner):
                 self.ledger.release(owner, now_ms())
+                logger.info("终态任务双腿复核通过，已释放风控预占 {}", owner)
                 self.ledger.clear_wait(owner)
                 reservations = getattr(rt, 'reservation_manager', None)
                 if reservations is not None:
@@ -364,7 +247,10 @@ class AccountRiskMonitor:
         if not active_owners and state["owner"]:
             active_owners = [state["owner"]]
         for active_owner in active_owners:
-            await self.reconcile_terminal_owner(gw, active_owner)
+            try:
+                await self.reconcile_terminal_owner(gw, active_owner)
+            except Exception as exc:
+                logger.warning("任务 {} 预占对账异常，保留待重试 {}", active_owner, type(exc).__name__)
         if (
             health.adjusted_equity_usd is None
             or health.adjusted_equity_usd <= 0

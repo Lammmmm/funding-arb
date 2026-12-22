@@ -10,6 +10,7 @@ from decimal import Decimal
 from funding_arb.core.enums import InstrumentType
 from funding_arb.core.exceptions import OrderNotFoundError
 from funding_arb.core.types import now_ms
+from funding_arb.gateways.okx.interest import cross_interest_since
 
 
 async def verify_empty_entry(
@@ -33,15 +34,10 @@ async def verify_empty_entry(
             return None
         # Existing cross-margin debt grows when interest is capitalized.
         # Require official debits, never infer interest from the observed delta.
-        bills = await gateway.get_interest_accrued(ccy, limit=100)
-        interest = {
-            (str(row["ts"]), str(row.get("liab")), str(row["interest"])): Decimal(row["interest"])
-            for row in bills
-            if row.get("ccy") == ccy and row.get("type") == "2"
-            and row.get("mgnMode") == "cross" and not row.get("instId")
-            and baseline_ts_ms <= int(row["ts"]) <= checked and Decimal(row["interest"]) > 0
-        }
-        expected_spot -= sum(interest.values(), Decimal("0"))
+        interest = await cross_interest_since(gateway, ccy, baseline_ts_ms, checked)
+        if interest is None:
+            return None
+        expected_spot -= interest
 
     async def absent():
         try:
