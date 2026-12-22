@@ -306,3 +306,36 @@ async def test_empty_restarted_task_does_not_starve_later_unknown_recovery(tmp_p
         assert t.status=='paused' and not o.pending
         assert risk.finish.await_count==1 and not gw.requests
     finally:await engine.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflict", ["", "debt", "perp", "swap_fill", "missing_interest", "other_currency"])
+async def test_unknown_add_requires_unchanged_prior_hedge_and_official_interest(tmp_path, conflict):
+    engine, gw, risk, t, order = await idle_unknown_task(tmp_path)
+    try:
+        t.baseline_spot, t.baseline_perp = D("-100"), D("100")
+        t.baseline_ts_ms = order.sent_ts_ms - 3600000
+        debt = D("101") if conflict == "debt" else D("100.1")
+        balance = SpotBalanceSnapshot(VenueId.OKX, "SOL", -debt, -debt, debt)
+        health = AccountHealth(VenueId.OKX, D(10000), D(9000), D(100), D(100))
+        gw.get_account_health_and_balances.return_value = health, {"SOL": balance}
+        gw.get_net_position_base.return_value = D("99" if conflict == "perp" else "100")
+        bill = dict(ccy="ETH" if conflict == "other_currency" else "SOL", type="2",
+                    mgnMode="cross", ts=str(order.sent_ts_ms + 1), interest="0.1")
+        gw.get_interest_accrued = AsyncMock(return_value=[] if conflict == "missing_interest" else [bill])
+        if conflict == "swap_fill":
+            async def get(path, **kwargs):
+                return [{}] if path.endswith("fills-history") and kwargs["params"]["instType"] == "SWAP" else []
+            gw.http.get.side_effect = get
+        result = await engine.reconcile_task(t.task_id)
+        assert not gw.requests and t.control == "pause"
+        if conflict:
+            assert result["status"] == "reconciling" and order.pending
+            risk.finish.assert_not_awaited()
+        else:
+            assert result["status"] == "paused" and order.rejected
+            assert not order.reconciliation["flat_before_and_after"]
+            assert len(order.reconciliation["empty_queries"]) == 9
+            risk.finish.assert_awaited_once_with(t)
+    finally:
+        await engine.shutdown()

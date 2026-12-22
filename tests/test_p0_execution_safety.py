@@ -1665,8 +1665,9 @@ def test_emergency_halt_recovery_with_low_margin_queries_original_maker_handles_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("patrol_stop", [False, True])
 async def test_busy_swap_hedge_rechecks_before_one_replacement(
-    tmp_path, okx_btc_spot_meta, okx_btc_perp_meta
+    tmp_path, okx_btc_spot_meta, okx_btc_perp_meta, patrol_stop
 ):
     cfg = _cfg(task_id="busy-swap", db_path=str(tmp_path / "busy.sqlite3"))
     bus = AsyncEventBus()
@@ -1705,11 +1706,15 @@ async def test_busy_swap_hedge_rechecks_before_one_replacement(
             await asyncio.sleep(0.02)
             if engine.fsm.state == TaskState.PAUSED_RISK:
                 clock[0] += 2500
+                if patrol_stop:
+                    clock[0] += 8000
+                    await engine.stop_gracefully(reason="emergency_exposure")
+                    return
 
     timer = asyncio.create_task(advance())
     try:
-        await asyncio.wait_for(engine.start(), timeout=6)
-        assert engine.fsm.state == TaskState.COMPLETED
+        await asyncio.wait_for(engine.start(), timeout=12)
+        assert engine.fsm.state == (TaskState.HALTED if patrol_stop else TaskState.COMPLETED)
         assert len(set(attempts)) == len(attempts) == 2
         assert proofs == [attempts[0], attempts[0]]
         assert gw.spot_pos + gw.perp_pos == 0

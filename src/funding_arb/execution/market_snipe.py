@@ -878,8 +878,8 @@ class MarketSnipeEngine:
                 raise ValueError("任务运行中，请先暂停并等待当前订单终结")
             if t.status == "reconciling" and t.acc.gross_maker_filled_base > ZERO:
                 return await self._reconcile_filled_task(t)
-            if (t.status != "reconciling" or t.baseline_spot != ZERO
-                    or t.baseline_perp != ZERO or t.acc.gross_maker_filled_base
+            if (t.status != "reconciling" or t.baseline_spot is None
+                    or t.baseline_perp is None or t.acc.gross_maker_filled_base
                     or t.acc.gross_taker_filled_base or t.acc.in_flight_hedge_qty_base):
                 return t.snapshot()
             proven = [o for o in t.orders.values()
@@ -889,6 +889,12 @@ class MarketSnipeEngine:
                 and o.request.side == OrderSide.SELL
                 for o in t.orders.values()
             )
+            if (t.baseline_spot or t.baseline_perp) and not (
+                t.baseline_spot < ZERO < t.baseline_perp
+                and (len(t.pending) == 1 or len(proven) == 1)
+                and all(o.rejected or o.pending for o in t.orders.values())
+            ):
+                return t.snapshot()
             if rejected_only:
                 # Restart also fences tasks whose submissions were all explicitly
                 # rejected (or never submitted). Verify account positions below;
@@ -910,6 +916,8 @@ class MarketSnipeEngine:
                 if order is not None:
                     proof = order.reconciliation or await verify_empty_entry(
                         t.gw, t.spot_symbol, order.request.client_order_id, order.sent_ts_ms,
+                        baseline_spot=t.baseline_spot, baseline_perp=t.baseline_perp,
+                        baseline_ts_ms=t.baseline_ts_ms,
                     )
                     if proof is None:
                         return t.snapshot()
@@ -923,7 +931,7 @@ class MarketSnipeEngine:
                     order.reconciliation = proof
                     order.unknown, order.rejected = False, True
                     order.error_code = "VERIFIED_NO_EXECUTION"
-                    order.error = "只读对账已核实无成交、无挂单、无持仓；原请求保留，不重复提交"
+                    order.error = "只读对账已核实无成交、无挂单、无新增持仓；原请求保留，不重复提交"
                     # Evidence must survive before releasing either risk reservation.
                     try:
                         await self.store.put("orders", t.task_id, order.payload(), order.request.client_order_id)

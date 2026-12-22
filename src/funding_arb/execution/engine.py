@@ -268,6 +268,7 @@ class ArbitrageExecutionEngine:
         self._last_emergency_poll_mono: float = 0.0
         self._last_cancel_poll_mono: float = 0.0
         self._stopping: bool = False
+        self._checking_stop_hedge = False
         self._shutdown_lock = asyncio.Lock()
         self._graceful_shutdown_done = False
 
@@ -1262,7 +1263,7 @@ class ArbitrageExecutionEngine:
 
         def still_unknown() -> bool:
             return (
-                self.fsm.state == TaskState.PAUSED_RISK and not self._stopping
+                self.fsm.state == TaskState.PAUSED_RISK and (not self._stopping or self._checking_stop_hedge)
                 and not self._paused_for_ws_disconnect and not self._ws_reconnected_needs_reconcile
                 and rec.order is order and rec.submission_unknown
                 and self._lacks_authoritative_acceptance(rec) and not order.filled_qty_base
@@ -1559,8 +1560,45 @@ class ArbitrageExecutionEngine:
 
     async def stop_gracefully(self, reason: str = "manual_stop") -> None:
         """Cancel owned Maker orders, hedge remaining orderable exposure, and close gateway."""
+        if reason == "emergency_exposure" and self.fsm.state in {TaskState.IDLE, TaskState.PRE_CHECKING}:
+            # A patrol can stop a resumed task before its baseline and order locks
+            # are restored. Block all new quotes now, then sweep the restored book.
+            self._stopping = True
+            with suppress(TimeoutError):
+                async with asyncio.timeout(15):
+                    while self.fsm.state in {TaskState.IDLE, TaskState.PRE_CHECKING}:
+                        await asyncio.sleep(0.05)
         await self._shutdown_gracefully_core(reason=reason)
         await self.gateway.close()
+
+    async def _check_patrol_stop_hedge(self) -> None:
+        """Finish verification while Maker entry stays disabled during a patrol stop."""
+        if self.fsm.state != TaskState.PAUSED_RISK or self._hard_cap_breached:
+            return
+        cids = self._unknown_order_cids()
+        if len(cids) != 1 or cids != self._unresolved_taker_cids():
+            return
+        order = self._owned_orders[next(iter(cids))].order
+        if (self.config.exchange.venue != VenueId.OKX or self.config.task.action != ArbAction.OPEN
+                or order.inst_type != InstrumentType.PERP or order.order_type != OrderType.MARKET
+                or order.exchange_order_id or order.filled_qty_base):
+            return
+        try:
+            async with asyncio.timeout(12):
+                health = await self.gateway.get_account_health()
+                if not self.risk_guard.check_account_health(health).passed:
+                    return
+                self._checking_stop_hedge = True
+                for attempt in range(6):
+                    if not self._unknown_order_cids() or self.fsm.is_terminal:
+                        break
+                    if attempt:
+                        await asyncio.sleep(1.5)
+                    await self.reconciler.reconcile_tracked_orders(only_cids=cids)
+        except Exception as exc:
+            logger.warning("Patrol stop could not verify the outstanding hedge: {}", exc)
+        finally:
+            self._checking_stop_hedge = False
 
     async def _shutdown_gracefully_core(self, reason: str) -> None:
         """Idempotent shutdown sequence: cancel owned Maker orders, sweep orderable exposure, mark HALTED."""
@@ -1582,6 +1620,8 @@ class ArbitrageExecutionEngine:
                         await self.reconciler.reconcile_tracked_orders(only_cids=canceling_cids)
 
             if not self.fsm.is_terminal and self.hedger is not None:
+                if reason == "emergency_exposure":
+                    await self._check_patrol_stop_hedge()
                 with suppress(Exception):
                     for _ in range(20):
                         await self._await_in_flight_hedges(timeout_sec=2.0)
