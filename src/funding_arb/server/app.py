@@ -1744,7 +1744,8 @@ def create_app(
     async def scan_opportunities(
         venue: str | None = Query(default=None),
         top: int = Query(default=15, ge=1, le=100),
-        min_volume: str = Query(default="5000000"),
+        min_volume: str = Query(default="2000000"),
+        margin_rank: bool = Query(default=False),
         direction: str = Query(default="all"),
         holding_days: str = Query(default="7"),
         only_borrowable: bool = Query(default=False),
@@ -1792,8 +1793,14 @@ def create_app(
                 status_code=400,
                 detail="min_borrow_usdt must be a finite number >= 0",
             )
+
+        async def scan_context():
+            _, policy = await capital_execution_context(rt, await rt.supervisor.list_tasks())
+            return policy
+
         try:
             return await rt.portfolio.scan_opportunities(
+                margin_context=scan_context if margin_rank and rt.venue == VenueId.OKX else None,
                 top=top,
                 min_volume=min_vol_dec,
                 direction=dir_norm,

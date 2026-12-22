@@ -678,6 +678,13 @@ class CloseDraftResponse(BaseModel):
 
 
 class ScanOpportunityResponse(BaseModel):
+    maintenance_pct: str | None = None
+    loan_mm_pct: str | None = None
+    swap_mm_pct: str | None = None
+    estimated_add_usdt: str | None = None
+    annual_income_usdt: str | None = None
+    combined_apr_pct: str | None = None
+    margin_note: str = ""
     rank: int
     perp_symbol: str
     spot_symbol: str

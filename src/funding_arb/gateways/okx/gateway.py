@@ -163,6 +163,7 @@ class OkxExchangeGateway(BaseExchangeGateway):
                     continue
                 tiers = row.get("details")
                 rate: Decimal | None = None
+                discounts = []
                 if isinstance(tiers, list):
                     if not tiers:
                         rate = Decimal("0")
@@ -172,6 +173,15 @@ class OkxExchangeGateway(BaseExchangeGateway):
                             rates = [Decimal(t["discountRate"]) for t in ordered]
                             if (Decimal(ordered[0]["minAmt"]) == 0
                                     and all(r.is_finite() and 0 <= r <= 1 for r in rates)):
+                                edge = Decimal(0)
+                                for band, discount in zip(ordered, rates):
+                                    if Decimal(band["minAmt"]) != edge:
+                                        raise ValueError("invalid collateral tiers")
+                                    upper = Decimal(band["maxAmt"] or "Infinity")
+                                    if upper <= edge:
+                                        raise ValueError("invalid collateral ceiling")
+                                    discounts.append((upper, discount))
+                                    edge = upper
                                 rate = rates[0]
                         except (KeyError, TypeError, ValueError, InvalidOperation):
                             pass
@@ -183,7 +193,7 @@ class OkxExchangeGateway(BaseExchangeGateway):
                     reason = "当前账户已开启抵押；展示公开首档折算率，实际折算随持仓档位变化"
                     if row.get("colRes") == "2":
                         reason += "；平台新增抵押受限，可能影响新订单"
-                    value = SpotCollateralInfo(True, rate, reason)
+                    value = SpotCollateralInfo(True, rate, reason, tuple(discounts))
                 else:
                     reason = "未核实该币种抵押阶梯" if rate is None else "未核实当前账户抵押开关"
                     value = SpotCollateralInfo(None, rate, reason)

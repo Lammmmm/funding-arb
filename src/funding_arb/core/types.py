@@ -74,6 +74,7 @@ class SpotCollateralInfo:
     eligible: bool | None = None
     discount_rate: Decimal | None = None
     reason: str = "未核实抵押信息"
+    discounts: tuple[tuple[Decimal, Decimal], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

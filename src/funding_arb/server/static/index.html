@@ -75,7 +75,7 @@
       <div class="panel-header">
         <div>
           <h2 id="scan-title">OKX 实盘公开资金费率</h2>
-          <p class="panel-desc">净 APR 已扣反套借币成本、未扣交易手续费；点击币种带入下单，详情查看成本测算与走势。</p>
+          <p class="panel-desc"><span id="scan-method">按综合年化降序，每个币单独使用当前可用额度测算。综合年化 = 预计可加仓位 × 净 APR ÷ 账户有效权益。</span> 净 APR 已扣反套借币成本，未扣交易手续费。</p>
         </div>
         <div class="scan-refresh-controls">
           <label><input id="scan-auto-refresh" type="checkbox" checked />每 30 秒自动刷新</label>
@@ -102,7 +102,7 @@
         </label>
         <label>
           最低 24h 成交额 (USDT)
-          <input id="scan-min-vol" type="text" value="5000000" />
+          <input id="scan-min-vol" type="text" value="2000000" />
         </label>
         <label class="hidden">
           持有天数
@@ -116,7 +116,7 @@
           能否借币
           <select id="scan-borrow-filter">
             <option value="all">全部</option>
-            <option value="supported">支持借币（含可借为0）</option>
+            <option value="supported" selected>支持借币（含可借为0）</option>
             <option value="available">当前可借</option>
             <option value="zero">支持但可借为0</option>
             <option value="unsupported">不支持借币</option>
@@ -135,11 +135,11 @@
           <thead>
             <tr>
               <th scope="col">标的</th>
-              <th scope="col" class="num" title="资金费收益扣除反套借币成本，未扣交易手续费">净 APR</th>
+              <th scope="col" class="num" id="scan-yield-heading" title="点击行带入下单，悬停查看预计年收益">综合年化 ↓ / 净 APR</th>
               <th scope="col" class="num" title="账户当前可借额度，不等同于平台纯库存；支持借币但可借为 0、不支持与未核实分别展示">借币</th>
               <th scope="col" class="num">当期费率</th>
               <th scope="col" class="num">当前溢价</th>
-              <th scope="col" class="num">历史溢价</th>
+              <th scope="col" class="num" id="scan-margin-heading" title="按预计加仓后借币与永续档位合计，悬停查看拆分。可加金额为单边估算，不可跨行相加">维持保证金比例</th>
               <th scope="col" class="num">年化明细</th>
               <th scope="col" class="num" title="24h 成交额单位 M USDT；扫描不估算交易费用，回本测算请查看详情">市场与成本</th>
               <th scope="col">操作</th>
@@ -1500,6 +1500,6 @@
       </div>
     </form>
   </dialog>
-  <script src="/static/app.js?v=pf-cycle-1"></script>
+  <script src="/static/app.js?v=scan-margin-1"></script>
 </body>
 </html>

@@ -396,6 +396,11 @@
     const scanTitle = document.getElementById("scan-title");
     if (scanTitle) {
       scanTitle.textContent = `${label} 实盘公开资金费率`;
+      document.getElementById("scan-method").textContent = v === "okx"
+        ? "按综合年化降序，每个币单独使用当前可用额度测算。综合年化 = 预计可加仓位 × 净 APR ÷ 账户有效权益。"
+        : "按净 APR 降序。";
+      document.getElementById("scan-yield-heading").textContent = v === "okx" ? "综合年化 ↓ / 净 APR" : "净 APR";
+      document.getElementById("scan-margin-heading").textContent = v === "okx" ? "维持保证金比例" : "历史溢价";
     }
     syncCollateralFilter();
     const pfEmpty = document.getElementById("portfolio-empty-cell");
@@ -3496,8 +3501,42 @@
       <div class="scan-line scan-secondary"><span class="scan-label">分位</span> ${item.premium_7d_percentile != null ? `P${escapeHtml(item.premium_7d_percentile)}` : "--"} ${chart}</div>`;
   }
 
+  function renderScanMargin(row) {
+    const rate = row.maintenance_pct;
+    const amount = row.estimated_add_usdt;
+    const detail = [
+      rate == null ? "" : `借币 ${row.loan_mm_pct}% + 永续 ${row.swap_mm_pct}%`,
+      row.margin_note || "账户或保证金档位未核实",
+      "按各档初始保证金和维持保证金估算单边金额，未计盘口、滑点及实际杠杆限制。各行不可相加。",
+    ].filter(Boolean).join(" · ");
+    return `<div title="${escapeHtml(detail)}">
+      <div class="scan-line">${rate == null ? "待核实" : escapeHtml(rate) + "%"}</div>
+      <div class="scan-line scan-secondary">${amount == null ? "暂不可估" : "可加 " + escapeHtml(amount) + " U"}</div>
+    </div>`;
+  }
+
+  function renderScanYield(row, netCls) {
+    if (state.venue !== "okx") {
+      return `<td data-label="净 APR" class="num scan-net ${netCls}"><strong>${escapeHtml(row.net_apr_pct)}%</strong></td>`;
+    }
+    const title = row.annual_income_usdt != null
+      ? `按当前费率估算新增年收益 ${row.annual_income_usdt} USDT，未扣交易手续费`
+      : row.margin_note || "账户未核实，暂按净 APR 展示";
+    return `<td data-label="综合年化 / 净 APR" class="num scan-net" title="${escapeHtml(title)}">
+      <div class="scan-line">${row.combined_apr_pct == null ? "待核实" : `<strong class="${netCls}">${escapeHtml(row.combined_apr_pct)}%</strong>`}</div>
+      <div class="scan-line scan-secondary">净 ${escapeHtml(row.net_apr_pct)}%</div>
+    </td>`;
+  }
+
   function renderScanRows(rows) {
     const tbody = document.getElementById("scan-tbody");
+    if (state.venue === "okx") {
+      const ranked = !rows?.length || rows.some(row => row.combined_apr_pct != null);
+      document.getElementById("scan-yield-heading").textContent = ranked ? "综合年化 ↓ / 净 APR" : "净 APR ↓";
+      document.getElementById("scan-method").textContent = ranked
+        ? "按综合年化降序，每个币单独使用当前可用额度测算。综合年化 = 预计可加仓位 × 净 APR ÷ 账户有效权益。"
+        : "保证金测算数据不足，暂按净 APR 排序。";
+    }
     if (!rows || rows.length === 0) {
       tbody.innerHTML = '<tr><td colspan="9" class="empty-cell">未找到符合筛选条件的套利机会；可切换“全部”查看未核实状态</td></tr>';
       return;
@@ -3521,7 +3560,7 @@
                 <div class="scan-line"><span class="scan-rank">${escapeHtml(r.rank)}</span> <strong class="mono">${escapeHtml(r.perp_symbol)}</strong></div>
                 <div class="scan-line scan-secondary">${dirTag}${r.direction === "positive" && state.venue === "okx" ? ` <span class="scan-label">抵押</span> ${renderSpotCollateralCell(r)}` : ""}</div>
               </td>
-              <td data-label="净 APR" class="num scan-net ${netCls}"><strong>${escapeHtml(r.net_apr_pct)}%</strong></td>
+              ${renderScanYield(r, netCls)}
               <td data-label="借币" class="num">
                 <div class="scan-line">${renderBorrowSupportCell(r)}</div>
                 <div class="scan-line scan-secondary"><span class="scan-label">可借</span> ${renderBorrowAvailabilityCell(r)}</div>
@@ -3540,7 +3579,9 @@
                   `;
                 })()}
               </td>
-              <td data-label="历史溢价" class="num">${renderScanHistory(r)}</td>
+              ${state.venue === "okx"
+                ? `<td data-label="维持保证金比例" class="num">${renderScanMargin(r)}</td>`
+                : `<td data-label="历史溢价" class="num">${renderScanHistory(r)}</td>`}
               <td data-label="年化明细" class="num">
                 <div class="scan-line"><span class="scan-label">毛</span> ${escapeHtml(r.gross_funding_apr_pct)}%</div>
                 <div class="scan-line scan-secondary"><span class="scan-label">借币</span> ${escapeHtml(r.borrow_cost_apr_pct)}%</div>
@@ -3643,6 +3684,7 @@
         borrow_filter: borrowFilter,
         positive_collateral: positiveCollateral,
       });
+      if (reqVenue === "okx") params.set("margin_rank", "true");
       if (borrowFilter === "available" && minBorrowUsdt !== "") {
         params.set("min_borrow_usdt", minBorrowUsdt);
       }
@@ -3655,7 +3697,7 @@
     if (button) button.disabled = true;
     scheduleScannerRefresh();
     if (!automatic) {
-      tbody.innerHTML = `<tr><td colspan="9" class="empty-cell">正在扫描 ${escapeHtml(venueLabel())} 全市场资金费率、有效抵押与可借币额度...</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="9" class="empty-cell">正在扫描 ${escapeHtml(venueLabel())} 全市场资金费率与借币额度，首次加载保证金档位需要更多时间…</td></tr>`;
     }
     try {
       const rows = await apiFetch(withVenue(`/api/scan?${query}`, reqVenue));

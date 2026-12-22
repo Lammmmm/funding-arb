@@ -93,6 +93,7 @@ class MarketOpportunity:
     spot_collateral_reason: str = ""
     borrow_supported: bool | None = None
     borrow_availability_status: str = "unknown"
+    collateral_tiers: tuple[tuple[Decimal, Decimal], ...] = ()
 
 
 async def _filter_scan_borrow(
@@ -231,7 +232,7 @@ async def scan_funding_opportunities(
     venue: VenueId = VenueId.OKX,
     min_volume_24h_usdt: Decimal = Decimal("5000000"),
     direction_filter: str = "all",
-    top_n: int = 15,
+    top_n: int | None = 15,
     round_trip_fee_bps: Decimal = Decimal("12"),
     holding_days_assumption: Decimal = Decimal("7"),
     include_premium_history: bool = True,
@@ -246,7 +247,7 @@ async def scan_funding_opportunities(
     positive_collateral: str = "all",
     borrow_filter: str | None = None,
 ) -> list[MarketOpportunity]:
-    """Scan a single venue's USDT perpetual markets and rank opportunities by net APR."""
+    """Use top_n=None for the dashboard's full filtered universe before margin ranking."""
 
     if positive_collateral not in {"all", "eligible", "ineligible"}:
         raise ValueError("positive_collateral must be all, eligible, or ineligible")
@@ -378,6 +379,7 @@ async def scan_funding_opportunities(
                     spot_collateral_eligible=info.eligible,
                     spot_collateral_discount_rate=info.discount_rate,
                     spot_collateral_reason=info.reason,
+                    collateral_tiers=info.discounts,
                 )
             )
         else:
@@ -481,7 +483,8 @@ async def scan_funding_opportunities(
             margin_neg.append((funding, base_ccy, vol, score, spot_sym))
 
         if venue == VenueId.OKX and auth_gateway is not None and margin_neg:
-            max_check = max(top_n * 6, 80) if filter_borrow else max(top_n * 2, 30)
+            limit = top_n or len(neg_candidates)
+            max_check = max(limit * 6, 80) if filter_borrow else max(limit * 2, 30)
             candidates_to_check = margin_neg[:max_check]
             passed_neg: list[MarketOpportunity] = []
             max_loans: dict[str, Decimal] = {}
@@ -511,7 +514,7 @@ async def scan_funding_opportunities(
                                     borrow_quota_source="account_max_loan",
                                 )
                             )
-                    if filter_borrow and len(passed_neg) >= top_n:
+                    if filter_borrow and len(passed_neg) >= limit:
                         break
                 opportunities.extend(passed_neg)
             if not filter_borrow and len(margin_neg) > max_check:
@@ -665,25 +668,11 @@ async def scan_funding_opportunities(
                 perp_price=perp_price,
             )
 
-        return MarketOpportunity(
-            symbol=item.symbol,
-            base_ccy=item.base_ccy,
-            funding_rate=item.funding_rate,
-            predicted_rate=item.predicted_rate,
-            interval_hours=item.interval_hours,
-            volume_24h_usdt=item.volume_24h_usdt,
-            score=item.score,
-            premium=stats,
-            borrow_available_base=item.borrow_available_base,
-            borrow_available_usdt=item.borrow_available_usdt,
-            borrow_quota_source=item.borrow_quota_source,
-            spot_collateral_eligible=item.spot_collateral_eligible,
-            spot_collateral_discount_rate=item.spot_collateral_discount_rate,
-            spot_collateral_reason=item.spot_collateral_reason,
-            borrow_supported=item.borrow_supported,
-            borrow_availability_status=item.borrow_availability_status,
-            borrow_status_reason=item.borrow_status_reason,
-            last_borrow_check_ts_ms=item.last_borrow_check_ts_ms,
+        rate = borrow_rates.get(item.base_ccy)
+        return replace(
+            item, premium=stats,
+            borrow_rate_confirmed=(item.score.recommended_direction == ArbDirection.POSITIVE
+                                   or (rate is not None and rate.rate_confirmed)),
         )
 
     return list(

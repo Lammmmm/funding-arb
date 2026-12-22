@@ -70,6 +70,7 @@ from funding_arb.risk.capital import (
     validate_capital_sizing_params,
 )
 from funding_arb.server.reverse_capacity import OkxReverseCapacity
+from funding_arb.server.scan_margin import OkxScanMargin
 from funding_arb.server.schemas import (
     AccountCapitalMonitorResponse,
     AccountHealthResponse,
@@ -879,6 +880,7 @@ class VenuePortfolioService:
         self._exposure_monitor_task: asyncio.Task[None] | None = None
 
         self._reverse_capacity = OkxReverseCapacity()
+        self._scan_margin = OkxScanMargin()
         self._portfolio_account = None
         self._cached_portfolio: PortfolioSummaryResponse | None = None
         self._cached_portfolio_mono: float = 0.0
@@ -1478,6 +1480,7 @@ class VenuePortfolioService:
         check_borrow_availability: bool = False,
         positive_collateral: str = "all",
         borrow_filter: str = "all",
+        margin_context=None,
     ) -> list[ScanOpportunityResponse]:
         gw = await self._get_market_gateway()
         want_borrow_check = bool(
@@ -1490,15 +1493,16 @@ class VenuePortfolioService:
             with suppress(Exception):
                 auth_gw = await self._get_gateway()
 
+        rank_margin = margin_context is not None and auth_gw is not None and self.venue == VenueId.OKX
         items = await scan_funding_opportunities(
             gw,
             venue=self.venue,
             min_volume_24h_usdt=min_volume,
             direction_filter=direction,
-            top_n=top,
+            top_n=None if rank_margin else top,
             round_trip_fee_bps=Decimal("0"),
             holding_days_assumption=holding_days,
-            include_premium_history=True,
+            include_premium_history=margin_context is None,
             history_fetcher=lambda spot_sym, perp_sym, spot_px, perp_px: (
                 self._get_7d_stats_cached(gw, spot_sym, perp_sym, spot_px, perp_px)
             ),
@@ -1511,7 +1515,11 @@ class VenuePortfolioService:
         )
 
         results: list[ScanOpportunityResponse] = []
-        for idx, item in enumerate(items, start=1):
+        if rank_margin:
+            ranked = await self._scan_margin.rank(items, gw, auth_gw, margin_context)
+        else:
+            ranked = [(item, None) for item in items]
+        for idx, (item, estimate) in enumerate(ranked[:top], start=1):
             rate_pct = item.funding_rate * _PCT_MULTIPLIER
             pred_pct = (
                 item.predicted_rate * _PCT_MULTIPLIER if item.predicted_rate is not None else None
@@ -1520,6 +1528,16 @@ class VenuePortfolioService:
             results.append(
                 ScanOpportunityResponse(
                     rank=idx,
+                    maintenance_pct=(quantize_str((estimate.loan_rate + estimate.swap_rate) * 100)
+                                     if estimate and estimate.loan_rate is not None and estimate.swap_rate is not None else None),
+                    loan_mm_pct=(quantize_str(estimate.loan_rate * 100)
+                                 if estimate and estimate.loan_rate is not None else None),
+                    swap_mm_pct=(quantize_str(estimate.swap_rate * 100)
+                                 if estimate and estimate.swap_rate is not None else None),
+                    estimated_add_usdt=quantize_str(estimate.amount) if estimate else None,
+                    annual_income_usdt=quantize_str(estimate.income) if estimate else None,
+                    combined_apr_pct=quantize_str(estimate.combined, 3) if estimate else None,
+                    margin_note=estimate.note if estimate else "",
                     perp_symbol=item.symbol,
                     spot_symbol=format_spot_symbol(self.venue, item.base_ccy),
                     base_ccy=item.base_ccy,
