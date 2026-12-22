@@ -800,6 +800,7 @@ class VenuePortfolioService:
 
         self._cached_portfolio: PortfolioSummaryResponse | None = None
         self._cached_portfolio_mono: float = 0.0
+        self._cached_portfolio_has_snipe_store: bool = False
         self._cached_health: AccountHealthResponse | None = None
         self._cached_health_mono: float = 0.0
         self._cached_raw_account: (
@@ -1068,11 +1069,13 @@ class VenuePortfolioService:
                 warning=f"{venue_label} API credentials are not configured in .env",
             )
 
+        eff_market_store = market_snipe_store or self.market_snipe_store
         now_mono = time.monotonic()
         if (
             not force_refresh
             and self._cached_portfolio is not None
             and (now_mono - self._cached_portfolio_mono) < self.cache_ttl_sec
+            and not (eff_market_store is not None and not self._cached_portfolio_has_snipe_store)
         ):
             return self._cached_portfolio
 
@@ -1225,9 +1228,10 @@ class VenuePortfolioService:
             await self._enrich_portfolio_entry_basis(
                 summary,
                 state_store=state_store or self.state_store,
-                market_snipe_store=market_snipe_store or self.market_snipe_store,
+                market_snipe_store=eff_market_store,
             )
             self._cached_portfolio = summary
+            self._cached_portfolio_has_snipe_store = eff_market_store is not None
             summary.external_alerts_configured = not isinstance(self.notifier, NoopNotifier)
             self._cached_portfolio_mono = time.monotonic()
             self._cached_health = summary.account_health

@@ -757,6 +757,7 @@ def create_app(
                 alert=_snipe_alert_cb,
                 on_change=v_ws_hub.notify_change,
             )
+            v_portfolio.market_snipe_store = rt_obj.market_snipe.store
 
             v_pos_mgr.configure_runtime(pending_hedges_provider=rt_obj.market_snipe.patrol_hedges)
 

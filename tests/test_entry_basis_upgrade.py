@@ -672,3 +672,107 @@ async def test_normal_open_task_completed_alert_contains_locked_basis_and_no_rep
         assert notifier.messages == []
     finally:
         await store.close()
+
+
+def test_create_app_wires_portfolio_market_snipe_store(tmp_path):
+    app = create_app(
+        venues=[VenueId.OKX],
+        server_envs={VenueId.OKX: Environment.LIVE},
+        credentials_provider=lambda: ExchangeCredentials("", "", "", simulated=False),
+        db_path=tmp_path / "state.sqlite3",
+        dashboard_token="test-token",
+    )
+    rt = app.state.runtimes[VenueId.OKX]
+    assert rt.market_snipe is not None
+    assert rt.portfolio.market_snipe_store is rt.market_snipe.store
+
+
+@pytest.mark.asyncio
+async def test_portfolio_cache_does_not_poison_market_snipe_entry_basis(tmp_path):
+    market_store = MarketSnipeStore(tmp_path / "snipe.sqlite3")
+    await market_store.initialize()
+    await _capture_history(
+        market_store,
+        opened=now_ms() - 3600_000,
+        spot_price="0.1000",
+        perp_price="0.0990",
+    )
+    state_store = SqliteStateStore(tmp_path / "state.sqlite3")
+    await state_store.initialize()
+
+    class CacheTestGw(_DetailMockGateway):
+        async def get_tickers(self, inst_type):
+            if inst_type == InstrumentType.SPOT:
+                return {"ALGO-USDT": TickerPriceSnapshot(symbol="ALGO-USDT", last=D("0.100"), bid=None, ask=None)}
+            return {"ALGO-USDT-SWAP": TickerPriceSnapshot(symbol="ALGO-USDT-SWAP", last=D("0.098"), bid=None, ask=None)}
+
+        async def get_all_funding_snapshots(self, symbols=None):
+            return {"ALGO-USDT-SWAP": FundingSnapshot(VenueId.OKX, "ALGO-USDT-SWAP", D("-0.001"), None, now_ms() + 3600_000)}
+
+        async def get_all_borrow_rates(self):
+            return {"ALGO": BorrowRateSnapshot(VenueId.OKX, "ALGO", D("0.0001"), D("10"))}
+
+        async def get_candles(self, *args, **kwargs):
+            return []
+
+        async def get_instrument_meta(self, *args, **kwargs):
+            raise RuntimeError("skip meta")
+
+    creds = ExchangeCredentials("k", "s", "p", simulated=False)
+    gw = CacheTestGw(
+        ExchangeConfig(),
+        creds,
+        AsyncEventBus(),
+        balances={"ALGO": SpotBalanceSnapshot(VenueId.OKX, "ALGO", D("-5000"), D("0"), D("5000"))},
+        positions=[PerpPositionSnapshot(VenueId.OKX, "ALGO-USDT-SWAP", "ALGO", "USDT", D("5000"), mark_price=D("0.098"))],
+        funding=FundingSnapshot(VenueId.OKX, "ALGO-USDT-SWAP", D("-0.001"), None, now_ms() + 3600_000),
+        borrow=BorrowRateSnapshot(VenueId.OKX, "ALGO", D("0.0001"), D("10")),
+        interest_bills=[],
+        funding_bills=[],
+    )
+
+    try:
+        # 1) Wired service: background force_refresh=True without explicit arg populates & caches enriched basis.
+        wired = OkxPortfolioService(
+            env=Environment.LIVE,
+            simulated=False,
+            credentials_provider=lambda: creds,
+            gateway_factory=lambda *_: gw,
+            state_store=state_store,
+            market_snipe_store=market_store,
+            cache_ttl_sec=60.0,
+        )
+        fresh = await wired.get_portfolio_snapshot(force_refresh=True)
+        cached = await wired.get_portfolio_snapshot(force_refresh=False)
+        for snap in (fresh, cached):
+            algo = next(p for p in snap.pairs if p.base_ccy == "ALGO")
+            assert algo.basis_pnl_scope == "full"
+            assert algo.entry_premium_bps == "-100.00"
+            assert algo.basis_floating_pnl_usd == "-5.0000"
+        assert wired._cached_portfolio_has_snipe_store is True
+
+        # 2) Defensive cache bypass: unwired service caches without store; explicit store on refresh=False recomputes.
+        unwired = OkxPortfolioService(
+            env=Environment.LIVE,
+            simulated=False,
+            credentials_provider=lambda: creds,
+            gateway_factory=lambda *_: gw,
+            state_store=state_store,
+            market_snipe_store=None,
+            cache_ttl_sec=60.0,
+        )
+        stale = await unwired.get_portfolio_snapshot(force_refresh=True)
+        assert unwired._cached_portfolio_has_snipe_store is False
+        assert next(p for p in stale.pairs if p.base_ccy == "ALGO").basis_pnl_scope == "unavailable"
+
+        recovered = await unwired.get_portfolio_snapshot(
+            force_refresh=False,
+            market_snipe_store=market_store,
+        )
+        algo_rec = next(p for p in recovered.pairs if p.base_ccy == "ALGO")
+        assert unwired._cached_portfolio_has_snipe_store is True
+        assert algo_rec.basis_pnl_scope == "full"
+        assert algo_rec.entry_premium_bps == "-100.00"
+        assert algo_rec.basis_floating_pnl_usd == "-5.0000"
+    finally:
+        await state_store.close()

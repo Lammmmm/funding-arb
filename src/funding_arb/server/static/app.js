@@ -1246,6 +1246,26 @@
     }
     const tip = tipParts.join(" ｜ ");
 
+    const hist24 = formatSignedPct(p.premium_24h_avg_pct, 2);
+    const hist7d = formatSignedPct(p.premium_7d_avg_pct, 2);
+    const pctBadge =
+      p.premium_7d_percentile != null
+        ? `<span class="percentile-badge" title="7日历史分位">P${escapeHtml(p.premium_7d_percentile)}</span>`
+        : "";
+    const rangeTip =
+      p.premium_7d_min_pct != null && p.premium_7d_max_pct != null
+        ? `7d 区间: ${formatSignedPct(p.premium_7d_min_pct)} ~ ${formatSignedPct(p.premium_7d_max_pct)}`
+        : "点击查看历史溢价曲线";
+    const chartBtn =
+      p.spot_symbol && p.perp_symbol
+        ? `<button type="button" class="btn btn-ghost btn-xs btn-open-premium" data-spot="${escapeHtml(p.spot_symbol)}" data-perp="${escapeHtml(p.perp_symbol)}" data-dir="${escapeHtml(p.direction || "")}">曲线</button>`
+        : "";
+    const histRow = `
+      <div class="pf-basis-foot">
+        <span class="pf-hist-meta" title="${escapeHtml(rangeTip)}">24h/7d ${escapeHtml(hist24)} / ${escapeHtml(hist7d)} ${pctBadge}</span>
+        ${chartBtn}
+      </div>`;
+
     if (!hasEntry) {
       const grayNote = scope === "unpaired" ? "无配对仓位" : "开仓成本未核实";
       return `
@@ -1255,6 +1275,7 @@
             <span class="${curVis.cls}">${escapeHtml(curText)}</span>
           </div>
           <div class="portfolio-basis-line2 kpi-label">${escapeHtml(grayNote)}</div>
+          ${histRow}
         </div>
       `;
     }
@@ -1279,13 +1300,18 @@
     return `
       <div class="portfolio-basis-cell" title="${escapeHtml(tip)}">
         <div class="portfolio-basis-line1">
-          <span>开: ${escapeHtml(entryText)} → 现: <span class="${curVis.cls}">${escapeHtml(curText)}</span></span>${partialTag}
+          <span>开 ${escapeHtml(entryText)} <span class="pf-arrow">→</span> 现 <span class="${curVis.cls}">${escapeHtml(curText)}</span></span>${partialTag}
         </div>
         <div class="portfolio-basis-line2">
-          当前基差: <strong class="${floatCls}">${escapeHtml(formatSignedUsdAmount(p.basis_floating_pnl_usd))}</strong>
-          ｜ 平水(0%)可赚: <strong class="${entryPnlCls}">${escapeHtml(formatSignedUsdAmount(p.entry_basis_pnl_usdt))}</strong>
+          当前基差 <strong class="${floatCls}">${escapeHtml(formatSignedUsdAmount(p.basis_floating_pnl_usd))}</strong>
+          <span class="pf-sep">｜</span>
+          平水(0%)可赚 <strong class="${entryPnlCls}">${escapeHtml(formatSignedUsdAmount(p.entry_basis_pnl_usdt))}</strong>
         </div>
-        ${showHint ? `<div class="basis-micro-hint">${escapeHtml(hintText)}</div>` : ""}
+        <div class="pf-basis-foot">
+          <span class="pf-hist-meta" title="${escapeHtml(rangeTip)}">24h/7d ${escapeHtml(hist24)} / ${escapeHtml(hist7d)} ${pctBadge}</span>
+          ${chartBtn}
+          ${showHint ? `<span class="basis-micro-hint">${escapeHtml(hintText)}</span>` : ""}
+        </div>
       </div>
     `;
   }
@@ -2856,7 +2882,7 @@
       });
       bindCleanup(dust);
       if (!data.pairs || data.pairs.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="14" class="empty-cell">当前账户暂无配对套利持仓</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">当前账户暂无配对套利持仓</td></tr>';
         return;
       }
 
@@ -2867,11 +2893,11 @@
               ? '<span class="tag tag-pos">正套</span>'
               : '<span class="tag tag-neg">反套</span>';
           const positionBadge = p.position_status && p.position_status !== "paired"
-            ? ' <span class="tag tag-danger">单腿/未对冲余仓</span>' : "";
+            ? ' <span class="tag tag-danger">单腿</span>' : "";
           const deltaCls = p.delta_warning ? "text-neg" : "";
           const aprCls = p.is_rate_inverted ? "text-neg" : "text-pos";
           const invertedBadge = p.is_rate_inverted
-            ? ' <span class="tag tag-danger">费率倒挂</span>'
+            ? ' <span class="tag tag-danger">倒挂</span>'
             : "";
           const frStr =
             p.funding_rate_pct != null
@@ -2879,79 +2905,99 @@
               : "--";
           const netAprStr = p.net_apr_pct != null ? `${p.net_apr_pct}%` : "--";
           const canRebalance = Math.abs(Number(p.net_delta_usdt || 0)) >= 1;
+          const rebalAccent = canRebalance && p.delta_warning ? " pf-rebal-needed" : "";
           const rebalTitle = canRebalance ? "按当前净敞口一键补齐/减仓拉平双腿" : "双腿已基本对齐，无需拉平";
-          return `
-            <tr>
-              <td>
-                <strong>${escapeHtml(p.base_ccy)}</strong>
-                <div class="kpi-label mono">${escapeHtml(p.spot_symbol)} / ${escapeHtml(p.perp_symbol)}</div>
-              </td>
-              <td>${dirTag}${positionBadge}</td>
-              <td class="num" title="${escapeHtml(p.spot_base)} ${escapeHtml(p.base_ccy)} · 参考价 ${escapeHtml(p.mark_price)} USDT">${escapeHtml(p.spot_notional_usdt ?? "--")} U</td>
-              <td class="num" title="${escapeHtml(p.spot_liability_base)} ${escapeHtml(p.base_ccy)} · 参考价 ${escapeHtml(p.mark_price)} USDT">${escapeHtml(p.spot_liability_usdt ?? "--")} U</td>
-              <td class="num">${renderPortfolioBorrowInventory(p)}</td>
-              <td class="num" title="${escapeHtml(p.perp_base)} ${escapeHtml(p.base_ccy)} · 参考价 ${escapeHtml(p.mark_price)} USDT">${escapeHtml(p.perp_notional_usdt ?? "--")} U</td>
-              <td class="num ${deltaCls}" title="${escapeHtml(p.net_delta_base)} ${escapeHtml(p.base_ccy)}">
-                ${escapeHtml(p.net_delta_usdt)} U
-              </td>
-              <td class="num">${renderPortfolioBasisCell(p)}</td>
-              <td class="num">${renderHistoricalPremiumCell(p)}</td>
-              <td class="num">${escapeHtml(frStr)}</td>
-              <td class="num" data-next-funding-ts="${escapeHtml(p.next_funding_ts_ms || "")}">
-                ${formatCountdown(p.next_funding_ts_ms)}
-              </td>
-              <td class="num">${escapeHtml(p.borrow_apr_pct)}%</td>
-              <td class="num ${aprCls}">${escapeHtml(netAprStr)}${invertedBadge}</td>
-              <td>
-                <div class="portfolio-actions">
-                  <button
+          const pairShort = String(p.perp_symbol || "").endsWith("-SWAP")
+            ? `${p.spot_symbol} / SWAP`
+            : `${p.spot_symbol} / ${p.perp_symbol}`;
+          const reduceOrCleanup = assets.has(p.base_ccy)
+            ? cleanupButton(p.base_ccy).replace("btn-sm", "btn-xs")
+            : `<button
                     type="button"
-                    class="btn btn-secondary btn-sm btn-open-detail"
-                    data-spot="${escapeHtml(p.spot_symbol)}"
-                    data-perp="${escapeHtml(p.perp_symbol)}"
-                    data-dir="${escapeHtml(p.direction)}"
-                    data-mode="position"
-                  >详情</button>
-                  <button
-                    type="button"
-                    class="btn btn-primary btn-sm btn-portfolio-rebalance"
-                    data-spot="${escapeHtml(p.spot_symbol)}"
-                    data-perp="${escapeHtml(p.perp_symbol)}"
-                    data-dir="${escapeHtml(p.direction)}"
-                    data-mode="add"
-                    title="${rebalTitle}"
-                    ${canRebalance ? "" : "disabled"}
-                  >加仓拉平</button>
-                  ${assets.has(p.base_ccy) ? cleanupButton(p.base_ccy) : `<button
-                    type="button"
-                    class="btn btn-secondary btn-sm btn-portfolio-rebalance"
+                    class="btn btn-secondary btn-xs btn-portfolio-rebalance${rebalAccent}"
                     data-spot="${escapeHtml(p.spot_symbol)}"
                     data-perp="${escapeHtml(p.perp_symbol)}"
                     data-dir="${escapeHtml(p.direction)}"
                     data-mode="reduce"
                     title="${rebalTitle}"
                     ${canRebalance ? "" : "disabled"}
-                  >${p.position_status === "single_leg" ? "清理单腿余仓" : "减仓拉平"}</button>`}
-                  <button
-                    type="button"
-                    class="btn btn-warn btn-sm btn-portfolio-close-now"
-                    data-spot="${escapeHtml(p.spot_symbol)}"
-                    data-perp="${escapeHtml(p.perp_symbol)}"
-                    data-dir="${escapeHtml(p.direction)}"
-                    data-qty="${escapeHtml(p.recommended_close_qty_base)}"
-                    ${Number(p.recommended_close_qty_base) > 0 ? "" : "disabled"}
-                    title="按账户总配对仓位挂 Post-Only 限价单平仓，结束后复核。OKX 全平时自动两段式收尾清零"
-                  >限价平仓</button>
-                  <button
-                    type="button"
-                    class="btn btn-danger btn-sm btn-portfolio-market-close"
-                    data-spot="${escapeHtml(p.spot_symbol)}"
-                    data-perp="${escapeHtml(p.perp_symbol)}"
-                    data-dir="${escapeHtml(p.direction)}"
-                    data-qty="${escapeHtml(p.recommended_close_qty_base)}"
-                    ${Number(p.recommended_close_qty_base) > 0 ? "" : "disabled"}
-                    title="直接双边市价全平（自动按单笔市价上限分批），可接替运行中的限价/溢价平仓，完成后自动两段式清零"
-                  >市价全平</button>
+                  >${p.position_status === "single_leg" ? "清余仓" : "减仓拉平"}</button>`;
+          return `
+            <tr class="pf-row">
+              <td class="pf-col-symbol">
+                <div class="pf-sym-top">
+                  <strong class="pf-sym-name">${escapeHtml(p.base_ccy)}</strong>${dirTag}${positionBadge}
+                </div>
+                <div class="pf-sym-sub mono" title="${escapeHtml(`${p.spot_symbol} / ${p.perp_symbol}`)}">${escapeHtml(pairShort)}</div>
+              </td>
+              <td class="pf-col-pos num">
+                <div class="pf-kv-stack">
+                  <div class="pf-kv-row">
+                    <span title="${escapeHtml(`${p.spot_base} ${p.base_ccy} · 参考价 ${p.mark_price} USDT`)}"><span class="pf-kv-label">现</span> ${escapeHtml(p.spot_notional_usdt ?? "--")} U</span>
+                    <span class="pf-sep">·</span>
+                    <span title="${escapeHtml(`${p.perp_base} ${p.base_ccy} · 参考价 ${p.mark_price} USDT`)}"><span class="pf-kv-label">约</span> ${escapeHtml(p.perp_notional_usdt ?? "--")} U</span>
+                  </div>
+                  <div class="pf-kv-row pf-kv-sub">
+                    <span title="${escapeHtml(`${p.spot_liability_base} ${p.base_ccy} · 参考价 ${p.mark_price} USDT`)}"><span class="pf-kv-label">负</span> ${escapeHtml(p.spot_liability_usdt ?? "--")} U</span>
+                    <span class="pf-sep">｜</span>
+                    <span class="${deltaCls}" title="${escapeHtml(`净偏差 ${p.net_delta_base} ${p.base_ccy}`)}"><span class="pf-kv-label">偏</span> ${escapeHtml(p.net_delta_usdt)} U</span>
+                  </div>
+                </div>
+              </td>
+              <td class="pf-col-borrow num">${renderPortfolioBorrowInventory(p)}</td>
+              <td class="pf-col-basis num">${renderPortfolioBasisCell(p)}</td>
+              <td class="pf-col-yield num">
+                <div class="pf-apr-line">
+                  <strong class="pf-apr-val ${aprCls}">${escapeHtml(netAprStr)}</strong>${invertedBadge}
+                </div>
+                <div class="pf-yield-meta">费 ${escapeHtml(frStr)} · 借 ${escapeHtml(p.borrow_apr_pct)}%</div>
+                <div class="pf-yield-meta">结算 <span class="mono" data-next-funding-ts="${escapeHtml(p.next_funding_ts_ms || "")}">${formatCountdown(p.next_funding_ts_ms)}</span></div>
+              </td>
+              <td class="pf-col-actions">
+                <div class="portfolio-actions">
+                  <div class="pf-act-exit">
+                    <button
+                      type="button"
+                      class="btn btn-warn btn-sm btn-portfolio-close-now"
+                      data-spot="${escapeHtml(p.spot_symbol)}"
+                      data-perp="${escapeHtml(p.perp_symbol)}"
+                      data-dir="${escapeHtml(p.direction)}"
+                      data-qty="${escapeHtml(p.recommended_close_qty_base)}"
+                      ${Number(p.recommended_close_qty_base) > 0 ? "" : "disabled"}
+                      title="按账户总配对仓位挂 Post-Only 限价单平仓，结束后复核。OKX 全平时自动两段式收尾清零"
+                    >限价平仓</button>
+                    <button
+                      type="button"
+                      class="btn btn-danger btn-sm btn-portfolio-market-close"
+                      data-spot="${escapeHtml(p.spot_symbol)}"
+                      data-perp="${escapeHtml(p.perp_symbol)}"
+                      data-dir="${escapeHtml(p.direction)}"
+                      data-qty="${escapeHtml(p.recommended_close_qty_base)}"
+                      ${Number(p.recommended_close_qty_base) > 0 ? "" : "disabled"}
+                      title="直接双边市价全平（自动按单笔市价上限分批），可接替运行中的限价/溢价平仓，完成后自动两段式清零"
+                    >市价全平</button>
+                  </div>
+                  <div class="pf-act-tools">
+                    <button
+                      type="button"
+                      class="btn btn-secondary btn-xs btn-open-detail"
+                      data-spot="${escapeHtml(p.spot_symbol)}"
+                      data-perp="${escapeHtml(p.perp_symbol)}"
+                      data-dir="${escapeHtml(p.direction)}"
+                      data-mode="position"
+                    >详情</button>
+                    <button
+                      type="button"
+                      class="btn btn-secondary btn-xs btn-portfolio-rebalance${rebalAccent}"
+                      data-spot="${escapeHtml(p.spot_symbol)}"
+                      data-perp="${escapeHtml(p.perp_symbol)}"
+                      data-dir="${escapeHtml(p.direction)}"
+                      data-mode="add"
+                      title="${rebalTitle}"
+                      ${canRebalance ? "" : "disabled"}
+                    >加仓拉平</button>
+                    ${reduceOrCleanup}
+                  </div>
                   <div class="premium-close-slot"></div>
                 </div>
               </td>
@@ -3119,7 +3165,7 @@
       if (reqVenue === state.venue && reqSeq === state.venueSwitchSeq) {
         renderBasisMonitor(null);
         updateExposureBanner(`持仓读取失败，无法确认已清仓或已对冲：${err.message}`);
-        tbody.innerHTML = `<tr><td colspan="14" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="6" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
       }
     } finally {
       portfolioRequests.delete(reqVenue);
@@ -4920,7 +4966,7 @@
     applyVenueUi(v, true);
 
     document.getElementById("portfolio-tbody").innerHTML =
-      `<tr><td id="portfolio-empty-cell" colspan="14" class="empty-cell">正在加载 ${escapeHtml(venueLabel())} 账户持仓...</td></tr>`;
+      `<tr><td id="portfolio-empty-cell" colspan="6" class="empty-cell">正在加载 ${escapeHtml(venueLabel())} 账户持仓...</td></tr>`;
 
     const cachedScan = state.scanCacheByVenue[v];
     if (Array.isArray(cachedScan) && cachedScan.length > 0) {

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Funding-Arb · OKX 低敞口套利控制台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=entry-basis-1" />
+  <link rel="stylesheet" href="/static/styles.css?v=entry-basis-2" />
 </head>
 <body>
   <header class="topbar">
@@ -441,24 +441,16 @@
         <table class="data-table" id="portfolio-table">
           <thead>
             <tr>
-              <th>币种 / 配对</th>
-              <th>方向</th>
-              <th class="num">现货净持仓 (USDT)</th>
-              <th class="num">借币负债 (USDT)</th>
-              <th class="num" title="当前账户可借数量及 USDT 折算额；受借币池、保证金和账户限额影响，非平台借币池总库存">当前借币库存</th>
-              <th class="num">永续持仓 (USDT)</th>
-              <th class="num">双腿净偏差 (USDT)</th>
-              <th class="num">开仓 → 当前基差 / 损益</th>
-              <th class="num">历史溢价 (24h / 7d) (%)</th>
-              <th class="num">当期 / 预测费率 (%)</th>
-              <th class="num">下次结算倒计时</th>
-              <th class="num">借币年化 (%)</th>
-              <th class="num">净年化 APR (%)</th>
-              <th>操作</th>
+              <th>标的 / 方向</th>
+              <th class="num">仓位与对冲 (USDT)</th>
+              <th class="num" title="当前账户可借数量及 USDT 折算额；受借币池、保证金和账户限额影响，非平台借币池总库存">借币库存</th>
+              <th class="num" title="开仓均价基差、当前基差浮盈亏、平水可赚及历史溢价 (24h / 7d)">开仓 → 当前基差 / 损益</th>
+              <th class="num">净年化 / 费率</th>
+              <th class="pf-actions-head">交易操作</th>
             </tr>
           </thead>
           <tbody id="portfolio-tbody">
-            <tr><td id="portfolio-empty-cell" colspan="14" class="empty-cell">正在加载账户持仓...</td></tr>
+            <tr><td id="portfolio-empty-cell" colspan="6" class="empty-cell">正在加载账户持仓...</td></tr>
           </tbody>
         </table>
       </div>
@@ -1495,6 +1487,6 @@
       </div>
     </form>
   </dialog>
-  <script src="/static/app.js?v=entry-basis-1"></script>
+  <script src="/static/app.js?v=entry-basis-2"></script>
 </body>
 </html>

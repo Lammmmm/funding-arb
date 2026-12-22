@@ -58,6 +58,11 @@ class MarketSnipeStore:
                 CREATE TABLE IF NOT EXISTS market_snipe_lifecycle_alerts(
                     event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL,
                     payload TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0);
+                CREATE INDEX IF NOT EXISTS idx_market_snipe_orders_filled_task
+                    ON market_snipe_orders(task_id)
+                    WHERE json_extract(payload, '$.state') IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS idx_market_snipe_fills_task
+                    ON market_snipe_fills(task_id);
             """)
 
     async def put(self, table: str, task_id: str, payload: dict, key: str | None = None):
