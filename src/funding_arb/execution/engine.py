@@ -16,6 +16,7 @@ import asyncio
 from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from dataclasses import replace
 from decimal import ROUND_CEILING, Decimal
 import json
 from typing import Any
@@ -165,6 +166,7 @@ class ArbitrageExecutionEngine:
         self._clock_ms = clock_ms or now_ms
         self.risk_recovery_backoff_sec = risk_recovery_backoff_sec
         self.max_risk_recovery_attempts = max_risk_recovery_attempts
+        self._missing_hedge_retries = 0
         self.max_consecutive_api_pause_cycles = max(1, max_consecutive_api_pause_cycles)
         self.max_unknown_order_verify_attempts = max(
             max_risk_recovery_attempts, max_unknown_order_verify_attempts
@@ -1240,6 +1242,65 @@ class ArbitrageExecutionEngine:
                 )
             self._wake_event.set()
         await self._persist_order_record(rec)
+        if rec.purpose == OrderPurpose.TAKER and ref.consecutive_missing >= 3:
+            await self._verify_missing_swap_hedge(rec)
+
+    async def _verify_missing_swap_hedge(self, rec: PersistedOrderRecord) -> None:
+        """Called under the reconciler's query lock. Never submit an order in this callback."""
+        order = rec.order
+        cid = order.client_order_id
+        verify = getattr(self.gateway, "verify_absent_swap_hedge", None)
+        if (
+            self.config.exchange.venue != VenueId.OKX or self.config.task.action != ArbAction.OPEN
+            or not callable(verify) or not self.reconciler.has_baseline
+            or order.inst_type != InstrumentType.PERP or order.order_type != OrderType.MARKET
+            or not cid.startswith("hdg")
+            or self._clock_ms() - max(order.created_ts_ms, order.updated_ts_ms) < 6500
+            or self._missing_hedge_retries >= self.config.hedging.max_hedge_retries
+        ):
+            return
+
+        def still_unknown() -> bool:
+            return (
+                self.fsm.state == TaskState.PAUSED_RISK and not self._stopping
+                and not self._paused_for_ws_disconnect and not self._ws_reconnected_needs_reconcile
+                and rec.order is order and rec.submission_unknown
+                and self._lacks_authoritative_acceptance(rec) and not order.filled_qty_base
+                and not self.accumulator.get_order_real_filled_qty(cid, order.inst_type, order.symbol)
+                and self._unresolved_taker_cids() == {cid}
+                and not self._unresolved_maker_cids() and not self._unresolved_unwind_cids()
+            )
+
+        if not still_unknown():
+            return
+        spot, perp = self.accumulator.net_leg_positions()
+        try:
+            absent = await verify(
+                order, spot_symbol=self.config.task.spot_symbol,
+                expected_spot=self.reconciler.baseline_spot_base + spot,
+                expected_perp=self.reconciler.baseline_perp_base + perp,
+            )
+        except Exception as exc:
+            logger.warning("Cannot verify missing hedge {}: {}", cid, exc)
+            return
+        if not absent or not still_unknown() or self.accumulator.net_leg_positions() != (spot, perp):
+            return
+
+        # Store failure before unlocking. A concurrent private fill/order update wins.
+        failed = replace(order, status=OrderStatus.FAILED, updated_ts_ms=self._clock_ms())
+        await self._persist_order_record(replace(rec, order=failed, submission_unknown=False))
+        if not still_unknown() or self.accumulator.net_leg_positions() != (spot, perp):
+            await self._persist_order_record(rec)
+            return
+        rec.order = failed
+        rec.submission_unknown = False
+        self._terminal_order_ids.add(cid)
+        self.reconciler.mark_order_settled(cid)
+        self.accumulator.release_in_flight_hedge(cid)
+        self._missing_hedge_retries += 1
+        self._record_event("warning", "hedge_not_accepted", f"已核实对冲单 {cid} 未被受理，按实际敞口重新对冲")
+        logger.warning("Verified absent OKX swap hedge {}. Re-evaluating confirmed exposure.", cid)
+        self._wake_event.set()
 
     def _assert_close_order_invariants(self, req: OrderRequest) -> None:
         """Hard-lock CLOSE order sides, reduce_only, and auto_borrow_repay flags."""

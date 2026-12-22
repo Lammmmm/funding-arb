@@ -35,6 +35,7 @@ class TrackedOrderRef:
     purpose: OrderPurpose = OrderPurpose.MAKER
     submission_unknown: bool = False
     not_found_count: int = 0
+    consecutive_missing: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +117,10 @@ class PositionReconciler:
         self._baseline_spot_base = spot_base
         self._baseline_perp_base = perp_base
         self._baseline_captured = True
+
+    @property
+    def has_baseline(self) -> bool:
+        return self._baseline_captured
 
     @property
     def baseline_spot_base(self) -> Decimal:
@@ -278,7 +283,8 @@ class PositionReconciler:
                     client_order_id=ref.client_order_id,
                     exchange_order_id=ref.exchange_order_id or None,
                 )
-            except OrderNotFoundError:
+            except OrderNotFoundError as exc:
+                ref.consecutive_missing = ref.consecutive_missing + 1 if exc.code == "51603" else 0
                 ref.not_found_count += 1
                 ref.submission_unknown = True
                 if self.on_order_not_found is not None:
@@ -286,9 +292,11 @@ class PositionReconciler:
                         await self.on_order_not_found(ref)
                 continue
             except Exception as exc:
+                ref.consecutive_missing = 0
                 logger.warning(f"Reconciler failed querying order {cid}: {exc}")
                 continue
 
+            ref.consecutive_missing = 0
             ref.submission_unknown = False
             if order.exchange_order_id:
                 ref.exchange_order_id = order.exchange_order_id

@@ -977,3 +977,42 @@ def test_spot_order_uses_cross_without_requiring_a_margin_market(acct_lv, side, 
             assert payload["ordType"] == "post_only"
             assert payload["px"] == "25"
             assert "tgtCcy" not in payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("block", ["", "orders-pending", "orders-history", "fills", "positions", "balance", "order"])
+async def test_missing_swap_hedge_requires_independent_evidence(block):
+    from funding_arb.core.types import now_ms
+
+    def handler(request):
+        endpoint = request.url.path.split("/")[-1]
+        data = []
+        if endpoint == "instruments":
+            data = [_swap_instrument_raw()]
+        elif endpoint == "positions":
+            data = [dict(instId="BTC-USDT-SWAP", posSide="net", pos="1" if block == endpoint else "0")]
+        elif endpoint == "balance":
+            data = [dict(details=[dict(ccy="BTC", eq="0" if block == endpoint else "-0.02")])]
+        elif endpoint == "order" and request.method == "POST":
+            assert int(request.headers["expTime"]) > now_ms()
+        elif endpoint == "order" and block != endpoint:
+            return httpx.Response(200, json={"code": "51603", "msg": "Order does not exist", "data": []})
+        elif endpoint == block:
+            data = [{"ordId": "found"}]
+        return httpx.Response(200, json={"code": "0", "data": data})
+
+    gw = _make_gateway(handler)
+    order = OrderState(
+        "hdg123", "", VenueId.OKX, "BTC-USDT-SWAP", InstrumentType.PERP, OrderSide.BUY,
+        OrderType.MARKET, None, Decimal("0.02"), created_ts_ms=now_ms() - 10000,
+    )
+    try:
+        await gw.http.post("/api/v5/trade/order", body=dict(
+            clOrdId=order.client_order_id, instId=order.symbol, ordType="market",
+        ))
+        absent = await gw.verify_absent_swap_hedge(
+            order, spot_symbol="BTC-USDT", expected_spot=Decimal("-0.02"), expected_perp=Decimal("0"),
+        )
+        assert absent is (not block)
+    finally:
+        await gw.close()

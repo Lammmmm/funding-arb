@@ -1998,6 +1998,49 @@ class OkxExchangeGateway(BaseExchangeGateway):
                     canceled += 1
         return canceled
 
+    async def verify_absent_swap_hedge(
+        self, order: OrderState, *, spot_symbol: str, expected_spot: Decimal, expected_perp: Decimal,
+    ) -> bool:
+        """Require independent, fresh exchange evidence before retiring an unacknowledged hedge."""
+        symbol = order.symbol
+        since = order.created_ts_ms - 1000
+        # The fills endpoint is a recent-history window. Never infer absence outside it.
+        if not 0 < now_ms() - since < 2 * 86_400_000:
+            return False
+
+        async def rows(path: str, **params: str) -> list[dict[str, Any]]:
+            return await self.http.get("/api/v5/" + path, params=params, auth=True, require_data_list=True)
+
+        for inst in (symbol, spot_symbol):
+            if await rows("trade/orders-pending", instId=inst):
+                return False
+        # Any intervening swap activity, even from another client, needs reconciliation.
+        for endpoint in ("trade/orders-history", "trade/fills"):
+            if await rows(endpoint, instType="SWAP", instId=symbol, begin=str(since)):
+                return False
+
+        meta = await self.get_instrument_meta(symbol, InstrumentType.PERP)
+        positions = await rows("account/positions", instId=symbol, instType="SWAP")
+        contracts = Decimal("0")
+        for position in positions:
+            if position.get("instId") != symbol or position.get("posSide") != "net":
+                return False
+            contracts += Decimal(position["pos"])
+        if exchange_size_to_base_qty(contracts, meta) != expected_perp:
+            return False
+        balances = await rows("account/balance", ccy=meta.base_ccy)
+        if len(balances) != 1:
+            return False
+        coins = [r for r in balances[0]["details"] if r.get("ccy") == meta.base_ccy]
+        if len(coins) != 1 or Decimal(coins[0]["eq"]) != expected_spot:
+            return False
+        # A successful empty response, a timeout and a temporary outage are NOT 51603.
+        try:
+            await rows("trade/order", instId=symbol, clOrdId=order.client_order_id)
+        except OrderNotFoundError as exc:
+            return exc.code == "51603"
+        return False
+
     async def get_order(
         self,
         symbol: str,

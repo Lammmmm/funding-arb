@@ -292,6 +292,11 @@ class OkxHttpClient:
             if send_timings is not None:
                 send_timings['http_time_sync_ms'] = (time.monotonic_ns() - sync_started_ns) // 1_000_000
             ts = self._timestamp_provider()
+            # Bound delayed processing of engine hedge requests after an HTTP timeout.
+            if (path == "/api/v5/trade/order" and method.upper() == "POST" and isinstance(body, dict)
+                    and str(body.get("clOrdId", "")).startswith("hdg")
+                    and str(body.get("instId", "")).endswith("-SWAP") and body.get("ordType") == "market"):
+                headers["expTime"] = str(self.clock.now_ms() + 5000)
             headers["OK-ACCESS-KEY"] = self.credentials.api_key
             headers["OK-ACCESS-SIGN"] = sign_okx_request(
                 timestamp=ts,

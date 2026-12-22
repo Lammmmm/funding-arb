@@ -1662,3 +1662,60 @@ def test_emergency_halt_recovery_with_low_margin_queries_original_maker_handles_
         await store2.close()
 
     asyncio.run(_run())
+
+
+@pytest.mark.asyncio
+async def test_busy_swap_hedge_rechecks_before_one_replacement(
+    tmp_path, okx_btc_spot_meta, okx_btc_perp_meta
+):
+    cfg = _cfg(task_id="busy-swap", db_path=str(tmp_path / "busy.sqlite3"))
+    bus = AsyncEventBus()
+    gw = _SafetyMockGateway(cfg.exchange, ExchangeCredentials("k", "s", "p", simulated=True),
+                            bus, okx_btc_spot_meta, okx_btc_perp_meta)
+    gw.maker_place_behavior = ["accept_timeout"]
+    store = SqliteStateStore(tmp_path / "busy.sqlite3")
+    clock = [now_ms()]
+    engine = ArbitrageExecutionEngine(
+        cfg, gw, bus, state_store=store, tick_interval_sec=0.01, clock_ms=lambda: clock[0],
+        risk_recovery_backoff_sec=0.01, max_unknown_order_verify_attempts=10,
+    )
+    place = gw.place_order
+    attempts = []
+    proofs = []
+
+    async def submit(req):
+        if req.tag == "arbtaker":
+            attempts.append(req.client_order_id)
+            if len(attempts) == 1:
+                raise NetworkTransientError("Systems are busy", code="50013", outcome_unknown=True)
+            assert len(proofs) == 2
+        return await place(req)
+
+    async def verify(order, **kwargs):
+        proofs.append(order.client_order_id)
+        assert kwargs["expected_spot"] == Decimal("0.02")
+        assert kwargs["expected_perp"] == 0
+        return len(proofs) == 2
+
+    gw.place_order = submit
+    gw.verify_absent_swap_hedge = verify
+
+    async def advance():
+        while not engine.fsm.is_terminal:
+            await asyncio.sleep(0.02)
+            if engine.fsm.state == TaskState.PAUSED_RISK:
+                clock[0] += 2500
+
+    timer = asyncio.create_task(advance())
+    try:
+        await asyncio.wait_for(engine.start(), timeout=6)
+        assert engine.fsm.state == TaskState.COMPLETED
+        assert len(set(attempts)) == len(attempts) == 2
+        assert proofs == [attempts[0], attempts[0]]
+        assert gw.spot_pos + gw.perp_pos == 0
+        records = await store.load_task_orders(cfg.task.task_id)
+        old = next(r for r in records if r.order.client_order_id == attempts[0])
+        assert old.order.status == OrderStatus.FAILED and not old.submission_unknown
+    finally:
+        timer.cancel()
+        await store.close()
