@@ -253,6 +253,38 @@ body {
   color: var(--text);
 }
 
+.panel-portfolio > .panel-header > :first-child { flex: 1 1 340px; }
+.panel-portfolio > .panel-header > .panel-actions {
+  margin-left: auto;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  max-width: 100%;
+}
+.panel-portfolio .portfolio-summary-pills {
+  align-items: center;
+  justify-content: flex-end;
+}
+.panel-portfolio .summary-chip { white-space: nowrap; }
+#pf-capacity-chip { cursor: pointer; font-family: inherit; }
+#pf-capacity-chip:is(:hover, :focus-visible, [aria-expanded="true"]) { border-color: var(--accent); }
+#pf-capacity { color: var(--accent); }
+#pf-mm-chip.below-floor strong { color: var(--red); }
+#pf-capacity-detail {
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border-left: 2px solid var(--accent);
+  background: var(--surface-alt);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.8;
+}
+#pf-capacity-result, #pf-capacity-split { color: var(--text); }
+@media (max-width: 720px) {
+  .panel-portfolio > .panel-header > .panel-actions { align-items: flex-start; }
+  .panel-portfolio .portfolio-summary-pills { justify-content: flex-start; }
+}
+
 /* Tables */
 .table-wrap {
   overflow-x: auto;

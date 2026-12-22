@@ -69,6 +69,7 @@ from funding_arb.risk.capital import (
     analyze_account_capital,
     validate_capital_sizing_params,
 )
+from funding_arb.server.reverse_capacity import OkxReverseCapacity
 from funding_arb.server.schemas import (
     AccountCapitalMonitorResponse,
     AccountHealthResponse,
@@ -798,6 +799,8 @@ class VenuePortfolioService:
         self._monitor_task: asyncio.Task[None] | None = None
         self._exposure_monitor_task: asyncio.Task[None] | None = None
 
+        self._reverse_capacity = OkxReverseCapacity()
+        self._portfolio_account = None
         self._cached_portfolio: PortfolioSummaryResponse | None = None
         self._cached_portfolio_mono: float = 0.0
         self._cached_portfolio_has_snipe_store: bool = False
@@ -1230,6 +1233,7 @@ class VenuePortfolioService:
                 state_store=state_store or self.state_store,
                 market_snipe_store=eff_market_store,
             )
+            self._portfolio_account = (health, balances, swap_positions)
             self._cached_portfolio = summary
             self._cached_portfolio_has_snipe_store = eff_market_store is not None
             summary.external_alerts_configured = not isinstance(self.notifier, NoopNotifier)
@@ -1237,6 +1241,14 @@ class VenuePortfolioService:
             self._cached_health = summary.account_health
             self._cached_health_mono = self._cached_portfolio_mono
             return summary
+
+    async def reverse_capacity(self, summary, execution_policy, active_remaining):
+        # Capture the exact unrounded portfolio inputs before any await. The
+        # capital tab can refresh the raw account cache independently.
+        account = self._portfolio_account if summary is self._cached_portfolio else None
+        return await self._reverse_capacity.estimate(
+            self._gateway, summary, account, execution_policy, active_remaining
+        )
 
     async def _enrich_portfolio_entry_basis(
         self,

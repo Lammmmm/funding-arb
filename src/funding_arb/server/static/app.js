@@ -2830,6 +2830,47 @@
       ${signals ? '<p class="panel-desc">最近模拟止盈　' + signals + '</p>' : ""}`;
   }
 
+  const capacityChip = document.getElementById("pf-capacity-chip");
+  const capacityDetail = document.getElementById("pf-capacity-detail");
+  capacityChip.addEventListener("click", () => {
+    capacityDetail.hidden = !capacityDetail.hidden;
+    capacityChip.setAttribute("aria-expanded", String(!capacityDetail.hidden));
+  });
+
+  let capacityExpiry;
+  function renderPortfolioCapacity(data) {
+    clearTimeout(capacityExpiry);
+    if (data) capacityExpiry = setTimeout(() => renderPortfolioCapacity(null), 30000);
+    const okx = state.venue === "okx";
+    const mmChip = document.getElementById("pf-mm-chip");
+    const ratio = data?.account_health?.margin_ratio;
+    const cap = data?.reverse_capacity;
+    const floor = cap?.floor_pct;
+    const percent = new Intl.NumberFormat("zh-CN", {
+      style: "percent", minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false
+    });
+    mmChip.classList.toggle("hidden", !okx);
+    mmChip.classList.toggle("below-floor", ratio != null && floor != null && Number(ratio) <= Number(floor) / 100);
+    document.getElementById("pf-mm").textContent = ratio != null ? percent.format(ratio) : "--";
+    mmChip.title = "OKX 账户维持保证金率" + (floor ? ` · 开仓后底线 ${floor}%` : "");
+    capacityChip.classList.toggle("hidden", !okx || Boolean(data?.simulated ?? state.simulated));
+    if (!data || !okx || data.simulated) {
+      capacityDetail.hidden = true;
+      capacityChip.setAttribute("aria-expanded", "false");
+    }
+    document.getElementById("pf-capacity").textContent = cap?.estimated_usdt ?? "--";
+    const parts = [];
+    if (floor) parts.push(`开仓后 MM 底线 ${floor}%`);
+    if (cap?.mm_room_usdt != null) parts.push(`仅按保证金与杠杆档位约 ${cap.mm_room_usdt} USDT（${cap.mm_constraint}）`);
+    if (cap?.projected_mm_pct != null) parts.push(`按可借量重新分配后预计 MM ${cap.projected_mm_pct}%（受限于${cap.constraint}）`);
+    if (cap?.note) parts.push(cap.note);
+    const info = parts.join(" · ") || "暂无可核实的反套额度";
+    capacityChip.title = info + " · 点击查看测算明细";
+    document.getElementById("pf-capacity-result").textContent = info;
+    const split = Object.entries(cap?.allocations_usdt || {}).map(([ccy, value]) => `${ccy} ${value}`);
+    document.getElementById("pf-capacity-split").textContent = split.length ? "分配估算（USDT）  " + split.join("  /  ") : "";
+  }
+
   async function loadPortfolio(refresh = true) {
     const tbody = document.getElementById("portfolio-tbody");
     const warnEl = document.getElementById("portfolio-warning");
@@ -2847,6 +2888,7 @@
       updateEnvUi(data.env, data.simulated);
       updateAccountHealthUi(data.account_health, data.capital_monitor?.safety_level || null);
       loadAccountCapital(false);
+      renderPortfolioCapacity(data);
       document.getElementById("pf-total-notional").textContent = data.total_arb_notional_usdt;
       document.getElementById("pf-total-delta").textContent = data.total_net_delta_usdt;
       document.getElementById("pf-weighted-apr").textContent =
@@ -3164,6 +3206,7 @@
     } catch (err) {
       if (reqVenue === state.venue && reqSeq === state.venueSwitchSeq) {
         renderBasisMonitor(null);
+        renderPortfolioCapacity(null);
         updateExposureBanner(`持仓读取失败，无法确认已清仓或已对冲：${err.message}`);
         tbody.innerHTML = `<tr><td colspan="6" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
       }
@@ -4945,6 +4988,7 @@
     document.getElementById("kpi-avail").textContent = "--";
     document.getElementById("kpi-mgn-ratio").textContent = "--";
     document.getElementById("kpi-active-tasks").textContent = "0";
+    renderPortfolioCapacity(null);
     document.getElementById("pf-total-notional").textContent = "--";
     document.getElementById("pf-total-delta").textContent = "--";
     document.getElementById("pf-weighted-apr").textContent = "--";

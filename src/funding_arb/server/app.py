@@ -1285,6 +1285,9 @@ def create_app(
                 market_snipe_store=rt.market_snipe.store if rt.market_snipe else None,
             )
             if rt.venue == VenueId.OKX and not rt.simulated:
+                if execution_policy:
+                    capacity = await rt.portfolio.reverse_capacity(summary, execution_policy, active_rem)
+                    summary = summary.model_copy(update={"reverse_capacity": capacity})
                 path = snapshot_path(rt.store.db_path)
                 if path.is_file():
                     snapshot = await asyncio.to_thread(read_snapshot, path)

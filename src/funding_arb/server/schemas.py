@@ -917,7 +917,19 @@ class AccountCapitalMonitorResponse(BaseModel):
     error: str | None = None
 
 
+class ReverseCapacityResponse(BaseModel):
+    floor_pct: str
+    mm_room_usdt: str | None = None
+    mm_constraint: str | None = None
+    estimated_usdt: str | None = None
+    projected_mm_pct: str | None = None
+    constraint: str | None = None
+    allocations_usdt: dict[str, str] = Field(default_factory=dict)
+    note: str | None = None
+
+
 class PortfolioSummaryResponse(BaseModel):
+    reverse_capacity: ReverseCapacityResponse | None = None
     venue: str = "okx"
     env: str
     simulated: bool
