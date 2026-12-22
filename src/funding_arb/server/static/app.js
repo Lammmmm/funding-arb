@@ -123,6 +123,7 @@
     window.scrollTo({ top: restore ? (workspaceScroll.get(activeWorkspace) || 0) : 0, behavior: "instant" });
     if (focus) page.querySelector("h1").focus({ preventScroll: true });
     scheduleScannerRefresh();
+    refreshPositionEarnings();
     if (
       state.venueInitialized &&
       activeWorkspace === "leverage" &&
@@ -2888,6 +2889,154 @@
     document.getElementById("pf-capacity-split").textContent = split.length ? "分配估算（USDT）  " + split.join("  /  ") : "";
   }
 
+  const portfolioSortKey = "funding_arb_portfolio_sort";
+  let portfolioSort = "";
+  let portfolioDescending = true;
+
+  // API decimals are fixed-point strings. Keep the signs and all fractional digits.
+  function comparePortfolioValues(a, b) {
+    const valid = v => /^[-+]?\d+(\.\d+)?$/.test(v);
+    if (!valid(a) || !valid(b)) return Number(valid(b)) - Number(valid(a));
+    const [ai, af = ""] = String(a).split(".");
+    const [bi, bf = ""] = String(b).split(".");
+    const scale = Math.max(af.length, bf.length);
+    const x = BigInt(ai + af.padEnd(scale, "0"));
+    const y = BigInt(bi + bf.padEnd(scale, "0"));
+    return (x < y ? -1 : x > y ? 1 : 0) * (portfolioDescending ? -1 : 1);
+  }
+
+  function sortPortfolioRows() {
+    if (!portfolioSort) return;
+    const tbody = document.getElementById("portfolio-tbody");
+    const rows = [...tbody.querySelectorAll(".pf-row")];
+    rows.sort((a, b) => comparePortfolioValues(a.pair[portfolioSort], b.pair[portfolioSort])
+      || a.pair.perp_symbol.localeCompare(b.pair.perp_symbol));
+    // Move the whole row so its close/rebalance handlers always follow its symbol.
+    tbody.append(...rows);
+  }
+
+  function bindPortfolioSort() {
+    const buttons = [...document.querySelectorAll("#portfolio-table .pf-sort")];
+    function updateHeaders() {
+      for (const button of buttons) {
+        const th = button.closest("th");
+        if (button.dataset.pfSort === portfolioSort) {
+          th.setAttribute("aria-sort", portfolioDescending ? "descending" : "ascending");
+        } else th.removeAttribute("aria-sort");
+      }
+    }
+    const [field, order] = (localStorage.getItem(portfolioSortKey) || "").split(":");
+    if (buttons.some(btn => btn.dataset.pfSort === field)) {
+      portfolioSort = field;
+      portfolioDescending = order !== "asc";
+    }
+    updateHeaders();
+    buttons.forEach(btn => btn.addEventListener("click", () => {
+      portfolioDescending = portfolioSort !== btn.dataset.pfSort || !portfolioDescending;
+      portfolioSort = btn.dataset.pfSort;
+      updateHeaders();
+      sortPortfolioRows();
+      try {
+        localStorage.setItem(portfolioSortKey, portfolioSort + (portfolioDescending ? ":desc" : ":asc"));
+      } catch { /* Sorting remains available without persistent storage. */ }
+    }));
+  }
+
+  function portfolioTime(ts) {
+    if (!(ts > 0)) return "";
+    const date = new Date(Number(ts) + 8 * 3600000);
+    return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 19).replace("T", " ") : "";
+  }
+
+  function renderPositionPeriod(row) {
+    const { pair, earnings } = row;
+    const d = earnings.detail;
+    const exchange = portfolioTime(pair.position_created_ts_ms);
+    const since = portfolioTime(d?.opened_since_ts_ms);
+    const time = row.querySelector(".pf-col-time");
+    const [day, clock] = (exchange || since).split(" ");
+    time.title = exchange ? "交易所当前合约仓位 · 北京时间" : "本地开仓记录 · 北京时间";
+    time.innerHTML = day ? day + "<small>" + clock + "</small>" : "待核实";
+
+    const cell = row.querySelector(".pf-col-profit");
+    const value = d?.net_realized_carry_usdt;
+    if (!since || value == null) {
+      cell.textContent = earnings.retryAt ? (earnings.failed ? "待重试" : "待核实") : "核算中…";
+      cell.title = earnings.error || d?.warnings?.join(" · ") || "等待开仓记录及资金费、利息账单";
+      return;
+    }
+    const differentPeriod = exchange && Math.abs(pair.position_created_ts_ms - d.opened_since_ts_ms) > 60000;
+    const amount = fmtUsdFixed(value, 4, { signed: true });
+    const note = earnings.failed ? "上次数据" : differentPeriod ? "自 " + since.slice(5, 10) + " 起 ⚠" : "未计平仓";
+    cell.innerHTML = `<strong class="${aoSignedClass(value)}">${escapeHtml(amount)}</strong>
+      <small class="${differentPeriod || earnings.failed ? "pf-caution" : ""}">${note}</small>`;
+    cell.title = [
+      differentPeriod ? "账单起点与当前合约开仓时间不同，可能包含其他持仓期间" : "",
+      "账单自 " + since + " 至 " + portfolioTime(d.ts_ms) + "（北京时间）",
+      "累计盈利 = 已结资金费 − 已付利息 − 开仓净成本，未计平仓",
+      earnings.error,
+    ].filter(Boolean).join("\n");
+  }
+
+  // Read the same net carry as the detail dialog. Serialize bill requests and
+  // keep their results across the much more frequent portfolio snapshots.
+  let positionEarnings = new Map();
+  let readingEarnings = false;
+
+  function bindPositionPeriods(tbody, pairs) {
+    const current = new Map();
+    tbody.querySelectorAll(".pf-row").forEach((row, i) => {
+      const p = pairs[i];
+      const key = JSON.stringify([state.venue, p.spot_symbol, p.perp_symbol, p.direction,
+        p.position_created_ts_ms, p.perp_base, p.spot_base]);
+      const entry = positionEarnings.get(key) || { retryAt: 0 };
+      current.set(key, entry);
+      row.pair = p;
+      row.earnings = entry;
+      entry.row = row;
+      renderPositionPeriod(row);
+    });
+    positionEarnings = current;
+    sortPortfolioRows();
+    refreshPositionEarnings();
+  }
+
+  async function refreshPositionEarnings() {
+    if (readingEarnings || document.hidden || activeWorkspace !== "maintenance") return;
+    const entry = [...positionEarnings.values()].find(e => e.row.isConnected && e.retryAt <= Date.now());
+    if (!entry) return;
+    readingEarnings = true;
+    const p = entry.row.pair;
+    const params = new URLSearchParams({
+      perp_symbol: p.perp_symbol, spot_symbol: p.spot_symbol, direction: p.direction, refresh: "false",
+    });
+    try {
+      const d = await apiFetch(withVenue("/api/portfolio/pair-detail?" + params), {
+        signal: AbortSignal.timeout(30000),
+      });
+      if (d.venue !== state.venue || d.perp_symbol !== p.perp_symbol || d.direction !== p.direction) {
+        throw new Error("持仓已变动，请等待重新核算");
+      }
+      if (d.net_realized_carry_usdt == null && d.warnings?.some(w => w.includes("查询失败"))) {
+        throw new Error(d.warnings.join(" · "));
+      }
+      entry.detail = d;
+      entry.failed = false;
+      entry.error = "";
+      entry.retryAt = Date.now() + 300000;
+    } catch (err) {
+      entry.failed = true;
+      entry.error = "账单暂不可用，将自动重试 · " + err.message;
+      entry.retryAt = Date.now() + 60000;
+    } finally {
+      setTimeout(() => {
+        readingEarnings = false;
+        refreshPositionEarnings();
+      }, 2000);
+      if (entry.row.isConnected) renderPositionPeriod(entry.row);
+    }
+  }
+
   async function loadPortfolio(refresh = true) {
     const tbody = document.getElementById("portfolio-tbody");
     const warnEl = document.getElementById("portfolio-warning");
@@ -2941,7 +3090,8 @@
       });
       bindCleanup(dust);
       if (!data.pairs || data.pairs.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">当前账户暂无配对套利持仓</td></tr>';
+        positionEarnings.clear();
+        tbody.innerHTML = '<tr><td colspan="8" class="empty-cell">当前账户暂无配对套利持仓</td></tr>';
         return;
       }
 
@@ -2989,6 +3139,7 @@
                 </div>
                 <div class="pf-sym-sub mono" title="${escapeHtml(`${p.spot_symbol} / ${p.perp_symbol}`)}">${escapeHtml(pairShort)}</div>
               </td>
+              <td class="pf-col-time num"></td>
               <td class="pf-col-pos num">
                 <div class="pf-kv-stack">
                   <div class="pf-kv-row">
@@ -3012,6 +3163,7 @@
                 <div class="pf-yield-meta">费 ${escapeHtml(frStr)} · 借 ${escapeHtml(p.borrow_apr_pct)}%</div>
                 <div class="pf-yield-meta">结算 <span class="mono" data-next-funding-ts="${escapeHtml(p.next_funding_ts_ms || "")}">${formatCountdown(p.next_funding_ts_ms)}</span></div>
               </td>
+              <td class="pf-col-profit num"></td>
               <td class="pf-col-actions">
                 <div class="portfolio-actions">
                   <div class="pf-act-exit">
@@ -3220,12 +3372,13 @@
           }
         });
       });
+      bindPositionPeriods(tbody, data.pairs);
     } catch (err) {
       if (reqVenue === state.venue && reqSeq === state.venueSwitchSeq) {
         renderBasisMonitor(null);
         renderPortfolioCapacity(null);
         updateExposureBanner(`持仓读取失败，无法确认已清仓或已对冲：${err.message}`);
-        tbody.innerHTML = `<tr><td colspan="6" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="8" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
       }
     } finally {
       portfolioRequests.delete(reqVenue);
@@ -5027,7 +5180,7 @@
     applyVenueUi(v, true);
 
     document.getElementById("portfolio-tbody").innerHTML =
-      `<tr><td id="portfolio-empty-cell" colspan="6" class="empty-cell">正在加载 ${escapeHtml(venueLabel())} 账户持仓...</td></tr>`;
+      `<tr><td id="portfolio-empty-cell" colspan="8" class="empty-cell">正在加载 ${escapeHtml(venueLabel())} 账户持仓...</td></tr>`;
 
     const cachedScan = state.scanCacheByVenue[v];
     if (Array.isArray(cachedScan) && cachedScan.length > 0) {
@@ -5268,7 +5421,9 @@
       scheduleTaskParamRecommend({ force: true, immediate: true });
       showToast("已按当前盘口与历史成交重算全部推荐参数");
     });
+    bindPortfolioSort();
     document.getElementById("btn-refresh-portfolio").addEventListener("click", () => {
+      for (const entry of positionEarnings.values()) entry.retryAt = 0;
       loadPortfolio(true);
     });
     document.getElementById("btn-refresh-capital").addEventListener("click", () => {
@@ -5280,6 +5435,7 @@
     document.addEventListener("visibilitychange", () => {
       scheduleScannerRefresh();
       if (!document.hidden) {
+        refreshPositionEarnings();
         loadAccountCapital(true);
       }
     });

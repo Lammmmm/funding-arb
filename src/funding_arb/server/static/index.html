@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Funding-Arb · OKX 低敞口套利控制台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=pf-mm-1" />
+  <link rel="stylesheet" href="/static/styles.css?v=pf-positions-1" />
 </head>
 <body>
   <header class="topbar">
@@ -453,15 +453,17 @@
           <thead>
             <tr>
               <th>标的 / 方向</th>
-              <th class="num">仓位与对冲 (USDT)</th>
+              <th class="num" title="当前合约仓位的创建时间（北京时间）">开仓时间</th>
+              <th class="num"><button type="button" class="pf-sort" data-pf-sort="arb_notional_usdt" title="按两腿中较大的名义金额排序，点击切换降序和升序">仓位与对冲 (USDT)</button></th>
               <th class="num" title="当前账户可借数量及 USDT 折算额；受借币池、保证金和账户限额影响，非平台借币池总库存">借币库存</th>
-              <th class="num" title="开仓均价基差、当前基差浮盈亏、平水可赚及历史溢价 (24h / 7d)">开仓 → 当前基差 / 损益</th>
-              <th class="num">净年化 / 费率</th>
+              <th class="num"><button type="button" class="pf-sort" data-pf-sort="premium_pct" title="按带正负号的当前基差排序，点击切换降序和升序。列内展示开仓均价基差、当前基差浮盈亏、平水可赚及历史溢价 (24h / 7d)">开仓 → 当前基差 / 损益</button></th>
+              <th class="num"><button type="button" class="pf-sort" data-pf-sort="net_apr_pct" title="按净年化收益率排序，点击切换降序和升序">净年化 / 费率</button></th>
+              <th class="num" title="与持仓详情净收益一致，按账单累计资金费减已付利息和开仓净成本，未计平仓">累计盈利 (USDT)</th>
               <th class="pf-actions-head">交易操作</th>
             </tr>
           </thead>
           <tbody id="portfolio-tbody">
-            <tr><td id="portfolio-empty-cell" colspan="6" class="empty-cell">正在加载账户持仓...</td></tr>
+            <tr><td id="portfolio-empty-cell" colspan="8" class="empty-cell">正在加载账户持仓...</td></tr>
           </tbody>
         </table>
       </div>
@@ -1498,6 +1500,6 @@
       </div>
     </form>
   </dialog>
-  <script src="/static/app.js?v=pf-mm-2"></script>
+  <script src="/static/app.js?v=pf-positions-1"></script>
 </body>
 </html>

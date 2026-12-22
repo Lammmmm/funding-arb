@@ -357,6 +357,36 @@ body {
   letter-spacing: 0.02em;
 }
 
+.pf-sort {
+  padding: 4px 0;
+  border: 0;
+  font: inherit;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.pf-sort::after {
+  content: "↕";
+  margin-left: 5px;
+}
+.pf-sort:is(:hover, :focus-visible),
+th[aria-sort] .pf-sort {
+  color: var(--accent);
+}
+th[aria-sort="descending"] .pf-sort::after { content: "↓"; }
+th[aria-sort="ascending"] .pf-sort::after { content: "↑"; }
+.pf-col-time, .pf-col-profit {
+  line-height: 1.65;
+  white-space: nowrap;
+}
+.pf-col-profit strong { font-size: 14px; }
+.pf-col-time small, .pf-col-profit small {
+  display: block;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.pf-col-profit small.pf-caution { color: var(--amber); }
+
 #portfolio-table th.pf-actions-head {
   text-align: center;
 }
@@ -368,7 +398,7 @@ body {
   width: 228px;
 }
 
-@media (max-width: 1240px) {
+@media (min-width: 760px) and (max-width: 1359px) {
   #portfolio-table th:last-child,
   #portfolio-table td:last-child {
     position: sticky;
@@ -495,6 +525,32 @@ body {
   min-height: 18px;
   border: 1px solid rgba(148, 163, 184, 0.25);
   border-radius: 4px;
+}
+
+@media (max-width: 1760px) {
+  #portfolio-table :is(th, td):not(:last-child) { padding-inline: 6px; }
+  #portfolio-table .portfolio-basis-line1 {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    row-gap: 3px;
+  }
+}
+@media (max-width: 1610px) {
+  #portfolio-table :is(.pf-col-pos, .pf-col-symbol, .pf-col-yield) { min-width: auto; }
+  #portfolio-table .pf-kv-row { flex-direction: column; align-items: flex-end; }
+  #portfolio-table .pf-kv-row .pf-sep { display: none; }
+  #portfolio-table .pf-yield-meta { white-space: normal; }
+  #portfolio-table .portfolio-actions { min-width: 184px; }
+  #portfolio-table :is(th, td):last-child { width: 196px; padding-inline: 6px; }
+}
+
+@media (max-width: 1430px) {
+  #portfolio-table .pf-col-basis { min-width: 255px; }
+  #portfolio-table .portfolio-basis-line1 { font-size: 11.5px; }
+  #portfolio-table .pf-sym-sub { white-space: normal; }
+  #portfolio-table th { font-size: 11px; }
+  #portfolio-table :is(th, td):not(:last-child) { padding-inline: 4px; }
 }
 
 /* 3-tier structured action cluster */
