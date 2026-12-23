@@ -685,6 +685,16 @@ class ScanOpportunityResponse(BaseModel):
     annual_income_usdt: str | None = None
     combined_apr_pct: str | None = None
     margin_note: str = ""
+    # OKX margin_rank only. Expected carry per day on single-leg notional, before the
+    # one-off round-trip cost, which is reported through breakeven_days.
+    rank_state: Literal["open", "snipe", "busy", "unknown", "blocked"] | None = None
+    room_usdt: str | None = None
+    daily_net_bps: str | None = None
+    daily_funding_bps: str | None = None
+    daily_borrow_bps: str | None = None
+    round_trip_cost_bps: str | None = None
+    day_funding_apr_pct: str | None = None
+    rate_note: Literal["spike", "latest_only"] | None = None
     rank: int
     perp_symbol: str
     spot_symbol: str

@@ -1525,8 +1525,11 @@ class VenuePortfolioService:
         if rank_margin:
             ranked = await self._scan_margin.rank(items, gw, auth_gw, margin_context)
         else:
-            ranked = [(item, None) for item in items]
-        for idx, (item, estimate) in enumerate(ranked[:top], start=1):
+            ranked = [None] * len(items)
+        for idx, (row, item) in enumerate(zip(ranked[:top], items), start=1):
+            estimate = expected = None
+            if row is not None:
+                item, estimate, expected = row.item, row.estimate, row.expected
             rate_pct = item.funding_rate * _PCT_MULTIPLIER
             pred_pct = (
                 item.predicted_rate * _PCT_MULTIPLIER if item.predicted_rate is not None else None
@@ -1545,6 +1548,14 @@ class VenuePortfolioService:
                     annual_income_usdt=quantize_str(estimate.income) if estimate else None,
                     combined_apr_pct=quantize_str(estimate.combined, 3) if estimate else None,
                     margin_note=estimate.note if estimate else "",
+                    rank_state=row.state if row else None,
+                    room_usdt=quantize_str(row.room) if row else None,
+                    daily_net_bps=quantize_str(expected.net_bps, 1) if expected else None,
+                    daily_funding_bps=quantize_str(expected.funding_bps, 1) if expected else None,
+                    daily_borrow_bps=quantize_str(expected.borrow_bps, 1) if expected else None,
+                    round_trip_cost_bps=quantize_str(expected.cost_bps, 1) if expected else None,
+                    day_funding_apr_pct=quantize_str(expected.day_funding_apr_pct) if expected else None,
+                    rate_note=expected.rate_note if expected else None,
                     perp_symbol=item.symbol,
                     spot_symbol=format_spot_symbol(self.venue, item.base_ccy),
                     base_ccy=item.base_ccy,
@@ -1574,9 +1585,9 @@ class VenuePortfolioService:
                     spot_collateral_discount_rate=dec_to_str(item.spot_collateral_discount_rate),
                     spot_collateral_reason=item.spot_collateral_reason,
                     net_apr_pct=quantize_str(item.score.net_apr_pct, 2) or "0.00",
-                    # Without a transaction-cost estimate, zero days would imply
-                    # a free round trip. Keep payback estimates in opportunity detail.
-                    breakeven_days=None,
+                    # Only margin ranking estimates a round-trip cost. Without one, zero
+                    # days would imply a free round trip.
+                    breakeven_days=quantize_str(expected.breakeven_days, 1) if expected else None,
                     volume_24h_usdt=quantize_str(item.volume_24h_usdt, 0) or "0",
                     **prem_fields,
                 )

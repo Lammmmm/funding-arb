@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Funding-Arb · OKX 低敞口套利控制台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=pf-mm-1" />
+  <link rel="stylesheet" href="/static/styles.css?v=scan-rank-1" />
 </head>
 <body>
   <header class="topbar">
@@ -75,7 +75,7 @@
       <div class="panel-header">
         <div>
           <h2 id="scan-title">OKX 实盘公开资金费率</h2>
-          <p class="panel-desc"><span id="scan-method">按综合年化降序，每个币单独使用当前可用额度测算。综合年化 = 预计可加仓位 × 净 APR ÷ 账户有效权益。</span> 净 APR 已扣反套借币成本，未扣交易手续费。</p>
+          <p class="panel-desc"><span id="scan-method">按每天预计净赚降序：资金费取最近一期与过去 24 小时实际中较低的一个，减去借币利息，两项都按历史平均兑现程度打折。手续费只付一次，不计入排名，见「回本」天数。</span> 净 APR 已扣反套借币成本，未扣交易手续费。</p>
         </div>
         <div class="scan-refresh-controls">
           <label><input id="scan-auto-refresh" type="checkbox" checked />每 30 秒自动刷新</label>
@@ -135,13 +135,13 @@
           <thead>
             <tr>
               <th scope="col">标的</th>
-              <th scope="col" class="num" id="scan-yield-heading" title="点击行带入下单，悬停查看预计年收益">综合年化 ↓ / 净 APR</th>
+              <th scope="col" class="num" id="scan-yield-heading" title="点击行带入下单，悬停查看资金费、借币和成本拆分">每 1 万 U 每天净赚 ↓ / 净 APR</th>
               <th scope="col" class="num" title="账户当前可借额度，不等同于平台纯库存；支持借币但可借为 0、不支持与未核实分别展示">借币</th>
               <th scope="col" class="num">当期费率</th>
               <th scope="col" class="num">当前溢价</th>
               <th scope="col" class="num" id="scan-margin-heading" title="按预计加仓后借币与永续档位合计，悬停查看拆分。可加金额为单边估算，不可跨行相加">维持保证金比例</th>
               <th scope="col" class="num">年化明细</th>
-              <th scope="col" class="num" title="24h 成交额单位 M USDT；扫描不估算交易费用，回本测算请查看详情">市场与成本</th>
+              <th scope="col" class="num" title="24h 成交额单位 M USDT；回本 = 进出一次的手续费和滑点 ÷ 每天预计净赚，仅 OKX 扫描估算">市场与成本</th>
               <th scope="col">操作</th>
             </tr>
           </thead>
@@ -1504,6 +1504,6 @@
       </div>
     </form>
   </dialog>
-  <script src="/static/app.js?v=pf-mm-1"></script>
+  <script src="/static/app.js?v=scan-rank-1"></script>
 </body>
 </html>

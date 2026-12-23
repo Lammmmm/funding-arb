@@ -77,6 +77,8 @@
     },
   };
 
+  const SCAN_YIELD_HEADING_OKX = "每 1 万 U 每天净赚 ↓ / 净 APR";
+  const SCAN_METHOD_OKX = "按每天预计净赚降序：资金费取最近一期与过去 24 小时实际中较低的一个，减去借币利息，两项都按历史平均兑现程度打折。手续费只付一次，不计入排名，见「回本」天数。";
   const CAPITAL_STORAGE_KEY = "funding_arb_capital_params_v1";
   const CAPITAL_PRESETS = {
     conservative: {
@@ -397,9 +399,9 @@
     if (scanTitle) {
       scanTitle.textContent = `${label} 实盘公开资金费率`;
       document.getElementById("scan-method").textContent = v === "okx"
-        ? "按综合年化降序，每个币单独使用当前可用额度测算。综合年化 = 预计可加仓位 × 净 APR ÷ 账户有效权益。"
+        ? SCAN_METHOD_OKX
         : "按净 APR 降序。";
-      document.getElementById("scan-yield-heading").textContent = v === "okx" ? "综合年化 ↓ / 净 APR" : "净 APR";
+      document.getElementById("scan-yield-heading").textContent = v === "okx" ? SCAN_YIELD_HEADING_OKX : "净 APR";
       document.getElementById("scan-margin-heading").textContent = v === "okx" ? "维持保证金比例" : "历史溢价";
     }
     syncCollateralFilter();
@@ -3530,9 +3532,26 @@
       <div class="scan-line scan-secondary"><span class="scan-label">分位</span> ${item.premium_7d_percentile != null ? `P${escapeHtml(item.premium_7d_percentile)}` : "--"} ${chart}</div>`;
   }
 
+  function renderScanState(row) {
+    const [cls, text, tip] = {
+      open: ["tag-pos", "可开", "当前额度和保证金都够开一笔"],
+      snipe: ["tag-warn", "需抢", "当前可借不足 100 U，需要等额度放出后抢"],
+      busy: ["tag-info", "任务中", "该币已有任务占用"],
+      unknown: ["tag-info", "未核实", "可借额度或账户状态未核实"],
+      blocked: ["tag-danger", "暂不可开", row.margin_note || "当前不能加仓"],
+    }[row.rank_state] || [];
+    const [note, noteTip] = {
+      spike: ["刚跳升", "只有最近一期费率够付利息，过去 24 小时实际资金费不够，等它站稳再看"],
+      latest_only: ["仅一期", "过去 24 小时资金费没有取到，只按最近一期估算"],
+    }[row.rate_note] || [];
+    return (cls ? ` <span class="tag ${cls}" title="${escapeHtml(tip)}">${text}</span>` : "")
+      + (note ? ` <span class="tag tag-danger" title="${escapeHtml(noteTip)}">${note}</span>` : "");
+  }
+
   function renderScanMargin(row) {
     const rate = row.maintenance_pct;
-    const amount = row.estimated_add_usdt;
+    const room = row.rank_state === "snipe" ? "放出后可加" : "可加";
+    const amount = row.rank_state === "snipe" ? row.room_usdt : row.estimated_add_usdt;
     const detail = [
       rate == null ? "" : `借币 ${row.loan_mm_pct}% + 永续 ${row.swap_mm_pct}%`,
       row.margin_note || "账户或保证金档位未核实",
@@ -3540,7 +3559,7 @@
     ].filter(Boolean).join(" · ");
     return `<div title="${escapeHtml(detail)}">
       <div class="scan-line">${rate == null ? "待核实" : escapeHtml(rate) + "%"}</div>
-      <div class="scan-line scan-secondary">${amount == null ? "暂不可估" : "可加 " + escapeHtml(amount) + " U"}</div>
+      <div class="scan-line scan-secondary">${amount == null ? "暂不可估" : `${room} ${escapeHtml(amount)} U`}</div>
     </div>`;
   }
 
@@ -3548,23 +3567,33 @@
     if (state.venue !== "okx") {
       return `<td data-label="净 APR" class="num scan-net ${netCls}"><strong>${escapeHtml(row.net_apr_pct)}%</strong></td>`;
     }
-    const title = row.annual_income_usdt != null
-      ? `按当前费率估算新增年收益 ${row.annual_income_usdt} USDT，未扣交易手续费`
-      : row.margin_note || "账户未核实，暂按净 APR 展示";
-    return `<td data-label="综合年化 / 净 APR" class="num scan-net" title="${escapeHtml(title)}">
-      <div class="scan-line">${row.combined_apr_pct == null ? "待核实" : `<strong class="${netCls}">${escapeHtml(row.combined_apr_pct)}%</strong>`}</div>
-      <div class="scan-line scan-secondary">净 ${escapeHtml(row.net_apr_pct)}%</div>
+    const net = row.daily_net_bps;
+    const cls = Number(net) > 0 ? "text-pos" : "text-neg";
+    const signed = (v) => `${Number(v) > 0 ? "+" : ""}${v}`;
+    // One basis point of 10,000 USDT is exactly 1 USDT.
+    const title = net == null
+      ? "借币利率未核实，无法估算每天净收益"
+      : [
+        `每 1 万 U 每天约 ${signed(net)} U：资金费 ${signed(row.daily_funding_bps)}，借币 -${row.daily_borrow_bps}`,
+        row.day_funding_apr_pct == null ? "资金费按最近一期估算"
+          : `资金费年化：最近一期 ${row.gross_funding_apr_pct}%，过去 24 小时实际 ${row.day_funding_apr_pct}%，取低的一个`,
+        `进出一次手续费和滑点约 ${row.round_trip_cost_bps} U，只付一次，不计入排名`,
+        "已按历史平均兑现程度打折，未计基差变化，不是收益承诺",
+      ].join("。");
+    return `<td data-label="每 1 万 U 每天净赚 / 净 APR" class="num scan-net" title="${escapeHtml(title)}">
+      <div class="scan-line">${net == null ? "待核实" : `<strong class="${cls}">${escapeHtml(signed(net))} U</strong>`}</div>
+      <div class="scan-line scan-secondary">净 <span class="${netCls}">${escapeHtml(row.net_apr_pct)}%</span></div>
     </td>`;
   }
 
   function renderScanRows(rows) {
     const tbody = document.getElementById("scan-tbody");
     if (state.venue === "okx") {
-      const ranked = !rows?.length || rows.some(row => row.combined_apr_pct != null);
-      document.getElementById("scan-yield-heading").textContent = ranked ? "综合年化 ↓ / 净 APR" : "净 APR ↓";
+      const ranked = !rows?.length || rows.some(row => row.daily_net_bps != null);
+      document.getElementById("scan-yield-heading").textContent = ranked ? SCAN_YIELD_HEADING_OKX : "净 APR ↓";
       document.getElementById("scan-method").textContent = ranked
-        ? "按综合年化降序，每个币单独使用当前可用额度测算。综合年化 = 预计可加仓位 × 净 APR ÷ 账户有效权益。"
-        : "保证金测算数据不足，暂按净 APR 排序。";
+        ? SCAN_METHOD_OKX
+        : "借币利率未核实，暂按净 APR 排序。";
     }
     if (!rows || rows.length === 0) {
       tbody.innerHTML = '<tr><td colspan="9" class="empty-cell">未找到符合筛选条件的套利机会；可切换“全部”查看未核实状态</td></tr>';
@@ -3587,7 +3616,7 @@
             >
               <td data-label="标的" class="scan-instrument">
                 <div class="scan-line"><span class="scan-rank">${escapeHtml(r.rank)}</span> <strong class="mono">${escapeHtml(r.perp_symbol)}</strong></div>
-                <div class="scan-line scan-secondary">${dirTag}${r.direction === "positive" && state.venue === "okx" ? ` <span class="scan-label">抵押</span> ${renderSpotCollateralCell(r)}` : ""}</div>
+                <div class="scan-line scan-secondary">${dirTag}${renderScanState(r)}${r.direction === "positive" && state.venue === "okx" ? ` <span class="scan-label">抵押</span> ${renderSpotCollateralCell(r)}` : ""}</div>
               </td>
               ${renderScanYield(r, netCls)}
               <td data-label="借币" class="num">

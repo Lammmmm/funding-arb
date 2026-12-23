@@ -1,7 +1,13 @@
-"""OKX scanner data adapter. Only public instrument rules survive a refresh."""
+"""OKX scanner data adapter. Only public instrument rules survive a refresh.
+
+Order answers "which coin is worth going after", so it uses the expected net carry
+per day of a multi-day hold. Current borrow quota and margin room only describe what can be done
+about a coin right now: they set its state, never its place among tradable coins.
+"""
 
 import asyncio
 import time
+from dataclasses import dataclass, replace
 from decimal import Decimal
 
 from loguru import logger
@@ -15,9 +21,47 @@ from funding_arb.risk.okx_v2 import ladder
 from funding_arb.risk.scan_margin import ScanEstimate, estimate_addition
 from funding_arb.risk.v2 import Coin, RiskPolicy, Tier, ZERO
 from funding_arb.server.reverse_capacity import _account_after_reservations
+from funding_arb.strategy.funding_analysis import DEFAULT_OKX_FEE_RATES
+from funding_arb.strategy.scan_ranking import ExpectedReturn, expected_return
+from funding_arb.strategy.scanner import MarketOpportunity
 
 D = Decimal
 CASH = (Tier(ZERO, ZERO, ZERO, D(1)),)
+# Below this the pool is only dust, and the position has to come from new releases.
+MIN_READY_BORROW_USDT = D(100)
+
+
+@dataclass(frozen=True, slots=True)
+class ScanRow:
+    item: MarketOpportunity
+    estimate: ScanEstimate
+    expected: ExpectedReturn | None
+    # open: can add now. snipe: needs quota to be released first. busy: a task holds
+    # the coin. unknown: quota or account unverified. blocked: cannot be added.
+    state: str
+    room: Decimal | None = None  # single-leg USDT the account could still carry
+
+    @property
+    def sort_key(self):
+        group = 2 if self.expected is None else 1 if self.state == "blocked" else 0
+        rates = (self.estimate.loan_rate, self.estimate.swap_rate)
+        margin = sum(rates, ZERO) if None not in rates else D("Infinity")
+        return (group, -(self.expected.net_bps if self.expected else ZERO), self.state != "open",
+                margin, -self.item.score.net_apr_pct, self.item.symbol)
+
+
+def _expected(item, rates, spot=None, swap=None, day_funding=None):
+    reverse = item.score.recommended_direction == ArbDirection.NEGATIVE
+    if reverse and not item.borrow_rate_confirmed:
+        return None
+    return expected_return(
+        item.score.gross_funding_apr_pct, item.score.borrow_cost_apr_pct, reverse=reverse,
+        spot_fee_bps=dict(rates.spot_group_taker_bps).get(
+            spot.fee_group_id if spot else "", rates.spot_taker_bps),
+        swap_fee_bps=dict(rates.swap_group_taker_bps).get(
+            swap.fee_group_id if swap else "", rates.swap_taker_bps),
+        day_funding_apr_pct=day_funding,
+    )
 
 
 async def _read(fetch, *args, **kwargs):
@@ -32,6 +76,7 @@ async def _read(fetch, *args, **kwargs):
 class OkxScanMargin:
     def __init__(self):
         self.rules = {}
+        self.day_funding = {}
         self.lock = asyncio.Lock()
 
     async def _rules(self, market, items):
@@ -84,9 +129,41 @@ class OkxScanMargin:
             )
             return {k: v[1] for k, v in self.rules.items()}
 
+    async def _day_funding(self, market, items):
+        """Annualised funding a reverse position received over the past 24 hours, by symbol.
+
+        Only coins whose latest rate covers the borrow are read: the 24h figure can lower
+        a coin's place but never raise it. A failed read is left out, not guessed.
+        """
+        now = time.monotonic()
+        self.day_funding = {k: v for k, v in self.day_funding.items() if now - v[0] < 600}
+        since = now_ms() - 24 * 3600 * 1000
+        sem = asyncio.Semaphore(3)
+
+        async def load(symbol):
+            try:
+                async with sem:
+                    points = await _read(market.get_funding_rate_history, symbol,
+                                         since_ts_ms=since, limit_per_page=24, max_pages=1)
+                if points:
+                    settled = sum((p.realized_rate for p in points), ZERO)
+                    self.day_funding[symbol] = (now, -settled * 365 * 100)
+            except Exception as exc:
+                logger.warning("扫描 24 小时资金费读取失败 {}: {}", symbol, type(exc).__name__)
+
+        wanted = []
+        for item in items:
+            if item.score.recommended_direction == ArbDirection.NEGATIVE and item.symbol not in self.day_funding:
+                latest = _expected(item, DEFAULT_OKX_FEE_RATES)
+                if latest and latest.net_bps > 0:
+                    wanted.append(item.symbol)
+        await asyncio.gather(*(load(s) for s in wanted))
+        return {k: v[1] for k, v in self.day_funding.items()}
+
     async def rank(self, items, market, account, context):
         if not items:
             return []
+        day = await self._day_funding(market, items)
         try:
             rules = await self._rules(market, items)
             # Sample after the potentially slow cold tier load, never cache account sizes.
@@ -105,9 +182,15 @@ class OkxScanMargin:
             fee = max(rates.spot_taker_bps, rates.swap_taker_bps, ZERO) / 10000
         except Exception as exc:
             logger.warning("扫描保证金测算不可用: {}", type(exc).__name__)
-            return [(r, ScanEstimate(note="账户或档位未核实，暂按净 APR 展示")) for r in items]
+            # Return does not depend on the account, except for its fee tier.
+            return sorted(
+                (ScanRow(r, ScanEstimate(note="账户或档位未核实，手续费按普通用户费率估算"),
+                         _expected(r, DEFAULT_OKX_FEE_RATES, day_funding=day.get(r.symbol)), "unknown") for r in items),
+                key=lambda row: row.sort_key,
+            )
 
         def estimate(item):
+            """Return the size estimate, the row state and the account's remaining room."""
             base = item.base_ccy
             reverse = item.score.recommended_direction == ArbDirection.NEGATIVE
             spot, swap, tiers = rules["swap", base]
@@ -119,18 +202,20 @@ class OkxScanMargin:
             perp = position.position_base if position else ZERO
             if ((position and position.margin_mode != "cross") or (reverse and (perp < 0 or held > 0))
                     or (not reverse and (perp > 0 or debt or held < 0))):
-                return ScanEstimate(note="已有反向或逐仓持仓，不按新增仓位估算")
+                return ScanEstimate(note="已有反向或逐仓持仓，不按新增仓位估算"), "blocked", None
             if not item.premium or not item.premium.spot_price or not item.premium.perp_price:
-                return ScanEstimate(note="缺少双腿价格")
+                return ScanEstimate(note="缺少双腿价格"), "blocked", None
             px = item.premium.spot_price * fx
             mark = (position.mark_price if position else item.premium.perp_price) * fx
             discounts = item.collateral_tiers if item.spot_collateral_eligible else ((D("Infinity"), ZERO),)
             # This is a tier-based comparison, not a preview of a specific leverage setting.
             coin = Coin(base, held, debt, perp, px, mark, discounts, loans, tiers,
                         tiers[0].max_leverage, loans[0].max_leverage, fee)
-            blocked = ""
+            blocked, state = "", "blocked"
             if base in busy:
-                blocked = "任务占用中"
+                blocked, state = "任务占用中", "busy"
+            elif reverse and item.borrow_supported is False:
+                blocked = "不支持借币"
             elif reverse and not item.borrow_rate_confirmed:
                 blocked = "借币成本未核实"
             elif reverse and not profile.auto_loan:
@@ -145,19 +230,34 @@ class OkxScanMargin:
                 usdt = balances.get("USDT")
                 cash = usdt.available_balance_base if usdt else None
                 limit = max(ZERO, cash / (item.premium.spot_price * (1 + fee))) if cash is not None else None
-            return estimate_addition(
-                coin, health, policy, reverse=reverse, fx=fx, step=paired_order_increment(spot, swap),
-                minimum=max(spot.min_size, exchange_size_to_base_qty(swap.min_size, swap)),
-                limit=limit, net_apr=item.score.net_apr_pct, blocked=blocked,
-            )
+
+            def addition(quota):
+                return estimate_addition(
+                    coin, health, policy, reverse=reverse, fx=fx, step=paired_order_increment(spot, swap),
+                    minimum=max(spot.min_size, exchange_size_to_base_qty(swap.min_size, swap)),
+                    limit=quota, net_apr=item.score.net_apr_pct, blocked=blocked,
+                )
+
+            result = addition(limit)
+            if blocked:
+                return result, state, None
+            if limit is None:
+                return result, "unknown", None
+            if reverse and limit * item.premium.spot_price < MIN_READY_BORROW_USDT:
+                # Size the release that sniping waits for, as if quota were not the limit.
+                room = addition(tiers[-1].end).amount
+                if room:
+                    return result, "snipe", room
+                return replace(result, note="保证金或档位不足，额度放出也开不了一笔"), "blocked", room
+            return result, "open" if result.amount else "blocked", result.amount
 
         rows = []
         for item in items:
             try:
-                result = estimate(item)
+                result, state, room = estimate(item)
             except (KeyError, ValueError, ArithmeticError, TypeError):
-                result = ScanEstimate(note="缺少有效交易规则或档位")
-            rows.append((item, result))
-        return sorted(rows, key=lambda r: (
-            r[1].income is None, -(r[1].income or ZERO), -r[0].score.net_apr_pct, r[0].symbol,
-        ))
+                result, state, room = ScanEstimate(note="缺少有效交易规则或档位"), "blocked", None
+            spot, swap, _ = rules.get(("swap", item.base_ccy), (None, None, None))
+            rows.append(ScanRow(item, result, _expected(item, rates, spot, swap, day.get(item.symbol)),
+                                state, room))
+        return sorted(rows, key=lambda row: row.sort_key)

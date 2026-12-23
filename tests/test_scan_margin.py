@@ -1,4 +1,4 @@
-"""Opportunity ranking must size every candidate before taking the first page."""
+"""Opportunity ranking must evaluate every candidate before taking the first page."""
 from dataclasses import replace
 from decimal import Decimal as D
 from types import SimpleNamespace
@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from funding_arb.core.enums import InstrumentType, VenueId
-from funding_arb.core.types import AccountHealth, BorrowRateSnapshot, FundingSnapshot, now_ms
+from funding_arb.core.types import AccountFeeRates, AccountHealth, FundingHistoryPoint, BorrowRateSnapshot, FundingSnapshot, now_ms
 from funding_arb.risk.scan_margin import estimate_addition
 from funding_arb.risk.v2 import Coin, RiskPolicy, Tier
 from funding_arb.server.portfolio import VenuePortfolioService
@@ -53,7 +53,7 @@ def test_cash_spot_has_no_borrow_leg_but_discounts_reduce_capacity():
 
 
 @pytest.mark.asyncio
-async def test_lower_apr_wins_before_top_one_with_real_scanner_and_rule_cache():
+async def test_return_decides_the_first_page_and_quota_only_sets_the_state():
     symbols = ["EXPENSIVE", "CHEAP", "EMPTY", "MISSING"]
     gateway = SimpleNamespace()
     gateway.list_usdt_swap_markets = AsyncMock(return_value=[
@@ -76,10 +76,18 @@ async def test_lower_apr_wins_before_top_one_with_real_scanner_and_rule_cache():
     gateway.get_account_health_and_balances = AsyncMock(return_value=(replace(HEALTH, ts_ms=now_ms()), {}))
     gateway.get_all_swap_positions = AsyncMock(return_value=[])
     gateway.get_usdt_usd_rate = AsyncMock(return_value=D(1))
-    gateway.get_account_trade_fee_rates = AsyncMock(return_value=SimpleNamespace(
-        source="account", spot_taker_bps=D(0), swap_taker_bps=D(0)))
+    gateway.get_account_trade_fee_rates = AsyncMock(return_value=AccountFeeRates(D(0), D(0), D(0), D(0), source="account"))
     gateway.get_account_config = AsyncMock(return_value=SimpleNamespace(
         acct_lv="3", pos_mode="net_mode", auto_loan=True, is_restricted=False, risk_state_at_risk=False))
+
+    settled = {s+"-USDT-SWAP": D("-.0005") for s in symbols}
+
+    async def history(symbol, *, since_ts_ms, limit_per_page, max_pages):
+        if symbol not in settled:
+            raise RuntimeError("no history")
+        return [FundingHistoryPoint(symbol, settled[symbol], settled[symbol], since_ts_ms + n) for n in (1, 2, 3)]
+
+    gateway.get_funding_rate_history = AsyncMock(side_effect=history)
 
     async def get(path, params, auth):
         assert not auth
@@ -105,12 +113,59 @@ async def test_lower_apr_wins_before_top_one_with_real_scanner_and_rule_cache():
     service._scan_margin = OkxScanMargin()
     context = AsyncMock(return_value={})
     first = await service.scan_opportunities(top=1, margin_context=context, borrow_filter="supported")
-    assert first[0].base_ccy == "CHEAP" and first[0].rank == 1
-    assert first[0].estimated_add_usdt == "2500.00" and first[0].maintenance_pct == "4.00"
+    # EXPENSIVE uses 4.5x the margin of CHEAP but still nets more per unit traded.
+    assert first[0].base_ccy == "EXPENSIVE" and first[0].rank == 1
+    assert first[0].estimated_add_usdt == "554.00" and first[0].maintenance_pct == "18.00"
     reads = gateway.http.get.await_count
     rows = await service.scan_opportunities(top=4, margin_context=context, borrow_filter="supported")
     assert gateway.http.get.await_count == reads and gateway.get_account_health_and_balances.await_count == 2
-    assert [r.base_ccy for r in rows] == ["CHEAP", "EXPENSIVE", "EMPTY", "MISSING"]
-    assert rows[1].maintenance_pct == "18.00" and rows[1].estimated_add_usdt == "554.00"
-    assert rows[2].combined_apr_pct == "0.000" and rows[3].combined_apr_pct is None
+    # An empty or unverified pool ties on return and must stay ahead of a weaker coin.
+    by = {r.base_ccy: r for r in rows}
+    assert rows[-1].base_ccy == "CHEAP" and {r.base_ccy for r in rows[:3]} == {"EXPENSIVE", "EMPTY", "MISSING"}
+    assert {k: r.rank_state for k, r in by.items()} == {
+        "EXPENSIVE": "open", "CHEAP": "open", "EMPTY": "snipe", "MISSING": "unknown"}
+    assert by["CHEAP"].maintenance_pct == "4.00" and by["CHEAP"].estimated_add_usdt == "2500.00"
+    assert by["EMPTY"].estimated_add_usdt == "0.00" and by["EMPTY"].room_usdt == "2500.00"
+    assert by["MISSING"].estimated_add_usdt is None and by["MISSING"].room_usdt is None
+    for r in rows:
+        funding, borrow, net = (D(getattr(r, f"daily_{k}_bps")) for k in ("funding", "borrow", "net"))
+        assert abs(funding - borrow - net) <= D(".2")
+        assert D(r.breakeven_days) > 0 and r.round_trip_cost_bps == "5.0" and r.rate_note is None
+    assert gateway.get_funding_rate_history.await_count == 4  # cached across both scans
     assert rows[0].premium_pct == "0.0000"
+
+    # Busy coins keep their place; unusable ones drop below every tradable coin.
+    context.return_value = {"busy_symbols": {"EXPENSIVE"}}
+    rows = await service.scan_opportunities(top=4, margin_context=context, borrow_filter="supported")
+    assert {r.base_ccy: r.rank_state for r in rows}["EXPENSIVE"] == "busy" and rows[-1].base_ccy == "CHEAP"
+    context.return_value = {}
+    gateway.get_account_config.return_value.is_restricted = True
+    rows = await service.scan_opportunities(top=4, margin_context=context, borrow_filter="supported")
+    assert {r.rank_state for r in rows} == {"blocked"}
+    gateway.get_account_config.return_value.is_restricted = False
+
+    # A missing borrow rate must not look like free debt.
+    gateway.get_all_borrow_rates.return_value = {
+        s: BorrowRateSnapshot(VenueId.OKX, s, D("0.000001"), D(50000)) for s in symbols if s != "EXPENSIVE"}
+    rows = await service.scan_opportunities(top=4, margin_context=context, borrow_filter="supported")
+    assert rows[-1].base_ccy == "EXPENSIVE" and rows[-1].daily_net_bps is None
+
+    # Without the account the order survives and nothing is reported as ready.
+    gateway.get_account_health_and_balances.side_effect = RuntimeError("down")
+    rows = await service.scan_opportunities(top=4, margin_context=context, borrow_filter="supported")
+    assert {r.rank_state for r in rows} == {"unknown"} and all(r.estimated_add_usdt is None for r in rows)
+    assert [r.base_ccy for r in rows[-2:]] == ["CHEAP", "EXPENSIVE"]
+
+    # A coin whose rate only just spiked falls behind one that kept paying, and a
+    # missing history is flagged instead of being taken as confirmation.
+    gateway.get_account_health_and_balances.side_effect = None
+    gateway.get_all_borrow_rates.return_value = {
+        s: BorrowRateSnapshot(VenueId.OKX, s, D("0.00001"), D(50000)) for s in symbols}
+    service._scan_margin = OkxScanMargin()
+    settled["EXPENSIVE-USDT-SWAP"] = D("-.00001")
+    del settled["CHEAP-USDT-SWAP"]
+    rows = await service.scan_opportunities(top=4, margin_context=context, borrow_filter="supported")
+    by = {r.base_ccy: r for r in rows}
+    assert rows[-1].base_ccy == "EXPENSIVE" and by["EXPENSIVE"].rate_note == "spike"
+    assert D(by["EXPENSIVE"].daily_net_bps) < 0 and by["EXPENSIVE"].breakeven_days is None
+    assert by["CHEAP"].rate_note == "latest_only" and by["CHEAP"].day_funding_apr_pct is None
