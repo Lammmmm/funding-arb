@@ -11,7 +11,7 @@ from funding_arb.core.types import AccountFeeRates, AccountHealth, FundingHistor
 from funding_arb.risk.scan_margin import estimate_addition
 from funding_arb.risk.v2 import Coin, RiskPolicy, Tier
 from funding_arb.server.portfolio import VenuePortfolioService
-from funding_arb.server.scan_margin import OkxScanMargin
+from funding_arb.server.scan_margin import OkxScanMargin, PlanLimits
 
 HEALTH = AccountHealth(VenueId.OKX, D(1000), D(900), D(100), D(10),
                        adjusted_equity_usd=D(1000), initial_margin_usd=D(100))
@@ -62,7 +62,7 @@ def test_cash_spot_stops_at_the_last_collateral_tier_instead_of_failing():
 
 
 @pytest.mark.asyncio
-async def test_return_decides_the_first_page_and_quota_only_sets_the_state():
+async def test_return_decides_the_first_page_and_quota_only_sets_the_state(monkeypatch):
     symbols = ["EXPENSIVE", "CHEAP", "EMPTY", "MISSING"]
     gateway = SimpleNamespace()
     gateway.list_usdt_swap_markets = AsyncMock(return_value=[
@@ -142,6 +142,30 @@ async def test_return_decides_the_first_page_and_quota_only_sets_the_state():
         assert D(r.breakeven_days) > 0 and r.round_trip_cost_bps == "5.0" and r.rate_note is None
     assert gateway.get_funding_rate_history.await_count == 4  # cached across both scans
     assert rows[0].premium_pct == "0.0000"
+
+    # Only EXPENSIVE covers its fees after the usual fade. A 1,000 USD account earns too
+    # little from it to justify the margin, which the page says instead of a wrong reason.
+    assert by["EXPENSIVE"].plan_add_usdt is None and "赚不到什么" in by["EXPENSIVE"].plan_note
+    monkeypatch.setattr("funding_arb.risk.tier_plan.MARGIN_CHARGE", D(0))
+    rows = await service.scan_opportunities(top=4, margin_context=context, borrow_filter="supported")
+    by = {r.base_ccy: r for r in rows}
+    top = by["EXPENSIVE"]
+    assert top.plan_step == 1 and D(top.plan_mm_pct) >= 600 and top.plan_note == ""
+    assert D(top.plan_add_usdt) < D(top.estimated_add_usdt) and D(top.trade_profit_bps) > 0
+    assert abs(D(top.plan_profit_usdt) - D(top.plan_add_usdt) * D(top.trade_profit_bps) / 10000) < D(".05")
+    assert (top.loan_tier, top.loan_tiers, top.tier_pct, top.tier_room_usdt) == (1, 1, "18.00", "10000.00")
+    assert D(by["CHEAP"].trade_profit_bps) < 0 and "不够付" in by["CHEAP"].plan_note
+    assert "抢到额度" in by["EMPTY"].plan_note and "未核实" in by["MISSING"].plan_note
+    assert all(r.plan_add_usdt is None for r in rows if r is not top)
+    limits = PlanLimits(D(5), None)
+    loose = await service.scan_opportunities(top=4, margin_context=context, borrow_filter="supported", plan_limits=limits)
+    assert D(loose[0].plan_add_usdt) > D(top.plan_add_usdt) and D(loose[0].plan_mm_pct) >= 500
+    limits = PlanLimits(D(6), D(1000))  # 18% margin may use a quarter of the cap
+    small = await service.scan_opportunities(top=4, margin_context=context, borrow_filter="supported", plan_limits=limits)
+    assert D(small[0].plan_add_usdt) <= 250
+    limits = PlanLimits(D(20), None)
+    none = await service.scan_opportunities(top=4, margin_context=context, borrow_filter="supported", plan_limits=limits)
+    assert none[0].plan_add_usdt is None and "规划线 2000%" in none[0].plan_note
 
     # Busy coins keep their place; unusable ones drop below every tradable coin.
     context.return_value = {"busy_symbols": {"EXPENSIVE"}}

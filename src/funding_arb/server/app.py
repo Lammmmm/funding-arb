@@ -94,6 +94,7 @@ from funding_arb.server.portfolio import OkxPortfolioService, VenuePortfolioServ
 from funding_arb.server.premium_watch import PremiumCloseWatcher
 from funding_arb.server.risk_monitor import AccountRiskMonitor
 from funding_arb.server.reporting import collect_daily_report
+from funding_arb.server.scan_margin import PlanLimits
 from funding_arb.server.schemas import (
     AccountCapitalMonitorResponse,
     CleanupRequest,
@@ -1745,6 +1746,8 @@ def create_app(
         top: int = Query(default=15, ge=1, le=100),
         min_volume: str = Query(default="1000000"),
         margin_rank: bool = Query(default=False),
+        plan_mm_pct: Decimal = Query(default=Decimal("600"), ge=100, le=100000),
+        plan_coin_cap: Decimal = Query(default=Decimal("10000"), ge=0),
         direction: str = Query(default="all"),
         holding_days: str = Query(default="7"),
         only_borrowable: bool = Query(default=False),
@@ -1800,6 +1803,7 @@ def create_app(
         try:
             return await rt.portfolio.scan_opportunities(
                 margin_context=scan_context if margin_rank and rt.venue == VenueId.OKX else None,
+                plan_limits=PlanLimits(plan_mm_pct / 100, plan_coin_cap or None),
                 top=top,
                 min_volume=min_vol_dec,
                 direction=dir_norm,

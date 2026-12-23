@@ -2015,6 +2015,10 @@ a:focus-visible, button:focus-visible, summary:focus-visible, [tabindex="-1"]:fo
 #scan-form label { flex: 1 1 0; min-width: 0; gap: 3px; white-space: nowrap; }
 #scan-form input, #scan-form select { width: 100%; min-width: 0; height: 30px; padding: 4px 6px; }
 #scan-form .btn { flex: 0 0 auto; height: 30px; white-space: nowrap; }
+#scan-public .scan-plan { margin-bottom: 8px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; line-height: 20px; }
+.scan-plan .scan-plan-step { white-space: nowrap; }
+.scan-plan .scan-label { color: var(--text-muted); font-size: 12px; }
+.scan-plan .scan-plan-total { margin-left: 12px; color: var(--text-muted); }
 #scan-public .scan-results {
   margin-top: 0;
   max-height: var(--scan-results-height, calc(100dvh - 360px));

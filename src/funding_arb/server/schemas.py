@@ -677,7 +677,23 @@ class CloseDraftResponse(BaseModel):
     preview: TaskPreviewResponse
 
 
-class ScanOpportunityResponse(BaseModel):
+class MarginTierFields(BaseModel):
+    # Margin tiers of the current position: tier in use and tier count per leg, the single-leg
+    # USDT that still fits before a leg moves up, and what that step does to the whole pair.
+    loan_tier: int | None = None
+    loan_tiers: int | None = None
+    swap_tier: int | None = None
+    swap_tiers: int | None = None
+    tier_pct: str | None = None
+    tier_room_usdt: str | None = None
+    tier_next_pct: str | None = None
+    tier_jump_usd: str | None = None
+    tier_cut_usdt: str | None = None
+    tier_cut_pct: str | None = None
+    tier_cut_freed_usd: str | None = None
+
+
+class ScanOpportunityResponse(MarginTierFields):
     maintenance_pct: str | None = None
     loan_mm_pct: str | None = None
     swap_mm_pct: str | None = None
@@ -696,6 +712,19 @@ class ScanOpportunityResponse(BaseModel):
     day_funding_apr_pct: str | None = None
     rate_note: Literal["spike", "latest_only", "default"] | None = None
     held: bool = False  # listed regardless of volume and of the requested row count
+    # One plan across all listed coins on a shared margin budget. The ratio is cumulative: the
+    # account after this step and every earlier one. trade_* is the historical average result of
+    # one whole trade per 10,000 of single-leg notional, and plan_profit_usdt applies it.
+    trade_carry_bps: str | None = None
+    trade_basis_bps: str | None = None
+    trade_profit_bps: str | None = None
+    plan_step: int | None = None
+    plan_add_usdt: str | None = None
+    plan_margin_usd: str | None = None
+    plan_rate_pct: str | None = None
+    plan_mm_pct: str | None = None
+    plan_profit_usdt: str | None = None
+    plan_note: str = ""
     rank: int
     perp_symbol: str
     spot_symbol: str
@@ -741,7 +770,7 @@ class ScanOpportunityResponse(BaseModel):
     basis_pnl_note: str = ""
 
 
-class PortfolioPairResponse(BaseModel):
+class PortfolioPairResponse(MarginTierFields):
     maintenance_pct: str | None = None
     loan_mm_pct: str | None = None
     swap_mm_pct: str | None = None

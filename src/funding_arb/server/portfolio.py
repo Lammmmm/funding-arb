@@ -70,7 +70,8 @@ from funding_arb.risk.capital import (
     validate_capital_sizing_params,
 )
 from funding_arb.server.reverse_capacity import OkxReverseCapacity
-from funding_arb.server.scan_margin import OkxScanMargin
+from funding_arb.server.position_margin import tier_fields
+from funding_arb.server.scan_margin import OkxScanMargin, PlanLimits
 from funding_arb.server.schemas import (
     AccountCapitalMonitorResponse,
     AccountHealthResponse,
@@ -1488,6 +1489,7 @@ class VenuePortfolioService:
         positive_collateral: str = "all",
         borrow_filter: str = "all",
         margin_context=None,
+        plan_limits: PlanLimits = PlanLimits(),
     ) -> list[ScanOpportunityResponse]:
         gw = await self._get_market_gateway()
         want_borrow_check = bool(
@@ -1526,15 +1528,22 @@ class VenuePortfolioService:
 
         results: list[ScanOpportunityResponse] = []
         if rank_margin:
-            ranked = await self._scan_margin.rank(items, gw, auth_gw, margin_context)
+            ranked = await self._scan_margin.rank(items, gw, auth_gw, margin_context, plan_limits)
         else:
             ranked = [None] * len(items)
         for idx, (row, item) in enumerate(zip(ranked, items), start=1):
-            if idx > top and (row is None or row.item.symbol not in held):
+            # A plan is only readable with every coin it adds to on the page.
+            if idx > top and (row is None or (row.item.symbol not in held and not row.addition)):
                 continue
-            estimate = expected = None
+            estimate = expected = step = outlook = None
+            tiers = {}
             if row is not None:
-                item, estimate, expected = row.item, row.estimate, row.expected
+                item, estimate, expected, step = row.item, row.estimate, row.expected, row.addition
+                outlook = row.outlook
+                if row.tier:
+                    tiers = tier_fields(
+                        row.tier, row.unit_usdt,
+                        reverse=item.score.recommended_direction == ArbDirection.NEGATIVE)
             rate_pct = item.funding_rate * _PCT_MULTIPLIER
             pred_pct = (
                 item.predicted_rate * _PCT_MULTIPLIER if item.predicted_rate is not None else None
@@ -1562,6 +1571,17 @@ class VenuePortfolioService:
                     day_funding_apr_pct=quantize_str(expected.day_funding_apr_pct) if expected else None,
                     rate_note=expected.rate_note if expected else None,
                     held=item.symbol in held,
+                    trade_carry_bps=quantize_str(outlook.carry_bps, 1) if outlook else None,
+                    trade_basis_bps=quantize_str(outlook.basis_bps, 1) if outlook else None,
+                    trade_profit_bps=quantize_str(outlook.profit_bps, 1) if outlook else None,
+                    plan_step=step.order if step else None,
+                    plan_add_usdt=quantize_str(step.amount) if step else None,
+                    plan_margin_usd=quantize_str(step.margin_usd) if step else None,
+                    plan_rate_pct=quantize_str(step.rate * 100) if step else None,
+                    plan_mm_pct=quantize_str(step.mm * 100) if step else None,
+                    plan_profit_usdt=quantize_str(step.profit) if step else None,
+                    plan_note=row.plan_note if row else "",
+                    **tiers,
                     perp_symbol=item.symbol,
                     spot_symbol=format_spot_symbol(self.venue, item.base_ccy),
                     base_ccy=item.base_ccy,

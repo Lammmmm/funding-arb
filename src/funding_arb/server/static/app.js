@@ -78,7 +78,7 @@
   };
 
   const SCAN_YIELD_HEADING_OKX = "每 1 万 U 每天净赚 ↓ / 净 APR";
-  const SCAN_METHOD_OKX = "按当前费率每天净赚降序：资金费取最近一期与过去 24 小时实际中较低的一个，减去借币利息。费率会变，历史上反套拿 3 天平均兑现约六成、7 天约三成半。手续费只付一次，不计入排名，见「回本」天数。默认费率的正套排在最后，已持仓的币始终显示。";
+  const SCAN_METHOD_OKX = "按当前费率每天净赚降序：资金费取最近一期与过去 24 小时实际中较低的一个，减去借币利息。费率通常几天内回落，历史上当时就借得到的币，做一笔平均只赚到约 1.3 天的当前费率。手续费只付一次，不计入排名，见「回本」天数。默认费率的正套排在最后，已持仓的币始终显示。";
   const CAPITAL_STORAGE_KEY = "funding_arb_capital_params_v1";
   const CAPITAL_PRESETS = {
     conservative: {
@@ -402,7 +402,7 @@
         ? SCAN_METHOD_OKX
         : "按净 APR 降序。";
       document.getElementById("scan-yield-heading").textContent = v === "okx" ? SCAN_YIELD_HEADING_OKX : "净 APR";
-      document.getElementById("scan-margin-heading").textContent = v === "okx" ? "维持保证金比例" : "历史溢价";
+      document.getElementById("scan-margin-heading").textContent = v === "okx" ? "梯度与建议" : "历史溢价";
     }
     syncCollateralFilter();
     document.getElementById("portfolio-table").classList.toggle("pf-no-margin", v !== "okx");
@@ -1291,6 +1291,8 @@
     const okx = state.venue === "okx";
     const missing = "待核实";
     const pct = value => value == null ? missing : escapeHtml(value) + "%";
+    const tier = tierSummary(p);
+    const tierNo = (no) => no == null ? "" : `<small>第 ${escapeHtml(no)} 档</small> `;
 
     return `<div class="pf-detail-grid">
       ${group("仓位",
@@ -1310,7 +1312,10 @@
         scope === "partial" && p.basis_coverage_pct != null && item("成本已核实", `<span class="text-warn">${escapeHtml(p.basis_coverage_pct)}%</span>`, p.basis_pnl_note || ""),
         recovering && `<div class="pf-detail-note">${p.direction === "negative" ? "贴水" : "升水"}扩大浮亏 · 待费率收敛可回血</div>`)}
       ${okx ? group("维持保证金",
-        item("借币 / 永续档位", `${pct(p.loan_mm_pct)} / ${pct(p.swap_mm_pct)}`, "按当前实际持仓所在档位计算"),
+        item("借币 / 永续档位", `${tierNo(p.loan_tier)}${pct(p.loan_mm_pct)} / ${tierNo(p.swap_tier)}${pct(p.swap_mm_pct)}`, tier?.legs || "按当前实际持仓所在档位计算"),
+        tier && item("本档还能加", `${tier.room} U`, "单边金额。超过后整仓按下一档计算保证金"),
+        tier && !tier.last && item("再加会升到", `${pct(p.tier_next_pct)} · 多占 ${wholeUnits(p.tier_jump_usd)} USD`, "仅升档本身多占的维持保证金，不含新加的仓位"),
+        p.tier_cut_usdt != null && item("减仓可降到", `${pct(p.tier_cut_pct)} · 减 ${wholeUnits(p.tier_cut_usdt)} U 释放 ${wholeUnits(p.tier_cut_freed_usd)} USD`, "减掉这么多后整仓降一档"),
         item("占账户总额", pct(p.maintenance_share_pct), "占账户全部维持保证金的比例"),
         item("全平后 MM 变化", gain == null ? (p.close_mm_unbounded ? "无剩余占用" : missing)
           : `<span class="${aoSignedClass(gain)}">${Number(gain) > 0 ? "+" : ""}${escapeHtml(gain)} 个百分点</span>`, p.margin_note || "")) : ""}
@@ -2920,9 +2925,12 @@
     if (state.venue !== "okx") return "";
     const pct = value => value == null ? "待核实" : escapeHtml(value) + "%";
     const after = p.close_mm_unbounded ? "∞" : pct(p.close_mm_pct);
-    return `<td class="num pf-margin" data-label="保证金" title="${escapeHtml(p.margin_note || "账户或保证金档位未核实")}">
+    const tier = tierSummary(p);
+    const step = !tier ? "" : `<div class="pf-sub">${tier.last ? "已到最高档" : `余 ${tier.room} U 升 ${pct(p.tier_next_pct)}`}</div>`;
+    const title = [tier?.detail, p.margin_note || "账户或保证金档位未核实"].filter(Boolean).join("\n");
+    return `<td class="num pf-margin" data-label="保证金" title="${escapeHtml(title)}">
       <div class="pf-main"><strong>${p.maintenance_usd == null ? "待核实" : escapeHtml(p.maintenance_usd)}</strong><span class="pf-aside">${pct(p.maintenance_pct)}</span></div>
-      <div class="pf-sub">平后 MM ${after}</div></td>`;
+      ${step}<div class="pf-sub">平后 MM ${after}</div></td>`;
   }
 
   // Rows follow the global choice unless the user toggled that pair individually.
@@ -3568,19 +3576,72 @@
       + (note ? ` <span class="tag ${row.rate_note === "default" ? "tag-info" : "tag-danger"}" title="${escapeHtml(noteTip)}">${note}</span>` : "");
   }
 
+  const wholeUnits = (value) => Math.round(Number(value)).toLocaleString("en-US");
+
+  // Tier in use on each leg, what still fits, and what the next step costs the whole pair.
+  function tierSummary(row) {
+    if (row.tier_pct == null) return null;
+    const leg = (name, no, count) => no == null ? "" : `${name}第 ${no}/${count} 档`;
+    const legs = [leg("借币", row.loan_tier, row.loan_tiers), leg("永续", row.swap_tier, row.swap_tiers)]
+      .filter(Boolean).join("，");
+    const last = row.tier_next_pct == null;
+    const next = last ? "已是最高一档，不能再加"
+      : `再加就整仓升到 ${row.tier_next_pct}%，仅升档就多占 ${wholeUnits(row.tier_jump_usd)} USD 保证金`;
+    const cut = row.tier_cut_usdt == null ? ""
+      : `减 ${wholeUnits(row.tier_cut_usdt)} U 可降到 ${row.tier_cut_pct}%，释放 ${wholeUnits(row.tier_cut_freed_usd)} USD 保证金`;
+    return { legs, last, room: wholeUnits(row.tier_room_usdt),
+      detail: `${legs}，合计 ${row.tier_pct}%。本档还能加 ${wholeUnits(row.tier_room_usdt)} U，${next}。${cut ? cut + "。" : ""}` };
+  }
+
   function renderScanMargin(row) {
-    const rate = row.maintenance_pct;
-    const room = row.rank_state === "snipe" ? "放出后可加" : "可加";
-    const amount = row.rank_state === "snipe" ? row.room_usdt : row.estimated_add_usdt;
+    const tier = tierSummary(row);
+    const snipe = row.rank_state === "snipe";
+    const most = snipe ? row.room_usdt : row.estimated_add_usdt;
+    const planned = row.plan_add_usdt != null;
     const detail = [
-      rate == null ? "" : `借币 ${row.loan_mm_pct}% + 永续 ${row.swap_mm_pct}%`,
-      row.margin_note || "账户或保证金档位未核实",
-      "按各档初始保证金和维持保证金估算单边金额，未计盘口、滑点及实际杠杆限制。各行不可相加。",
-    ].filter(Boolean).join(" · ");
+      planned ? `规划第 ${row.plan_step} 步：加 ${wholeUnits(row.plan_add_usdt)} U，档位变为 ${row.plan_rate_pct}%，多占 ${wholeUnits(row.plan_margin_usd)} USD 保证金。`
+        : row.plan_note ? `规划不加：${row.plan_note}。` : "",
+      row.trade_profit_bps == null ? "" : `历史平均每 1 万 U 做一笔：资金费 ${row.trade_carry_bps} U，基差 ${row.trade_basis_bps} U，扣成本后 ${row.trade_profit_bps} U。`,
+      tier?.detail,
+      most == null ? row.margin_note || "账户或保证金档位未核实"
+        : `只加这一个币时，${snipe ? "额度放出后" : ""}最多可加 ${wholeUnits(most)} U（${row.margin_note}），档位会到 ${row.maintenance_pct}%。`,
+      "按公布档位估算单边金额，未计盘口、滑点和实际杠杆限制。",
+    ].filter(Boolean).join("\n");
+    if (!tier && !planned && !row.plan_note) {
+      // No tier data, e.g. the server has not been restarted onto this version yet.
+      return `<div title="${escapeHtml(detail)}">
+        <div class="scan-line">${row.maintenance_pct == null ? "待核实" : escapeHtml(row.maintenance_pct) + "%"}</div>
+        <div class="scan-line scan-secondary">${most == null ? "暂不可估" : `${snipe ? "放出后可加" : "可加"} ${escapeHtml(most)} U`}</div>
+      </div>`;
+    }
+    const action = planned ? `<strong class="text-pos">加 ${wholeUnits(row.plan_add_usdt)} U</strong>`
+      : row.plan_note ? '<span class="text-muted">不加</span>' : '<span class="text-muted">待核实</span>';
+    const next = !tier ? "" : tier.last ? "已到最高档"
+      : `再加升到 ${escapeHtml(row.tier_next_pct)}%`;
     return `<div title="${escapeHtml(detail)}">
-      <div class="scan-line">${rate == null ? "待核实" : escapeHtml(rate) + "%"}</div>
-      <div class="scan-line scan-secondary">${amount == null ? "暂不可估" : `${room} ${escapeHtml(amount)} U`}</div>
+      <div class="scan-line">${action}</div>
+      <div class="scan-line scan-secondary">${tier ? `${escapeHtml(row.tier_pct)}% <span class="scan-label">本档余</span> ${tier.room} U` : "档位待核实"}</div>
+      <div class="scan-line scan-label">${next}</div>
     </div>`;
+  }
+
+  function renderScanPlan(rows) {
+    const box = document.getElementById("scan-plan");
+    const known = state.venue === "okx" && rows?.some(r => r.plan_add_usdt != null || r.plan_note);
+    box.classList.toggle("hidden", !known);
+    if (!known) return;
+    const steps = rows.filter(r => r.plan_step != null).sort((a, b) => a.plan_step - b.plan_step);
+    if (!steps.length) {
+      box.innerHTML = "<strong>建议加仓</strong> 现在没有值得加的币。悬停「梯度与建议」列可看每个币的原因。";
+      return;
+    }
+    const total = (key) => steps.reduce((sum, r) => sum + Number(r[key]), 0);
+    const daily = steps.reduce((sum, r) => sum + Number(r.plan_add_usdt) * Number(r.daily_net_bps) / 1e4, 0);
+    box.innerHTML = "<strong>建议加仓</strong> " + steps.map(r =>
+      `<span class="scan-plan-step">${escapeHtml(r.base_ccy)} <strong class="text-pos">${wholeUnits(r.plan_add_usdt)} U</strong>`
+      + ` <span class="scan-label">加后 MM ${wholeUnits(r.plan_mm_pct)}%</span></span>`).join(" → ")
+      + `<span class="scan-plan-total" title="每天净赚按当前费率计算，费率通常几天内回落。历史平均一笔约赚到 1.3 天的当前费率（难借的币 2.9 天），加上贴水回归，再扣进出手续费和滑点">`
+      + `按当前费率每天约 +${daily.toFixed(1)} U，历史平均扣成本后整笔约 +${total("plan_profit_usdt").toFixed(0)} U</span>`;
   }
 
   function renderScanYield(row, netCls) {
@@ -3608,6 +3669,7 @@
 
   function renderScanRows(rows) {
     const tbody = document.getElementById("scan-tbody");
+    renderScanPlan(rows);
     if (state.venue === "okx") {
       const ranked = !rows?.length || rows.some(row => row.daily_net_bps != null);
       document.getElementById("scan-yield-heading").textContent = ranked ? SCAN_YIELD_HEADING_OKX : "净 APR ↓";
@@ -3658,7 +3720,7 @@
                 })()}
               </td>
               ${state.venue === "okx"
-                ? `<td data-label="维持保证金比例" class="num">${renderScanMargin(r)}</td>`
+                ? `<td data-label="梯度与建议" class="num">${renderScanMargin(r)}</td>`
                 : `<td data-label="历史溢价" class="num">${renderScanHistory(r)}</td>`}
               <td data-label="年化明细" class="num">
                 <div class="scan-line"><span class="scan-label">毛</span> ${escapeHtml(r.gross_funding_apr_pct)}%</div>
@@ -3762,7 +3824,13 @@
         borrow_filter: borrowFilter,
         positive_collateral: positiveCollateral,
       });
-      if (reqVenue === "okx") params.set("margin_rank", "true");
+      if (reqVenue === "okx") {
+        params.set("margin_rank", "true");
+        const planMm = document.getElementById("scan-plan-mm").value.trim();
+        const coinCap = document.getElementById("scan-plan-cap").value.trim();
+        if (planMm) params.set("plan_mm_pct", planMm);
+        params.set("plan_coin_cap", coinCap || "0");
+      }
       if (borrowFilter === "available" && minBorrowUsdt !== "") {
         params.set("min_borrow_usdt", minBorrowUsdt);
       }

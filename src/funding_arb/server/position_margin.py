@@ -2,10 +2,28 @@
 
 from decimal import Decimal
 
-from funding_arb.risk.v2 import ZERO, tier_at
+from funding_arb.risk.tier_plan import Leg, tier_status
+from funding_arb.risk.v2 import ZERO
 from funding_arb.server.schemas import quantize_str
 
 D = Decimal
+
+
+def tier_fields(status, usdt_per_base, *, reverse):
+    """Response fields for a pair's place on the margin ladders, in single-leg USDT."""
+    legs = [*status.numbers, (None, None)] if reverse else [(None, None), *status.numbers]
+    (loan, loans), (swap, swaps) = legs[:2]
+    has_cut = status.cut is not None
+    return dict(
+        loan_tier=loan, loan_tiers=loans, swap_tier=swap, swap_tiers=swaps,
+        tier_pct=quantize_str(status.rate * 100),
+        tier_room_usdt=quantize_str(status.room * usdt_per_base),
+        tier_next_pct=quantize_str(status.next_rate * 100) if status.next_rate is not None else None,
+        tier_jump_usd=quantize_str(status.jump_usd) if status.jump_usd is not None else None,
+        tier_cut_usdt=quantize_str(status.cut * usdt_per_base) if has_cut else None,
+        tier_cut_pct=quantize_str(status.cut_rate * 100) if has_cut else None,
+        tier_cut_freed_usd=quantize_str(status.cut_freed_usd) if has_cut else None,
+    )
 
 
 def annotate_position(pair, health, balance, position, rules, fx, rates):
@@ -23,14 +41,19 @@ def annotate_position(pair, health, balance, position, rules, fx, rates):
 
     loan_value = debt * (balance.equity_usd / spot) if debt else ZERO
     swap_value = perp * position.mark_price * fx if perp else ZERO
-    loan_mm = tier_at(loans, debt).mm if debt else ZERO
-    swap_mm = tier_at(swaps, perp).mm if perp else ZERO
+    legs = [Leg(loans, debt, loan_value / debt)] if debt else []
+    legs += [Leg(swaps, perp, swap_value / perp)] if perp else []
+    loan_mm = legs[0].rate if debt else ZERO
+    swap_mm = legs[-1].rate if perp else ZERO
     margin = loan_value * loan_mm + swap_value * swap_mm
     total = health.maintenance_margin_usd
     pair.loan_mm_pct = quantize_str(loan_mm * 100)
     pair.swap_mm_pct = quantize_str(swap_mm * 100)
     pair.maintenance_pct = quantize_str((loan_mm + swap_mm) * 100)
     pair.maintenance_usd = quantize_str(margin)
+    if legs:
+        for name, value in tier_fields(tier_status(legs), legs[-1].unit_usd / fx, reverse=bool(debt)).items():
+            setattr(pair, name, value)
     if total > 0:
         pair.maintenance_share_pct = quantize_str(margin * 100 / total)
 

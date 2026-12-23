@@ -19,16 +19,31 @@ from funding_arb.core.types import now_ms
 from funding_arb.gateways.okx.mapper import parse_okx_instrument_meta
 from funding_arb.risk.okx_v2 import ladder
 from funding_arb.risk.scan_margin import ScanEstimate, estimate_addition
+from funding_arb.risk.tier_plan import (
+    MIN_ADDITION_USDT, Addition, Candidate, Leg, TierStatus, coin_cap, plan_additions, tier_status,
+)
 from funding_arb.risk.v2 import Coin, RiskPolicy, Tier, ZERO
 from funding_arb.server.reverse_capacity import _account_after_reservations
 from funding_arb.strategy.funding_analysis import DEFAULT_OKX_FEE_RATES
-from funding_arb.strategy.scan_ranking import ExpectedReturn, expected_return
+from funding_arb.strategy.scan_ranking import (
+    ExpectedReturn, TradeOutlook, expected_return, trade_outlook,
+)
 from funding_arb.strategy.scanner import MarketOpportunity
 
 D = Decimal
 CASH = (Tier(ZERO, ZERO, ZERO, D(1)),)
 # Below this the pool is only dust, and the position has to come from new releases.
 MIN_READY_BORROW_USDT = D(100)
+# Interest a planned loan must absorb without moving up a tier.
+INTEREST_BUFFER_DAYS = 7
+
+
+@dataclass(frozen=True, slots=True)
+class PlanLimits:
+    """What the user allows a plan to use. The risk policy's own floor still applies."""
+
+    target_mm: Decimal = D(6)
+    coin_cap_usdt: Decimal | None = D(10000)
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +55,12 @@ class ScanRow:
     # the coin. unknown: quota or account unverified. blocked: cannot be added.
     state: str
     room: Decimal | None = None  # single-leg USDT the account could still carry
+    tier: TierStatus | None = None  # on the current position, before any addition
+    unit_usdt: Decimal = ZERO  # single-leg USDT per base unit
+    held_usdt: Decimal = ZERO  # larger leg of the current position
+    outlook: TradeOutlook | None = None
+    addition: Addition | None = None
+    plan_note: str = ""  # why the plan adds nothing here
 
     @property
     def sort_key(self):
@@ -64,6 +85,43 @@ def _expected(item, rates, spot=None, swap=None, day_funding=None):
             swap.fee_group_id if swap else "", rates.swap_taker_bps),
         day_funding_apr_pct=-day_funding if reverse and day_funding is not None else day_funding,
     )
+
+
+def _premium_bps(premium):
+    if not premium or not premium.spot_price or not premium.perp_price:
+        return None
+    return (premium.perp_price / premium.spot_price - 1) * 10000
+
+
+def _plan_note(row, health, policy, limits, plan):
+    """The first reason, in the order a trader would check, why nothing is added."""
+    waiting = {"snipe": "当前借不到，抢到额度后再算", "busy": "该币已有任务占用",
+               "unknown": "可借额度未核实", "blocked": row.estimate.note or "当前不能加仓"}
+    if row.state in waiting:
+        return waiting[row.state]
+    expected = row.expected
+    if expected is None:
+        return "借币利率未核实"
+    if expected.net_bps <= ZERO:
+        return "按当前费率每天不赚钱"
+    outlook = row.outlook
+    if outlook and outlook.profit_bps <= ZERO:
+        return (f"按历史平均，每 1 万 U 做一笔资金费约赚 {outlook.carry_bps:.0f} U、基差约 "
+                f"{outlook.basis_bps:+.0f} U，不够付约 {outlook.cost_bps:.0f} U 的进出成本")
+    floor = max(limits.target_mm, policy.post_open)
+    if health.margin_ratio is not None and health.margin_ratio <= floor:
+        return f"账户 MM 已不高于规划线 {floor * 100:.0f}%"
+    tier, unit = row.tier, row.unit_usdt
+    if tier and limits.coin_cap_usdt:
+        cap = coin_cap(limits.coin_cap_usdt, tier.rate)
+        if row.held_usdt + MIN_ADDITION_USDT > cap:
+            return (f"保证金率 {tier.rate * 100:.2f}% 的币单边最多 {cap:.0f} U，"
+                    f"现有 {row.held_usdt:.0f} U")
+    rival = "保证金先给了每 100 U 赚得更多的币" if plan else "按剩余保证金能加的量，扣掉成本后赚不到什么"
+    if tier and tier.next_rate is not None and tier.room * unit < MIN_ADDITION_USDT:
+        return (f"本档只剩 {tier.room * unit:.0f} U，再加会整仓升到 {tier.next_rate * 100:.2f}%，"
+                f"仅升档就多占 {tier.jump_usd:.0f} USD 保证金。{rival}")
+    return rival
 
 
 async def _read(fetch, *args, **kwargs):
@@ -176,7 +234,7 @@ class OkxScanMargin:
         await asyncio.gather(*(load(s) for s in wanted))
         return {k: v[1] for k, v in self.day_funding.items()}
 
-    async def rank(self, items, market, account, context):
+    async def rank(self, items, market, account, context, limits=PlanLimits()):
         if not items:
             return []
         day = await self._day_funding(market, items)
@@ -206,7 +264,7 @@ class OkxScanMargin:
             )
 
         def estimate(item):
-            """Return the size estimate, the row state and the account's remaining room."""
+            """Return the size estimate, row state, remaining room, tier status and coin."""
             base = item.base_ccy
             reverse = item.score.recommended_direction == ArbDirection.NEGATIVE
             spot, swap, tiers = rules["swap", base]
@@ -218,15 +276,16 @@ class OkxScanMargin:
             perp = position.position_base if position else ZERO
             if ((position and position.margin_mode != "cross") or (reverse and (perp < 0 or held > 0))
                     or (not reverse and (perp > 0 or debt or held < 0))):
-                return ScanEstimate(note="已有反向或逐仓持仓，不按新增仓位估算"), "blocked", None
+                return ScanEstimate(note="已有反向或逐仓持仓，不按新增仓位估算"), "blocked", None, None, None
             if not item.premium or not item.premium.spot_price or not item.premium.perp_price:
-                return ScanEstimate(note="缺少双腿价格"), "blocked", None
+                return ScanEstimate(note="缺少双腿价格"), "blocked", None, None, None
             px = item.premium.spot_price * fx
             mark = (position.mark_price if position else item.premium.perp_price) * fx
             discounts = item.collateral_tiers if item.spot_collateral_eligible else ((D("Infinity"), ZERO),)
             # This is a tier-based comparison, not a preview of a specific leverage setting.
             coin = Coin(base, held, debt, perp, px, mark, discounts, loans, tiers,
                         tiers[0].max_leverage, loans[0].max_leverage, fee)
+            tier = tier_status([Leg(loans, debt, px)] * reverse + [Leg(tiers, abs(perp), mark)])
             blocked, state = "", "blocked"
             if base in busy:
                 blocked, state = "任务占用中", "busy"
@@ -247,33 +306,63 @@ class OkxScanMargin:
                 cash = usdt.available_balance_base if usdt else None
                 limit = max(ZERO, cash / (item.premium.spot_price * (1 + fee))) if cash is not None else None
 
+            step = paired_order_increment(spot, swap)
+            minimum = max(spot.min_size, exchange_size_to_base_qty(swap.min_size, swap))
+            candidate = (coin, reverse, step, minimum, limit)
+
             def addition(quota):
                 return estimate_addition(
-                    coin, health, policy, reverse=reverse, fx=fx, step=paired_order_increment(spot, swap),
-                    minimum=max(spot.min_size, exchange_size_to_base_qty(swap.min_size, swap)),
+                    coin, health, policy, reverse=reverse, fx=fx, step=step, minimum=minimum,
                     limit=quota, net_apr=item.score.net_apr_pct, blocked=blocked,
                 )
 
             result = addition(limit)
             if blocked:
-                return result, state, None
+                return result, state, None, tier, candidate
             if limit is None:
-                return result, "unknown", None
+                return result, "unknown", None, tier, candidate
             if reverse and limit * item.premium.spot_price < MIN_READY_BORROW_USDT:
                 # Size the release that sniping waits for, as if quota were not the limit.
                 room = addition(tiers[-1].end).amount
                 if room:
-                    return result, "snipe", room
-                return replace(result, note="保证金或档位不足，额度放出也开不了一笔"), "blocked", room
-            return result, "open" if result.amount else "blocked", result.amount
+                    return result, "snipe", room, tier, candidate
+                return (replace(result, note="保证金或档位不足，额度放出也开不了一笔"), "blocked", room,
+                        tier, candidate)
+            return result, "open" if result.amount else "blocked", result.amount, tier, candidate
 
-        rows = []
+        rows, candidates = [], []
         for item in items:
             try:
-                result, state, room = estimate(item)
+                result, state, room, tier, inputs = estimate(item)
             except (KeyError, ValueError, ArithmeticError, TypeError):
                 result, state, room = ScanEstimate(note="缺少有效交易规则或档位"), "blocked", None
+                tier = inputs = None
             spot, swap, _ = rules.get(("swap", item.base_ccy), (None, None, None))
-            rows.append(ScanRow(item, result, _expected(item, rates, spot, swap, day.get(item.symbol)),
-                                state, room))
+            expected = _expected(item, rates, spot, swap, day.get(item.symbol))
+            unit = held = ZERO
+            if inputs:
+                coin = inputs[0]
+                unit = coin.px / fx
+                held = max(abs(coin.perp), abs(coin.spot), coin.debt) * unit
+            outlook = trade_outlook(
+                expected, reverse=item.score.recommended_direction == ArbDirection.NEGATIVE,
+                premium_bps=_premium_bps(item.premium),
+            ) if expected else None
+            rows.append(ScanRow(item, result, expected, state, room, tier, unit, held, outlook))
+            if state == "open" and expected:
+                candidates.append(Candidate(
+                    *inputs, profit=outlook.profit_bps / 10000,
+                    debt_growth=(item.score.borrow_cost_apr_pct * INTEREST_BUFFER_DAYS / 36500
+                                 if inputs[1] else ZERO),
+                ))
+        try:
+            plan = {a.symbol: a for a in plan_additions(
+                candidates, health, policy, target_mm=limits.target_mm, fx=fx,
+                coin_cap_usdt=limits.coin_cap_usdt)}
+        except (ValueError, ArithmeticError) as exc:
+            logger.warning("扫描加仓规划不可用: {}", type(exc).__name__)
+        else:
+            rows = [replace(row, addition=plan.get(row.item.base_ccy),
+                            plan_note="" if row.item.base_ccy in plan else
+                            _plan_note(row, health, policy, limits, plan)) for row in rows]
         return sorted(rows, key=lambda row: row.sort_key)

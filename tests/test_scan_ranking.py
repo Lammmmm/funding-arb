@@ -3,7 +3,9 @@ from decimal import Decimal as D
 
 import pytest
 
-from funding_arb.strategy.scan_ranking import DEFAULT_FUNDING_APR_PCT, MAX_FUNDING_APR_PCT, expected_return
+from funding_arb.strategy.scan_ranking import (
+    DEFAULT_FUNDING_APR_PCT, MAX_FUNDING_APR_PCT, expected_return, trade_outlook,
+)
 
 
 def ret(funding, borrow, day=None, reverse=True, spot="7", swap="3.5"):
@@ -69,3 +71,22 @@ def test_reverse_without_a_borrow_rate_is_not_scored(borrow):
 def test_extreme_rate_is_capped_and_rebates_do_not_reduce_cost():
     assert ret("9000", "10").funding_bps == ret(MAX_FUNDING_APR_PCT, "10").funding_bps
     assert ret("100", "10", spot="-1", swap="-1").cost_bps == D(5)
+
+
+def test_trade_outlook_weighs_the_fade_the_discount_and_the_fees():
+    def outlook(funding, borrow, premium, reverse=True):
+        e = expected_return(D(funding), D(borrow), reverse=reverse, spot_fee_bps=D(7),
+                            swap_fee_bps=D("3.6"), day_funding_apr_pct=D(funding))
+        return trade_outlook(e, reverse=reverse, premium_bps=premium)
+
+    # GALA on 2026-12-23: 25 a day and an 18 bps discount against 26.2 of costs.
+    gala = outlook(134, 43, D(-18))
+    assert abs(gala.carry_bps - D("32.4")) < 1 and gala.basis_bps == D("4.8") and gala.cost_bps == D("26.2")
+    assert gala.profit_bps > 0
+    # CRO: 8 a day does not pay for a round trip, unless the discount is wide.
+    assert outlook(49, 18, D(-17)).profit_bps < 0 < outlook(49, 18, D(-50)).profit_bps
+    # Buying the perpetual at a premium costs money when it closes.
+    assert outlook(49, 18, D(20)).basis_bps == -18
+    # Above 60% borrow the rate lasted longer. Unknown or positive prices add nothing.
+    assert outlook(200, 70, None).carry_bps > outlook(190, 60, None).carry_bps * 2
+    assert outlook(200, 70, None).basis_bps == 0 and outlook(40, 0, D(30), reverse=False).basis_bps == 0
