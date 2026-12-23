@@ -78,7 +78,7 @@
   };
 
   const SCAN_YIELD_HEADING_OKX = "每 1 万 U 每天净赚 ↓ / 净 APR";
-  const SCAN_METHOD_OKX = "按每天预计净赚降序：资金费取最近一期与过去 24 小时实际中较低的一个，减去借币利息，两项都按历史平均兑现程度打折。手续费只付一次，不计入排名，见「回本」天数。";
+  const SCAN_METHOD_OKX = "按当前费率每天净赚降序：资金费取最近一期与过去 24 小时实际中较低的一个，减去借币利息。费率会变，历史上反套拿 3 天平均兑现约六成、7 天约三成半。手续费只付一次，不计入排名，见「回本」天数。默认费率的正套排在最后，已持仓的币始终显示。";
   const CAPITAL_STORAGE_KEY = "funding_arb_capital_params_v1";
   const CAPITAL_PRESETS = {
     conservative: {
@@ -3541,11 +3541,13 @@
       blocked: ["tag-danger", "暂不可开", row.margin_note || "当前不能加仓"],
     }[row.rank_state] || [];
     const [note, noteTip] = {
-      spike: ["刚跳升", "只有最近一期费率够付利息，过去 24 小时实际资金费不够，等它站稳再看"],
+      spike: ["刚跳升", "只有最近一期费率划算，过去 24 小时实际资金费不够，等它站稳再看"],
       latest_only: ["仅一期", "过去 24 小时资金费没有取到，只按最近一期估算"],
+      default: ["默认费率", "没有高于 OKX 默认费率（年化 10.95%）。历史上拿 7 天几乎都赚不回进出手续费"],
     }[row.rate_note] || [];
-    return (cls ? ` <span class="tag ${cls}" title="${escapeHtml(tip)}">${text}</span>` : "")
-      + (note ? ` <span class="tag tag-danger" title="${escapeHtml(noteTip)}">${note}</span>` : "");
+    return (row.held ? ' <span class="tag tag-info" title="当前有持仓，不受成交额门槛和显示行数限制">持仓</span>' : "")
+      + (cls ? ` <span class="tag ${cls}" title="${escapeHtml(tip)}">${text}</span>` : "")
+      + (note ? ` <span class="tag ${row.rate_note === "default" ? "tag-info" : "tag-danger"}" title="${escapeHtml(noteTip)}">${note}</span>` : "");
   }
 
   function renderScanMargin(row) {
@@ -3574,11 +3576,11 @@
     const title = net == null
       ? "借币利率未核实，无法估算每天净收益"
       : [
-        `每 1 万 U 每天约 ${signed(net)} U：资金费 ${signed(row.daily_funding_bps)}，借币 -${row.daily_borrow_bps}`,
+        `按当前费率，每 1 万 U 每天约 ${signed(net)} U：资金费 ${signed(row.daily_funding_bps)}，借币 -${row.daily_borrow_bps}`,
         row.day_funding_apr_pct == null ? "资金费按最近一期估算"
           : `资金费年化：最近一期 ${row.gross_funding_apr_pct}%，过去 24 小时实际 ${row.day_funding_apr_pct}%，取低的一个`,
         `进出一次手续费和滑点约 ${row.round_trip_cost_bps} U，只付一次，不计入排名`,
-        "已按历史平均兑现程度打折，未计基差变化，不是收益承诺",
+        "未计费率回落和基差变化，不是收益承诺",
       ].join("。");
     return `<td data-label="每 1 万 U 每天净赚 / 净 APR" class="num scan-net" title="${escapeHtml(title)}">
       <div class="scan-line">${net == null ? "待核实" : `<strong class="${cls}">${escapeHtml(signed(net))} U</strong>`}</div>

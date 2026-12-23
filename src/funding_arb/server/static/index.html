@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Funding-Arb · OKX 低敞口套利控制台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=scan-rank-1" />
+  <link rel="stylesheet" href="/static/styles.css?v=scan-rank-2" />
 </head>
 <body>
   <header class="topbar">
@@ -75,7 +75,7 @@
       <div class="panel-header">
         <div>
           <h2 id="scan-title">OKX 实盘公开资金费率</h2>
-          <p class="panel-desc"><span id="scan-method">按每天预计净赚降序：资金费取最近一期与过去 24 小时实际中较低的一个，减去借币利息，两项都按历史平均兑现程度打折。手续费只付一次，不计入排名，见「回本」天数。</span> 净 APR 已扣反套借币成本，未扣交易手续费。</p>
+          <p class="panel-desc"><span id="scan-method">按当前费率每天净赚降序：资金费取最近一期与过去 24 小时实际中较低的一个，减去借币利息。费率会变，历史上反套拿 3 天平均兑现约六成、7 天约三成半。手续费只付一次，不计入排名，见「回本」天数。默认费率的正套排在最后，已持仓的币始终显示。</span> 净 APR 已扣反套借币成本，未扣交易手续费。</p>
         </div>
         <div class="scan-refresh-controls">
           <label><input id="scan-auto-refresh" type="checkbox" checked />每 30 秒自动刷新</label>
@@ -102,7 +102,7 @@
         </label>
         <label>
           最低 24h 成交额 (USDT)
-          <input id="scan-min-vol" type="text" value="2000000" />
+          <input id="scan-min-vol" type="text" value="1000000" />
         </label>
         <label class="hidden">
           持有天数
@@ -141,7 +141,7 @@
               <th scope="col" class="num">当前溢价</th>
               <th scope="col" class="num" id="scan-margin-heading" title="按预计加仓后借币与永续档位合计，悬停查看拆分。可加金额为单边估算，不可跨行相加">维持保证金比例</th>
               <th scope="col" class="num">年化明细</th>
-              <th scope="col" class="num" title="24h 成交额单位 M USDT；回本 = 进出一次的手续费和滑点 ÷ 每天预计净赚，仅 OKX 扫描估算">市场与成本</th>
+              <th scope="col" class="num" title="24h 成交额单位 M USDT；回本 = 进出一次的手续费和滑点 ÷ 按当前费率每天净赚，费率回落时会更久，仅 OKX 扫描估算">市场与成本</th>
               <th scope="col">操作</th>
             </tr>
           </thead>
@@ -1504,6 +1504,6 @@
       </div>
     </form>
   </dialog>
-  <script src="/static/app.js?v=scan-rank-1"></script>
+  <script src="/static/app.js?v=scan-rank-2"></script>
 </body>
 </html>

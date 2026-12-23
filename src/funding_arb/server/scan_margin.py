@@ -1,7 +1,7 @@
 """OKX scanner data adapter. Only public instrument rules survive a refresh.
 
-Order answers "which coin is worth going after", so it uses the expected net carry
-per day of a multi-day hold. Current borrow quota and margin room only describe what can be done
+Order answers "which coin is worth going after", so it uses the net carry per day of a
+multi-day hold. Current borrow quota and margin room only describe what can be done
 about a coin right now: they set its state, never its place among tradable coins.
 """
 
@@ -43,7 +43,8 @@ class ScanRow:
 
     @property
     def sort_key(self):
-        group = 2 if self.expected is None else 1 if self.state == "blocked" else 0
+        group = (3 if self.expected is None else 2 if self.state == "blocked"
+                 else 1 if self.expected.rate_note == "default" else 0)
         rates = (self.estimate.loan_rate, self.estimate.swap_rate)
         margin = sum(rates, ZERO) if None not in rates else D("Infinity")
         return (group, -(self.expected.net_bps if self.expected else ZERO), self.state != "open",
@@ -51,6 +52,7 @@ class ScanRow:
 
 
 def _expected(item, rates, spot=None, swap=None, day_funding=None):
+    """``day_funding`` is what longs paid over the past 24 hours, annualised."""
     reverse = item.score.recommended_direction == ArbDirection.NEGATIVE
     if reverse and not item.borrow_rate_confirmed:
         return None
@@ -60,7 +62,7 @@ def _expected(item, rates, spot=None, swap=None, day_funding=None):
             spot.fee_group_id if spot else "", rates.spot_taker_bps),
         swap_fee_bps=dict(rates.swap_group_taker_bps).get(
             swap.fee_group_id if swap else "", rates.swap_taker_bps),
-        day_funding_apr_pct=day_funding,
+        day_funding_apr_pct=-day_funding if reverse and day_funding is not None else day_funding,
     )
 
 
@@ -77,7 +79,17 @@ class OkxScanMargin:
     def __init__(self):
         self.rules = {}
         self.day_funding = {}
+        self.held = frozenset()
         self.lock = asyncio.Lock()
+
+    async def held_symbols(self, account):
+        """Perpetuals with an open position. A failed read keeps the last known set."""
+        try:
+            positions = await _read(account.get_all_swap_positions)
+            self.held = frozenset(p.symbol for p in positions if p.position_base)
+        except Exception as exc:
+            logger.warning("扫描持仓币种读取失败: {}", type(exc).__name__)
+        return self.held
 
     async def _rules(self, market, items):
         async def get(path, **params):
@@ -130,32 +142,36 @@ class OkxScanMargin:
             return {k: v[1] for k, v in self.rules.items()}
 
     async def _day_funding(self, market, items):
-        """Annualised funding a reverse position received over the past 24 hours, by symbol.
+        """Annualised funding longs paid over the past 24 hours, by symbol.
 
-        Only coins whose latest rate covers the borrow are read: the 24h figure can lower
-        a coin's place but never raise it. A failed read is left out, not guessed.
+        Only coins whose latest rate looks worth it are read: the 24h figure can lower a
+        coin's place but never raise it. A failed read is left out, not guessed.
         """
         now = time.monotonic()
         self.day_funding = {k: v for k, v in self.day_funding.items() if now - v[0] < 600}
-        since = now_ms() - 24 * 3600 * 1000
+        # Count back from the newest settlement, not from now. Between a settlement and its
+        # publication a plain 24h window holds two 8-hour periods instead of three.
+        day_ms = 24 * 3600 * 1000
+        since = now_ms() - day_ms - 9 * 3600 * 1000
         sem = asyncio.Semaphore(3)
 
         async def load(symbol):
             try:
                 async with sem:
                     points = await _read(market.get_funding_rate_history, symbol,
-                                         since_ts_ms=since, limit_per_page=24, max_pages=1)
+                                         since_ts_ms=since, limit_per_page=34, max_pages=1)
                 if points:
-                    settled = sum((p.realized_rate for p in points), ZERO)
-                    self.day_funding[symbol] = (now, -settled * 365 * 100)
+                    start = max(p.funding_ts_ms for p in points) - day_ms
+                    settled = sum((p.realized_rate for p in points if p.funding_ts_ms > start), ZERO)
+                    self.day_funding[symbol] = (now, settled * 365 * 100)
             except Exception as exc:
                 logger.warning("扫描 24 小时资金费读取失败 {}: {}", symbol, type(exc).__name__)
 
         wanted = []
         for item in items:
-            if item.score.recommended_direction == ArbDirection.NEGATIVE and item.symbol not in self.day_funding:
+            if item.symbol not in self.day_funding:
                 latest = _expected(item, DEFAULT_OKX_FEE_RATES)
-                if latest and latest.net_bps > 0:
+                if latest and latest.net_bps > 0 and latest.rate_note != "default":
                     wanted.append(item.symbol)
         await asyncio.gather(*(load(s) for s in wanted))
         return {k: v[1] for k, v in self.day_funding.items()}

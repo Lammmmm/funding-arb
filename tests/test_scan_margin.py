@@ -52,6 +52,15 @@ def test_cash_spot_has_no_borrow_leg_but_discounts_reduce_capacity():
     assert size(free, False, D(50)).amount == 50
 
 
+def test_cash_spot_stops_at_the_last_collateral_tier_instead_of_failing():
+    # BLUR publishes tiers up to 240,000 coins. Probing beyond them raised an error, and
+    # the page then listed a coin that could be opened as unusable.
+    tiered = replace(COIN, discounts=((D(200), D(1)), (D(300), D(".9"))))
+    assert size(tiered, False).amount == 300
+    assert size(replace(tiered, spot=D(120), perp=D(-120)), False).amount == 180
+    assert size(replace(tiered, spot=D(300), perp=D(-300)), False).amount == 0
+
+
 @pytest.mark.asyncio
 async def test_return_decides_the_first_page_and_quota_only_sets_the_state():
     symbols = ["EXPENSIVE", "CHEAP", "EMPTY", "MISSING"]
@@ -169,3 +178,92 @@ async def test_return_decides_the_first_page_and_quota_only_sets_the_state():
     assert rows[-1].base_ccy == "EXPENSIVE" and by["EXPENSIVE"].rate_note == "spike"
     assert D(by["EXPENSIVE"].daily_net_bps) < 0 and by["EXPENSIVE"].breakeven_days is None
     assert by["CHEAP"].rate_note == "latest_only" and by["CHEAP"].day_funding_apr_pct is None
+
+
+def market(rates, volume, *, since_newest_ms=0):
+    """A gateway quoting each coin's latest rate and three equal 8-hour settlements."""
+    names = list(rates)
+    gw = SimpleNamespace()
+    gw.list_usdt_swap_markets = AsyncMock(return_value=[dict(instId=s+"-USDT-SWAP", ctValCcy=s) for s in names])
+    gw.list_usdt_margin_markets = AsyncMock(return_value={s+"-USDT" for s in names})
+
+    async def tickers(kind):
+        end = "-USDT" if kind == InstrumentType.SPOT else "-USDT-SWAP"
+        return {s+end: SimpleNamespace(volume_24h_usdt=D(volume[s]), ref_price=D(1)) for s in names}
+
+    async def history(symbol, *, since_ts_ms, limit_per_page, max_pages):
+        rate, newest = D(rates[symbol.split("-")[0]]), now_ms() - since_newest_ms
+        points = [FundingHistoryPoint(symbol, rate, rate, newest - n * 8 * 3600 * 1000) for n in range(6)]
+        return [p for p in points if p.funding_ts_ms >= since_ts_ms][:limit_per_page]
+
+    async def snapshots(symbols):
+        return {s: FundingSnapshot(VenueId.OKX, s, D(rates[s.split("-")[0]]), None, now_ms()+60000) for s in symbols}
+
+    gw.get_tickers, gw.get_all_funding_snapshots = tickers, snapshots
+    gw.get_funding_rate_history = AsyncMock(side_effect=history)
+    gw.get_all_borrow_rates = AsyncMock(return_value={
+        s: BorrowRateSnapshot(VenueId.OKX, s, D("0.000001"), D(50000)) for s in names})
+    gw.get_max_loan_detailed = AsyncMock(return_value=({s+"-USDT": D(50000) for s in names}, {}))
+    gw.get_all_swap_positions = AsyncMock(return_value=[])
+    # Sizing is covered above. Without the account every row is "unknown" but still ranked.
+    gw.get_account_health_and_balances = AsyncMock(side_effect=RuntimeError("down"))
+    gw.get_usdt_usd_rate = gw.get_account_trade_fee_rates = gw.get_account_config = AsyncMock(return_value=None)
+    gw.http = SimpleNamespace(get=AsyncMock(return_value=[]))
+    service = object.__new__(VenuePortfolioService)
+    service.venue, service.simulated = VenueId.OKX, False
+    service._has_credentials = lambda: True
+    service._get_market_gateway = service._get_gateway = AsyncMock(return_value=gw)
+    service._scan_margin = OkxScanMargin()
+
+    async def scan(top=15, **kwargs):
+        rows = await service.scan_opportunities(top=top, min_volume=D(1000000), margin_context=AsyncMock(return_value={}),
+                                                borrow_filter="supported", **kwargs)
+        return [(r.rank, r.base_ccy) for r in rows], {r.base_ccy: r for r in rows}
+
+    return gw, scan
+
+
+@pytest.mark.asyncio
+async def test_held_coins_survive_the_volume_floor_and_the_row_limit():
+    gw, scan = market({"THIN": "-.001", "BEST": "-.002", "MID": "-.0008", "LOW": "-.0001"},
+                      {"THIN": 900000, "BEST": 5000000, "MID": 5000000, "LOW": 5000000})
+    order, _ = await scan()
+    assert order == [(1, "BEST"), (2, "MID"), (3, "LOW")]
+    held = [SimpleNamespace(symbol=s+"-USDT-SWAP", position_base=D(q)) for s, q in (("THIN", 5), ("LOW", 5), ("MID", 0))]
+    gw.get_all_swap_positions.return_value = held
+    order, by = await scan(top=1)
+    # Held coins keep their real place, so a gap in the numbering is expected.
+    assert order == [(1, "BEST"), (2, "THIN"), (4, "LOW")]
+    assert [by[s].held for s in ("BEST", "THIN", "LOW")] == [False, True, True]
+    # Losing the position read must not make them flicker out, and other filters still apply.
+    gw.get_all_swap_positions.side_effect = RuntimeError("down")
+    assert (await scan(top=1))[0] == order
+    assert (await scan(top=1, direction="positive"))[0] == []
+
+
+@pytest.mark.asyncio
+async def test_positive_trades_use_the_past_day_and_resting_rates_go_last():
+    rates = {"REAL": ".0004", "REST": ".0001", "WEAK": "-.000005", "JUMP": ".0009"}
+    gw, scan = market(rates, dict.fromkeys(rates, 5000000))
+    steady = gw.get_funding_rate_history.side_effect
+
+    async def history(symbol, **kwargs):
+        points = await steady(symbol, **kwargs)
+        return [replace(p, realized_rate=D("-.0001")) for p in points] if symbol.startswith("JUMP") else points
+
+    gw.get_funding_rate_history.side_effect = history
+    order, by = await scan()
+    assert [c for _, c in order] == ["REAL", "WEAK", "JUMP", "REST"]
+    assert D(by["REAL"].day_funding_apr_pct) == D("43.8") and by["REAL"].rate_note is None
+    assert by["JUMP"].rate_note == "spike" and by["REST"].rate_note == "default"
+    read = {c.args[0] for c in gw.get_funding_rate_history.await_args_list}
+    assert read == {"REAL-USDT-SWAP", "JUMP-USDT-SWAP"}  # resting rates are not worth a request
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_ms", [0, 5 * 60000, 8 * 3600000 + 5 * 60000])
+async def test_past_day_always_holds_three_settlements(late_ms):
+    # The newest settlement is published late: the previous one is then over 8 hours old.
+    _, scan = market({"X": "-.001"}, {"X": 5000000}, since_newest_ms=late_ms)
+    _, by = await scan()
+    assert D(by["X"].day_funding_apr_pct) == D("109.5")

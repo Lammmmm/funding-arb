@@ -1743,7 +1743,7 @@ def create_app(
     async def scan_opportunities(
         venue: str | None = Query(default=None),
         top: int = Query(default=15, ge=1, le=100),
-        min_volume: str = Query(default="2000000"),
+        min_volume: str = Query(default="1000000"),
         margin_rank: bool = Query(default=False),
         direction: str = Query(default="all"),
         holding_days: str = Query(default="7"),

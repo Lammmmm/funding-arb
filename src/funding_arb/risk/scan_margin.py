@@ -39,6 +39,9 @@ def estimate_addition(
     room = min(limit, c.perp_tiers[-1].end - perp)
     if reverse:
         room = min(room, c.margin_tiers[-1].end - debt)
+    elif c.discounts:
+        # Beyond the last published collateral tier the discount is unknown, so stop there.
+        room = min(room, c.discounts[-1][0] - c.spot)
     if policy.coin_cap:
         room = min(room, policy.coin_cap / c.px - max(perp, abs(c.spot)))
     denominator = equity / mm if mm else ZERO

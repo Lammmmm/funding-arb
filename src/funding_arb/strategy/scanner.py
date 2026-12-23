@@ -4,7 +4,7 @@ after deducting margin borrow interest and amortized round-trip fee costs.
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -246,8 +246,12 @@ async def scan_funding_opportunities(
     auth_gateway: "OkxExchangeGateway | BinanceExchangeGateway | None" = None,
     positive_collateral: str = "all",
     borrow_filter: str | None = None,
+    keep_symbols: Collection[str] = (),
 ) -> list[MarketOpportunity]:
-    """Use top_n=None for the dashboard's full filtered universe before margin ranking."""
+    """Use top_n=None for the dashboard's full filtered universe before margin ranking.
+
+    ``keep_symbols`` are exempt from the volume floor, but from no other filter.
+    """
 
     if positive_collateral not in {"all", "eligible", "ineligible"}:
         raise ValueError("positive_collateral must be all, eligible, or ineligible")
@@ -317,7 +321,7 @@ async def scan_funding_opportunities(
             continue
         swap_tick = swap_tickers.get(symbol)
         vol = swap_tick.volume_24h_usdt if swap_tick is not None else Decimal("0")
-        if vol < min_volume_24h_usdt:
+        if vol < min_volume_24h_usdt and symbol not in keep_symbols:
             continue
         base_ccy = str(market.get("ctValCcy") or extract_base_ccy(symbol)).upper()
         filtered_markets.append((symbol, base_ccy, vol))

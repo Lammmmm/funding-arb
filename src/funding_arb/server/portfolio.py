@@ -1501,6 +1501,8 @@ class VenuePortfolioService:
                 auth_gw = await self._get_gateway()
 
         rank_margin = margin_context is not None and auth_gw is not None and self.venue == VenueId.OKX
+        # Coins already held stay visible however thin their volume or low their place.
+        held = await self._scan_margin.held_symbols(auth_gw) if rank_margin else frozenset()
         items = await scan_funding_opportunities(
             gw,
             venue=self.venue,
@@ -1519,6 +1521,7 @@ class VenuePortfolioService:
             auth_gateway=auth_gw,
             positive_collateral=positive_collateral,
             borrow_filter=borrow_filter,
+            keep_symbols=held,
         )
 
         results: list[ScanOpportunityResponse] = []
@@ -1526,7 +1529,9 @@ class VenuePortfolioService:
             ranked = await self._scan_margin.rank(items, gw, auth_gw, margin_context)
         else:
             ranked = [None] * len(items)
-        for idx, (row, item) in enumerate(zip(ranked[:top], items), start=1):
+        for idx, (row, item) in enumerate(zip(ranked, items), start=1):
+            if idx > top and (row is None or row.item.symbol not in held):
+                continue
             estimate = expected = None
             if row is not None:
                 item, estimate, expected = row.item, row.estimate, row.expected
@@ -1556,6 +1561,7 @@ class VenuePortfolioService:
                     round_trip_cost_bps=quantize_str(expected.cost_bps, 1) if expected else None,
                     day_funding_apr_pct=quantize_str(expected.day_funding_apr_pct) if expected else None,
                     rate_note=expected.rate_note if expected else None,
+                    held=item.symbol in held,
                     perp_symbol=item.symbol,
                     spot_symbol=format_spot_symbol(self.venue, item.base_ccy),
                     base_ccy=item.base_ccy,

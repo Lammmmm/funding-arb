@@ -1,28 +1,29 @@
-"""Which coin is worth going after: expected net carry per day, before trading costs.
+"""Which coin is worth going after: net carry per day at today's rates, before trading costs.
 
 Positions are held for days, so a round trip of fees is paid once and is reported as
 the number of days needed to earn it back. It never changes the order.
 
 One settlement says little about a multi-day hold. Funding is therefore the lower of
 the latest rate and what was actually settled over the past 24 hours, which keeps a
-single spike from ranking first. Both legs are then discounted to what was typically
-realised over the following days. The result does not depend on how much can be
-borrowed right now, so a coin with an empty pool can still rank first.
+single spike from ranking first. That is the only haircut. Scaling funding and borrow by
+separate realised shares on top of it counted the fade twice and sank coins with
+expensive borrow, which in 89 days of OKX data (96 coins, to 2026-12-22) were the ones
+that paid most often. The result does not depend on how much can be borrowed right now,
+so a coin with an empty pool can still rank first.
 
-The factors come from 89 days of OKX data (96 coins, to 2026-12-22). They describe an
-average, not a forecast for one coin.
+The figure is a rate, not a forecast. In the same data reverse trades went on to realise
+about 60% of it over 3 days and 35% over 7 days.
 """
 
 from dataclasses import dataclass
 from decimal import Decimal
 
 ZERO = Decimal("0")
-FUNDING_REALIZED = Decimal("0.45")
-BORROW_REALIZED = Decimal("0.75")
-# Long-spot funding faded far faster than reverse funding in the same sample.
-POSITIVE_FUNDING_REALIZED = Decimal("0.2")
 # A single extreme settlement is not evidence of a rate beyond this level.
 MAX_FUNDING_APR_PCT = Decimal("1200")
+# OKX's resting rate, 0.01% per 8 hours. Longs pay it when a coin has no real premium. Over
+# the following 7 days it earned back a round trip of fees in 0.1% of cases.
+DEFAULT_FUNDING_APR_PCT = Decimal("10.95")
 # Both legs, in and out, on top of account taker fees.
 ROUND_TRIP_SLIPPAGE_BPS = Decimal("5")
 # One percentage point per year, held for one day, in basis points.
@@ -37,6 +38,7 @@ class ExpectedReturn:
     borrow_bps: Decimal
     cost_bps: Decimal
     # spike: only the latest settlement pays for the borrow. latest_only: no 24h record.
+    # default: a positive trade that earns no more than the resting rate.
     rate_note: str | None = None
     day_funding_apr_pct: Decimal | None = None
 
@@ -69,16 +71,17 @@ def expected_return(
         return None
     if day_funding_apr_pct is not None and not day_funding_apr_pct.is_finite():
         day_funding_apr_pct = None
-    factor = (FUNDING_REALIZED if reverse else POSITIVE_FUNDING_REALIZED) * DAILY_BPS_PER_APR_POINT
-    latest = min(latest_funding_apr_pct, MAX_FUNDING_APR_PCT) * factor
-    funding = latest if day_funding_apr_pct is None else min(latest, day_funding_apr_pct * factor)
-    borrow = borrow_apr_pct * BORROW_REALIZED * DAILY_BPS_PER_APR_POINT if reverse else ZERO
+    latest = min(latest_funding_apr_pct, MAX_FUNDING_APR_PCT)
+    funding = latest if day_funding_apr_pct is None else min(latest, day_funding_apr_pct)
+    borrow = borrow_apr_pct if reverse else ZERO
     note = None
-    if reverse and latest > borrow:
+    if not reverse and ZERO <= funding <= DEFAULT_FUNDING_APR_PCT:
+        note = "default"
+    elif latest > borrow:
         note = "latest_only" if day_funding_apr_pct is None else "spike" if funding <= borrow else None
     return ExpectedReturn(
-        funding_bps=funding,
-        borrow_bps=borrow,
+        funding_bps=funding * DAILY_BPS_PER_APR_POINT,
+        borrow_bps=borrow * DAILY_BPS_PER_APR_POINT,
         cost_bps=2 * (max(ZERO, spot_fee_bps) + max(ZERO, swap_fee_bps)) + ROUND_TRIP_SLIPPAGE_BPS,
         rate_note=note,
         day_funding_apr_pct=day_funding_apr_pct,

@@ -1,9 +1,9 @@
-"""Expected daily carry used to choose which coin to go after."""
+"""Daily carry used to choose which coin to go after."""
 from decimal import Decimal as D
 
 import pytest
 
-from funding_arb.strategy.scan_ranking import MAX_FUNDING_APR_PCT, expected_return
+from funding_arb.strategy.scan_ranking import DEFAULT_FUNDING_APR_PCT, MAX_FUNDING_APR_PCT, expected_return
 
 
 def ret(funding, borrow, day=None, reverse=True, spot="7", swap="3.5"):
@@ -13,8 +13,8 @@ def ret(funding, borrow, day=None, reverse=True, spot="7", swap="3.5"):
 
 def test_net_is_daily_carry_and_the_one_off_cost_only_sets_breakeven_days():
     r = ret("365", "73", "365")
-    assert r.funding_bps.quantize(D(".01")) == D("45.00")  # 365% a year is 1% a day, x 0.45
-    assert r.borrow_bps.quantize(D(".01")) == D("15.00")
+    assert r.funding_bps.quantize(D(".01")) == D("100.00")  # 365% a year is 1% a day
+    assert r.borrow_bps.quantize(D(".01")) == D("20.00")
     assert r.net_bps == r.funding_bps - r.borrow_bps
     assert r.cost_bps == D("26.0") and r.breakeven_days == r.cost_bps / r.net_bps
     pricier = ret("365", "73", "365", spot="70")
@@ -36,14 +36,29 @@ def test_past_day_can_only_lower_the_estimate():
     assert ret("100", "20", "NaN") == ret("100", "20")
 
 
-def test_expensive_borrow_outweighs_the_same_headline_spread():
-    # Both show a 60% net APR, but borrow cost lasts longer than funding does.
-    assert ret("80", "20", "80").net_bps > ret("364", "304", "364").net_bps
+def test_expensive_borrow_is_not_penalised_beyond_its_cost():
+    # Live figures of 2026-12-23. BARD paid its borrow for a full day, yet separate
+    # discounts on the two legs had scored it -14.5 a day, below coins that cost money.
+    bard = ret("232.70", "210.00", "330.9")
+    assert bard.net_bps > 0 and bard.rate_note is None
+    assert abs(bard.net_bps - D("22.70") * 100 / 365) < D(".01")
+    assert abs(ret("80", "20", "80").net_bps - ret("364", "304", "364").net_bps) < D(".01")
 
 
-def test_positive_side_has_no_borrow_leg_and_is_discounted_harder():
-    r = ret("50", "0", reverse=False)
-    assert r.borrow_bps == 0 and r.rate_note is None and 0 < r.funding_bps < ret("50", "1").funding_bps
+def test_both_directions_share_one_rule():
+    pos, rev = ret("60", "0", "40", reverse=False), ret("60", "10", "40")
+    assert pos.borrow_bps == 0 and pos.funding_bps == rev.funding_bps
+    assert pos.net_bps > rev.net_bps and pos.rate_note is rev.rate_note is None
+    spike = ret("60", "0", "-6", reverse=False)
+    assert spike.net_bps < 0 and spike.rate_note == "spike"
+
+
+def test_positive_trade_at_the_resting_rate_is_marked():
+    assert ret(DEFAULT_FUNDING_APR_PCT, "0", reverse=False).rate_note == "default"
+    assert ret("14", "0", "9", reverse=False).rate_note == "default"
+    assert ret("14", "0", reverse=False).rate_note == "latest_only"
+    assert ret("14", "0", "14", reverse=False).rate_note is None
+    assert ret("5", "1", "5").rate_note is None  # reverse funding is never the resting rate
 
 
 @pytest.mark.parametrize("borrow", ["0", "-1", "NaN"])
