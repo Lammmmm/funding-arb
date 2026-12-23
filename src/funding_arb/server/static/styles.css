@@ -396,6 +396,8 @@ body {
   transform: rotate(-45deg);
 }
 .pf-toggle[aria-expanded="true"] .pf-chevron { transform: rotate(45deg); }
+#pf-capacity-chip .pf-chevron { display: inline-block; margin: 0 2px 3px 4px; border-color: currentColor; transform: rotate(45deg); }
+#pf-capacity-chip[aria-expanded="true"] .pf-chevron { margin-bottom: 0; transform: rotate(-135deg); }
 .pf-col-time { padding-left: 17px; }
 
 /* Expanded figures */
@@ -777,12 +779,18 @@ body {
 }
 
 .advanced-summary-title::before {
-  content: "▸ ";
-  color: var(--accent);
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin: 0 8px 2px 2px;
+  border: solid var(--accent);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
 }
 
 .advanced-drawer[open] .advanced-summary-title::before {
-  content: "▾ ";
+  transform: rotate(45deg);
 }
 
 .advanced-summary-meta {
