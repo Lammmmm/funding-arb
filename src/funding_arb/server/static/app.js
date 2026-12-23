@@ -2913,9 +2913,9 @@
   function renderPositionReturn(p) {
     if (state.venue !== "okx") return "";
     const annual = p.paired_annual_income_usdt;
-    const income = annual == null ? "" : fmtUsdFixed(annual, 0, { signed: true }) + " U/年";
+    const income = annual == null ? "" : fmtUsdFixed(Number(annual) / 365, 2, { signed: true }) + " U/天";
     const title = p.combined_apr_pct == null ? p.margin_note || "账户或保证金档位未核实"
-      : "当前已配对仓位对账户的年化收益贡献，未计交易手续费";
+      : "当前已配对仓位对账户的年化收益贡献，未计交易手续费。下方为按当前费率折算的每天收益（年化 ÷ 365）";
     return `<td class="num pf-margin" data-label="综合年化" title="${escapeHtml(title)}">
       <div class="pf-main"><strong class="${p.combined_apr_pct == null ? "" : aoSignedClass(p.combined_apr_pct)}">${p.combined_apr_pct == null ? "待核实" : escapeHtml(p.combined_apr_pct) + "%"}</strong></div>
       <div class="pf-sub">${escapeHtml(income)}</div></td>`;
