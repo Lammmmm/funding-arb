@@ -408,7 +408,7 @@
     document.getElementById("portfolio-table").classList.toggle("pf-no-margin", v !== "okx");
     const pfEmpty = document.getElementById("portfolio-empty-cell");
     if (pfEmpty) {
-      pfEmpty.colSpan = v === "okx" ? 12 : 8;
+      pfEmpty.colSpan = portfolioColumns(v);
       pfEmpty.textContent =
         v === "binance" ? "正在加载 Binance 账户持仓..." : "正在加载 OKX 统一账户持仓...";
     }
@@ -1232,98 +1232,89 @@
     return `${sign}${num.toFixed(1)}bp`;
   }
 
-  function renderPortfolioBasisCell(p) {
+  function portfolioColumns(venue = state.venue) {
+    return venue === "okx" ? 8 : 6;
+  }
+
+  function portfolioBasis(p) {
     const scope = p.basis_pnl_scope || "unavailable";
     const hasEntry = (scope === "full" || scope === "partial") && p.entry_premium_pct != null;
-    const hasCurrent = p.premium_pct != null;
-    const curVis = resolveBasisVisual(p.premium_pct, {
+    const visual = resolveBasisVisual(p.premium_pct, {
       direction: p.direction,
       action: "holding",
       basisFloatingPnlUsd: hasEntry ? p.basis_floating_pnl_usd : null,
     });
-    const curText = hasCurrent
-      ? `${formatSignedPct(p.premium_pct, 2)} (${formatBpsCompact(p.premium_bps)})`
-      : "--";
-    const tipParts = [];
-    if (p.entry_spot_vwap != null || p.entry_perp_vwap != null) {
-      tipParts.push(`开仓现均 ${p.entry_spot_vwap ?? "--"} / 约均 ${p.entry_perp_vwap ?? "--"}`);
-    }
-    if (p.spot_price != null || p.perp_price != null) {
-      tipParts.push(`当前现价 ${p.spot_price ?? "--"} / 约价 ${p.perp_price ?? "--"}`);
-    }
-    if (p.basis_pnl_note) {
-      tipParts.push(p.basis_pnl_note);
-    }
-    const tip = tipParts.join(" ｜ ");
+    return { scope, hasEntry, cls: visual.cls };
+  }
 
-    const hist24 = formatSignedPct(p.premium_24h_avg_pct, 2);
-    const hist7d = formatSignedPct(p.premium_7d_avg_pct, 2);
-    const pctBadge =
-      p.premium_7d_percentile != null
-        ? `<span class="percentile-badge" title="7日历史分位">P${escapeHtml(p.premium_7d_percentile)}</span>`
-        : "";
-    const rangeTip =
-      p.premium_7d_min_pct != null && p.premium_7d_max_pct != null
-        ? `7d 区间: ${formatSignedPct(p.premium_7d_min_pct)} ~ ${formatSignedPct(p.premium_7d_max_pct)}`
-        : "点击查看历史溢价曲线";
-    const chartBtn =
-      p.spot_symbol && p.perp_symbol
-        ? `<button type="button" class="btn btn-ghost btn-xs btn-open-premium" data-spot="${escapeHtml(p.spot_symbol)}" data-perp="${escapeHtml(p.perp_symbol)}" data-dir="${escapeHtml(p.direction || "")}">曲线</button>`
-        : "";
-    const histRow = `
-      <div class="pf-basis-foot">
-        <span class="pf-hist-meta" title="${escapeHtml(rangeTip)}">24h/7d ${escapeHtml(hist24)} / ${escapeHtml(hist7d)} ${pctBadge}</span>
-        ${chartBtn}
-      </div>`;
+  function renderPortfolioBasisCell(p) {
+    const { scope, hasEntry, cls } = portfolioBasis(p);
+    const tip = [
+      p.entry_spot_vwap != null || p.entry_perp_vwap != null
+        ? `开仓现均 ${p.entry_spot_vwap ?? "--"} / 约均 ${p.entry_perp_vwap ?? "--"}` : "",
+      p.spot_price != null || p.perp_price != null
+        ? `当前现价 ${p.spot_price ?? "--"} / 约价 ${p.perp_price ?? "--"}` : "",
+      p.basis_pnl_note,
+    ].filter(Boolean).join("\n");
+    const current = `<strong class="${cls}">${escapeHtml(formatSignedPct(p.premium_pct, 2))}</strong>`;
+    const chartBtn = p.spot_symbol && p.perp_symbol
+      ? `<button type="button" class="btn btn-ghost btn-open-premium" title="查看历史溢价曲线" data-spot="${escapeHtml(p.spot_symbol)}" data-perp="${escapeHtml(p.perp_symbol)}" data-dir="${escapeHtml(p.direction || "")}">曲线</button>`
+      : "";
+    const partial = scope === "partial"
+      ? `<span class="pf-partial" title="${escapeHtml(p.basis_pnl_note || "部分开仓成本未核实")}" aria-label="部分开仓成本未核实">⚠</span>` : "";
+    const entry = hasEntry ? escapeHtml(formatSignedPct(p.entry_premium_pct, 2)) : "未核实";
+    const pnl = hasEntry
+      ? `浮盈亏 <span class="${signedRateColorClass(p.basis_floating_pnl_usd)}">${escapeHtml(formatSignedUsdAmount(p.basis_floating_pnl_usd))}</span>`
+      : scope === "unpaired" ? "无配对仓位" : "开仓成本未核实";
+    return `<div class="pf-main" title="${escapeHtml(tip)}">${partial}<span class="pf-entry">${entry}</span><span class="pf-arrow">→</span>${current}</div>
+      <div class="pf-sub">${pnl}${chartBtn}</div>`;
+  }
 
-    if (!hasEntry) {
-      const grayNote = scope === "unpaired" ? "无配对仓位" : "开仓成本未核实";
-      return `
-        <div class="portfolio-basis-cell" title="${escapeHtml(tip)}">
-          <div class="portfolio-basis-line1">
-            <span class="kpi-label">开: 未核实 → 现:</span>
-            <span class="${curVis.cls}">${escapeHtml(curText)}</span>
-          </div>
-          <div class="portfolio-basis-line2 kpi-label">${escapeHtml(grayNote)}</div>
-          ${histRow}
-        </div>
-      `;
-    }
+  // Secondary figures live in a second row, so the trading row stays two lines tall.
+  function renderPortfolioDetail(p) {
+    const item = (label, html, title = "") =>
+      `<div title="${escapeHtml(title)}"><dt>${label}</dt><dd>${html}</dd></div>`;
+    const text = (value, unit = "") => value == null || value === "" ? "--" : escapeHtml(value) + unit;
+    const group = (name, ...items) =>
+      `<section><h3>${name}</h3><dl>${items.filter(Boolean).join("")}</dl></section>`;
+    const leg = (label, usd, base) =>
+      item(label, text(usd, " U"), `${base} ${p.base_ccy} · 参考价 ${p.mark_price} USDT`);
 
-    const entryText = `${formatSignedPct(p.entry_premium_pct, 2)} (${formatBpsCompact(p.entry_premium_bps)})`;
-    const partialTag =
-      scope === "partial" && p.basis_coverage_pct != null
-        ? `<span class="basis-partial-tag">⚠️ 核实 ${escapeHtml(p.basis_coverage_pct)}%</span>`
-        : "";
-    const floatCls = signedRateColorClass(p.basis_floating_pnl_usd);
-    const entryPnlCls = signedRateColorClass(p.entry_basis_pnl_usdt);
-    const showHint =
-      Number(p.entry_basis_pnl_usdt) > 0 &&
-      !p.is_rate_inverted &&
-      p.net_apr_pct != null &&
-      Number(p.net_apr_pct) > 0 &&
-      Number(p.basis_floating_pnl_usd) < 0;
-    const hintText = p.direction === "negative"
-      ? "贴水扩大浮亏 · 待费率收敛可回血"
-      : "升水扩大浮亏 · 待费率收敛可回血";
+    const { scope, hasEntry, cls } = portfolioBasis(p);
+    const percentile = p.premium_7d_percentile != null
+      ? ` <span class="percentile-badge" title="7日历史分位">P${escapeHtml(p.premium_7d_percentile)}</span>` : "";
+    const range = p.premium_7d_min_pct != null && p.premium_7d_max_pct != null
+      ? `7d 区间: ${formatSignedPct(p.premium_7d_min_pct)} ~ ${formatSignedPct(p.premium_7d_max_pct)}` : "";
+    const recovering = Number(p.entry_basis_pnl_usdt) > 0 && !p.is_rate_inverted &&
+      p.net_apr_pct != null && Number(p.net_apr_pct) > 0 && Number(p.basis_floating_pnl_usd) < 0;
+    const gain = p.close_mm_gain_pp;
+    const okx = state.venue === "okx";
+    const missing = "待核实";
+    const pct = value => value == null ? missing : escapeHtml(value) + "%";
 
-    return `
-      <div class="portfolio-basis-cell" title="${escapeHtml(tip)}">
-        <div class="portfolio-basis-line1">
-          <span>开 ${escapeHtml(entryText)} <span class="pf-arrow">→</span> 现 <span class="${curVis.cls}">${escapeHtml(curText)}</span></span>${partialTag}
-        </div>
-        <div class="portfolio-basis-line2">
-          当前基差 <strong class="${floatCls}">${escapeHtml(formatSignedUsdAmount(p.basis_floating_pnl_usd))}</strong>
-          <span class="pf-sep">｜</span>
-          平水(0%)可赚 <strong class="${entryPnlCls}">${escapeHtml(formatSignedUsdAmount(p.entry_basis_pnl_usdt))}</strong>
-        </div>
-        <div class="pf-basis-foot">
-          <span class="pf-hist-meta" title="${escapeHtml(rangeTip)}">24h/7d ${escapeHtml(hist24)} / ${escapeHtml(hist7d)} ${pctBadge}</span>
-          ${chartBtn}
-          ${showHint ? `<span class="basis-micro-hint">${escapeHtml(hintText)}</span>` : ""}
-        </div>
-      </div>
-    `;
+    return `<div class="pf-detail-grid">
+      ${group("仓位",
+        leg("现货", p.spot_notional_usdt, p.spot_base),
+        leg("合约", p.perp_notional_usdt, p.perp_base),
+        leg("负债", p.spot_liability_usdt, p.spot_liability_base),
+        item("净偏差", `${text(p.net_delta_base)} ${escapeHtml(p.base_ccy)}`))}
+      ${group("费率与借币",
+        item("资金费 / 预测", `${text(p.funding_rate_pct, "%")} / ${text(p.predicted_rate_pct, "%")}`),
+        item("借币年化", text(p.borrow_apr_pct, "%")),
+        item("距离结算", `<span data-next-funding-ts="${escapeHtml(p.next_funding_ts_ms || "")}">${formatCountdown(p.next_funding_ts_ms)}</span>`),
+        item("可借库存", renderPortfolioBorrowInventory(p)))}
+      ${group("基差",
+        item("开仓 → 当前", `${hasEntry ? escapeHtml(formatBpsCompact(p.entry_premium_bps)) : "未核实"} → <span class="${cls}">${escapeHtml(formatBpsCompact(p.premium_bps))}</span>`),
+        hasEntry && item("平水 (0%) 可赚", `<span class="${signedRateColorClass(p.entry_basis_pnl_usdt)}">${escapeHtml(formatSignedUsdAmount(p.entry_basis_pnl_usdt))}</span>`),
+        item("24h / 7d 均值", `${escapeHtml(formatSignedPct(p.premium_24h_avg_pct, 2))} / ${escapeHtml(formatSignedPct(p.premium_7d_avg_pct, 2))}${percentile}`, range),
+        scope === "partial" && p.basis_coverage_pct != null && item("成本已核实", `<span class="text-warn">${escapeHtml(p.basis_coverage_pct)}%</span>`, p.basis_pnl_note || ""),
+        recovering && `<div class="pf-detail-note">${p.direction === "negative" ? "贴水" : "升水"}扩大浮亏 · 待费率收敛可回血</div>`)}
+      ${okx ? group("维持保证金",
+        item("借币 / 永续档位", `${pct(p.loan_mm_pct)} / ${pct(p.swap_mm_pct)}`, "按当前实际持仓所在档位计算"),
+        item("占账户总额", pct(p.maintenance_share_pct), "占账户全部维持保证金的比例"),
+        item("全平后 MM 变化", gain == null ? (p.close_mm_unbounded ? "无剩余占用" : missing)
+          : `<span class="${aoSignedClass(gain)}">${Number(gain) > 0 ? "+" : ""}${escapeHtml(gain)} 个百分点</span>`, p.margin_note || "")) : ""}
+    </div>`;
   }
 
   function renderPremiumCell(item, opts = {}) {
@@ -2602,12 +2593,12 @@
         const subText = watch.last_error
           ? "待重试：" + watch.last_error
           : watch.current_premium_pct != null
-            ? "当前可执行 " + formatSignedPct(watch.current_premium_pct)
+            ? "可执行 " + formatSignedPct(watch.current_premium_pct, 3)
             : (watch.reason || "等待双腿有效盘口");
         slot.innerHTML = `<div class="pc-state">
           <span class="pc-watch" title="${escapeHtml(watch.last_error || watch.reason || "")}">
-            监测等待 ${premiumOperator(p)} ${escapeHtml(watch.close_premium_pct)}%
-            <small>${escapeHtml(subText)}</small>
+            监测 ${premiumOperator(p)} ${escapeHtml(watch.close_premium_pct)}%
+            <small title="${escapeHtml(subText)}">${escapeHtml(subText)}</small>
           </span>
           <button type="button" class="btn btn-secondary pc-edit">修改</button>
           <button type="button" class="btn btn-ghost pc-cancel">取消</button>
@@ -2914,25 +2905,62 @@
     return (x < y ? -1 : x > y ? 1 : 0) * (portfolioDescending ? -1 : 1);
   }
 
+  function renderPositionReturn(p) {
+    if (state.venue !== "okx") return "";
+    const annual = p.paired_annual_income_usdt;
+    const income = annual == null ? "" : fmtUsdFixed(annual, 0, { signed: true }) + " U/年";
+    const title = p.combined_apr_pct == null ? p.margin_note || "账户或保证金档位未核实"
+      : "当前已配对仓位对账户的年化收益贡献，未计交易手续费";
+    return `<td class="num pf-margin" data-label="综合年化" title="${escapeHtml(title)}">
+      <div class="pf-main"><strong class="${p.combined_apr_pct == null ? "" : aoSignedClass(p.combined_apr_pct)}">${p.combined_apr_pct == null ? "待核实" : escapeHtml(p.combined_apr_pct) + "%"}</strong></div>
+      <div class="pf-sub">${escapeHtml(income)}</div></td>`;
+  }
+
   function renderPositionMargin(p) {
     if (state.venue !== "okx") return "";
-    const missing = "待核实";
-    const pct = value => value == null ? missing : escapeHtml(value) + "%";
-    const cell = (value, sub, title, cls = "") =>
-      `<td class="num pf-margin" title="${escapeHtml(title)}"><strong class="${cls}">${value}</strong><small>${sub}</small></td>`;
-    const annual = p.paired_annual_income_usdt;
-    const income = annual == null ? "" : fmtUsdFixed(annual, 2, { signed: true }) + " U/年";
-    const rates = p.maintenance_pct == null ? "" : `借 ${pct(p.loan_mm_pct)} · 约 ${pct(p.swap_mm_pct)}`;
-    const share = p.maintenance_share_pct == null ? "" : "占 " + pct(p.maintenance_share_pct);
-    const gain = p.close_mm_gain_pp;
-    const delta = gain == null ? "" : (Number(gain) > 0 ? "+" : "") + escapeHtml(gain) + " 个百分点";
-    const note = p.margin_note || "账户或保证金档位未核实";
-    return cell(pct(p.combined_apr_pct), escapeHtml(income),
-      "当前已配对仓位对账户的年化收益贡献，未计交易手续费", p.combined_apr_pct == null ? "" : aoSignedClass(p.combined_apr_pct))
-      + cell(pct(p.maintenance_pct), rates, rates ? "借币档位 + 永续档位，按当前实际持仓计算" : note)
-      + cell(escapeHtml(p.maintenance_usd ?? missing), share, share ? "占账户全部维持保证金的比例，金额单位 USD" : note)
-      + cell(p.close_mm_unbounded ? "∞" : pct(p.close_mm_pct), p.close_mm_unbounded ? "无剩余占用" : delta,
-        note, gain == null ? "" : aoSignedClass(gain));
+    const pct = value => value == null ? "待核实" : escapeHtml(value) + "%";
+    const after = p.close_mm_unbounded ? "∞" : pct(p.close_mm_pct);
+    return `<td class="num pf-margin" data-label="保证金" title="${escapeHtml(p.margin_note || "账户或保证金档位未核实")}">
+      <div class="pf-main"><strong>${p.maintenance_usd == null ? "待核实" : escapeHtml(p.maintenance_usd)}</strong><span class="pf-aside">${pct(p.maintenance_pct)}</span></div>
+      <div class="pf-sub">平后 MM ${after}</div></td>`;
+  }
+
+  // Rows follow the global choice unless the user toggled that pair individually.
+  const portfolioOpenKey = "funding_arb_portfolio_open_all";
+  let portfolioOpenAll = false;
+  const portfolioToggled = new Set();
+  const portfolioRowKey = p => [state.venue, p.spot_symbol, p.perp_symbol, p.direction].join("|");
+
+  function syncPortfolioDetails() {
+    document.querySelectorAll("#portfolio-tbody .pf-row").forEach((row) => {
+      const open = portfolioOpenAll !== portfolioToggled.has(portfolioRowKey(row.pair));
+      row.classList.toggle("is-open", open);
+      row.nextElementSibling.hidden = !open;
+      row.querySelector(".pf-toggle").setAttribute("aria-expanded", String(open));
+    });
+    const button = document.getElementById("btn-toggle-portfolio");
+    button.textContent = portfolioOpenAll ? "收起全部明细" : "展开全部明细";
+    button.setAttribute("aria-pressed", String(portfolioOpenAll));
+  }
+
+  function bindPortfolioDetails() {
+    portfolioOpenAll = localStorage.getItem(portfolioOpenKey) === "1";
+    document.getElementById("btn-toggle-portfolio").addEventListener("click", () => {
+      portfolioOpenAll = !portfolioOpenAll;
+      portfolioToggled.clear();
+      syncPortfolioDetails();
+      try {
+        localStorage.setItem(portfolioOpenKey, portfolioOpenAll ? "1" : "0");
+      } catch { /* The toggle remains available without persistent storage. */ }
+    });
+    document.getElementById("portfolio-tbody").addEventListener("click", (event) => {
+      const row = event.target.closest(".pf-toggle")?.closest(".pf-row");
+      if (!row) return;
+      const key = portfolioRowKey(row.pair);
+      if (!portfolioToggled.delete(key)) portfolioToggled.add(key);
+      syncPortfolioDetails();
+    });
+    syncPortfolioDetails();
   }
 
   function sortPortfolioRows() {
@@ -2947,17 +2975,22 @@
       || comparePortfolioValues(a.pair[portfolioSort], b.pair[portfolioSort])
       || a.pair.perp_symbol.localeCompare(b.pair.perp_symbol));
     // Move the whole row so its close/rebalance handlers always follow its symbol.
-    tbody.append(...rows);
+    tbody.append(...rows.flatMap(row => [row, row.nextElementSibling]));
   }
 
   function bindPortfolioSort() {
     const buttons = [...document.querySelectorAll("#portfolio-table .pf-sort")];
     function updateHeaders() {
+      // One heading can hold several sort buttons.
+      const order = portfolioDescending ? "descending" : "ascending";
       for (const button of buttons) {
-        const th = button.closest("th");
-        if (button.dataset.pfSort === portfolioSort) {
-          th.setAttribute("aria-sort", portfolioDescending ? "descending" : "ascending");
-        } else th.removeAttribute("aria-sort");
+        button.closest("th").removeAttribute("aria-sort");
+        delete button.dataset.order;
+      }
+      const active = buttons.find(button => button.dataset.pfSort === portfolioSort);
+      if (active) {
+        active.dataset.order = order;
+        active.closest("th").setAttribute("aria-sort", order);
       }
     }
     const [field, order] = (localStorage.getItem(portfolioSortKey) || "").split(":");
@@ -2990,8 +3023,8 @@
     const since = portfolioTime(d?.opened_since_ts_ms);
     const time = row.querySelector(".pf-col-time");
     const [day, clock] = (exchange || since).split(" ");
-    time.title = exchange ? "交易所当前合约仓位 · 北京时间" : "本地开仓记录 · 北京时间";
-    time.innerHTML = day ? day + "<small>" + clock + "</small>" : "待核实";
+    time.title = day ? `${day} ${clock} 开仓 · ${exchange ? "交易所当前合约仓位" : "本地开仓记录"} · 北京时间` : "";
+    time.textContent = day ? `${day.slice(5)} ${clock.slice(0, 5)} 开仓` : "开仓时间待核实";
 
     const cell = row.querySelector(".pf-col-profit");
     const value = d?.net_realized_carry_usdt;
@@ -3000,11 +3033,11 @@
       cell.title = earnings.error || d?.warnings?.join(" · ") || "等待开仓记录及资金费、利息账单";
       return;
     }
-    const amount = fmtUsdFixed(value, 4, { signed: true });
-    const note = earnings.failed ? "上次数据" : "未计平仓";
-    cell.innerHTML = `<strong class="${aoSignedClass(value)}">${escapeHtml(amount)}</strong>
-      <small class="${earnings.failed ? "pf-caution" : ""}">${note}</small>`;
+    const amount = fmtUsdFixed(value, 2, { signed: true });
+    cell.innerHTML = `<div class="pf-main"><strong class="${aoSignedClass(value)}">${escapeHtml(amount)}</strong></div>
+      <div class="pf-sub ${earnings.failed ? "text-warn" : ""}">${earnings.failed ? "上次数据" : "未计平仓"}</div>`;
     cell.title = [
+      "累计盈利 " + fmtUsdFixed(value, 4, { signed: true }) + " USDT",
       "账单自 " + since + " 至 " + portfolioTime(d.ts_ms) + "（北京时间）",
       "本轮累计盈利 = 已结资金费 − 已付利息 − 开仓净成本，未计平仓",
       earnings.error,
@@ -3030,6 +3063,7 @@
       renderPositionPeriod(row);
     });
     positionEarnings = current;
+    syncPortfolioDetails();
     sortPortfolioRows();
     refreshPositionEarnings();
   }
@@ -3126,7 +3160,7 @@
       bindCleanup(dust);
       if (!data.pairs || data.pairs.length === 0) {
         positionEarnings.clear();
-        tbody.innerHTML = `<tr><td colspan="${reqVenue === "okx" ? 12 : 8}" class="empty-cell">当前账户暂无配对套利持仓</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="${portfolioColumns(reqVenue)}" class="empty-cell">当前账户暂无配对套利持仓</td></tr>`;
         return;
       }
 
@@ -3145,15 +3179,12 @@
             : "";
           const frStr =
             p.funding_rate_pct != null
-              ? `${p.funding_rate_pct}% / ${p.predicted_rate_pct ?? "--"}%`
+              ? `${p.funding_rate_pct}%`
               : "--";
           const netAprStr = p.net_apr_pct != null ? `${p.net_apr_pct}%` : "--";
           const canRebalance = Math.abs(Number(p.net_delta_usdt || 0)) >= 1;
           const rebalAccent = canRebalance && p.delta_warning ? " pf-rebal-needed" : "";
           const rebalTitle = canRebalance ? "按当前净敞口一键补齐/减仓拉平双腿" : "双腿已基本对齐，无需拉平";
-          const pairShort = String(p.perp_symbol || "").endsWith("-SWAP")
-            ? `${p.spot_symbol} / SWAP`
-            : `${p.spot_symbol} / ${p.perp_symbol}`;
           const reduceOrCleanup = assets.has(p.base_ccy)
             ? cleanupButton(p.base_ccy).replace("btn-sm", "btn-xs")
             : `<button
@@ -3169,37 +3200,23 @@
           return `
             <tr class="pf-row">
               <td class="pf-col-symbol">
-                <div class="pf-sym-top">
-                  <strong class="pf-sym-name">${escapeHtml(p.base_ccy)}</strong>${dirTag}${positionBadge}
-                </div>
-                <div class="pf-sym-sub mono" title="${escapeHtml(`${p.spot_symbol} / ${p.perp_symbol}`)}">${escapeHtml(pairShort)}</div>
+                <button type="button" class="pf-toggle" aria-expanded="false" title="${escapeHtml(`${p.spot_symbol} / ${p.perp_symbol}`)} · 点击展开或收起明细">
+                  <span class="pf-chevron" aria-hidden="true"></span><strong class="pf-sym-name">${escapeHtml(p.base_ccy)}</strong>${dirTag}${positionBadge}
+                </button>
+                <div class="pf-sub pf-col-time"></div>
               </td>
-              <td class="pf-col-time num"></td>
-              <td class="pf-col-pos num">
-                <div class="pf-kv-stack">
-                  <div class="pf-kv-row">
-                    <span title="${escapeHtml(`${p.spot_base} ${p.base_ccy} · 参考价 ${p.mark_price} USDT`)}"><span class="pf-kv-label">现</span> ${escapeHtml(p.spot_notional_usdt ?? "--")} U</span>
-                    <span class="pf-sep">·</span>
-                    <span title="${escapeHtml(`${p.perp_base} ${p.base_ccy} · 参考价 ${p.mark_price} USDT`)}"><span class="pf-kv-label">约</span> ${escapeHtml(p.perp_notional_usdt ?? "--")} U</span>
-                  </div>
-                  <div class="pf-kv-row pf-kv-sub">
-                    <span title="${escapeHtml(`${p.spot_liability_base} ${p.base_ccy} · 参考价 ${p.mark_price} USDT`)}"><span class="pf-kv-label">负</span> ${escapeHtml(p.spot_liability_usdt ?? "--")} U</span>
-                    <span class="pf-sep">｜</span>
-                    <span class="${deltaCls}" title="${escapeHtml(`净偏差 ${p.net_delta_base} ${p.base_ccy}`)}"><span class="pf-kv-label">偏</span> ${escapeHtml(p.net_delta_usdt)} U</span>
-                  </div>
-                </div>
+              <td class="num" data-label="仓位" title="${escapeHtml(`现货 ${p.spot_notional_usdt ?? "--"} U · 合约 ${p.perp_notional_usdt ?? "--"} U · 净偏差 ${p.net_delta_base} ${p.base_ccy}`)}">
+                <div class="pf-main"><strong>${escapeHtml(p.arb_notional_usdt ?? "--")}</strong></div>
+                <div class="pf-sub ${deltaCls}">偏差 ${escapeHtml(p.net_delta_usdt)} U</div>
               </td>
+              ${renderPositionReturn(p)}
+              <td class="num" data-label="净年化">
+                <div class="pf-main">${invertedBadge}<strong class="${aprCls}">${escapeHtml(netAprStr)}</strong></div>
+                <div class="pf-sub">费 ${escapeHtml(frStr)} · 借 ${escapeHtml(p.borrow_apr_pct)}%</div>
+              </td>
+              <td class="num" data-label="基差">${renderPortfolioBasisCell(p)}</td>
               ${renderPositionMargin(p)}
-              <td class="pf-col-borrow num">${renderPortfolioBorrowInventory(p)}</td>
-              <td class="pf-col-basis num">${renderPortfolioBasisCell(p)}</td>
-              <td class="pf-col-yield num">
-                <div class="pf-apr-line">
-                  <strong class="pf-apr-val ${aprCls}">${escapeHtml(netAprStr)}</strong>${invertedBadge}
-                </div>
-                <div class="pf-yield-meta">费 ${escapeHtml(frStr)} · 借 ${escapeHtml(p.borrow_apr_pct)}%</div>
-                <div class="pf-yield-meta">结算 <span class="mono" data-next-funding-ts="${escapeHtml(p.next_funding_ts_ms || "")}">${formatCountdown(p.next_funding_ts_ms)}</span></div>
-              </td>
-              <td class="pf-col-profit num"></td>
+              <td class="pf-col-profit num" data-label="累计盈利"></td>
               <td class="pf-col-actions">
                 <div class="portfolio-actions">
                   <div class="pf-act-exit">
@@ -3249,6 +3266,7 @@
                 </div>
               </td>
             </tr>
+            <tr class="pf-detail" hidden><td colspan="${portfolioColumns(reqVenue)}">${renderPortfolioDetail(p)}</td></tr>
           `;
         })
         .join("");
@@ -3414,7 +3432,7 @@
         renderBasisMonitor(null);
         renderPortfolioCapacity(null);
         updateExposureBanner(`持仓读取失败，无法确认已清仓或已对冲：${err.message}`);
-        tbody.innerHTML = `<tr><td colspan="${reqVenue === "okx" ? 12 : 8}" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="${portfolioColumns(reqVenue)}" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
       }
     } finally {
       portfolioRequests.delete(reqVenue);
@@ -5282,7 +5300,7 @@
     applyVenueUi(v, true);
 
     document.getElementById("portfolio-tbody").innerHTML =
-      `<tr><td id="portfolio-empty-cell" colspan="${state.venue === "okx" ? 12 : 8}" class="empty-cell">正在加载 ${escapeHtml(venueLabel())} 账户持仓...</td></tr>`;
+      `<tr><td id="portfolio-empty-cell" colspan="${portfolioColumns()}" class="empty-cell">正在加载 ${escapeHtml(venueLabel())} 账户持仓...</td></tr>`;
 
     const cachedScan = state.scanCacheByVenue[v];
     if (Array.isArray(cachedScan) && cachedScan.length > 0) {
@@ -5524,6 +5542,7 @@
       showToast("已按当前盘口与历史成交重算全部推荐参数");
     });
     bindPortfolioSort();
+    bindPortfolioDetails();
     document.getElementById("btn-refresh-portfolio").addEventListener("click", () => {
       for (const entry of positionEarnings.values()) entry.retryAt = 0;
       loadPortfolio(true);

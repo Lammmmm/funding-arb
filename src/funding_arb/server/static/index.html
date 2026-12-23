@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Funding-Arb · OKX 低敞口套利控制台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=scan-rank-2" />
+  <link rel="stylesheet" href="/static/styles.css?v=portfolio-ui-1" />
 </head>
 <body>
   <header class="topbar">
@@ -397,20 +397,21 @@
           <p id="portfolio-desc" class="panel-desc">自动配对 Spot/Margin 净持仓（含借币负债）与 USDT-SWAP 合约仓位，统一按参考价折算为 U，悬停金额查看币数量</p>
         </div>
         <div class="panel-actions">
-          <div class="portfolio-summary-pills">
-            <span class="summary-chip" id="pf-mm-chip" title="OKX 账户维持保证金率">账户 MM <strong id="pf-mm" class="mono">--</strong></span>
-            <button type="button" id="pf-capacity-chip" class="summary-chip" aria-expanded="false" aria-controls="pf-capacity-detail">
-              <span id="pf-capacity-label">反套可加约</span> <strong id="pf-capacity" class="mono">加载中</strong> <span id="pf-capacity-unit" hidden>USDT</span> <span aria-hidden="true">▾</span>
-            </button>
-            <button id="btn-refresh-portfolio" class="btn btn-secondary btn-sm" type="button">刷新持仓</button>
-          </div>
-          <div class="portfolio-summary-pills">
-            <span class="summary-chip">组合名义规模: <strong id="pf-total-notional" class="mono">--</strong> USDT</span>
-            <span class="summary-chip">总净偏差: <strong id="pf-total-delta" class="mono">--</strong> USDT</span>
-            <span class="summary-chip">加权净 APR: <strong id="pf-weighted-apr" class="mono">--</strong></span>
-            <span class="summary-chip hidden" id="pf-watch-chip">溢价监测中: <strong id="pf-watch-count" class="mono">0</strong></span>
-          </div>
+          <button id="btn-toggle-portfolio" class="btn btn-ghost btn-sm" type="button" aria-pressed="false">展开全部明细</button>
+          <button id="btn-refresh-portfolio" class="btn btn-secondary btn-sm" type="button">刷新持仓</button>
         </div>
+      </div>
+
+      <div class="pf-stats">
+        <div class="pf-stat"><span>组合名义规模 (USDT)</span><strong id="pf-total-notional">--</strong></div>
+        <div class="pf-stat"><span>总净偏差 (USDT)</span><strong id="pf-total-delta">--</strong></div>
+        <div class="pf-stat"><span>加权净 APR</span><strong id="pf-weighted-apr">--</strong></div>
+        <div class="pf-stat" id="pf-mm-chip" title="OKX 账户维持保证金率"><span>账户 MM</span><strong id="pf-mm">--</strong></div>
+        <button type="button" id="pf-capacity-chip" class="pf-stat" aria-expanded="false" aria-controls="pf-capacity-detail">
+          <span><span id="pf-capacity-label">反套可加约</span> <span id="pf-capacity-unit" hidden>(USDT)</span> <span aria-hidden="true">▾</span></span>
+          <strong id="pf-capacity">加载中</strong>
+        </button>
+        <div class="pf-stat hidden" id="pf-watch-chip"><span>溢价监测中</span><strong id="pf-watch-count">0</strong></div>
       </div>
 
       <div id="pf-capacity-detail" hidden>
@@ -452,22 +453,24 @@
         <table class="data-table" id="portfolio-table">
           <thead>
             <tr>
-              <th>标的 / 方向</th>
-              <th class="num" title="当前合约仓位的创建时间（北京时间）">开仓时间</th>
-              <th class="num"><button type="button" class="pf-sort" data-pf-sort="arb_notional_usdt" title="按两腿中较大的名义金额排序，点击切换降序和升序">仓位与对冲 (USDT)</button></th>
+              <th title="开仓时间为当前合约仓位的创建时间（北京时间）">标的 / 开仓时间</th>
+              <th class="num"><button type="button" class="pf-sort" data-pf-sort="arb_notional_usdt" title="按两腿中较大的名义金额排序，点击切换降序和升序">仓位 (USDT)</button></th>
               <th class="num pf-margin"><button type="button" class="pf-sort" data-pf-sort="combined_apr_pct" title="当前已配对单边名义金额 × 净年化 ÷ 账户有效权益，按同一币种折算，未扣交易手续费">综合年化</button></th>
-              <th class="num pf-margin"><button type="button" class="pf-sort" data-pf-sort="maintenance_pct" title="当前借币和永续持仓各自所在档位的维持保证金比例之和">维持保证金比例</button></th>
-              <th class="num pf-margin"><button type="button" class="pf-sort" data-pf-sort="maintenance_usd" title="当前借币和永续各自按实际数量、估值和档位计算的维持保证金，单位 USD">实际占用 (USD)</button></th>
-              <th class="num pf-margin"><button type="button" class="pf-sort" data-pf-sort="close_mm_pct" title="仅全平本行现货及永续、偿还负债后预计的账户 MM。按当前价格和吃单手续费估算，未计滑点。下方为变化的百分点">全平后 MM</button></th>
-              <th class="num" title="当前账户可借数量及 USDT 折算额；受借币池、保证金和账户限额影响，非平台借币池总库存">借币库存</th>
-              <th class="num"><button type="button" class="pf-sort" data-pf-sort="premium_pct" title="按带正负号的当前基差排序，点击切换降序和升序。列内展示开仓均价基差、当前基差浮盈亏、平水可赚及历史溢价 (24h / 7d)">开仓 → 当前基差 / 损益</button></th>
               <th class="num"><button type="button" class="pf-sort" data-pf-sort="net_apr_pct" title="按净年化收益率排序，点击切换降序和升序">净年化 / 费率</button></th>
+              <th class="num"><button type="button" class="pf-sort" data-pf-sort="premium_pct" title="按带正负号的当前基差排序，点击切换降序和升序。展开明细可查看历史溢价 (24h / 7d)">开仓 → 当前基差 / 损益</button></th>
+              <th class="num pf-margin">
+                <button type="button" class="pf-sort" data-pf-sort="maintenance_usd" title="当前借币和永续各自按实际数量、估值和档位计算的维持保证金，单位 USD">保证金占用 (USD)</button>
+                <span class="pf-sort-sub">
+                  <button type="button" class="pf-sort" data-pf-sort="maintenance_pct" title="当前借币和永续持仓各自所在档位的维持保证金比例之和">比例</button>
+                  <button type="button" class="pf-sort" data-pf-sort="close_mm_pct" title="仅全平本行现货及永续、偿还负债后预计的账户 MM。按当前价格和吃单手续费估算，未计滑点">平后 MM</button>
+                </span>
+              </th>
               <th class="num" title="仅统计当前持仓周期，累计资金费减已付利息和开仓净成本，未计平仓">累计盈利 (USDT)</th>
               <th class="pf-actions-head">交易操作</th>
             </tr>
           </thead>
           <tbody id="portfolio-tbody">
-            <tr><td id="portfolio-empty-cell" colspan="12" class="empty-cell">正在加载账户持仓...</td></tr>
+            <tr><td id="portfolio-empty-cell" colspan="8" class="empty-cell">正在加载账户持仓...</td></tr>
           </tbody>
         </table>
       </div>
@@ -1504,6 +1507,6 @@
       </div>
     </form>
   </dialog>
-  <script src="/static/app.js?v=scan-rank-2"></script>
+  <script src="/static/app.js?v=portfolio-ui-1"></script>
 </body>
 </html>

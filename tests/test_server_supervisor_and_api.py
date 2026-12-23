@@ -844,7 +844,9 @@ def test_dashboard_html_contains_premium_elements(tmp_path: Path) -> None:
                       "maintenance_pct", "maintenance_usd", "close_mm_pct"):
             assert f'data-pf-sort="{field}"' in portfolio
         assert "开仓时间" in portfolio and "累计盈利 (USDT)" in portfolio
-        assert 'colspan="12"' in portfolio
+        assert portfolio.count("<th") - portfolio.count("<thead") == 8
+        assert 'colspan="8"' in portfolio
+        assert 'id="btn-toggle-portfolio"' in res.text
         assert 'id="premium-modal"' in res.text
         assert 'id="btn-view-form-premium"' in res.text
         assert 'id="detail-modal"' in res.text
