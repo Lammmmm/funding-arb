@@ -96,6 +96,28 @@ class AccountRiskMonitor:
                 self.ledger.retry_event(key, value, attempt)
                 logger.warning("V2 通知发送失败：{}", type(exc).__name__)
 
+    async def push_margin(self, mm, policy, reducing):
+        """The margin line is the one number that can end the account."""
+        push = getattr(self.rt.portfolio, "push", None)
+        if push is None:
+            return
+        if not reducing:
+            told = await push.resolve("okx:margin-emergency")
+            await push.resolve("okx:margin", quiet=told)
+            return
+        if mm is None:  # unreadable is not recovered
+            return
+        action = (
+            "系统正在自动减仓，请留意结果。" if self.live
+            else "自动减仓没有开启，请补保证金，或先平掉占用保证金最多的币。"
+        )
+        text = f"减仓线 {policy.reduce * 100:.0f}%，恢复目标 {policy.recovery * 100:.0f}%。\n{action}"
+        title = f"保证金率只剩 {mm * 100:.0f}%"
+        if mm < policy.emergency:
+            await push.incident("okx:margin-emergency", title, text, repeat_sec=1800)
+        else:
+            await push.incident("okx:margin", title, text)
+
     async def verify_batch(self, gateway, batch):
         previous = json.loads(batch["evidence"])
         try:
@@ -285,6 +307,7 @@ class AccountRiskMonitor:
             urgent=level == "emergency",
         )
         await self.alert("IMR", str(imr >= policy.max_imr_pct), metrics)
+        await self.push_margin(mm, policy, reducing)
         batch = self.ledger.batch()
         if batch:
             if self.live and not reducing:
@@ -379,12 +402,23 @@ class AccountRiskMonitor:
             )
 
     async def run(self):
+        push = getattr(self.rt.portfolio, "push", None)
         while True:
             try:
                 await self.cycle()
+                if push is not None:
+                    await push.resolve("okx:risk-blind")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
                 await self.alert("账户数据或减仓异常", reason, reason + "；保留预占与未核实批次")
+                # When the whole account is unreadable the exposure patrol already says so.
+                if push is not None and not push.open_keys("okx:blind"):
+                    await push.incident(
+                        "okx:risk-blind",
+                        "保证金监控已中断 10 分钟",
+                        f"系统暂时无法判断保证金是否安全，请打开面板查看。\n原因：{reason}",
+                        hold_sec=600,
+                    )
             await asyncio.sleep(10)

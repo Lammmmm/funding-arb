@@ -15,7 +15,6 @@ from funding_arb.config.loader import ExchangeCredentials
 from funding_arb.core.enums import Environment, InstrumentType, LegRole, LegType, OrderSide, VenueId
 from funding_arb.core.types import FillEvent
 from funding_arb.monitor.alerts_v2 import build_daily_arbitrage_report, previous_beijing_day_window
-from funding_arb.monitor.notifier import AlertSeverity
 from funding_arb.server.app import create_app
 from funding_arb.server.reporting import _bills, collect_daily_report
 from funding_arb.storage.market_snipe import MarketSnipeStore
@@ -304,11 +303,9 @@ async def test_incomplete_sources_do_not_become_plausible_profit(mode):
     assert result["data_note"]
 
 
-@pytest.mark.parametrize(
-    "level,severity", [("warning", AlertSeverity.WARNING), ("critical", AlertSeverity.CRITICAL)]
-)
-def test_daily_notification_contains_the_generated_report_and_risk_severity(
-    tmp_path, monkeypatch, level, severity
+@pytest.mark.parametrize("level,label", [("warning", "预警"), ("critical", "紧急")])
+def test_daily_notification_is_the_short_brief_and_keeps_the_full_report_in_the_panel(
+    tmp_path, monkeypatch, level, label
 ):
     captured = AsyncMock()
 
@@ -328,10 +325,9 @@ def test_daily_notification_contains_the_generated_report_and_risk_severity(
         response = client.post("/api/v2/reports/daily/send")
         assert response.status_code == 200 and response.json()["sent"] is True
         sent = captured.send_alert.call_args.kwargs
-        assert sent["title"] == "OKX 资金费率套利每日报告"
-        assert sent["severity"] == severity
-        assert sent["message"] == response.json()["report"]["text"]
-        assert "昨日净赚：+25.40 USDT" in sent["message"]
+        assert sent["title"].endswith("净赚 25.4U")
+        assert sent["message"].startswith(label) and len(sent["message"]) < 300
+        assert "昨日净赚：+25.40 USDT" in response.json()["report"]["text"]
 
 
 def test_long_report_does_not_break_notification_size():

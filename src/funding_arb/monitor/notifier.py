@@ -21,8 +21,8 @@ class BaseNotifier(ABC):
     @abstractmethod
     async def send_alert(
         self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO
-    ) -> None:
-        """Send an asynchronous operational or risk alert."""
+    ) -> bool | None:
+        """Send an asynchronous alert. An explicit `False` means it was not delivered."""
 
 
 class NoopNotifier(BaseNotifier):
@@ -52,7 +52,7 @@ class _HttpJsonNotifier(BaseNotifier):
         payload: dict[str, Any],
         *,
         headers: dict[str, str] | None = None,
-    ) -> None:
+    ) -> bool:
         try:
             async with httpx.AsyncClient(
                 timeout=self._timeout_sec,
@@ -63,8 +63,13 @@ class _HttpJsonNotifier(BaseNotifier):
                     logger.warning(
                         f"{self._channel_name} alert returned HTTP {resp.status_code}: {resp.text}"
                     )
+                    return False
+                return True
         except Exception as exc:
-            logger.warning(f"{self._channel_name} alert failed (non-blocking): {exc}")
+            logger.warning(
+                f"{self._channel_name} alert failed (non-blocking): {type(exc).__name__}"
+            )
+            return False
 
 
 class TelegramNotifier(_HttpJsonNotifier):
@@ -84,10 +89,10 @@ class TelegramNotifier(_HttpJsonNotifier):
 
     async def send_alert(
         self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO
-    ) -> None:
+    ) -> bool:
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
-        text = f"[{severity.value}] {title}\n{message}"
-        await self._post_json(
+        text = f"{title}\n{message}"
+        return await self._post_json(
             url,
             {
                 "chat_id": self.chat_id,
@@ -114,10 +119,10 @@ class WxPusherNotifier(_HttpJsonNotifier):
 
     async def send_alert(
         self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO
-    ) -> None:
+    ) -> bool:
         url = "https://wxpusher.zjiecode.com/api/send/message"
         summary = f"[{severity.value}] {title}"
-        await self._post_json(
+        return await self._post_json(
             url,
             {
                 "appToken": self.app_token,
@@ -146,8 +151,8 @@ class WebhookNotifier(_HttpJsonNotifier):
 
     async def send_alert(
         self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO
-    ) -> None:
-        await self._post_json(
+    ) -> bool:
+        return await self._post_json(
             self.url,
             {
                 "title": title,
@@ -166,9 +171,9 @@ class CompositeNotifier(BaseNotifier):
 
     async def send_alert(
         self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO
-    ) -> None:
+    ) -> bool:
         if not self.channels:
-            return
+            return True
         results = await asyncio.gather(
             *(ch.send_alert(title=title, message=message, severity=severity) for ch in self.channels),
             return_exceptions=True,
@@ -176,6 +181,8 @@ class CompositeNotifier(BaseNotifier):
         for result in results:
             if isinstance(result, Exception):
                 logger.warning(f"CompositeNotifier channel error (non-blocking): {result}")
+        # One working channel is enough; resending would duplicate it there.
+        return any(r is not False and not isinstance(r, Exception) for r in results)
 
 
 def build_telegram_notifier_from_env() -> TelegramNotifier | None:

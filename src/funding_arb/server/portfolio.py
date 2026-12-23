@@ -3,7 +3,7 @@
 import asyncio
 import inspect
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from decimal import Decimal
 from typing import Any
@@ -54,6 +54,7 @@ from funding_arb.gateways.okx.gateway import OkxExchangeGateway
 from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
 from funding_arb.gateways.registry import create_gateway
 from funding_arb.monitor.notifier import AlertSeverity, BaseNotifier, NoopNotifier
+from funding_arb.monitor.push_center import PushCenter
 from funding_arb.risk.exposure import (
     SINGLE_LEG_IGNORE_USDT,
     is_cleanup_candidate,
@@ -142,6 +143,8 @@ from funding_arb.strategy.scanner import (
 
 _STABLECOINS = frozenset({"USDT", "USDC", "USD", "FDUSD", "TUSD", "DAI"})
 _PCT_MULTIPLIER = Decimal("100")
+EXPOSURE_PUSH_USDT = Decimal("50")
+EXPOSURE_LARGE_USDT = Decimal("500")
 _BPS_MULTIPLIER = Decimal("10000")
 
 
@@ -866,6 +869,10 @@ class VenuePortfolioService:
         self.simulated = simulated
         self._credentials_provider = credentials_provider
         self.notifier: BaseNotifier = notifier or NoopNotifier()
+        self.push = notifier if isinstance(notifier, PushCenter) else PushCenter(notifier)
+        # Set by the app: squares interest drift, and reports what a running task may leave open.
+        self.drift_handler: Callable[[Any, Decimal | None], Awaitable[str]] | None = None
+        self.exposure_allowances: Callable[[], dict[str, Any]] = dict
         self._gateway_factory = gateway_factory or create_gateway
         self.rate_limiter = rate_limiter
         self.state_store = state_store
@@ -915,7 +922,6 @@ class VenuePortfolioService:
 
         self._inverted_streaks: dict[str, int] = {}
         self._last_alert_mono: dict[str, float] = {}
-        self._exposure_streaks: dict[str, int] = {}
 
     def _has_credentials(self) -> bool:
         creds = self._credentials_provider()
@@ -1324,7 +1330,7 @@ class VenuePortfolioService:
             self._portfolio_account = (health, balances, swap_positions)
             self._cached_portfolio = summary
             self._cached_portfolio_has_snipe_store = eff_market_store is not None
-            summary.external_alerts_configured = not isinstance(self.notifier, NoopNotifier)
+            summary.external_alerts_configured = self.push.configured
             self._cached_portfolio_mono = time.monotonic()
             self._cached_health = summary.account_health
             self._cached_health_mono = self._cached_portfolio_mono
@@ -3559,50 +3565,70 @@ class VenuePortfolioService:
         return rows
 
     async def check_exposure_and_alert_once(self) -> None:
-        """Always-on, read-only safety patrol, independent of optional APR/margin alerts."""
+        """Always-on patrol: square interest drift, push only exposure that stays unresolved."""
         if not self._has_credentials():
             return
         summary = await self.get_portfolio_snapshot(force_refresh=True)
-        affected: set[str] = set()
+        venue = self.venue.value
+        margin_ratio = summary.account_health.margin_ratio
+        ratio = Decimal(margin_ratio) if margin_ratio is not None else None
+        allowances = self.exposure_allowances()
+        open_keys: set[str] = set()
         for pair in summary.pairs:
-            if not pair.delta_warning:
+            ccy = pair.base_ccy
+            note = ""
+            if self.drift_handler is not None:
+                try:
+                    note = await self.drift_handler(pair, ratio)
+                except Exception as exc:
+                    # A broken helper must not blind the exposure check itself.
+                    note = f"自动拉平出错 {type(exc).__name__}"
+                    logger.warning(f"{ccy} {note}: {exc}")
+            priced = Decimal(pair.mark_price) > 0
+            exposure = abs(Decimal(pair.net_delta_usdt))
+            active = allowances.get(ccy)
+            limit = EXPOSURE_PUSH_USDT
+            if active is not None:
+                limit = max(limit, active.hard_max_unhedged_usdt)
+            if priced and exposure <= limit:
                 continue
-            affected.add(pair.base_ccy)
-            streak = self._exposure_streaks.get(pair.base_ccy, 0) + 1
-            self._exposure_streaks[pair.base_ccy] = streak
-            # Two fresh snapshots prevent asynchronous balance/position updates from
-            # turning a normal sub-second hedge into a persistent single-leg alarm.
-            if streak < 2 or not self._can_alert(
-                f"exposure:{pair.base_ccy}", time.monotonic(), cooldown_sec=60,
-            ):
-                continue
-            message = pair.position_warning or f"{pair.base_ccy} 净敞口 {pair.net_delta_usdt} U"
-            logger.error(f"{self.venue.value.upper()} 未对冲仓位警报: {message}")
-            await self.notifier.send_alert(
-                title=f"{self.venue.value.upper()} 未对冲仓位警报",
-                message=f"{message}\n环境 {self.env.value}；请检查减仓清理。未自动追加交易。",
-                severity=AlertSeverity.CRITICAL,
+            key = f"{venue}:exposure:{ccy}"
+            open_keys.add(key)
+            size = f"{exposure:,.0f}U" if priced else "（价格未知）"
+            if self._can_alert(key, time.monotonic(), cooldown_sec=600):
+                logger.error(
+                    f"{venue.upper()} 未对冲敞口 {ccy} {size}：现货 {pair.spot_base}，"
+                    f"永续 {pair.perp_base}，{note}"
+                )
+            await self.push.incident(
+                key,
+                f"{ccy} 有 {size} 没对冲",
+                f"现货 {Decimal(pair.spot_base):,.4f}，永续 {Decimal(pair.perp_base):,.4f}\n"
+                + (f"没有自动处理：{note}\n" if note else "")
+                + "请到「订单维护」用加仓拉平或减仓拉平处理。",
+                hold_sec=45 if not priced or exposure >= EXPOSURE_LARGE_USDT else 180,
             )
-        for base in set(self._exposure_streaks) - affected:
-            self._exposure_streaks.pop(base, None)
-            self._last_alert_mono.pop(f"exposure:{base}", None)
+        for key in self.push.open_keys(f"{venue}:exposure:"):
+            if key not in open_keys:
+                await self.push.resolve(key)
 
     async def _exposure_monitor_loop(self) -> None:
         while True:
             await asyncio.sleep(15)
+            blind = f"{self.venue.value}:blind"
             try:
                 await self.check_exposure_and_alert_once()
+                await self.push.resolve(blind)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.error(f"{self.venue.value.upper()} 敞口巡检失败，无法确认仓位安全: {exc}")
-                if self._can_alert("exposure_check_failed", time.monotonic(), cooldown_sec=60):
-                    with suppress(Exception):
-                        await self.notifier.send_alert(
-                            title=f"{self.venue.value.upper()} 敞口巡检失败",
-                            message=f"无法读取账户仓位，不能确认已清仓或已对冲：{exc}",
-                            severity=AlertSeverity.CRITICAL,
-                        )
+                await self.push.incident(
+                    blind,
+                    f"连续 10 分钟读不到 {self.venue.value.upper()} 账户",
+                    f"系统现在看不到仓位，无法保护账户。请打开交易所 App 确认。\n原因：{exc}",
+                    hold_sec=600,
+                )
 
     async def check_risk_and_alert_once(self) -> None:
         """Inspect account margin ratio & funding inversion and emit alerts when needed."""

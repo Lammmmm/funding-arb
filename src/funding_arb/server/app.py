@@ -62,7 +62,8 @@ from funding_arb.gateways.base import BaseExchangeGateway
 from funding_arb.gateways.okx.gateway import OkxExchangeGateway
 from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
 from funding_arb.monitor.alerts_v2 import ArbitrageAlertDispatcher
-from funding_arb.monitor.notifier import AlertSeverity, BaseNotifier, TelegramNotifier, build_notifier_from_env
+from funding_arb.monitor.notifier import BaseNotifier, NoopNotifier, TelegramNotifier, build_notifier_from_env
+from funding_arb.monitor.push_center import PushCenter
 from pydantic import TypeAdapter
 from funding_arb.risk.admission import Simulation, assess
 from funding_arb.risk.advisor import analyze_capital_efficiency, run_capital_efficiency_advisor
@@ -93,6 +94,8 @@ from funding_arb.strategy.entry_basis import (
 from funding_arb.server.portfolio import OkxPortfolioService, VenuePortfolioService, _STABLECOINS
 from funding_arb.server.premium_watch import PremiumCloseWatcher
 from funding_arb.server.risk_monitor import AccountRiskMonitor
+from funding_arb.server.daily_brief import build_daily_brief, run_daily_brief
+from funding_arb.server.drift_flattener import DriftFlattener
 from funding_arb.server.reporting import collect_daily_report
 from funding_arb.server.scan_margin import PlanLimits
 from funding_arb.server.schemas import (
@@ -415,7 +418,6 @@ def create_app(
         else os.environ.get("DASHBOARD_TOKEN", "").strip()
     )
     credentials_dir = os.getenv("CREDENTIALS_DIRECTORY", "").strip()
-    telegram_configured = False
     # 未配置 DASHBOARD_TOKEN 时无需任何借币口令，但借币接口仅接受本机/SSH 隧道的同源请求。
     borrow_loopback_only = not auth_token
     borrow_mode = os.getenv("OKX_BORROW_MODE", "spot").strip()
@@ -428,7 +430,16 @@ def create_app(
         if not borrow_env_file and env_path.is_file():
             borrow_env_file = str(env_path)
 
-    effective_notifier = notifier or build_notifier_from_env()
+    channel = notifier or build_notifier_from_env()
+    if isinstance(channel, NoopNotifier) and borrow_env_file and Path(borrow_env_file).is_file():
+        # The deployment keeps its Telegram credentials next to the borrow configuration.
+        values = dotenv_values(borrow_env_file, interpolate=False)
+        token = (values.get("TELEGRAM_BOT_TOKEN") or "").strip()
+        chat = (values.get("TELEGRAM_CHAT_ID") or "").strip()
+        if token and chat:
+            channel = TelegramNotifier(token, chat)
+    # Every component shares one gate, so nothing reaches the phone except through it.
+    effective_notifier = channel if isinstance(channel, PushCenter) else PushCenter(channel)
     effective_risk_alert = (
         risk_alert_enabled
         if risk_alert_enabled is not None
@@ -816,20 +827,9 @@ def create_app(
         return dedicated_borrow_gateway
 
     if okx_runtime is not None and not okx_runtime.simulated:
-        borrow_notifier = effective_notifier
-        telegram_configured = all(os.getenv(key, "").strip() for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"))
-        if borrow_env_file and Path(borrow_env_file).is_file():
-            values = dotenv_values(borrow_env_file, interpolate=False)
-            telegram_token = (values.get("TELEGRAM_BOT_TOKEN") or "").strip()
-            telegram_chat = (values.get("TELEGRAM_CHAT_ID") or "").strip()
-            if telegram_token and telegram_chat:
-                borrow_notifier = TelegramNotifier(telegram_token, telegram_chat)
-                telegram_configured = True
-                # Share the configured completion channel with the hedged sniping lifecycle.
-                okx_runtime.alert_dispatcher.notifier = borrow_notifier
         spot_borrow_queue = SpotBorrowQueue(
             SpotBorrowStore(Path(okx_runtime.db_path).with_name("spot_borrow.sqlite3")),
-            get_spot_borrow_gateway, borrow_notifier, mode=borrow_mode,
+            get_spot_borrow_gateway, effective_notifier, mode=borrow_mode,
         )
 
     @asynccontextmanager
@@ -866,6 +866,30 @@ def create_app(
                 rt.overview_stream.start()
             if rt.venue == VenueId.OKX and not rt.simulated and rt.portfolio._has_credentials():
                 monitors.append(asyncio.create_task(AccountRiskMonitor(rt).run()))
+        brief_hour = int(os.getenv("DAILY_BRIEF_HOUR", "").strip() or "9")
+        if (
+            okx_runtime is not None
+            and not okx_runtime.simulated
+            and okx_runtime.portfolio._has_credentials()
+            and effective_notifier.configured
+            and brief_hour >= 0
+        ):
+            async def _last_brief() -> str | None:
+                saved = await okx_runtime.store.load_global_risk_config(config_key="daily_brief")
+                return (saved or {}).get("date")
+
+            async def _save_brief(date: str) -> None:
+                await okx_runtime.store.save_global_risk_config(
+                    {"date": date}, config_key="daily_brief"
+                )
+
+            monitors.append(asyncio.create_task(run_daily_brief(
+                push=effective_notifier,
+                collect=lambda: _daily_report(okx_runtime),
+                load_last=_last_brief,
+                save_last=_save_brief,
+                hour=brief_hour,
+            ), name="daily-brief"))
         if spot_borrow_queue is not None:
             monitors.append(asyncio.create_task(spot_borrow_queue.run(), name="spot-borrow"))
         app_instance.state.runtimes = runtimes
@@ -1010,7 +1034,7 @@ def create_app(
     async def spot_borrow_config() -> dict:
         queue = require_spot_borrow_queue()
         return {
-            "mode": queue.mode, "telegram_configured": telegram_configured,
+            "mode": queue.mode, "telegram_configured": effective_notifier.configured,
             "auth_required": not borrow_loopback_only,
         }
 
@@ -2399,7 +2423,15 @@ def create_app(
         payload: PortfolioRebalanceRequest,
         venue: str | None = Query(default=None),
     ) -> PortfolioRebalanceResponse:
-        rt = _resolve_runtime(venue)
+        return await _rebalance_pair(_resolve_runtime(venue), payload)
+
+    async def _rebalance_pair(
+        rt: _VenueRuntime,
+        payload: PortfolioRebalanceRequest,
+        *,
+        drift_cap_usdt: Decimal | None = None,
+    ) -> PortfolioRebalanceResponse:
+        """`drift_cap_usdt` marks the unattended call, whose caller already holds the pair lock."""
         spot_u = payload.spot_symbol.strip().upper()
         perp_u = payload.perp_symbol.strip().upper()
         base_ccy = extract_base_ccy(perp_u)
@@ -2407,7 +2439,7 @@ def create_app(
             raise HTTPException(status_code=400, detail="未配置实盘或模拟盘 API 凭据，无法拉平双腿")
 
         try:
-            if not payload.dry_run:
+            if not payload.dry_run and drift_cap_usdt is None:
                 await rt.supervisor._check_symbol_available((spot_u, perp_u), "")
 
             async with rt.portfolio._gateway_lock:
@@ -2481,6 +2513,16 @@ def create_app(
                     )
 
                 get_open = getattr(gw, "get_open_orders", None)
+                if drift_cap_usdt is not None:
+                    # The gap was judged on an earlier snapshot; the fresh one must still agree.
+                    if (
+                        plan.current_net_delta_base >= 0
+                        or plan.estimated_notional_usdt > drift_cap_usdt
+                    ):
+                        raise ValueError("下单前复核时差额已变化，本次放弃")
+                    for symbol, kind in ((spot_u, spot_inst), (perp_u, InstrumentType.PERP)):
+                        if await gw.get_open_orders(symbol, kind):
+                            raise ValueError(f"{symbol} 有未完成的挂单，本次放弃")
                 if callable(get_open):
                     pending = await get_open(plan.symbol, plan.inst_type)
                     if any(o.client_order_id.startswith("rbl") for o in pending):
@@ -2499,7 +2541,9 @@ def create_app(
                     auto_borrow_repay=plan.auto_borrow_repay,
                     tag="arbrebal",
                 )
+                rt.position_manager.expect_leg_change(base_ccy)
                 execution = await execute_rebalance_market(gw, req, leg_meta)
+                rt.position_manager.expect_leg_change(base_ccy, 30)
                 ord_state = execution.orders[-1]
 
                 signed_filled = execution.filled_qty_base if plan.side.value == "buy" else -execution.filled_qty_base
@@ -2566,6 +2610,56 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except GatewayError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    for runtime in runtimes.values():
+        runtime.portfolio.exposure_allowances = runtime.supervisor.active_execution_allowances
+
+    if okx_runtime is not None and not okx_runtime.simulated:
+        drift_ledger = RiskLedger()
+
+        def _drift_account_healthy(margin_ratio: Decimal | None) -> bool:
+            state = drift_ledger.snapshot()
+            return (
+                margin_ratio is not None
+                and margin_ratio >= state["policy"].normal
+                and not state["reducing"]
+            )
+
+        async def _drift_guard(pair: Any) -> None:
+            ccy = pair.base_ccy
+            if okx_runtime.emergency_closing:
+                raise ValueError("正在紧急平仓")
+            await okx_runtime.supervisor._check_symbol_available(
+                (pair.spot_symbol, pair.perp_symbol), ""
+            )
+            if okx_runtime.market_snipe is not None:
+                okx_runtime.market_snipe.ensure_close_allowed(ccy)
+            if ccy in await okx_runtime.snipe_engine.active_snipe_ccys():
+                raise ValueError("正在抢币")
+            if spot_borrow_queue is not None:
+                borrows = await asyncio.to_thread(spot_borrow_queue.store.list)
+                if any(t.ccy == ccy and t.borrowed > 0 for t in borrows):
+                    raise ValueError("有独立借币，负债不全是利息")
+
+        async def _drift_execute(pair: Any, mode: str, cap: Decimal) -> PortfolioRebalanceResponse:
+            async with okx_runtime.supervisor.reserve_cleanup(pair.base_ccy):
+                return await _rebalance_pair(
+                    okx_runtime,
+                    PortfolioRebalanceRequest(
+                        spot_symbol=pair.spot_symbol,
+                        perp_symbol=pair.perp_symbol,
+                        direction=ArbDirection.NEGATIVE,
+                        mode=mode,
+                    ),
+                    drift_cap_usdt=cap,
+                )
+
+        okx_runtime.portfolio.drift_handler = DriftFlattener(
+            execute=_drift_execute,
+            guard=_drift_guard,
+            account_healthy=_drift_account_healthy,
+            live=_parse_optional_bool_env("FUNDING_ARB_OKX_AUTO_FLATTEN_LIVE", default=False),
+        ).handle
 
     @app.get(
         "/api/tasks",
@@ -3023,7 +3117,9 @@ def create_app(
 
     @app.get("/api/v2/reports/daily", dependencies=[Depends(require_auth)])
     async def v2_daily_report(venue: str | None = Query(default=None)) -> dict[str, Any]:
-        rt = _resolve_runtime(venue)
+        return await _daily_report(_resolve_runtime(venue))
+
+    async def _daily_report(rt: _VenueRuntime) -> dict[str, Any]:
         return await collect_daily_report(
             rt.portfolio, state_store=rt.store,
             market_snipe_store=rt.market_snipe.store if rt.market_snipe else None,
@@ -3033,16 +3129,7 @@ def create_app(
     @app.post("/api/v2/reports/daily/send", dependencies=[Depends(require_auth)])
     async def v2_send_daily_report(venue: str | None = Query(default=None)) -> dict[str, Any]:
         report = await v2_daily_report(venue=venue)
-        rt = _resolve_runtime(venue)
-        sent = await rt.alert_dispatcher.notify_event(
-            "daily_report",
-            f"{str(report['venue']).upper()} 资金费率套利每日报告",
-            report["text"],
-            severity=(AlertSeverity.CRITICAL if report["safety_level"] in {"critical", "emergency", "danger"}
-                      else AlertSeverity.WARNING if report["safety_level"] in {"warning", "reduce"}
-                      else AlertSeverity.INFO),
-            cooldown_sec=0.0,
-        )
+        sent = await effective_notifier.report(*build_daily_brief(report))
         return {"sent": sent, "report": report}
 
     # --- 5 Separated Scoped Global Emergency Controls ---

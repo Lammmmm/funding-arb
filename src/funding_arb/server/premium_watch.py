@@ -146,7 +146,7 @@ class PremiumCloseWatcher:
             return
         with suppress(Exception):
             op = "≥" if rec.direction == ArbDirection.NEGATIVE else "≤"
-            await self._notifier.notify(
+            await self._notifier.send_alert(
                 "预设溢价已到位 · 已进入平仓",
                 (
                     f"{rec.spot_symbol} / {rec.perp_symbol} 达到目标溢价 {op} {rec.close_premium_pct}%，"

@@ -7,6 +7,7 @@ from typing import Any
 
 from funding_arb.core.types import now_ms
 from funding_arb.monitor.notifier import AlertSeverity, BaseNotifier, NoopNotifier
+from funding_arb.monitor.push_center import PushCenter
 
 _ZERO = Decimal("0")
 _DAY_MS = 86_400_000
@@ -65,7 +66,10 @@ class ArbitrageAlertDispatcher:
             return False
         stamp = self._last_sent_mono[key]
         try:
-            await self.notifier.send_alert(title=title, message=message, severity=severity)
+            if isinstance(self.notifier, PushCenter):
+                await self.notifier.event(event_type, title, message, severity)
+            else:
+                await self.notifier.send_alert(title=title, message=message, severity=severity)
         except Exception:
             if self._last_sent_mono.get(key) == stamp:
                 self._last_sent_mono.pop(key, None)

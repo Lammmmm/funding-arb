@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import replace
 from decimal import Decimal as D
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from fastapi.testclient import TestClient
@@ -16,6 +17,7 @@ from funding_arb.core.enums import (
     OrderSide, TaskState, VenueId,
 )
 from funding_arb.core.types import FillEvent, FundingSnapshot, PerpPositionSnapshot, SpotBalanceSnapshot
+from funding_arb.monitor.push_center import PushCenter
 from funding_arb.server.app import create_app
 from funding_arb.server.portfolio import OkxPortfolioService, aggregate_arb_portfolio
 from funding_arb.server.supervisor import TaskSupervisor
@@ -78,28 +80,37 @@ def test_unknown_price_is_warning_and_tiny_tail_is_ignored():
 
 
 @pytest.mark.asyncio
-async def test_exposure_alarm_independent_of_risk_toggle_repeats_and_recovers():
-    spy = _SpyNotifier()
+async def test_exposure_alarm_independent_of_risk_toggle_rings_once_and_recovers():
+    spy, clock = _SpyNotifier(), [0.0]
     svc = OkxPortfolioService(
         env=Environment.DEMO, simulated=True, credentials_provider=lambda: CREDS,
-        notifier=spy, risk_alert_enabled=False,
+        notifier=PushCenter(spy, clock=lambda: clock[0]), risk_alert_enabled=False,
     )
-    svc.get_portfolio_snapshot = AsyncMock(return_value=summary())
-    await svc.check_exposure_and_alert_once()
-    assert not spy.alerts  # transient asynchronous leg update
-    await svc.check_exposure_and_alert_once()
-    await svc.check_exposure_and_alert_once()
-    assert len(spy.alerts) == 1
-    assert "50.752556" in spy.alerts[0][1]
-    svc._last_alert_mono["exposure:VVV"] -= 61
-    await svc.check_exposure_and_alert_once()
-    assert len(spy.alerts) == 2
-    svc.get_portfolio_snapshot.return_value = summary(spot="0")
-    await svc.check_exposure_and_alert_once()
-    svc.get_portfolio_snapshot.return_value = summary()
-    await svc.check_exposure_and_alert_once()
-    await svc.check_exposure_and_alert_once()
-    assert len(spy.alerts) == 3  # recovery clears cooldown for a new incident
+
+    async def watch(seconds, value):
+        svc.get_portfolio_snapshot = AsyncMock(return_value=value)
+        for _ in range(seconds // 15):
+            await svc.check_exposure_and_alert_once()
+            clock[0] += 15
+
+    naked = summary(spot="-100", perp="0")
+    size = abs(D(naked.pairs[0].net_delta_usdt))
+    assert size > 500
+    await watch(30, naked)
+    assert not spy.alerts  # a hedge still settling is not an incident
+    await watch(3600, naked)
+    assert len(spy.alerts) == 1 and "VVV" in spy.alerts[0][0]
+    await watch(15, summary(spot="0"))
+    assert len(spy.alerts) == 2 and spy.alerts[1][0].startswith("✅")
+    await watch(3600, naked)
+    assert len(spy.alerts) == 3  # a new incident rings again
+
+    # A running task may hold its configured gap without ringing.
+    await watch(15, summary(spot="0"))
+    svc.exposure_allowances = lambda: {"VVV": SimpleNamespace(hard_max_unhedged_usdt=size + 1)}
+    await watch(3600, naked)
+    assert len(spy.alerts) == 4 and spy.alerts[3][0].startswith("✅")
+
     await svc.start()
     svc.set_risk_monitor(False)
     assert svc._exposure_monitor_task is not None and not svc._exposure_monitor_task.done()
@@ -304,18 +315,21 @@ def test_small_paired_positions_are_not_hidden():
 
 
 @pytest.mark.asyncio
-async def test_single_leg_below_ten_does_not_send_alarm():
-    spy = _SpyNotifier()
+@pytest.mark.parametrize("size,rings", [("9.999999", 0), ("10", 0), ("50", 0), ("50.01", 1)])
+async def test_single_leg_rings_only_above_fifty_and_only_when_it_lasts(size, rings):
+    """10-50 U stays visible on the dashboard, but is not worth a push."""
+    spy, clock = _SpyNotifier(), [0.0]
     svc = OkxPortfolioService(env=Environment.DEMO, simulated=True,
-                              credentials_provider=lambda: CREDS, notifier=spy)
-    svc.get_portfolio_snapshot = AsyncMock(return_value=summary(spot="9.999999", price="1"))
-    await svc.check_exposure_and_alert_once()
-    await svc.check_exposure_and_alert_once()
+                              credentials_provider=lambda: CREDS,
+                              notifier=PushCenter(spy, clock=lambda: clock[0]))
+    svc.get_portfolio_snapshot = AsyncMock(return_value=summary(spot=size, price="1"))
+    for elapsed in range(0, 180, 15):
+        clock[0] = float(elapsed)
+        await svc.check_exposure_and_alert_once()
     assert spy.alerts == []
-    svc.get_portfolio_snapshot.return_value = summary(spot="10", price="1")
+    clock[0] = 180.0
     await svc.check_exposure_and_alert_once()
-    await svc.check_exposure_and_alert_once()
-    assert len(spy.alerts) == 1
+    assert len(spy.alerts) == rings
     await svc.close()
 
 

@@ -183,7 +183,7 @@ def test_http_notifiers_payloads_and_non_blocking_error_isolation() -> None:
     tg_url, tg_body = next(r for r in sent_requests if "api.telegram.org" in r[0])
     assert tg_url == "https://api.telegram.org/botbot_tok/sendMessage"
     assert tg_body["chat_id"] == "chat_99"
-    assert "[WARNING] Hedge Alert" in tg_body["text"]
+    assert tg_body["text"] == "Hedge Alert\nFilled 0.5 BTC"
 
     wx_url, wx_body = next(r for r in sent_requests if "wxpusher" in r[0])
     assert wx_url == "https://wxpusher.zjiecode.com/api/send/message"

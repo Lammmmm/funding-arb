@@ -6891,7 +6891,7 @@
     document.getElementById("btn-send-daily-report")?.addEventListener("click", async () => {
       try {
         const res = await apiFetch("/api/v2/reports/daily/send", { method: "POST" });
-        showToast(res.sent ? "已推送每日套利报告" : "已生成每日报告 (未配置推送或冷却中)");
+        showToast(res.sent ? "已推送每日套利报告" : "日报推送失败，请检查推送配置");
       } catch (err) {
         showToast(err.message, "error");
       }

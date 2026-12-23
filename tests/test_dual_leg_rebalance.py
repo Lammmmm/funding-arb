@@ -465,3 +465,85 @@ async def test_rebalance_does_not_retry_initial_ambiguous_write():
     with pytest.raises(GatewayError):
         await execute_rebalance_market(gw, _execution_request(), _perp_meta())
     assert gw.place_order.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("net_apr,symbol", [("20", "WLFI-USDT-SWAP"), ("-20", "WLFI-USDT")])
+async def test_interest_drift_is_squared_end_to_end_without_false_repay_alarm(
+    tmp_path, monkeypatch, net_apr, symbol
+):
+    """The real app wiring: fresh re-check, one capped order, pair lock, no ADL false alarm."""
+    monkeypatch.setenv("FUNDING_ARB_OKX_AUTO_FLATTEN_LIVE", "true")
+    legs = {"spot": Decimal("-1005000"), "perp": Decimal("1000000")}  # 36.5 U too much debt
+    placed, open_orders = [], []
+
+    class Gateway:
+        async def get_account_health_and_balances(self):
+            return SimpleNamespace(margin_ratio=Decimal(6)), {
+                "WLFI": SpotBalanceSnapshot(
+                    venue=VenueId.OKX, ccy="WLFI", equity_base=legs["spot"],
+                    cash_balance_base=Decimal(0), liability_base=-legs["spot"],
+                    equity_usd=legs["spot"] * Decimal("0.0073"),
+                )}
+
+        async def get_all_swap_positions(self):
+            return [PerpPositionSnapshot(
+                venue=VenueId.OKX, symbol="WLFI-USDT-SWAP", base_ccy="WLFI", quote_ccy="USDT",
+                position_base=legs["perp"], avg_price=Decimal("0.0073"),
+                mark_price=Decimal("0.0073"), unrealized_pnl_usd=Decimal(0),
+                leverage=Decimal(10), margin_mode="cross")]
+
+        async def get_instrument_meta(self, sym, kind):
+            return _perp_meta(sym) if kind == InstrumentType.PERP else _spot_meta(sym, kind)
+
+        async def get_open_orders(self, sym, kind):
+            return open_orders
+
+        async def place_order(self, req):
+            assert ("WLFI-USDT", "WLFI-USDT-SWAP") in rt.supervisor._symbol_locks
+            placed.append(req)
+            legs["perp" if req.inst_type == InstrumentType.PERP else "spot"] += req.qty_base
+            return _execution_state(req, OrderStatus.FILLED, req.qty_base)
+
+    app = create_app(
+        venues=[VenueId.OKX], server_envs={VenueId.OKX: Environment.LIVE},
+        credentials_provider=lambda: ExchangeCredentials("k", "s", "p", simulated=False),
+        db_path=tmp_path / "drift.sqlite", dashboard_token="tok", notifier=AsyncMock(),
+    )
+    rt, gw = app.state.runtimes[VenueId.OKX], Gateway()
+    await rt.store.initialize()
+    rt.portfolio._gateway = gw
+    rt.portfolio._get_gateway = AsyncMock(return_value=gw)
+    patrols = []
+
+    async def patrol():
+        health, balances = await gw.get_account_health_and_balances()
+        patrols.extend(rt.position_manager.evaluate_positions(
+            health=health, balances=balances, swap_positions=await gw.get_all_swap_positions()))
+
+    rt.position_manager.run_patrol_once = patrol
+    await patrol()
+
+    def pair():
+        return SimpleNamespace(
+            base_ccy="WLFI", direction="negative", spot_symbol="WLFI-USDT",
+            perp_symbol="WLFI-USDT-SWAP", spot_base=str(legs["spot"]), perp_base=str(legs["perp"]),
+            mark_price="0.0073", net_apr_pct=net_apr, borrow_apr_pct="150",
+            spot_liability_usdt="7336", position_created_ts_ms=1)
+
+    handle = rt.portfolio.drift_handler
+    open_orders.append(object())
+    await handle(pair(), Decimal(6))
+    assert "挂单" in await handle(pair(), Decimal(6))
+    assert placed == [] and rt.supervisor._symbol_locks == {}
+    open_orders.clear()
+    monkeypatch.setattr("funding_arb.server.drift_flattener.MIN_GAP_MS", 0)
+    handle.__self__._next_try.clear()
+    assert await handle(pair(), Decimal(6)) == ""
+    assert [o.symbol for o in placed] == [symbol] and placed[0].side == OrderSide.BUY
+    assert placed[0].reduce_only is (symbol == "WLFI-USDT")
+    assert abs(legs["spot"] + legs["perp"]) < 10
+    assert rt.supervisor._symbol_locks == {}
+    assert not any(r.passive_reduction_detected for r in patrols)
+    await handle(pair(), Decimal(6))
+    assert len(placed) == 1

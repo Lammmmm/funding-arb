@@ -96,6 +96,7 @@ class PositionRiskManager:
     def __init__(self, *, risk_config: GlobalRiskConfig | None = None) -> None:
         self.risk_config = risk_config or GlobalRiskConfig()
         self._last_leg_snapshot: dict[str, tuple[Decimal, Decimal]] = {}
+        self._own_change_until: dict[str, float] = {}
         self._entry_basis_by_ccy: dict[str, tuple[Decimal, Decimal]] = {}
         self._action_taken_by_ccy: dict[str, str] = {}
         self._unresolved_blocks: dict[str, str] = {}
@@ -303,7 +304,7 @@ class PositionRiskManager:
             passive_reduced = False
             passive_detail = ""
             prev = self._last_leg_snapshot.get(ccy)
-            if prev is not None:
+            if prev is not None and time.monotonic() >= self._own_change_until.get(ccy, 0.0):
                 prev_spot, prev_perp = prev
                 spot_drop = abs(prev_spot) - abs(spot_net)
                 perp_drop = abs(prev_perp) - abs(perp_base)
@@ -558,6 +559,10 @@ class PositionRiskManager:
             f"emergency_order_sent:{req.symbol}:{req.side.value}:{req.qty_base}:"
             f"status={getattr(getattr(res, 'status', None), 'value', 'submitted')}"
         )
+
+    def expect_leg_change(self, ccy: str, seconds: float = 60.0) -> None:
+        """Our own one-legged flatten must not be reported as a forced repayment or ADL."""
+        self._own_change_until[ccy.upper()] = time.monotonic() + seconds
 
     def _hedge_snapshot(self) -> dict[str, PendingMarketHedge]:
         try:
@@ -860,6 +865,13 @@ class PositionRiskManager:
                     if is_emergency and abs(fresh_rep.net_delta_usdt) > _ABNORMAL_DELTA_USDT:
                         self._unresolved_blocks[ccy] = f"{fresh_rep.exit_reason} (未授权自动减仓)"
                     if self._alert_callback is not None:
+                        if fresh_rep.forced_repay_risk:
+                            with suppress(Exception):
+                                await self._alert_callback(
+                                    "forced_repay_risk",
+                                    "OKX 提示账户有强制还币风险",
+                                    "请尽快打开 OKX 查看，必要时还币或减仓。",
+                                )
                         with suppress(Exception):
                             await self._alert_callback(
                                 "forced_repay_or_adl" if is_emergency else "exit_signal",
