@@ -483,6 +483,34 @@ async def test_closed_asset_interest_gets_one_public_reference_price(venue, symb
 
 
 @pytest.mark.asyncio
+async def test_coin_held_all_day_and_closed_before_the_report_is_included():
+    """No fill that day, no position now: only its funding bills show it was held."""
+    pf = Portfolio()
+
+    async def bills(kind, *, limit=100):
+        if kind == "8":
+            return [
+                dict(ts=str(START), instId="SOL-USDT-SWAP", ccy="USDT", pnl="10"),
+                dict(ts=str(START), instId="EGLD-USDT-SWAP", ccy="USDT", pnl="9"),
+                dict(ts=str(START), instId="ADA-USDT-SWAP", ccy="USDT", pnl="50"),  # never ours
+            ]
+        return [
+            dict(ts=str(START), ccy="EGLD", balChg="-2"),
+            dict(ts=str(START), ccy="ZETA", balChg="-100"),  # borrowed on its own, not a hedge
+        ]
+
+    pf.gateway.get_account_bills = bills
+    pf.gateway.get_ticker = AsyncMock(return_value=SimpleNamespace(ref_price=D("3")))
+    store = SimpleNamespace(load_fills_since=AsyncMock(return_value=[]))
+    result = await collect_daily_report(pf, state_store=store, managed_ccys=set(),
+                                        traded_ccys={"SOL", "EGLD", "ZETA"}, ref_ts_ms=REF)
+    assert result["realized_funding_usd"] == "19.0000"
+    assert result["realized_borrow_interest_usd"] == "6.0000"
+    assert result["net_profit_usd"] == "13.0000"
+    assert {r["base_ccy"] for r in result["per_coin"]} == {"SOL", "EGLD"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("price", [None, "0", "NaN"])
 async def test_missing_closed_asset_price_still_prevents_false_totals(price):
     pf = Portfolio()

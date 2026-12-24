@@ -3246,10 +3246,17 @@ def create_app(
         return await _daily_report(_resolve_runtime(venue))
 
     async def _daily_report(rt: _VenueRuntime) -> dict[str, Any]:
+        traded = {
+            extract_base_ccy(r.spot_symbol)
+            for r in await rt.store.list_task_records(limit=5000) if r.spot_symbol
+        }
+        if rt.market_snipe:
+            traded |= {t.ccy for t in rt.market_snipe.tasks.values()}
         return await collect_daily_report(
             rt.portfolio, state_store=rt.store,
             market_snipe_store=rt.market_snipe.store if rt.market_snipe else None,
             managed_ccys=set(await rt.supervisor.list_managed_ccys()),
+            traded_ccys=traded,
         )
 
     @app.post("/api/v2/reports/daily/send", dependencies=[Depends(require_auth)])

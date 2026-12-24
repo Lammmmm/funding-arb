@@ -78,8 +78,10 @@ async def collect_daily_report(
     state_store: Any,
     market_snipe_store: Any = None,
     managed_ccys: set[str] | None = None,
+    traded_ccys: set[str] | None = None,
     ref_ts_ms: int | None = None,
 ) -> dict[str, Any]:
+    """`traded_ccys` are coins the system ever ran a task for, whether or not still held."""
     generated = now_ms() if ref_ts_ms is None else ref_ts_ms
     start, end = previous_beijing_day_window(generated)
     snapshot = await portfolio.get_portfolio_snapshot(force_refresh=True)
@@ -194,6 +196,10 @@ async def collect_daily_report(
                             )
                             if not ccy:
                                 raise ValueError("账单缺少币种，无法核实统计口径")
+                            if component == "funding" and inst and ccy in (traded_ccys or ()):
+                                # Held that day, even if it did not trade and has been closed
+                                # since. Funding is read first, so its interest counts too.
+                                scope.add(ccy)
                             if (
                                 scope
                                 and ccy not in scope
