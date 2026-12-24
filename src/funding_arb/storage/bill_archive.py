@@ -26,6 +26,7 @@ class BillArchive:
                     PRIMARY KEY (account, bill_id)
                 );
                 CREATE INDEX IF NOT EXISTS bills_by_coin ON bills(account, coin, ts);
+                CREATE INDEX IF NOT EXISTS bills_by_time ON bills(account, ts);
                 CREATE TABLE IF NOT EXISTS contract_values (
                     symbol TEXT PRIMARY KEY, value TEXT NOT NULL
                 );
@@ -74,6 +75,19 @@ class BillArchive:
                 (account, coin),
             ).fetchall()
         return [json.loads(payload) for (payload,) in found]
+
+    def since(self, account: str, ts: int) -> dict[str, list[dict[str, Any]]]:
+        """Every coin's bills from `ts` on, oldest first."""
+        with closing(self._connect()) as db:
+            found = db.execute(
+                "SELECT coin, payload FROM bills WHERE account = ? AND ts >= ?"
+                " ORDER BY ts, LENGTH(bill_id), bill_id",
+                (account, ts),
+            ).fetchall()
+        out: dict[str, list[dict[str, Any]]] = {}
+        for coin, payload in found:
+            out.setdefault(coin, []).append(json.loads(payload))
+        return out
 
     def contract_values(self) -> dict[str, str]:
         with closing(self._connect()) as db:

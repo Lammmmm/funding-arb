@@ -20,14 +20,19 @@ class AlertSeverity(StrEnum):
 class BaseNotifier(ABC):
     @abstractmethod
     async def send_alert(
-        self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO
+        self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO,
+        *, silent: bool = False,
     ) -> bool | None:
-        """Send an asynchronous alert. An explicit `False` means it was not delivered."""
+        """Send an asynchronous alert. An explicit `False` means it was not delivered.
+
+        `silent` asks for delivery without sound, where the channel can do that.
+        """
 
 
 class NoopNotifier(BaseNotifier):
     async def send_alert(
-        self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO
+        self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO,
+        *, silent: bool = False,
     ) -> None:
         return None
 
@@ -88,7 +93,8 @@ class TelegramNotifier(_HttpJsonNotifier):
         self.chat_id = chat_id
 
     async def send_alert(
-        self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO
+        self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO,
+        *, silent: bool = False,
     ) -> bool:
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
         text = f"{title}\n{message}"
@@ -98,6 +104,7 @@ class TelegramNotifier(_HttpJsonNotifier):
                 "chat_id": self.chat_id,
                 "text": text,
                 "disable_web_page_preview": True,
+                **({"disable_notification": True} if silent else {}),
             },
         )
 
@@ -118,7 +125,8 @@ class WxPusherNotifier(_HttpJsonNotifier):
         self.uids = uids
 
     async def send_alert(
-        self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO
+        self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO,
+        *, silent: bool = False,
     ) -> bool:
         url = "https://wxpusher.zjiecode.com/api/send/message"
         summary = f"[{severity.value}] {title}"
@@ -150,7 +158,8 @@ class WebhookNotifier(_HttpJsonNotifier):
         self.headers = headers or {}
 
     async def send_alert(
-        self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO
+        self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO,
+        *, silent: bool = False,
     ) -> bool:
         return await self._post_json(
             self.url,
@@ -170,12 +179,19 @@ class CompositeNotifier(BaseNotifier):
         self.channels = channels or []
 
     async def send_alert(
-        self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO
+        self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO,
+        *, silent: bool = False,
     ) -> bool:
         if not self.channels:
             return True
         results = await asyncio.gather(
-            *(ch.send_alert(title=title, message=message, severity=severity) for ch in self.channels),
+            *(
+                ch.send_alert(
+                    title=title, message=message, severity=severity,
+                    **({"silent": True} if silent else {}),
+                )
+                for ch in self.channels
+            ),
             return_exceptions=True,
         )
         for result in results:

@@ -183,6 +183,11 @@ class PortfolioLive:
         view = self.view()
         return {**view.model_dump(exclude={"basis_monitor"}), "basis_monitor": view.basis_monitor}
 
+    def fresh_view(self) -> PortfolioSummaryResponse | None:
+        """The table, or None when its account data is too old to quote."""
+        age = self.age_ms
+        return self.view() if age is not None and age <= STALE_MS else None
+
     @property
     def age_ms(self) -> int | None:
         """Age of the newest account data, or None before the first read."""

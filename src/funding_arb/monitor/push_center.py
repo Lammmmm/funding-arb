@@ -2,7 +2,8 @@
 
 Rule: push on *account state that needs the owner*, never on task events.
 Everything a task does (start, stop, progress, retry, completion) stays in the log.
-Only two things reach the phone: an unresolved incident, and the daily brief.
+What reaches the phone: an unresolved incident, the daily brief, and the income of each
+funding settlement, which the owner asked for.
 """
 
 from collections.abc import Callable
@@ -49,7 +50,8 @@ class PushCenter(BaseNotifier):
         return not isinstance(self.channel, NoopNotifier)
 
     async def send_alert(
-        self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO
+        self, title: str, message: str, severity: AlertSeverity = AlertSeverity.INFO,
+        *, silent: bool = False,
     ) -> None:
         logger.info("[仅记录] {} | {}", title, message.replace("\n", " / "))
 
@@ -105,13 +107,18 @@ class PushCenter(BaseNotifier):
     def open_keys(self, prefix: str) -> list[str]:
         return [key for key in self._incidents if key.startswith(prefix)]
 
-    async def report(self, title: str, text: str) -> bool:
+    async def report(self, title: str, text: str, *, silent: bool = False) -> bool:
         """The daily brief, or a message the owner explicitly asked for."""
-        return await self._deliver(title, text, AlertSeverity.INFO)
+        return await self._deliver(title, text, AlertSeverity.INFO, silent=silent)
 
-    async def _deliver(self, title: str, message: str, severity: AlertSeverity) -> bool:
+    async def _deliver(
+        self, title: str, message: str, severity: AlertSeverity, *, silent: bool = False
+    ) -> bool:
         try:
-            result = await self.channel.send_alert(title=title, message=message, severity=severity)
+            result = await self.channel.send_alert(
+                title=title, message=message, severity=severity,
+                **({"silent": True} if silent else {}),
+            )
         except Exception as exc:
             logger.warning("推送失败，稍后重试：{} ({})", title, type(exc).__name__)
             return False

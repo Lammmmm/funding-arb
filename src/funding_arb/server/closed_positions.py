@@ -41,7 +41,7 @@ _SELL = frozenset({"2", "4", "5", "100", "103", "104", "107", "125", "128"})
 
 # The archive keeps whole bills; memory only holds what the calculation reads.
 _FIELDS = ("billId", "type", "subType", "instType", "instId", "ccy", "fee", "pnl", "px", "bal",
-           "ordId")
+           "ordId", "sz")
 
 
 def _dec(raw: Any) -> Decimal:
@@ -411,6 +411,17 @@ class ClosedPositionService:
             return None
         rows = await asyncio.to_thread(self.archive.rows, self._account, coin)
         return [r for r in reversed(rows) if r["type"] == bill_type and int(r["ts"]) >= since_ts]
+
+    async def recent(self, since_ts: int) -> tuple[dict[str, list[_Bill]], dict[str, Decimal]]:
+        """Every coin's bills since then, with the contract values needed to size them."""
+        if self._account is None:
+            raise ValueError("账单尚未同步")
+        rows = await asyncio.to_thread(self.archive.since, self._account, since_ts)
+        values = await asyncio.to_thread(self.archive.contract_values)
+        return (
+            {coin: _parse(found) for coin, found in rows.items()},
+            {symbol: Decimal(value) for symbol, value in values.items()},
+        )
 
     async def _sync(self) -> int:
         if self._account is None:

@@ -99,6 +99,7 @@ from funding_arb.server.premium_watch import PremiumCloseWatcher
 from funding_arb.server.risk_monitor import AccountRiskMonitor
 from funding_arb.server.closed_positions import ClosedPositionService
 from funding_arb.server.daily_brief import build_daily_brief, run_daily_brief
+from funding_arb.server.funding_push import run_funding_push
 from funding_arb.server.drift_flattener import DriftFlattener
 from funding_arb.server.reporting import collect_daily_report
 from funding_arb.server.scan_margin import PlanLimits
@@ -970,6 +971,24 @@ def create_app(
             ), name="daily-brief"))
         if closed_positions is not None and okx_runtime.portfolio._has_credentials():
             monitors.append(asyncio.create_task(closed_positions.run(), name="closed-positions"))
+            if effective_notifier.configured:
+                async def _last_funding() -> int | None:
+                    saved = await okx_runtime.store.load_global_risk_config(
+                        config_key="funding_push")
+                    return (saved or {}).get("settled_ts_ms")
+
+                async def _save_funding(ts: int) -> None:
+                    await okx_runtime.store.save_global_risk_config(
+                        {"settled_ts_ms": ts}, config_key="funding_push"
+                    )
+
+                monitors.append(asyncio.create_task(run_funding_push(
+                    push=effective_notifier,
+                    ledger=closed_positions,
+                    portfolio=lambda: okx_runtime.live.fresh_view() if okx_runtime.live else None,
+                    load_last=_last_funding,
+                    save_last=_save_funding,
+                ), name="funding-push"))
         if spot_borrow_queue is not None:
             monitors.append(asyncio.create_task(spot_borrow_queue.run(), name="spot-borrow"))
         app_instance.state.runtimes = runtimes
