@@ -7,6 +7,7 @@ left is the price spread between entry and exit. The four parts therefore always
 
 import asyncio
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -25,8 +26,11 @@ _BEIJING = timezone(timedelta(hours=8))
 DUST_USDT = Decimal("1")
 # A retry or a second batch shortly after going flat is still the same position.
 MERGE_GAP_MS = 10 * 60_000
-OVERLAP_MS = 2 * 3_600_000
+# Re-read a little each minute, and further back twice an hour in case a bill arrived late.
+OVERLAP_MS, DEEP_OVERLAP_MS = 5 * 60_000, 2 * 3_600_000
+DEEP_EVERY_MS = 30 * 60_000
 MAX_PAGES = 2000
+BILLS_FRESH_MS = 5 * 60_000
 
 TRANSFER, TRADE, LIQUIDATION, INTEREST, FUNDING, ADL = "1", "2", "5", "7", "8", "9"
 AUTO_EARN = "381"
@@ -166,6 +170,70 @@ def build_rounds(coin: str, rows: list[dict[str, Any]]) -> list[Round]:
     return rounds
 
 
+@dataclass(frozen=True, slots=True)
+class OpenCarry:
+    """What a position still open has booked so far; only the price is missing.
+
+    Both legs are valued at one price, so the hedged quantity cancels out. What is
+    left is funding, interest, fees and the spread locked in, before closing the rest.
+    """
+
+    since_ts: int
+    complete: bool
+    funding: Decimal
+    interest_base: Decimal
+    fees: Decimal
+    cash: Decimal
+    held_base: Decimal
+    contracts: Decimal
+    perp_base: Decimal | None
+    avg_price: Decimal
+
+    def value(self, price: Decimal) -> dict[str, Decimal] | None:
+        if self.perp_base is None or price <= _ZERO:
+            return None
+        net = self.cash + self.held_base * price + self.perp_base * (price - self.avg_price)
+        interest = self.interest_base * price
+        return {
+            "funding_usdt": self.funding, "interest_usdt": interest, "fees_usdt": self.fees,
+            "spread_usdt": net - self.funding - interest - self.fees, "net_usdt": net,
+        }
+
+
+def open_carry(position: Round, contract_values: dict[str, Decimal]) -> OpenCarry:
+    cash = funding = interest = fees = moved = contracts = average = _ZERO
+    for bill in position.bills:
+        kind = bill.raw["type"]
+        if kind == TRANSFER:
+            moved += bill.amount
+            continue
+        if bill.is_cash:
+            cash += bill.amount
+        if kind == FUNDING:
+            funding += bill.usdt
+        elif kind == INTEREST:
+            interest += bill.amount
+        else:
+            fee = _dec(bill.raw.get("fee"))
+            fees += fee if bill.is_cash else fee * bill.price
+        if bill.contracts:
+            # Average cost, as the exchange does it: reducing leaves the average alone.
+            price, after = _dec(bill.raw.get("px")), contracts + bill.contracts
+            if contracts * bill.contracts >= _ZERO:
+                average = (average * abs(contracts) + price * abs(bill.contracts)) / abs(after)
+            elif contracts * after < _ZERO:
+                average = price
+            contracts = after
+    value = contract_values.get(f"{position.coin}-USDT-SWAP")
+    return OpenCarry(
+        since_ts=position.opened_ts, complete=position.known_start, funding=funding,
+        interest_base=interest, fees=fees, cash=cash,
+        held_base=position.coin_end - position.coin_start - moved, contracts=contracts,
+        perp_base=_ZERO if not contracts else contracts * value if value is not None else None,
+        avg_price=average,
+    )
+
+
 def _closed_only(rounds: list[Round]) -> list[Round]:
     return [r for r in rounds if r.closed_ts is not None]
 
@@ -291,6 +359,9 @@ class ClosedPositionService:
         self._synced_ts: int | None = None
         self._error: str | None = None
         self._cache: dict[str, tuple[int, list[Round]]] = {}
+        self._open: dict[str, OpenCarry] = {}
+        self._wake = asyncio.Event()
+        self._deep_ts = 0
 
     async def _read(self, call: Callable[[Any], Any]) -> Any:
         # One page per lock, so a long first import never holds up account reads.
@@ -306,7 +377,40 @@ class ClosedPositionService:
                 self._error = f"账单读取失败：{type(exc).__name__}"
                 raise
             self._error, self._synced_ts = None, self._clock()
+            if added or not self._open:
+                self._open = await asyncio.to_thread(self._load_open)
             return added
+
+    @property
+    def synced_ts(self) -> int | None:
+        return self._synced_ts
+
+    @property
+    def open_positions(self) -> dict[str, OpenCarry]:
+        return self._open
+
+    def nudge(self) -> None:
+        """Something was just traded: read the new bills now instead of at the next interval."""
+        self._wake.set()
+
+    def _load_open(self) -> dict[str, OpenCarry]:
+        rounds, values = self._load()
+        return {
+            coin: open_carry(found[-1], values)
+            for coin, found in rounds.items() if found and found[-1].closed_ts is None
+        }
+
+    async def bills(self, coin: str, bill_type: str, since_ts: int) -> list[dict[str, Any]] | None:
+        """Recorded bills, newest first, or None when the record cannot answer yet."""
+        if self._account is None or self._synced_ts is None:
+            return None
+        if self._clock() - self._synced_ts > BILLS_FRESH_MS:
+            return None
+        span = await asyncio.to_thread(self.archive.span, self._account)
+        if span is None or span[0] > since_ts:
+            return None
+        rows = await asyncio.to_thread(self.archive.rows, self._account, coin)
+        return [r for r in reversed(rows) if r["type"] == bill_type and int(r["ts"]) >= since_ts]
 
     async def _sync(self) -> int:
         if self._account is None:
@@ -315,7 +419,8 @@ class ClosedPositionService:
                 raise ValueError("无法识别账户")
             self._account = profile.uid
         span = await asyncio.to_thread(self.archive.span, self._account)
-        until = span[1] - OVERLAP_MS if span else 0
+        deep = self._clock() - self._deep_ts >= DEEP_EVERY_MS
+        until = span[1] - (DEEP_OVERLAP_MS if deep else OVERLAP_MS) if span else 0
         rows: list[dict[str, Any]] = []
         cursor: str | None = None
         for _ in range(MAX_PAGES):
@@ -333,6 +438,8 @@ class ClosedPositionService:
         else:
             raise ValueError("账单页数超过上限")
         added = await asyncio.to_thread(self.archive.add, self._account, rows)
+        if deep:
+            self._deep_ts = self._clock()
         await self._learn_contracts(rows)
         return added
 
@@ -349,7 +456,9 @@ class ClosedPositionService:
                 continue
             await asyncio.to_thread(self.archive.save_contract_value, symbol, value)
 
-    async def run(self, interval_sec: float = 300.0) -> None:
+    async def run(self, interval_sec: float = 60.0) -> None:
+        with suppress(Exception):  # last known figures, until the first sync after a restart
+            self._open = await asyncio.to_thread(self._load_open)
         while True:
             try:
                 await self.sync()
@@ -357,7 +466,11 @@ class ClosedPositionService:
                 raise
             except Exception as exc:
                 logger.warning("已平仓账单同步失败，稍后重试：{}", type(exc).__name__)
-            await asyncio.sleep(interval_sec)
+            with suppress(TimeoutError):
+                async with asyncio.timeout(interval_sec):
+                    await self._wake.wait()
+                    await asyncio.sleep(2)  # bills follow the trade by a moment
+            self._wake.clear()
 
     def _load(self) -> tuple[dict[str, list[Round]], dict[str, Decimal]]:
         if self._account is None:

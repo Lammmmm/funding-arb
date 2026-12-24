@@ -1034,7 +1034,11 @@ class AccountOverviewLiveService:
         self._curr4h_cache_key: tuple[int, int, bool] | None = None
         self._slow_meta_mono: float = 0.0
 
+        # When each live value last arrived, so readers can prefer the newer of WS and REST.
+        self._seen: dict[tuple[str, str], int] = {}
+
         self._cached_payload: dict[str, Any] | None = None
+        self._dirty = False
         self._revision: int = 0
         self._last_notify_mono: float = 0.0
 
@@ -1043,7 +1047,46 @@ class AccountOverviewLiveService:
         return self._running
 
     def get_latest(self) -> tuple[int, dict[str, Any] | None]:
+        if self._dirty:
+            self._recompute()
         return self._revision, self._cached_payload
+
+    def _changed(self, kind: str = "", key: str = "") -> None:
+        """Record a push. Dozens arrive per second, so the overview is computed when read."""
+        self._last_ws_ts_ms = now_ms()
+        if kind:
+            self._seen[(kind, key)] = self._last_ws_ts_ms
+        if self._base_overview is None:
+            return
+        self._dirty = True
+        self._notify()
+
+    def seen_ms(self, kind: str, key: str = "") -> int:
+        return self._seen.get((kind, key), 0)
+
+    @property
+    def account(self) -> tuple[AccountHealth | None, dict[str, SpotBalanceSnapshot]]:
+        return self._health, self._balances
+
+    @property
+    def positions(self) -> dict[str, PerpPositionSnapshot]:
+        return self._positions
+
+    @property
+    def funding(self) -> dict[str, FundingSnapshot]:
+        return self._funding
+
+    @property
+    def mark_prices(self) -> dict[str, Decimal]:
+        return self._mark_prices
+
+    @property
+    def borrow_rates(self) -> dict[str, BorrowRateSnapshot]:
+        return self._borrow_map
+
+    @property
+    def usdt_usd_rate(self) -> Decimal | None:
+        return self._usdt_usd_rate
 
     def start(self) -> None:
         if self._running:
@@ -1208,8 +1251,7 @@ class AccountOverviewLiveService:
             else:
                 self._positions[base_ccy] = snap
             await self._ensure_perp_subscriptions()
-            self._last_ws_ts_ms = now_ms()
-            self._recompute_and_notify()
+            self._changed("position", base_ccy)
 
     async def _attach_ws(self) -> None:
         async with self._portfolio._gateway_lock:
@@ -1229,8 +1271,7 @@ class AccountOverviewLiveService:
                 balances = parse_okx_balance_details(raw_row)
                 self._health = health
                 self._balances = balances
-                self._last_ws_ts_ms = now_ms()
-                self._recompute_and_notify()
+                self._changed("account")
 
         def on_positions(rows: list[dict[str, Any]]) -> None:
             need_meta: list[dict[str, Any]] = []
@@ -1244,11 +1285,13 @@ class AccountOverviewLiveService:
                 pos_dec = _opt_decimal(pos_raw)
                 if pos_raw in (None, "") or pos_dec == _ZERO:
                     self._positions.pop(base_ccy, None)
+                    self._changed("position", base_ccy)
                     continue
                 meta = gw._meta_cache.get((inst_id, InstrumentType.PERP))
                 if meta is None:
                     need_meta.append(row)
                     continue
+                self._changed("position", base_ccy)
                 snap = parse_okx_swap_position(row, meta)
                 if snap is None:
                     self._positions.pop(base_ccy, None)
@@ -1260,8 +1303,7 @@ class AccountOverviewLiveService:
                 self._spawn_bg(self._hydrate_new_position(gw, row))
             if need_sub:
                 self._spawn_bg(self._ensure_perp_subscriptions())
-            self._last_ws_ts_ms = now_ms()
-            self._recompute_and_notify()
+            self._changed()
 
         def on_index_ticker(row: dict[str, Any]) -> None:
             if str(row.get("instId") or "") != "USDT-USD":
@@ -1269,15 +1311,13 @@ class AccountOverviewLiveService:
             rate = _opt_decimal(row.get("idxPx"))
             if rate is not None and rate > _ZERO:
                 self._usdt_usd_rate = rate
-                self._last_ws_ts_ms = now_ms()
-                self._recompute_and_notify()
+                self._changed()
 
         def on_funding_rate(row: dict[str, Any]) -> None:
             with suppress(Exception):
                 snap = parse_okx_funding_snapshot(row)
                 self._funding[snap.symbol] = snap
-                self._last_ws_ts_ms = now_ms()
-                self._recompute_and_notify()
+                self._changed("funding", snap.symbol)
 
         def on_mark_price(row: dict[str, Any]) -> None:
             inst_id = str(row.get("instId") or "")
@@ -1286,8 +1326,7 @@ class AccountOverviewLiveService:
                 self._mark_prices[inst_id] = px
                 if inst_id.endswith("-USDT-SWAP"):
                     self._prices[extract_base_ccy(inst_id)] = px
-                self._last_ws_ts_ms = now_ms()
-                self._recompute_and_notify()
+                self._changed("mark", inst_id)
 
         gw.ws.set_account_callbacks(on_account=on_account, on_positions=on_positions)
         if hasattr(gw.ws, "set_market_callbacks"):
@@ -1317,6 +1356,20 @@ class AccountOverviewLiveService:
     def _recompute_and_notify(self, *, force_notify: bool = False) -> None:
         if self._base_overview is None:
             return
+        self._recompute()
+        self._notify(force=force_notify)
+
+    def _notify(self, *, force: bool = False) -> None:
+        now_mono = time.monotonic()
+        if self._on_update is not None and (
+            force or (now_mono - self._last_notify_mono) >= _NOTIFY_THROTTLE_SEC
+        ):
+            self._last_notify_mono = now_mono
+            with suppress(Exception):
+                self._on_update()
+
+    def _recompute(self) -> None:
+        self._dirty = False
         generated = now_ms()
         base = self._base_overview
         valuation = dict(base.get("valuation") or {})
@@ -1555,14 +1608,6 @@ class AccountOverviewLiveService:
             "next_4h": next_4h,
         }
         self._revision += 1
-
-        now_mono = time.monotonic()
-        if self._on_update is not None and (
-            force_notify or (now_mono - self._last_notify_mono) >= _NOTIFY_THROTTLE_SEC
-        ):
-            self._last_notify_mono = now_mono
-            with suppress(Exception):
-                self._on_update()
 
     async def _run_loop(self) -> None:
         backoff = 2.0

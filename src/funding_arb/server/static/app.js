@@ -2377,7 +2377,7 @@
       banner.setAttribute("role", "alert");
       document.body.prepend(banner);
     }
-    banner.textContent = message;
+    if (banner.textContent !== message) banner.textContent = message;
     banner.classList.toggle("hidden", !message);
   }
 
@@ -2581,6 +2581,7 @@
         task?.task_id, task?.state, task?.close_premium_pct, task?.progress_pct,
         watch?.watch_id, watch?.status, watch?.close_premium_pct,
         watch?.current_premium_pct, watch?.reason, watch?.last_error,
+        Number(p.recommended_close_qty_base) > 0,
       ]);
       const status = slot.querySelector(".pc-state span");
       if (status) {
@@ -2592,7 +2593,7 @@
         slot.innerHTML = '<button type="button" class="btn btn-secondary btn-sm">溢价平仓</button>';
         const button = slot.querySelector("button");
         button.disabled = !(Number(p.recommended_close_qty_base) > 0);
-        button.onclick = () => showPremiumClose(p, null);
+        button.onclick = () => showPremiumClose(slot.pair, null);
         return;
       }
       if (watch) {
@@ -2609,7 +2610,7 @@
           <button type="button" class="btn btn-secondary pc-edit">修改</button>
           <button type="button" class="btn btn-ghost pc-cancel">取消</button>
         </div>`;
-        slot.querySelector(".pc-edit").onclick = () => showPremiumClose(p, premiumWatch(p));
+        slot.querySelector(".pc-edit").onclick = () => showPremiumClose(slot.pair, premiumWatch(slot.pair));
         slot.querySelector(".pc-cancel").onclick = async () => {
           if (!window.confirm("取消 " + p.base_ccy + " 预设溢价监测？当前尚未进入平仓，取消后不会下单。")) return;
           try {
@@ -2636,7 +2637,7 @@
       </div>`;
       const edit = slot.querySelector(".pc-edit");
       edit.disabled = !waiting && task.state !== "RUNNING";
-      edit.onclick = () => showPremiumClose(p, premiumTask(p));
+      edit.onclick = () => showPremiumClose(slot.pair, premiumTask(slot.pair));
       slot.querySelector(".pc-cancel").onclick = async () => {
         if (!window.confirm("取消 " + p.base_ccy + " 溢价平仓？将撤销剩余挂单并处理已成交的敞口。")) return;
         try {
@@ -3138,19 +3139,29 @@
     });
   }
 
-  function sortPortfolioRows() {
-    if (!portfolioSort) return;
+  let portfolioOrderedAt = 0;
+
+  function sortPortfolioRows(now = true) {
     const tbody = document.getElementById("portfolio-tbody");
     const rows = [...tbody.querySelectorAll(".pf-row")];
-    if (state.venue !== "okx" && !rows.some(r => r.pair[portfolioSort] != null)) return;
-    const unlimited = r => portfolioSort === "close_mm_pct" && r.pair.close_mm_unbounded ? 1 : 0;
-    const missing = r => !unlimited(r) && r.pair[portfolioSort] == null ? 1 : 0;
-    rows.sort((a, b) => missing(a) - missing(b)
-      || (unlimited(b) - unlimited(a)) * (portfolioDescending ? -1 : 1)
-      || comparePortfolioValues(a.pair[portfolioSort], b.pair[portfolioSort])
-      || a.pair.perp_symbol.localeCompare(b.pair.perp_symbol));
-    // Move the whole row so its close/rebalance handlers always follow its symbol.
-    tbody.append(...rows.flatMap(row => [row, row.nextElementSibling]));
+    // Figures move every second. Never slide another coin's buttons under the pointer.
+    if (!now && (tbody.matches(":hover") || tbody.querySelector(":focus-visible") ||
+        Date.now() - portfolioOrderedAt < 15000)) return;
+    portfolioOrderedAt = Date.now();
+    const wanted = [...rows];
+    if (portfolioSort && (state.venue === "okx" || rows.some(r => r.pair[portfolioSort] != null))) {
+      const unlimited = r => portfolioSort === "close_mm_pct" && r.pair.close_mm_unbounded ? 1 : 0;
+      const missing = r => !unlimited(r) && r.pair[portfolioSort] == null ? 1 : 0;
+      wanted.sort((a, b) => missing(a) - missing(b)
+        || (unlimited(b) - unlimited(a)) * (portfolioDescending ? -1 : 1)
+        || comparePortfolioValues(a.pair[portfolioSort], b.pair[portfolioSort])
+        || a.pair.perp_symbol.localeCompare(b.pair.perp_symbol));
+    } else {
+      wanted.sort((a, b) => a.serverIndex - b.serverIndex);
+    }
+    if (wanted.every((row, i) => row === rows[i])) return;
+    // Move the whole row so its details always follow its symbol.
+    tbody.append(...wanted.flatMap(row => [row, row.nextElementSibling]));
   }
 
   function bindPortfolioSort() {
@@ -3191,64 +3202,77 @@
     return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 19).replace("T", " ") : "";
   }
 
-  function renderPositionPeriod(row) {
-    const { pair, earnings } = row;
-    const d = earnings.detail;
-    const exchange = portfolioTime(pair.position_created_ts_ms);
-    const since = portfolioTime(d?.opened_since_ts_ms);
-    const time = row.querySelector(".pf-col-time");
+  function renderPositionTime(p) {
+    const exchange = portfolioTime(p.position_created_ts_ms);
+    const since = portfolioTime(p.carry?.since_ts_ms ?? positionEarnings.get(positionKey(p))?.detail?.opened_since_ts_ms);
     const [day, clock] = (exchange || since).split(" ");
-    time.title = day ? `${day} ${clock} 开仓 · ${exchange ? "交易所当前合约仓位" : "本地开仓记录"} · 北京时间` : "";
-    time.textContent = day ? `${day.slice(5)} ${clock.slice(0, 5)} 开仓` : "开仓时间待核实";
-
-    const cell = row.querySelector(".pf-col-profit");
-    const value = d?.net_realized_carry_usdt;
-    if (!since || value == null) {
-      cell.textContent = earnings.retryAt ? (earnings.failed ? "待重试" : "待核实") : "核算中…";
-      cell.title = earnings.error || d?.warnings?.join(" · ") || "等待开仓记录及资金费、利息账单";
-      return;
-    }
-    const amount = fmtUsdFixed(value, 2, { signed: true });
-    cell.innerHTML = `<div class="pf-main"><strong class="${aoSignedClass(value)}">${escapeHtml(amount)}</strong></div>
-      <div class="pf-sub ${earnings.failed ? "text-warn" : ""}">${earnings.failed ? "上次数据" : "未计平仓"}</div>`;
-    cell.title = [
-      "累计盈利 " + fmtUsdFixed(value, 4, { signed: true }) + " USDT",
-      "账单自 " + since + " 至 " + portfolioTime(d.ts_ms) + "（北京时间）",
-      "本轮累计盈利 = 已结资金费 − 已付利息 − 开仓净成本，未计平仓",
-      earnings.error,
-    ].filter(Boolean).join("\n");
+    const title = day ? `${day} ${clock} 开仓 · ${exchange ? "交易所当前合约仓位" : "本地开仓记录"} · 北京时间` : "";
+    return `<div class="pf-sub pf-col-time" title="${escapeHtml(title)}">${
+      day ? `${day.slice(5)} ${clock.slice(0, 5)} 开仓` : "开仓时间待核实"}</div>`;
   }
 
-  // Read the same net carry as the detail dialog. Serialize bill requests and
-  // keep their results across the much more frequent portfolio snapshots.
+  function profitCell(value, note, warn, title) {
+    const main = value == null ? escapeHtml(note)
+      : `<div class="pf-main"><strong class="${aoSignedClass(value)}">${escapeHtml(fmtUsdFixed(value, 2, { signed: true }))}</strong></div>
+        <div class="pf-sub ${warn ? "text-warn" : ""}">${escapeHtml(note)}</div>`;
+    return `<td class="pf-col-profit num" data-label="累计盈利" title="${escapeHtml(title.filter(Boolean).join("\n"))}">${main}</td>`;
+  }
+
+  // The server books every bill of a position as it arrives; nothing is requested per coin.
+  function renderPositionProfit(p) {
+    const usd = v => fmtUsdFixed(v, 4, { signed: true });
+    const c = p.carry;
+    if (c) {
+      if (c.net_usdt == null) {
+        return profitCell(null, "账单同步中", false, ["成交账单通常几秒内到账，到账后自动显示"]);
+      }
+      const late = c.synced_ts_ms && Date.now() - c.synced_ts_ms > 300000;
+      const note = late ? "账单未更新" : !c.complete ? "早期账单缺失" : c.pending ? "新成交入账中" : "未计平仓";
+      return profitCell(c.net_usdt, note, late || !c.complete, [
+        `累计盈利 ${usd(c.net_usdt)} USDT`,
+        `资金费 ${usd(c.funding_usdt)} · 利息 ${usd(c.interest_usdt)} · 手续费 ${usd(c.fees_usdt)} · 开仓价差 ${usd(c.spread_usdt)}`,
+        `按交易所账单计算，自 ${portfolioTime(c.since_ts_ms)} 起（北京时间），未计剩余仓位的平仓成本`,
+      ]);
+    }
+    const earnings = positionEarnings.get(positionKey(p)) || {};
+    const d = earnings.detail;
+    const since = portfolioTime(d?.opened_since_ts_ms);
+    const value = d?.net_realized_carry_usdt;
+    if (!since || value == null) {
+      return profitCell(null, earnings.retryAt ? (earnings.failed ? "待重试" : "待核实") : "核算中…", false,
+        [earnings.error || d?.warnings?.join(" · ") || "等待开仓记录及资金费、利息账单"]);
+    }
+    return profitCell(value, earnings.failed ? "上次数据" : "未计平仓", earnings.failed, [
+      `累计盈利 ${usd(value)} USDT`,
+      `账单自 ${since} 至 ${portfolioTime(d.ts_ms)}（北京时间）`,
+      "本轮累计盈利 = 已结资金费 − 已付利息 − 开仓净成本，未计平仓",
+      earnings.error,
+    ]);
+  }
+
+  // Accounts without recorded bills: read the detail dialog's figure, one position at a time.
   let positionEarnings = new Map();
   let readingEarnings = false;
 
-  function bindPositionPeriods(tbody, pairs) {
-    const current = new Map();
-    tbody.querySelectorAll(".pf-row").forEach((row, i) => {
-      const p = pairs[i];
-      const key = JSON.stringify([state.venue, p.spot_symbol, p.perp_symbol, p.direction,
-        p.position_created_ts_ms, p.perp_base, p.spot_base]);
-      const entry = positionEarnings.get(key) || { retryAt: 0 };
-      current.set(key, entry);
-      row.pair = p;
-      row.earnings = entry;
-      entry.row = row;
-      renderPositionPeriod(row);
-    });
-    positionEarnings = current;
-    syncPortfolioDetails();
-    sortPortfolioRows();
-    refreshPositionEarnings();
+  function positionKey(p) {
+    return JSON.stringify([state.venue, p.spot_symbol, p.perp_symbol, p.direction,
+      p.position_created_ts_ms, p.perp_base, p.spot_base]);
+  }
+
+  function trackPositionEarnings(pairs) {
+    positionEarnings = new Map(pairs.filter(p => !p.carry).map(p => {
+      const entry = positionEarnings.get(positionKey(p)) || { retryAt: 0 };
+      entry.pair = p;
+      return [positionKey(p), entry];
+    }));
   }
 
   async function refreshPositionEarnings() {
     if (readingEarnings || document.hidden || activeWorkspace !== "maintenance") return;
-    const entry = [...positionEarnings.values()].find(e => e.row.isConnected && e.retryAt <= Date.now());
+    const entry = [...positionEarnings.values()].find(e => e.retryAt <= Date.now());
     if (!entry) return;
     readingEarnings = true;
-    const p = entry.row.pair;
+    const p = entry.pair;
     const params = new URLSearchParams({
       perp_symbol: p.perp_symbol, spot_symbol: p.spot_symbol, direction: p.direction, refresh: "false",
     });
@@ -3277,341 +3301,421 @@
         readingEarnings = false;
         refreshPositionEarnings();
       }, 2000);
-      if (entry.row.isConnected) renderPositionPeriod(entry.row);
+      renderPortfolio();
     }
   }
 
+  // The server pushes this table about once a second. `data` is the last good one.
+  let portfolio = { venue: null, data: null, liveAt: 0, stale: false, basisShown: undefined };
+
   async function loadPortfolio(refresh = true) {
-    const tbody = document.getElementById("portfolio-tbody");
-    const warnEl = document.getElementById("portfolio-warning");
     const reqVenue = state.venue;
     const reqSeq = state.venueSwitchSeq;
     if (portfolioRequests.has(reqVenue)) return;
     portfolioRequests.add(reqVenue);
+    const current = () => reqVenue === state.venue && reqSeq === state.venueSwitchSeq;
     try {
       const data = await apiFetch(
         withVenue(`/api/portfolio?refresh=${refresh ? "true" : "false"}`, reqVenue)
       );
-      if (reqVenue !== state.venue || reqSeq !== state.venueSwitchSeq) {
-        return;
-      }
-      updateEnvUi(data.env, data.simulated);
-      updateAccountHealthUi(data.account_health, data.capital_monitor?.safety_level || null);
+      if (!current()) return;
       loadAccountCapital(false);
-      renderPortfolioCapacity(data);
-      document.getElementById("pf-total-notional").textContent = data.total_arb_notional_usdt;
-      document.getElementById("pf-total-delta").textContent = data.total_net_delta_usdt;
-      document.getElementById("pf-weighted-apr").textContent =
-        data.weighted_net_apr_pct != null ? `${data.weighted_net_apr_pct}%` : "--";
-
-      const exposureWarnings = (data.pairs || []).filter((p) => p.delta_warning);
-      const warnings = [data.warning, ...exposureWarnings.map((p) => p.position_warning)].filter(Boolean);
-      if (exposureWarnings.length) {
-        warnings.push("敞口巡检常开；持续异常会重复告警。" +
-          (data.external_alerts_configured ? "已接入外部通知渠道。" : "外部通知未配置，请关注本页红色警报与服务日志。"));
-      }
-      warnEl.classList.toggle("alert-danger", exposureWarnings.length > 0);
-      updateExposureBanner(exposureWarnings.length ? warnings.join(" · ") : "");
-      if (warnings.length) {
-        warnEl.textContent = warnings.join(" · ");
-        warnEl.classList.remove("hidden");
-      } else {
-        warnEl.classList.add("hidden");
-      }
-
-      renderBasisMonitor(reqVenue === "okx" ? data.basis_monitor : null);
-      const assets = new Set(reqVenue === "okx" ? data.cleanup_assets || [] : []);
-      const extra = [...assets].filter((ccy) => !data.pairs?.some((p) => p.base_ccy === ccy));
-      const dust = document.getElementById("portfolio-dust");
-      dust.classList.toggle("hidden", !extra.length);
-      dust.innerHTML = extra.length ? "小额单腿余额 · " + extra.map((ccy) =>
-        `<strong>${escapeHtml(ccy)}</strong> ${cleanupButton(ccy)}`).join("　") : "";
-      const bindCleanup = (root) => root.querySelectorAll(".btn-cleanup").forEach((btn) => {
-        btn.addEventListener("click", async () => {
-          btn.disabled = true;
-          try { await cleanupAsset(btn.dataset.ccy); } finally { btn.disabled = false; }
-        });
-      });
-      bindCleanup(dust);
-      if (!data.pairs || data.pairs.length === 0) {
-        positionEarnings.clear();
-        tbody.innerHTML = `<tr><td colspan="${portfolioColumns(reqVenue)}" class="empty-cell">当前账户暂无配对套利持仓</td></tr>`;
-        return;
-      }
-
-      tbody.innerHTML = data.pairs
-        .map((p) => {
-          const dirTag =
-            p.direction === "positive"
-              ? '<span class="tag tag-pos">正套</span>'
-              : '<span class="tag tag-neg">反套</span>';
-          const positionBadge = p.position_status && p.position_status !== "paired"
-            ? ' <span class="tag tag-danger">单腿</span>' : "";
-          const deltaCls = p.delta_warning ? "text-neg" : "";
-          const aprCls = p.is_rate_inverted ? "text-neg" : "text-pos";
-          const invertedBadge = p.is_rate_inverted
-            ? ' <span class="tag tag-danger">倒挂</span>'
-            : "";
-          const frStr =
-            p.funding_rate_pct != null
-              ? `${p.funding_rate_pct}%`
-              : "--";
-          const netAprStr = p.net_apr_pct != null ? `${p.net_apr_pct}%` : "--";
-          const canRebalance = Math.abs(Number(p.net_delta_usdt || 0)) >= 1;
-          const rebalAccent = canRebalance && p.delta_warning ? " pf-rebal-needed" : "";
-          const rebalTitle = canRebalance ? "按当前净敞口一键补齐/减仓拉平双腿" : "双腿已基本对齐，无需拉平";
-          const reduceOrCleanup = assets.has(p.base_ccy)
-            ? cleanupButton(p.base_ccy).replace("btn-sm", "btn-xs")
-            : `<button
-                    type="button"
-                    class="btn btn-secondary btn-xs btn-portfolio-rebalance${rebalAccent}"
-                    data-spot="${escapeHtml(p.spot_symbol)}"
-                    data-perp="${escapeHtml(p.perp_symbol)}"
-                    data-dir="${escapeHtml(p.direction)}"
-                    data-mode="reduce"
-                    title="${rebalTitle}"
-                    ${canRebalance ? "" : "disabled"}
-                  >${p.position_status === "single_leg" ? "清余仓" : "减仓拉平"}</button>`;
-          return `
-            <tr class="pf-row">
-              <td class="pf-col-symbol">
-                <button type="button" class="pf-toggle" aria-expanded="false" title="${escapeHtml(`${p.spot_symbol} / ${p.perp_symbol}`)} · 点击展开或收起明细">
-                  <span class="pf-chevron" aria-hidden="true"></span><strong class="pf-sym-name">${escapeHtml(p.base_ccy)}</strong>${dirTag}${positionBadge}
-                </button>
-                <div class="pf-sub pf-col-time"></div>
-              </td>
-              <td class="num" data-label="仓位" title="${escapeHtml(`现货 ${p.spot_notional_usdt ?? "--"} U · 合约 ${p.perp_notional_usdt ?? "--"} U · 净偏差 ${p.net_delta_base} ${p.base_ccy}`)}">
-                <div class="pf-main"><strong>${escapeHtml(p.arb_notional_usdt ?? "--")}</strong></div>
-                <div class="pf-sub ${deltaCls}">偏差 ${escapeHtml(p.net_delta_usdt)} U</div>
-              </td>
-              ${renderPositionReturn(p)}
-              <td class="num" data-label="净年化">
-                <div class="pf-main">${invertedBadge}<strong class="${aprCls}">${escapeHtml(netAprStr)}</strong></div>
-                <div class="pf-sub">费 ${escapeHtml(frStr)} · 借 ${escapeHtml(p.borrow_apr_pct)}%</div>
-              </td>
-              <td class="num" data-label="基差">${renderPortfolioBasisCell(p)}</td>
-              ${renderPositionMargin(p)}
-              <td class="pf-col-profit num" data-label="累计盈利"></td>
-              <td class="pf-col-actions">
-                <div class="portfolio-actions">
-                  <div class="pf-act-exit">
-                    <button
-                      type="button"
-                      class="btn btn-warn btn-sm btn-portfolio-close-now"
-                      data-spot="${escapeHtml(p.spot_symbol)}"
-                      data-perp="${escapeHtml(p.perp_symbol)}"
-                      data-dir="${escapeHtml(p.direction)}"
-                      data-qty="${escapeHtml(p.recommended_close_qty_base)}"
-                      ${Number(p.recommended_close_qty_base) > 0 ? "" : "disabled"}
-                      title="按账户总配对仓位挂 Post-Only 限价单平仓，结束后复核。OKX 全平时自动两段式收尾清零"
-                    >限价平仓</button>
-                    <button
-                      type="button"
-                      class="btn btn-danger btn-sm btn-portfolio-market-close"
-                      data-spot="${escapeHtml(p.spot_symbol)}"
-                      data-perp="${escapeHtml(p.perp_symbol)}"
-                      data-dir="${escapeHtml(p.direction)}"
-                      data-qty="${escapeHtml(p.recommended_close_qty_base)}"
-                      ${Number(p.recommended_close_qty_base) > 0 ? "" : "disabled"}
-                      title="直接双边市价全平（自动按单笔市价上限分批），可接替运行中的限价/溢价平仓，完成后自动两段式清零"
-                    >市价全平</button>
-                  </div>
-                  <div class="pf-act-tools">
-                    <button
-                      type="button"
-                      class="btn btn-secondary btn-xs btn-open-detail"
-                      data-spot="${escapeHtml(p.spot_symbol)}"
-                      data-perp="${escapeHtml(p.perp_symbol)}"
-                      data-dir="${escapeHtml(p.direction)}"
-                      data-mode="position"
-                    >详情</button>
-                    <button
-                      type="button"
-                      class="btn btn-secondary btn-xs btn-portfolio-rebalance${rebalAccent}"
-                      data-spot="${escapeHtml(p.spot_symbol)}"
-                      data-perp="${escapeHtml(p.perp_symbol)}"
-                      data-dir="${escapeHtml(p.direction)}"
-                      data-mode="add"
-                      title="${rebalTitle}"
-                      ${canRebalance ? "" : "disabled"}
-                    >加仓拉平</button>
-                    ${reduceOrCleanup}
-                  </div>
-                  <div class="premium-close-slot"></div>
-                </div>
-              </td>
-            </tr>
-            <tr class="pf-detail" hidden><td colspan="${portfolioColumns(reqVenue)}">${renderPortfolioDetail(p)}</td></tr>
-          `;
-        })
-        .join("");
-
-      bindPremiumButtons(tbody);
-      bindDetailButtons(tbody);
-      bindCleanup(tbody);
-      tbody.querySelectorAll(".premium-close-slot").forEach((slot, i) => { slot.pair = data.pairs[i]; });
-      renderPremiumCloses();
-      tbody.querySelectorAll(".btn-portfolio-close-now").forEach((btn, i) => {
-        btn.addEventListener("click", async () => {
-          if (reqVenue !== state.venue) return;
-          const pair = data.pairs[i];
-          const priorTask = premiumTask(pair);
-          const priorWatch = priorTask ? null : premiumWatch(pair);
-          const spotSymbol = btn.dataset.spot;
-          const perpSymbol = btn.dataset.perp;
-          const direction = btn.dataset.dir;
-          const qty = btn.dataset.qty;
-          const dirLabel = direction === "positive" ? "正套" : "反套";
-          if (!state.simulated || priorTask || priorWatch) {
-            const prefix = priorTask
-              ? "将先停止溢价平仓并重新核对剩余仓位。\n"
-              : priorWatch
-                ? "将先取消预设溢价监测并立即按当前配对仓位平仓。\n"
-                : "";
-            const ok = window.confirm(
-              prefix +
-              `[${state.simulated ? "模拟盘" : "实盘"}限价平仓] 以 Post-Only 限价挂单平仓 ${spotSymbol} / ${perpSymbol} (${dirLabel} · 数量 ${qty})？\n\n确认后按账户总配对数量挂单平仓，覆盖多笔开仓任务。${closeCleanupNote()}`
-            );
-            if (!ok) return;
-          }
-          btn.disabled = true;
-          try {
-            const body = { ...portfolioClosePayload(pair), force_market_mode: false };
-            if (priorTask) body.replace_premium_task_id = priorTask.task_id;
-            else if (priorWatch) body.replace_premium_watch_id = priorWatch.watch_id;
-            const snap = await apiFetch(oneClickCloseUrl("/api/portfolio/close-now"), {
-              method: "POST",
-              body: JSON.stringify(body),
-            });
-            showToast(`已启动限价平仓 (${perpSymbol}) · 任务 ${snap.task_id}`);
-            await Promise.all([loadTasks(), loadPremiumWatches(), loadAccountCapital(true), loadPortfolio(true)]);
-          } catch (err) {
-            showToast(`限价平仓失败: ${err.message}`, "error");
-          } finally {
-            btn.disabled = false;
-          }
-        });
-      });
-      tbody.querySelectorAll(".btn-portfolio-market-close").forEach((btn, i) => {
-        btn.addEventListener("click", async () => {
-          if (reqVenue !== state.venue) return;
-          const pair = data.pairs[i];
-          const priorClose = activeCloseTask(pair);
-          const priorWatch = priorClose ? null : premiumWatch(pair);
-          const spotSymbol = btn.dataset.spot;
-          const perpSymbol = btn.dataset.perp;
-          const direction = btn.dataset.dir;
-          const qty = btn.dataset.qty;
-          const dirLabel = direction === "positive" ? "正套" : "反套";
-          const prefix = priorClose
-            ? (priorClose.close_premium_pct != null
-              ? "将先停止溢价平仓并重新核对剩余仓位，然后双边市价全平。\n"
-              : "将先停止当前限价平仓并重新核对剩余仓位，然后双边市价全平。\n")
-            : priorWatch
-              ? "将先取消预设溢价监测，然后立即双边市价全平。\n"
-              : "";
-          const ok = window.confirm(
-            prefix +
-            `[${state.simulated ? "模拟盘" : "实盘"}市价全平] 立即以双边市价全平 ${spotSymbol} / ${perpSymbol} (${dirLabel} · 数量 ${qty})？\n\n将按单笔市价上限自动分批吃单并即时对冲，结束后自动两段式收尾。${closeCleanupNote()}`
-          );
-          if (!ok) return;
-          btn.disabled = true;
-          try {
-            const body = { ...portfolioClosePayload(pair), force_market_mode: true };
-            if (priorClose) {
-              if (priorClose.close_premium_pct != null) body.replace_premium_task_id = priorClose.task_id;
-              else body.replace_close_task_id = priorClose.task_id;
-            } else if (priorWatch) {
-              body.replace_premium_watch_id = priorWatch.watch_id;
-            }
-            const snap = await apiFetch(oneClickCloseUrl("/api/portfolio/close-now"), {
-              method: "POST",
-              body: JSON.stringify(body),
-            });
-            showToast(`已启动市价全平 (${perpSymbol}) · 任务 ${snap.task_id}`);
-            await Promise.all([loadTasks(), loadPremiumWatches(), loadAccountCapital(true), loadPortfolio(true)]);
-          } catch (err) {
-            showToast(`市价全平失败: ${err.message}`, "error");
-          } finally {
-            btn.disabled = false;
-          }
-        });
-      });
-      tbody.querySelectorAll(".btn-portfolio-rebalance").forEach((btn) => {
-        btn.addEventListener("click", async () => {
-          const spotSymbol = btn.dataset.spot;
-          const perpSymbol = btn.dataset.perp;
-          const direction = btn.dataset.dir;
-          const mode = btn.dataset.mode;
-          const modeLabel = mode === "add" ? "加仓拉平" : "减仓拉平";
-          btn.disabled = true;
-          try {
-            const preview = await apiFetch(withVenue("/api/portfolio/rebalance"), {
-              method: "POST",
-              body: JSON.stringify({
-                spot_symbol: spotSymbol,
-                perp_symbol: perpSymbol,
-                direction,
-                mode,
-                dry_run: true,
-              }),
-            });
-            const sideTxt = preview.side === "buy" ? "买入" : "卖出";
-            const envTag = state.simulated ? "模拟盘" : "实盘";
-            const ok = window.confirm(
-              `[${envTag} ${modeLabel}] ${preview.action_label}\n` +
-                `交易标的: ${preview.symbol} (${sideTxt} ${preview.qty_base}, 约 ${preview.estimated_notional_usdt} U)\n` +
-                `当前净敞口: ${preview.current_net_delta_base} (${preview.current_net_delta_usdt} U)\n` +
-                `预计拉平后: ${preview.projected_net_delta_base} (${preview.projected_net_delta_usdt} U)\n\n` +
-                `确认以市价单立即执行？共 ${preview.planned_order_count ?? 1} 笔，逐笔确认成交。`
-            );
-            if (!ok) return;
-            const res = await apiFetch(withVenue("/api/portfolio/rebalance"), {
-              method: "POST",
-              body: JSON.stringify({
-                spot_symbol: spotSymbol,
-                perp_symbol: perpSymbol,
-                direction,
-                mode,
-                dry_run: false,
-              }),
-            });
-            if (res.warning || res.order_status !== "filled") {
-              showToast(
-                `${modeLabel}已成交 ${res.filled_qty_base ?? "0"}，${res.warning ?? "订单等待成交确认"}`,
-                "error"
-              );
-            } else {
-              showToast(
-                `${modeLabel}已执行 ${res.order_count ?? 1} 笔 (${res.action_label} ${res.filled_qty_base ?? res.qty_base})，拉平后净敞口 ${res.post_net_delta_base ?? res.projected_net_delta_base}`,
-                "success"
-              );
-            }
-            await Promise.all([
-              loadPortfolio(true),
-              loadAccountCapital(true),
-              loadTasks(),
-              loadV2ManagedPositions(),
-              loadV2RiskConfig(),
-            ]);
-          } catch (err) {
-            showToast(`${modeLabel}失败: ${err.message}`, "error");
-          } finally {
-            btn.disabled = false;
-          }
-        });
-      });
-      bindPositionPeriods(tbody, data.pairs);
+      receivePortfolio(data);
     } catch (err) {
-      if (reqVenue === state.venue && reqSeq === state.venueSwitchSeq) {
-        renderBasisMonitor(null);
-        renderPortfolioCapacity(null);
-        updateExposureBanner(`持仓读取失败，无法确认已清仓或已对冲：${err.message}`);
-        tbody.innerHTML = `<tr><td colspan="${portfolioColumns(reqVenue)}" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
-      }
+      if (current()) portfolioFailed(err.message);
     } finally {
       portfolioRequests.delete(reqVenue);
     }
+  }
+
+  function receivePortfolio(data, live = false) {
+    if (data.error) return portfolioFailed(data.error);
+    const before = portfolio.venue === state.venue ? portfolio : { liveAt: 0 };
+    portfolio = {
+      ...before, venue: state.venue, stale: false,
+      // A push leaves out the basis monitor while it is unchanged.
+      data: { ...before.data, ...data },
+      liveAt: live ? Date.now() : before.liveAt,
+    };
+    if (!document.hidden) renderPortfolio();
+  }
+
+  function portfolioFailed(message) {
+    renderPortfolioCapacity(null);
+    const kept = portfolio.venue === state.venue && portfolio.data;
+    updateExposureBanner(`持仓读取失败，无法确认已清仓或已对冲：${message}` +
+      (kept ? `。下方是 ${portfolioTime(portfolio.data.ts_ms).slice(11)} 的旧数据，恢复前不能操作` : ""));
+    if (kept) {
+      portfolio.stale = true;
+      document.getElementById("portfolio-table").classList.add("is-stale");
+      return;
+    }
+    renderBasisMonitor(null);
+    document.getElementById("portfolio-tbody").innerHTML =
+      `<tr><td colspan="${portfolioColumns()}" class="empty-cell text-neg">${escapeHtml(message)}</td></tr>`;
+  }
+
+  // Make `now` look like `next`, touching only what differs: hover, focus and clicks survive.
+  function patchNode(now, next) {
+    if (now.isEqualNode(next)) return;
+    if (now.nodeType === Node.ELEMENT_NODE &&
+        (now.dataset.busy || now.classList.contains("premium-close-slot"))) return;
+    if (now.nodeName !== next.nodeName || now.childNodes.length !== next.childNodes.length) {
+      now.replaceWith(next);
+      return;
+    }
+    if (now.nodeType !== Node.ELEMENT_NODE) {
+      now.data = next.data;
+      return;
+    }
+    for (const { name } of [...now.attributes]) if (!next.hasAttribute(name)) now.removeAttribute(name);
+    for (const { name, value } of next.attributes) {
+      if (now.getAttribute(name) !== value) now.setAttribute(name, value);
+    }
+    const children = [...next.childNodes];
+    [...now.childNodes].forEach((child, i) => patchNode(child, children[i]));
+  }
+
+  function renderPortfolioRow(p, assets) {
+    const open = portfolioOpenAll !== portfolioToggled.has(portfolioRowKey(p));
+    const dirTag =
+      p.direction === "positive"
+        ? '<span class="tag tag-pos">正套</span>'
+        : '<span class="tag tag-neg">反套</span>';
+    const positionBadge = p.position_status && p.position_status !== "paired"
+      ? ' <span class="tag tag-danger">单腿</span>' : "";
+    const deltaCls = p.delta_warning ? "text-neg" : "";
+    const aprCls = p.is_rate_inverted ? "text-neg" : "text-pos";
+    const invertedBadge = p.is_rate_inverted
+      ? ' <span class="tag tag-danger">倒挂</span>'
+      : "";
+    const frStr =
+      p.funding_rate_pct != null
+        ? `${p.funding_rate_pct}%`
+        : "--";
+    const netAprStr = p.net_apr_pct != null ? `${p.net_apr_pct}%` : "--";
+    const canRebalance = Math.abs(Number(p.net_delta_usdt || 0)) >= 1;
+    const rebalAccent = canRebalance && p.delta_warning ? " pf-rebal-needed" : "";
+    const rebalTitle = canRebalance ? "按当前净敞口一键补齐/减仓拉平双腿" : "双腿已基本对齐，无需拉平";
+    const reduceOrCleanup = assets.has(p.base_ccy)
+      ? cleanupButton(p.base_ccy).replace("btn-sm", "btn-xs")
+      : `<button
+              type="button"
+              class="btn btn-secondary btn-xs btn-portfolio-rebalance${rebalAccent}"
+              data-mode="reduce"
+              title="${rebalTitle}"
+              ${canRebalance ? "" : "disabled"}
+            >${p.position_status === "single_leg" ? "清余仓" : "减仓拉平"}</button>`;
+    return `
+      <tr class="pf-row${open ? " is-open" : ""}">
+        <td class="pf-col-symbol">
+          <button type="button" class="pf-toggle" aria-expanded="${open}" title="${escapeHtml(`${p.spot_symbol} / ${p.perp_symbol}`)} · 点击展开或收起明细">
+            <span class="pf-chevron" aria-hidden="true"></span><strong class="pf-sym-name">${escapeHtml(p.base_ccy)}</strong>${dirTag}${positionBadge}
+          </button>
+          ${renderPositionTime(p)}
+        </td>
+        <td class="num" data-label="仓位" title="${escapeHtml(`现货 ${p.spot_notional_usdt ?? "--"} U · 合约 ${p.perp_notional_usdt ?? "--"} U · 净偏差 ${p.net_delta_base} ${p.base_ccy}`)}">
+          <div class="pf-main"><strong>${escapeHtml(p.arb_notional_usdt ?? "--")}</strong></div>
+          <div class="pf-sub ${deltaCls}">偏差 ${escapeHtml(p.net_delta_usdt)} U</div>
+        </td>
+        ${renderPositionReturn(p)}
+        <td class="num" data-label="净年化">
+          <div class="pf-main">${invertedBadge}<strong class="${aprCls}">${escapeHtml(netAprStr)}</strong></div>
+          <div class="pf-sub">费 ${escapeHtml(frStr)} · 借 ${escapeHtml(p.borrow_apr_pct)}%</div>
+        </td>
+        <td class="num" data-label="基差">${renderPortfolioBasisCell(p)}</td>
+        ${renderPositionMargin(p)}
+        ${renderPositionProfit(p)}
+        <td class="pf-col-actions">
+          <div class="portfolio-actions">
+            <div class="pf-act-exit">
+              <button
+                type="button"
+                class="btn btn-warn btn-sm btn-portfolio-close-now"
+                ${Number(p.recommended_close_qty_base) > 0 ? "" : "disabled"}
+                title="按账户总配对仓位挂 Post-Only 限价单平仓，结束后复核。OKX 全平时自动两段式收尾清零"
+              >限价平仓</button>
+              <button
+                type="button"
+                class="btn btn-danger btn-sm btn-portfolio-market-close"
+                ${Number(p.recommended_close_qty_base) > 0 ? "" : "disabled"}
+                title="直接双边市价全平（自动按单笔市价上限分批），可接替运行中的限价/溢价平仓，完成后自动两段式清零"
+              >市价全平</button>
+            </div>
+            <div class="pf-act-tools">
+              <button
+                type="button"
+                class="btn btn-secondary btn-xs btn-open-detail"
+                data-mode="position"
+              >详情</button>
+              <button
+                type="button"
+                class="btn btn-secondary btn-xs btn-portfolio-rebalance${rebalAccent}"
+                data-mode="add"
+                title="${rebalTitle}"
+                ${canRebalance ? "" : "disabled"}
+              >加仓拉平</button>
+              ${reduceOrCleanup}
+            </div>
+            <div class="premium-close-slot"></div>
+          </div>
+        </td>
+      </tr>
+      <tr class="pf-detail"${open ? "" : " hidden"}><td colspan="${portfolioColumns()}">${renderPortfolioDetail(p)}</td></tr>
+    `;
+  }
+
+  function renderPortfolio() {
+    const { venue, data, stale } = portfolio;
+    if (!data || stale || venue !== state.venue) return;
+    const tbody = document.getElementById("portfolio-tbody");
+    const warnEl = document.getElementById("portfolio-warning");
+    document.getElementById("portfolio-table").classList.remove("is-stale");
+    updateEnvUi(data.env, data.simulated);
+    updateAccountHealthUi(data.account_health, data.capital_monitor?.safety_level || null);
+    renderPortfolioCapacity(data);
+    document.getElementById("pf-total-notional").textContent = data.total_arb_notional_usdt;
+    document.getElementById("pf-total-delta").textContent = data.total_net_delta_usdt;
+    document.getElementById("pf-weighted-apr").textContent =
+      data.weighted_net_apr_pct != null ? `${data.weighted_net_apr_pct}%` : "--";
+
+    const exposureWarnings = (data.pairs || []).filter((p) => p.delta_warning);
+    const warnings = [data.warning, ...exposureWarnings.map((p) => p.position_warning)].filter(Boolean);
+    if (exposureWarnings.length) {
+      warnings.push("敞口巡检常开；持续异常会重复告警。" +
+        (data.external_alerts_configured ? "已接入外部通知渠道。" : "外部通知未配置，请关注本页红色警报与服务日志。"));
+    }
+    warnEl.classList.toggle("alert-danger", exposureWarnings.length > 0);
+    updateExposureBanner(exposureWarnings.length ? warnings.join(" · ") : "");
+    if (warnings.length) {
+      warnEl.textContent = warnings.join(" · ");
+      warnEl.classList.remove("hidden");
+    } else {
+      warnEl.classList.add("hidden");
+    }
+
+    if (portfolio.basisShown !== data.basis_monitor) {
+      portfolio.basisShown = data.basis_monitor;
+      renderBasisMonitor(venue === "okx" ? data.basis_monitor : null);
+    }
+    const pairs = data.pairs || [];
+    const assets = new Set(venue === "okx" ? data.cleanup_assets || [] : []);
+    const extra = [...assets].filter((ccy) => !pairs.some((p) => p.base_ccy === ccy));
+    const dust = document.getElementById("portfolio-dust");
+    const dustHtml = extra.length ? "小额单腿余额 · " + extra.map((ccy) =>
+      `<strong>${escapeHtml(ccy)}</strong> ${cleanupButton(ccy)}`).join("　") : "";
+    dust.classList.toggle("hidden", !extra.length);
+    if (dust.shown !== dustHtml) dust.innerHTML = dust.shown = dustHtml;
+
+    trackPositionEarnings(pairs);
+    if (!pairs.length) {
+      tbody.innerHTML = `<tr><td colspan="${portfolioColumns()}" class="empty-cell">当前账户暂无配对套利持仓</td></tr>`;
+      return;
+    }
+    const gone = new Map([...tbody.querySelectorAll(".pf-row")].map(row => [portfolioRowKey(row.pair), row]));
+    const first = !gone.size;
+    if (first) tbody.textContent = "";
+    const fresh = document.createElement("template");
+    fresh.innerHTML = pairs.map(p => renderPortfolioRow(p, assets)).join("");
+    const rows = [...fresh.content.children];
+    pairs.forEach((p, i) => {
+      const key = portfolioRowKey(p);
+      const [next, nextDetail] = [rows[2 * i], rows[2 * i + 1]];
+      let row = gone.get(key);
+      if (row) {
+        gone.delete(key);
+        patchNode(row, next);
+        patchNode(row.nextElementSibling, nextDetail);
+      } else {
+        row = next;
+        tbody.append(next, nextDetail);
+      }
+      row.pair = p;
+      row.serverIndex = i;
+      row.querySelector(".premium-close-slot").pair = p;
+    });
+    gone.forEach((row) => { row.nextElementSibling.remove(); row.remove(); });
+    renderPremiumCloses();
+    syncPortfolioDetails();
+    sortPortfolioRows(first);
+    refreshPositionEarnings();
+  }
+
+  async function closePairAtLimit(pair) {
+    const priorTask = premiumTask(pair);
+    const priorWatch = priorTask ? null : premiumWatch(pair);
+    const spotSymbol = pair.spot_symbol;
+    const perpSymbol = pair.perp_symbol;
+    const direction = pair.direction;
+    const qty = pair.recommended_close_qty_base;
+    const dirLabel = direction === "positive" ? "正套" : "反套";
+    if (!state.simulated || priorTask || priorWatch) {
+      const prefix = priorTask
+        ? "将先停止溢价平仓并重新核对剩余仓位。\n"
+        : priorWatch
+          ? "将先取消预设溢价监测并立即按当前配对仓位平仓。\n"
+          : "";
+      const ok = window.confirm(
+        prefix +
+        `[${state.simulated ? "模拟盘" : "实盘"}限价平仓] 以 Post-Only 限价挂单平仓 ${spotSymbol} / ${perpSymbol} (${dirLabel} · 数量 ${qty})？\n\n确认后按账户总配对数量挂单平仓，覆盖多笔开仓任务。${closeCleanupNote()}`
+      );
+      if (!ok) return;
+    }
+    return async () => {
+      const body = { ...portfolioClosePayload(pair), force_market_mode: false };
+      if (priorTask) body.replace_premium_task_id = priorTask.task_id;
+      else if (priorWatch) body.replace_premium_watch_id = priorWatch.watch_id;
+      const snap = await apiFetch(oneClickCloseUrl("/api/portfolio/close-now"), {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      showToast(`已启动限价平仓 (${perpSymbol}) · 任务 ${snap.task_id}`);
+      await Promise.all([loadTasks(), loadPremiumWatches(), loadAccountCapital(true), loadPortfolio(true)]);
+    };
+  }
+
+  async function closePairAtMarket(pair) {
+    const priorClose = activeCloseTask(pair);
+    const priorWatch = priorClose ? null : premiumWatch(pair);
+    const spotSymbol = pair.spot_symbol;
+    const perpSymbol = pair.perp_symbol;
+    const direction = pair.direction;
+    const qty = pair.recommended_close_qty_base;
+    const dirLabel = direction === "positive" ? "正套" : "反套";
+    const prefix = priorClose
+      ? (priorClose.close_premium_pct != null
+        ? "将先停止溢价平仓并重新核对剩余仓位，然后双边市价全平。\n"
+        : "将先停止当前限价平仓并重新核对剩余仓位，然后双边市价全平。\n")
+      : priorWatch
+        ? "将先取消预设溢价监测，然后立即双边市价全平。\n"
+        : "";
+    const ok = window.confirm(
+      prefix +
+      `[${state.simulated ? "模拟盘" : "实盘"}市价全平] 立即以双边市价全平 ${spotSymbol} / ${perpSymbol} (${dirLabel} · 数量 ${qty})？\n\n将按单笔市价上限自动分批吃单并即时对冲，结束后自动两段式收尾。${closeCleanupNote()}`
+    );
+    if (!ok) return;
+    return async () => {
+      const body = { ...portfolioClosePayload(pair), force_market_mode: true };
+      if (priorClose) {
+        if (priorClose.close_premium_pct != null) body.replace_premium_task_id = priorClose.task_id;
+        else body.replace_close_task_id = priorClose.task_id;
+      } else if (priorWatch) {
+        body.replace_premium_watch_id = priorWatch.watch_id;
+      }
+      const snap = await apiFetch(oneClickCloseUrl("/api/portfolio/close-now"), {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      showToast(`已启动市价全平 (${perpSymbol}) · 任务 ${snap.task_id}`);
+      await Promise.all([loadTasks(), loadPremiumWatches(), loadAccountCapital(true), loadPortfolio(true)]);
+    };
+  }
+
+  async function rebalancePair(pair, mode) {
+    const { spot_symbol: spotSymbol, perp_symbol: perpSymbol, direction } = pair;
+    const modeLabel = mode === "add" ? "加仓拉平" : "减仓拉平";
+    const preview = await apiFetch(withVenue("/api/portfolio/rebalance"), {
+      method: "POST",
+      body: JSON.stringify({
+        spot_symbol: spotSymbol,
+        perp_symbol: perpSymbol,
+        direction,
+        mode,
+        dry_run: true,
+      }),
+    });
+    const sideTxt = preview.side === "buy" ? "买入" : "卖出";
+    const envTag = state.simulated ? "模拟盘" : "实盘";
+    const ok = window.confirm(
+      `[${envTag} ${modeLabel}] ${preview.action_label}\n` +
+        `交易标的: ${preview.symbol} (${sideTxt} ${preview.qty_base}, 约 ${preview.estimated_notional_usdt} U)\n` +
+        `当前净敞口: ${preview.current_net_delta_base} (${preview.current_net_delta_usdt} U)\n` +
+        `预计拉平后: ${preview.projected_net_delta_base} (${preview.projected_net_delta_usdt} U)\n\n` +
+        `确认以市价单立即执行？共 ${preview.planned_order_count ?? 1} 笔，逐笔确认成交。`
+    );
+    if (!ok) return;
+    const res = await apiFetch(withVenue("/api/portfolio/rebalance"), {
+      method: "POST",
+      body: JSON.stringify({
+        spot_symbol: spotSymbol,
+        perp_symbol: perpSymbol,
+        direction,
+        mode,
+        dry_run: false,
+      }),
+    });
+    if (res.warning || res.order_status !== "filled") {
+      showToast(
+        `${modeLabel}已成交 ${res.filled_qty_base ?? "0"}，${res.warning ?? "订单等待成交确认"}`,
+        "error"
+      );
+    } else {
+      showToast(
+        `${modeLabel}已执行 ${res.order_count ?? 1} 笔 (${res.action_label} ${res.filled_qty_base ?? res.qty_base})，拉平后净敞口 ${res.post_net_delta_base ?? res.projected_net_delta_base}`,
+        "success"
+      );
+    }
+    await Promise.all([
+      loadPortfolio(true),
+      loadAccountCapital(true),
+      loadTasks(),
+      loadV2ManagedPositions(),
+      loadV2RiskConfig(),
+    ]);
+  }
+
+  function bindPortfolioActions() {
+    const tbody = document.getElementById("portfolio-tbody");
+    tbody.addEventListener("click", (event) => {
+      const btn = event.target.closest("button");
+      if (!portfolio.stale || !btn?.closest(".pf-col-actions") || btn.matches(".btn-open-detail")) return;
+      event.stopPropagation();
+      showToast("持仓数据已过期，恢复后才能操作", "error");
+    }, true);
+    tbody.addEventListener("click", async (event) => {
+      const btn = event.target.closest("button");
+      const pair = btn?.closest(".pf-row")?.pair;
+      if (!pair) return;
+      // `pair` stays what was on screen at the click, also while a dialog is open.
+      const run = async (label, work) => {
+        btn.disabled = true;
+        btn.dataset.busy = "1";
+        try {
+          await work();
+        } catch (err) {
+          showToast(`${label}失败: ${err.message}`, "error");
+        } finally {
+          delete btn.dataset.busy;
+          btn.disabled = false;
+          renderPortfolio();
+        }
+      };
+      if (btn.matches(".btn-open-premium")) {
+        openPremiumModal(pair.spot_symbol, pair.perp_symbol, "7d", pair.direction || null);
+      } else if (btn.matches(".btn-open-detail")) {
+        openDetailModal({
+          spotSymbol: pair.spot_symbol, perpSymbol: pair.perp_symbol,
+          direction: pair.direction || "positive", mode: btn.dataset.mode,
+        });
+      } else if (btn.matches(".btn-cleanup")) {
+        await run("清理零头", () => cleanupAsset(btn.dataset.ccy));
+      } else if (btn.matches(".btn-portfolio-close-now")) {
+        const send = await closePairAtLimit(pair);
+        if (send) await run("限价平仓", send);
+      } else if (btn.matches(".btn-portfolio-market-close")) {
+        const send = await closePairAtMarket(pair);
+        if (send) await run("市价全平", send);
+      } else if (btn.matches(".btn-portfolio-rebalance")) {
+        const mode = btn.dataset.mode;
+        await run(mode === "add" ? "加仓拉平" : "减仓拉平", () => rebalancePair(pair, mode));
+      }
+    });
+    document.getElementById("portfolio-dust").addEventListener("click", async (event) => {
+      const btn = event.target.closest(".btn-cleanup");
+      if (!btn) return;
+      btn.disabled = true;
+      try { await cleanupAsset(btn.dataset.ccy); } finally { btn.disabled = false; }
+    });
   }
 
   function renderBorrowAvailabilityCell(r) {
@@ -5423,6 +5527,12 @@
     document.getElementById("ws-status-text").textContent = text;
   }
 
+  function mergeTasks(known, { tasks, task_ids: ids }) {
+    if (!tasks.length && ids.length === known.length && ids.every((id, i) => id === known[i].task_id)) return known;
+    const byId = new Map([...known, ...tasks].map(t => [t.task_id, t]));
+    return ids.map(id => byId.get(id)).filter(Boolean);
+  }
+
   function connectDashboardWs() {
     if (state.wsReconnectTimer) {
       clearTimeout(state.wsReconnectTimer);
@@ -5438,6 +5548,7 @@
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const wsParams = new URLSearchParams();
     wsParams.set("venue", state.venue);
+    wsParams.set("delta", "1");
     if (state.authToken) {
       wsParams.set("token", state.authToken);
     }
@@ -5447,6 +5558,7 @@
     const reqSeq = state.venueSwitchSeq;
     const ws = new WebSocket(wsUrl);
     state.ws = ws;
+    let pushed = [];
 
     ws.onopen = () => {
       if (state.ws !== ws || reqVenue !== state.venue || reqSeq !== state.venueSwitchSeq) return;
@@ -5462,7 +5574,15 @@
           if (Array.isArray(msg.premium_watches)) {
             renderPremiumWatches(msg.premium_watches);
           }
-          renderTasks(msg.tasks || []);
+          // After the first frame only tasks that changed are sent. Build on pushed tasks
+          // alone: a slower request could otherwise put an older version back for good.
+          const next = msg.partial ? mergeTasks(pushed, msg) : msg.tasks || [];
+          if (next === state.tasks) return;
+          pushed = next;
+          renderTasks(next);
+        } else if (msg.type === "portfolio") {
+          if (msg.venue !== state.venue) return;
+          receivePortfolio(msg.data, true);
         } else if (msg.type === "account_overview") {
           if (msg.venue && msg.venue !== state.venue) return;
           renderAccountOverview(msg.data);
@@ -5778,9 +5898,10 @@
     });
     bindPortfolioSort();
     bindPortfolioDetails();
+    bindPortfolioActions();
     bindClosedPositions();
     document.getElementById("btn-refresh-portfolio").addEventListener("click", () => {
-      for (const entry of positionEarnings.values()) entry.retryAt = 0;
+      positionEarnings.forEach((entry) => { entry.retryAt = 0; });
       loadPortfolio(true);
     });
     document.getElementById("btn-refresh-capital").addEventListener("click", () => {
@@ -5792,6 +5913,7 @@
     document.addEventListener("visibilitychange", () => {
       scheduleScannerRefresh();
       if (!document.hidden) {
+        renderPortfolio();
         refreshPositionEarnings();
         loadAccountCapital(true);
       }
@@ -7159,7 +7281,12 @@
     setTimeout(() => scheduleTaskParamRecommend({ immediate: true }), 400);
     setInterval(refreshCountdowns, 1000);
     setInterval(loadStatus, 15000);
-    setInterval(() => { if (!document.hidden) loadPortfolio(false); }, 15000);
+    setInterval(() => {
+      if (document.hidden) return;
+      // Pushes keep the table current; ask for it only when they stop.
+      if (portfolio.venue === state.venue && Date.now() - portfolio.liveAt < 15000) loadAccountCapital(false);
+      else loadPortfolio(false);
+    }, 15000);
     setInterval(() => { if (!document.hidden) loadClosedPositions(); }, 60000);
   });
 })();

@@ -1011,7 +1011,8 @@ async def test_position_creation_excludes_prior_cycle_without_local_close(tmp_pa
     summary = await svc.get_portfolio_snapshot()
     pair = summary.pairs[0]
     pair.spot_price = pair.perp_price = "0.1"
-    await svc._enrich_portfolio_entry_basis(summary, state_store=None, market_snipe_store=market)
+    svc.apply_entry_basis(
+        summary, await svc._load_entry_orders(summary, state_store=None, market_snipe_store=market))
     assert pair.entry_basis_pnl_usdt == d.entry_basis_pnl_usdt
     if has_current:
         assert Decimal(pair.entry_spot_vwap) == Decimal(d.spot_open_vwap)

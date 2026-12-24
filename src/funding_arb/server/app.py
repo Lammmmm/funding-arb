@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 import json
 import os
+from functools import partial
 from pathlib import Path
 import secrets
 import time
@@ -93,6 +94,7 @@ from funding_arb.strategy.entry_basis import (
     serialize_entry_basis_preview,
 )
 from funding_arb.server.portfolio import OkxPortfolioService, VenuePortfolioService, _STABLECOINS
+from funding_arb.server.portfolio_live import STALE_MS, PortfolioLive
 from funding_arb.server.premium_watch import PremiumCloseWatcher
 from funding_arb.server.risk_monitor import AccountRiskMonitor
 from funding_arb.server.closed_positions import ClosedPositionService
@@ -234,6 +236,54 @@ class _DashboardWsHub:
         self._task: asyncio.Task[None] | None = None
         self._last_overview_rev: int = -1
         self._last_overview_push_mono: float = 0.0
+        self._portfolio_provider: Callable[[], dict[str, Any] | None] | None = None
+        self._portfolio_sent: tuple[float, dict[str, Any]] = (float("-inf"), {})
+        self._basis_sent: Any = None
+        # Clients that asked for changed tasks only; pages opened before an upgrade do not.
+        self._delta_clients: set[WebSocket] = set()
+        self._tasks_sent: dict[Any, dict[str, Any]] | None = None
+
+    @property
+    def watched(self) -> bool:
+        return bool(self._clients)
+
+    def set_portfolio_provider(self, provider: Callable[[], dict[str, Any] | None]) -> None:
+        self._portfolio_provider = provider
+
+    def _portfolio_frame(self) -> dict[str, Any] | None:
+        """At most one table per second, and only when a figure on it moved."""
+        sent_mono, sent = self._portfolio_sent
+        now_mono = time.monotonic()
+        if self._portfolio_provider is None or now_mono - sent_mono < 1.0:
+            return None
+        try:
+            data = self._portfolio_provider()
+        except Exception as exc:
+            logger.warning("持仓看板推送失败：{}", type(exc).__name__)
+            return None
+        if data is None:
+            return None
+        figures = {k: v for k, v in data.items() if k not in {"ts_ms", "basis_monitor"}}
+        basis = data.pop("basis_monitor", None)
+        if basis != self._basis_sent:
+            data["basis_monitor"] = self._basis_sent = basis
+        elif figures == sent and now_mono - sent_mono < 10:
+            return None
+        self._portfolio_sent = (now_mono, figures)
+        return {"type": "portfolio", "venue": self._venue.value, "data": data}
+
+    def _only_changed_tasks(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Finished tasks never change; resending all of them each second is 400+ KB."""
+        before, tasks = self._tasks_sent, payload["tasks"]
+        self._tasks_sent = {t.get("task_id"): t for t in tasks}
+        if before is None:
+            return payload
+        return {
+            **payload,
+            "partial": True,
+            "task_ids": [t.get("task_id") for t in tasks],
+            "tasks": [t for t in tasks if before.get(t.get("task_id")) != t],
+        }
 
     def set_overview_provider(
         self, provider: Callable[[], tuple[int, dict[str, Any] | None]] | None
@@ -281,10 +331,15 @@ class _DashboardWsHub:
             "premium_watches": [w.model_dump() for w in watches],
         }
 
-    async def add_client(self, ws: WebSocket) -> None:
-        self._clients.add(ws)
+    async def add_client(self, ws: WebSocket, *, delta: bool = False) -> None:
         payload = await self.build_payload()
         await ws.send_json(payload)
+        # Joined between two broadcasts, so the next one goes out complete.
+        self._tasks_sent = None
+        self._portfolio_sent, self._basis_sent = (float("-inf"), {}), None
+        if delta:
+            self._delta_clients.add(ws)
+        self._clients.add(ws)
         if self._overview_provider is not None:
             _, ov_data = self._overview_provider()
             if ov_data is not None:
@@ -294,6 +349,7 @@ class _DashboardWsHub:
 
     def remove_client(self, ws: WebSocket) -> None:
         self._clients.discard(ws)
+        self._delta_clients.discard(ws)
 
     async def _broadcast_loop(self) -> None:
         last_snapshot_mono: float | None = None
@@ -318,7 +374,9 @@ class _DashboardWsHub:
                         await asyncio.sleep(delay)
                     self._wake_event.clear()
                 payload = await self.build_payload()
+                changes = self._only_changed_tasks(payload)
                 last_snapshot_mono = time.monotonic()
+                pf_frame = self._portfolio_frame()
                 ov_frame: dict[str, Any] | None = None
                 if self._overview_provider is not None:
                     rev, ov_data = self._overview_provider()
@@ -338,16 +396,19 @@ class _DashboardWsHub:
                 dead: list[WebSocket] = []
                 for ws in list(self._clients):
                     try:
-                        await ws.send_json(payload)
+                        await ws.send_json(changes if ws in self._delta_clients else payload)
                         if ov_frame is not None:
                             await ws.send_json(ov_frame)
+                        if pf_frame is not None:
+                            await ws.send_json(pf_frame)
                     except Exception:
                         dead.append(ws)
                 for ws in dead:
-                    self._clients.discard(ws)
+                    self.remove_client(ws)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                self._tasks_sent = None  # may not have gone out: send everything next time
                 logger.warning(f"WebSocket broadcast loop error: {exc}")
 
 
@@ -374,6 +435,7 @@ class _VenueRuntime:
     premium_watcher: PremiumCloseWatcher | None = None
     market_snipe: MarketSnipeEngine | None = None
     overview_stream: AccountOverviewLiveService | None = None
+    live: PortfolioLive | None = None
     emergency_closing: bool = False
 
 
@@ -840,6 +902,7 @@ def create_app(
             okx_runtime.portfolio,
             BillArchive(Path(okx_runtime.db_path).with_name("account_bills.sqlite3")),
         )
+        okx_runtime.portfolio.ledger = closed_positions
 
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
@@ -873,6 +936,12 @@ def create_app(
                 and rt.portfolio._has_credentials()
             ):
                 rt.overview_stream.start()
+                rt.live = PortfolioLive(
+                    rt.portfolio, rt.overview_stream, partial(read_dashboard, rt),
+                    ledger=closed_positions, watched=lambda hub=rt.ws_hub: hub.watched,
+                )
+                rt.ws_hub.set_portfolio_provider(rt.live.frame)
+                monitors.append(asyncio.create_task(rt.live.run(), name="portfolio-live"))
             if rt.venue == VenueId.OKX and not rt.simulated and rt.portfolio._has_credentials():
                 monitors.append(asyncio.create_task(AccountRiskMonitor(rt).run()))
         brief_hour = int(os.getenv("DAILY_BRIEF_HOUR", "").strip() or "9")
@@ -1312,31 +1381,38 @@ def create_app(
     ) -> PortfolioSummaryResponse:
         rt = _resolve_runtime(venue)
         try:
-            tasks = await rt.supervisor.list_tasks()
-            active_rem, execution_policy = await capital_execution_context(rt, tasks)
-            summary = await rt.portfolio.get_portfolio_snapshot(
-                force_refresh=refresh,
-                active_open_tasks_remaining_usdt=active_rem,
-                state_store=rt.store,
-                market_snipe_store=rt.market_snipe.store if rt.market_snipe else None,
-            )
-            if rt.venue == VenueId.OKX and not rt.simulated:
-                if execution_policy:
-                    summary = await rt.portfolio.portfolio_dashboard(summary, execution_policy, active_rem)
-                path = snapshot_path(rt.store.db_path)
-                if path.is_file():
-                    snapshot = await asyncio.to_thread(read_snapshot, path)
-                    summary = summary.model_copy(update={"basis_monitor": snapshot})
-            if execution_policy:
-                summary.capital_monitor = await rt.portfolio.get_account_capital_snapshot(
-                    params=CapitalSizingParams(target_margin_ratio=Decimal(execution_policy['post_open']),
-                                               reserve_margin_pct=Decimal(execution_policy['reserve_pct'])),
-                    active_open_tasks_remaining_usdt=active_rem, force_refresh=False,
-                )
-                summary.capital_monitor.execution_policy = execution_policy
-            return summary
+            if rt.live is None or not rt.live.running:
+                return await read_dashboard(rt, refresh)
+            if refresh or rt.live.age_ms is None or rt.live.age_ms > STALE_MS:
+                await rt.live.refresh(force=True)
+            return rt.live.view()
         except GatewayError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    async def read_dashboard(rt, refresh: bool) -> PortfolioSummaryResponse:
+        tasks = await rt.supervisor.list_tasks()
+        active_rem, execution_policy = await capital_execution_context(rt, tasks)
+        summary = await rt.portfolio.get_portfolio_snapshot(
+            force_refresh=refresh,
+            active_open_tasks_remaining_usdt=active_rem,
+            state_store=rt.store,
+            market_snipe_store=rt.market_snipe.store if rt.market_snipe else None,
+        )
+        if rt.venue == VenueId.OKX and not rt.simulated:
+            if execution_policy:
+                summary = await rt.portfolio.portfolio_dashboard(summary, execution_policy, active_rem)
+            path = snapshot_path(rt.store.db_path)
+            if path.is_file():
+                snapshot = await asyncio.to_thread(read_snapshot, path)
+                summary = summary.model_copy(update={"basis_monitor": snapshot})
+        if execution_policy:
+            summary.capital_monitor = await rt.portfolio.get_account_capital_snapshot(
+                params=CapitalSizingParams(target_margin_ratio=Decimal(execution_policy['post_open']),
+                                           reserve_margin_pct=Decimal(execution_policy['reserve_pct'])),
+                active_open_tasks_remaining_usdt=active_rem, force_refresh=False,
+            )
+            summary.capital_monitor.execution_policy = execution_policy
+        return summary
 
     def okx_risk_runtime(venue):
         rt = _resolve_runtime(venue)
@@ -3322,7 +3398,9 @@ def create_app(
 
         await websocket.accept()
         try:
-            await rt.ws_hub.add_client(websocket)
+            await rt.ws_hub.add_client(
+                websocket, delta=websocket.query_params.get("delta") == "1"
+            )
             while True:
                 msg = await websocket.receive_text()
                 if msg.strip().lower() == "ping":

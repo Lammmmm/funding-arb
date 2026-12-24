@@ -125,6 +125,9 @@ class OkxWsManager:
         self._on_index_ticker_push: Callable[[dict[str, Any]], Any] | None = None
         self._on_funding_rate_push: Callable[[dict[str, Any]], Any] | None = None
         self._on_mark_price_push: Callable[[dict[str, Any]], Any] | None = None
+        self._on_ticker_push: Callable[[dict[str, Any]], Any] | None = None
+        self._account_details: dict[str, dict[str, Any]] | None = None
+        self._account_pages: dict[str, dict[str, Any]] = {}
 
     def set_account_callbacks(
         self,
@@ -141,7 +144,9 @@ class OkxWsManager:
         on_index_ticker: Callable[[dict[str, Any]], Any] | None = None,
         on_funding_rate: Callable[[dict[str, Any]], Any] | None = None,
         on_mark_price: Callable[[dict[str, Any]], Any] | None = None,
+        on_ticker: Callable[[dict[str, Any]], Any] | None = None,
     ) -> None:
+        self._on_ticker_push = on_ticker
         self._on_index_ticker_push = on_index_ticker
         self._on_funding_rate_push = on_funding_rate
         self._on_mark_price_push = on_mark_price
@@ -335,6 +340,15 @@ class OkxWsManager:
             args, channel_label="public index-tickers", timeout_sec=timeout_sec
         )
 
+    async def subscribe_tickers(
+        self, symbols: list[str], *, timeout_sec: float | None = None
+    ) -> None:
+        """Subscribe to public `tickers` (last/bid/ask) for spot or swap symbols."""
+        args = [{"channel": "tickers", "instId": sym} for sym in symbols if sym]
+        await self._subscribe_public_args(
+            args, channel_label="public tickers", timeout_sec=timeout_sec
+        )
+
     async def subscribe_funding_and_mark(
         self, perp_symbols: list[str], *, timeout_sec: float | None = None
     ) -> None:
@@ -485,6 +499,8 @@ class OkxWsManager:
                             )
                             raise
                         self._private_authed = True
+                        # Changes missed while offline: wait for the next full snapshot.
+                        self._account_details = None
                         if self._private_subs:
                             if attempt > 0:
                                 for ev in self._private_ack_events.values():
@@ -662,9 +678,11 @@ class OkxWsManager:
 
         arg = payload.get("arg") or {}
         channel = arg.get("channel")
-        if channel in {"index-tickers", "funding-rate", "mark-price"}:
+        if channel in {"index-tickers", "funding-rate", "mark-price", "tickers"}:
             cb = (
-                self._on_index_ticker_push
+                self._on_ticker_push
+                if channel == "tickers"
+                else self._on_index_ticker_push
                 if channel == "index-tickers"
                 else self._on_funding_rate_push
                 if channel == "funding-rate"
@@ -752,6 +770,32 @@ class OkxWsManager:
             elif not future.cancelled():
                 future.exception()
 
+    def _complete_account_row(
+        self, payload: dict[str, Any], row: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Return the account with every currency, or None until that is known.
+
+        OKX sends all currencies only in `snapshot` pushes (possibly in pages). An
+        `event_update` carries just the currencies that changed, so using it as-is
+        would make every other balance and debt look like zero.
+        """
+        event = payload.get("eventType")
+        if event not in {"snapshot", "event_update"}:
+            return row
+        details = {str(d.get("ccy") or "").upper(): d for d in row.get("details") or []}
+        if event == "event_update":
+            if self._account_details is None:
+                return None
+            self._account_details = {**self._account_details, **details}
+        else:
+            if payload.get("curPage") in (None, 1, "1"):
+                self._account_pages = {}
+            self._account_pages.update(details)
+            if payload.get("lastPage") is False:
+                return None
+            self._account_details, self._account_pages = self._account_pages, {}
+        return {**row, "details": list(self._account_details.values())}
+
     async def handle_private_message(self, raw_message: str) -> None:
         """
         Parse an OKX private WS `orders` frame and publish `FillEvent` (first!) and `OrderState`.
@@ -785,8 +829,9 @@ class OkxWsManager:
         channel = str(arg.get("channel") or "")
         if channel == "account":
             rows = payload.get("data") or []
-            if rows and self._on_account_push is not None:
-                res = self._on_account_push(rows[0])
+            row = self._complete_account_row(payload, rows[0]) if rows else None
+            if row is not None and self._on_account_push is not None:
+                res = self._on_account_push(row)
                 if asyncio.iscoroutine(res):
                     await res
             return

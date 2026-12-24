@@ -770,7 +770,22 @@ class ScanOpportunityResponse(MarginTierFields):
     basis_pnl_note: str = ""
 
 
+class PairCarryResponse(BaseModel):
+    """Booked so far on a position that is still open; closing the rest is not included."""
+
+    net_usdt: str | None = None
+    funding_usdt: str | None = None
+    interest_usdt: str | None = None
+    fees_usdt: str | None = None
+    spread_usdt: str | None = None
+    since_ts_ms: int | None = None
+    synced_ts_ms: int | None = None
+    complete: bool = True
+    pending: bool = False
+
+
 class PortfolioPairResponse(MarginTierFields):
+    carry: PairCarryResponse | None = None
     maintenance_pct: str | None = None
     loan_mm_pct: str | None = None
     swap_mm_pct: str | None = None

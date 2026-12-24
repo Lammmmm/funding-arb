@@ -5,6 +5,7 @@ import inspect
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
@@ -829,6 +830,23 @@ def aggregate_arb_portfolio(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class PortfolioInputs:
+    """Everything the last full read used, so live prices can be applied without reading again."""
+
+    ts_ms: int  # when the account read started
+    health: AccountHealth
+    balances: dict[str, SpotBalanceSnapshot]
+    positions: list[PerpPositionSnapshot]
+    funding: dict[str, FundingSnapshot]
+    borrow: dict[str, BorrowRateSnapshot]
+    fallback_prices: dict[str, Decimal]
+    premium: dict[str, PremiumStats]
+    minimums: dict[str, tuple[Decimal, Decimal]]
+    entry_orders: dict[tuple[str, str], list[PersistedOrderRecord] | Exception]
+    open_tasks_usdt: Decimal
+
+
 VenueGateway = OkxExchangeGateway | BinanceExchangeGateway
 
 
@@ -896,6 +914,9 @@ class VenuePortfolioService:
         self._reverse_capacity = OkxReverseCapacity()
         self._scan_margin = OkxScanMargin()
         self._portfolio_account = None
+        self.live_inputs: PortfolioInputs | None = None
+        # Set by the app: recorded account bills, so details need not page through the exchange.
+        self.ledger: Any = None
         self._cached_portfolio: PortfolioSummaryResponse | None = None
         self._cached_portfolio_mono: float = 0.0
         self._cached_portfolio_has_snipe_store: bool = False
@@ -1178,6 +1199,7 @@ class VenuePortfolioService:
 
         async with self._gateway_lock:
             gw = await self._get_gateway()
+            read_ts = now_ms()
             (health, balances), swap_positions = await asyncio.gather(
                 gw.get_account_health_and_balances(),
                 gw.get_all_swap_positions(),
@@ -1322,10 +1344,19 @@ class VenuePortfolioService:
                 instrument_min_usdt_map=instrument_min_usdt_map,
             )
             await self._enrich_portfolio_borrow_inventory(summary, gw)
-            await self._enrich_portfolio_entry_basis(
+            entry_orders = await self._load_entry_orders(
                 summary,
                 state_store=state_store or self.state_store,
                 market_snipe_store=eff_market_store,
+            )
+            self.apply_entry_basis(summary, entry_orders)
+            self.live_inputs = PortfolioInputs(
+                ts_ms=read_ts, health=health, balances=balances, positions=swap_positions,
+                funding={s: funding_map[s] for s in perp_symbols if s in funding_map},
+                borrow={b: borrow_map[b] for b in target_bases if b in borrow_map},
+                fallback_prices=fallback_prices, premium=premium_map,
+                minimums=instrument_min_usdt_map, entry_orders=entry_orders,
+                open_tasks_usdt=active_open_tasks_remaining_usdt,
             )
             self._portfolio_account = (health, balances, swap_positions)
             self._cached_portfolio = summary
@@ -1345,17 +1376,18 @@ class VenuePortfolioService:
             self._gateway, summary.model_copy(deep=True), account, execution_policy, active_remaining
         )
 
-    async def _enrich_portfolio_entry_basis(
+    async def _load_entry_orders(
         self,
         summary: PortfolioSummaryResponse,
         *,
         state_store: SqliteStateStore | None,
         market_snipe_store: MarketSnipeStore | None,
-    ) -> None:
-        """Batch-load audited entry orders once (zero N+1) and inject read-only basis fields."""
+    ) -> dict[tuple[str, str], list[PersistedOrderRecord] | Exception]:
+        """Batch-load the audited entry orders of every pair once (zero N+1)."""
+        found: dict[tuple[str, str], list[PersistedOrderRecord] | Exception] = {}
         pairs = summary.pairs
         if not pairs or (state_store is None and market_snipe_store is None):
-            return
+            return found
         all_symbols = {s for p in pairs for s in (p.spot_symbol, p.perp_symbol)}
         all_ccys = {p.base_ccy.upper() for p in pairs}
         base_tasks: list[TaskRecord] = []
@@ -1399,21 +1431,37 @@ class VenuePortfolioService:
                     if (t.spot_symbol in symbols or t.perp_symbol in symbols)
                     and t.direction in (None, direction)
                 }
-                spot_px = Decimal(p.spot_price) if p.spot_price else None
-                perp_px = Decimal(p.perp_price) if p.perp_price else None
                 records = [
                     r for r in pair_orders.values()
                     if r.task_id in task_ids and r.order.symbol in symbols and r.order.filled_qty_base
                 ]
                 if p.position_created_ts_ms:
                     records = _orders_for_live_position(records, p.position_created_ts_ms, first_fill)
+                found[(p.perp_symbol, p.direction)] = records
+            except Exception as exc:
+                found[(p.perp_symbol, p.direction)] = exc
+        return found
+
+    @staticmethod
+    def apply_entry_basis(
+        summary: PortfolioSummaryResponse,
+        entry_orders: dict[tuple[str, str], list[PersistedOrderRecord] | Exception],
+    ) -> None:
+        """Value each pair against its entry orders at the pair's current prices."""
+        for p in summary.pairs:
+            records = entry_orders.get((p.perp_symbol, p.direction))
+            if records is None:
+                continue
+            try:
+                if isinstance(records, Exception):
+                    raise records
                 fields = position_basis_fields(
                     orders=records,
-                    direction=direction,
+                    direction=ArbDirection(p.direction),
                     spot_qty=Decimal(p.spot_base),
                     perp_qty=Decimal(p.perp_base),
-                    spot_price=spot_px,
-                    perp_price=perp_px,
+                    spot_price=Decimal(p.spot_price) if p.spot_price else None,
+                    perp_price=Decimal(p.perp_price) if p.perp_price else None,
                 )
             except Exception as exc:
                 fields = {
@@ -2758,6 +2806,11 @@ class VenuePortfolioService:
             "note": "；".join(notes),
         }
 
+    async def _recorded_bills(
+        self, coin: str, bill_type: str, since_ts: int
+    ) -> list[dict[str, Any]] | None:
+        return await self.ledger.bills(coin, bill_type, since_ts) if self.ledger else None
+
     async def _fetch_paginated_bills(
         self,
         gw: Any,
@@ -3197,12 +3250,14 @@ class VenuePortfolioService:
             async with self._gateway_lock:
                 gw = await self._get_gateway()
                 try:
-                    raw_int_rows = await self._fetch_paginated_bills(
-                        gw,
-                        bill_type="7",
-                        since_ts_ms=bill_since_ts_ms,
-                        ccy=base_ccy,
-                    )
+                    raw_int_rows = await self._recorded_bills(base_ccy, "7", bill_since_ts_ms)
+                    if raw_int_rows is None:
+                        raw_int_rows = await self._fetch_paginated_bills(
+                            gw,
+                            bill_type="7",
+                            since_ts_ms=bill_since_ts_ms,
+                            ccy=base_ccy,
+                        )
                     int_rows = [
                         r
                         for r in raw_int_rows
@@ -3239,12 +3294,14 @@ class VenuePortfolioService:
                     warnings.append(f"借币扣息账单查询失败: {exc}")
 
                 try:
-                    raw_fund_rows = await self._fetch_paginated_bills(
-                        gw,
-                        bill_type="8",
-                        since_ts_ms=bill_since_ts_ms,
-                        inst_type="SWAP",
-                    )
+                    raw_fund_rows = await self._recorded_bills(base_ccy, "8", bill_since_ts_ms)
+                    if raw_fund_rows is None:
+                        raw_fund_rows = await self._fetch_paginated_bills(
+                            gw,
+                            bill_type="8",
+                            since_ts_ms=bill_since_ts_ms,
+                            inst_type="SWAP",
+                        )
                     fund_rows = [
                         r
                         for r in raw_fund_rows
@@ -3330,6 +3387,16 @@ class VenuePortfolioService:
                 - eff_interest_for_net
                 - open_total_cost_usdt
             )
+        # Local fills can miss trades; the recorded bills cannot. Same figure as the table.
+        carry = self.ledger.open_positions.get(base_ccy) if self.ledger else None
+        booked = carry.value(ref_price) if carry is not None and carry.complete else None
+        if booked is not None and carry.perp_base == perp_pos_base:
+            net_realized_carry_usdt = booked["net_usdt"]
+            open_total_cost_usdt = -(booked["fees_usdt"] + booked["spread_usdt"])
+            open_total_fee_usdt = -booked["fees_usdt"]
+            entry_basis_pnl_usdt = booked["spread_usdt"]
+            size = abs(carry.perp_base) * carry.avg_price
+            open_total_cost_bps = open_total_cost_usdt / size * _BPS_MULTIPLIER if size else None
 
         return PortfolioPairDetailResponse(
             venue=self.venue.value,

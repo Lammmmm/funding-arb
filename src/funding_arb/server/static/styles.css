@@ -330,6 +330,7 @@ body {
 #portfolio-table th { font-size: 12px; font-weight: 500; }
 #portfolio-table.pf-no-margin .pf-margin { display: none; }
 #portfolio-table .pf-row.is-open td { border-bottom-color: transparent; }
+#portfolio-table.is-stale tbody { opacity: 0.5; }
 #portfolio-table .pf-row:hover { background: rgba(56, 189, 248, 0.04); }
 
 .pf-sort {
