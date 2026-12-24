@@ -1,0 +1,424 @@
+"""Profit of closed positions, taken from the exchange's own bills instead of local fills.
+
+Every balance change of a coin is in its bills, so once a position is flat the sum of its
+USDT changes *is* the profit. Funding, interest and fees are read directly; whatever is
+left is the price spread between entry and exit. The four parts therefore always add up.
+"""
+
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any
+
+from loguru import logger
+
+from funding_arb.core.enums import InstrumentType
+from funding_arb.core.types import now_ms
+from funding_arb.server.schemas import dec_to_str, quantize_str
+from funding_arb.storage.bill_archive import BillArchive
+
+_ZERO = Decimal("0")
+_CASH = frozenset({"USDT", "USDC", "USD"})
+_BEIJING = timezone(timedelta(hours=8))
+DUST_USDT = Decimal("1")
+# A retry or a second batch shortly after going flat is still the same position.
+MERGE_GAP_MS = 10 * 60_000
+OVERLAP_MS = 2 * 3_600_000
+MAX_PAGES = 2000
+
+TRANSFER, TRADE, LIQUIDATION, INTEREST, FUNDING, ADL = "1", "2", "5", "7", "8", "9"
+AUTO_EARN = "381"
+# Net-mode and long/short-mode sub types that move a perpetual position.
+_BUY = frozenset({"1", "3", "6", "101", "102", "105", "106", "126", "127"})
+_SELL = frozenset({"2", "4", "5", "100", "103", "104", "107", "125", "128"})
+
+
+# The archive keeps whole bills; memory only holds what the calculation reads.
+_FIELDS = ("billId", "type", "subType", "instType", "instId", "ccy", "fee", "pnl", "px", "bal",
+           "ordId")
+
+
+def _dec(raw: Any) -> Decimal:
+    return Decimal(str(raw)) if raw not in (None, "") else _ZERO
+
+
+@dataclass(slots=True)
+class _Bill:
+    raw: dict[str, Any]
+    ts: int
+    price: Decimal  # USDT per coin when the bill was booked
+    amount: Decimal  # signed balance change in its own currency
+    contracts: Decimal  # signed perpetual contracts traded
+
+    @property
+    def is_cash(self) -> bool:
+        return self.raw["ccy"] in _CASH
+
+    @property
+    def usdt(self) -> Decimal:
+        return self.amount if self.is_cash else self.amount * self.price
+
+
+@dataclass(slots=True)
+class Round:
+    """One position from the first trade until both legs are flat."""
+
+    coin: str
+    opened_ts: int
+    coin_start: Decimal
+    start_price: Decimal
+    known_start: bool
+    bills: list[_Bill] = field(default_factory=list)
+    closed_ts: int | None = None
+    coin_end: Decimal = _ZERO
+
+    @property
+    def round_id(self) -> str:
+        return f"{self.coin}-{self.opened_ts}"
+
+    def parts(self) -> dict[str, Decimal]:
+        funding = interest = fees = cash = moved = moved_price = _ZERO
+        for bill in self.bills:
+            kind = bill.raw["type"]
+            if kind == TRANSFER:
+                # Moving coins between own accounts is not profit; out and back cancels out.
+                moved, moved_price = moved + bill.amount, bill.price
+                continue
+            if bill.is_cash:
+                cash += bill.amount
+            if kind == FUNDING:
+                funding += bill.usdt
+            elif kind == INTEREST:
+                interest += bill.usdt
+            else:
+                fee = _dec(bill.raw.get("fee"))
+                fees += fee if bill.is_cash else fee * bill.price
+        left_over = self.coin_end * self.bills[-1].price - self.coin_start * self.start_price
+        net = cash + left_over - moved * moved_price
+        return {
+            "funding_usdt": funding, "interest_usdt": interest, "fees_usdt": fees,
+            "spread_usdt": net - funding - interest - fees, "net_usdt": net,
+        }
+
+
+def _parse(rows: list[dict[str, Any]]) -> list[_Bill]:
+    price = _ZERO
+    out = []
+    for row in rows:
+        quoted = str(row.get("instId") or "").endswith(("-USDT", "-USDT-SWAP"))
+        if quoted and _dec(row.get("px")) > _ZERO:
+            price = _dec(row["px"])
+        contracts = _ZERO
+        if row.get("instType") == "SWAP" and row["type"] in {TRADE, LIQUIDATION, ADL}:
+            size = _dec(row.get("sz"))
+            contracts = (
+                size if row["subType"] in _BUY else -size if row["subType"] in _SELL else _ZERO
+            )
+        out.append(_Bill(
+            {name: row.get(name) for name in _FIELDS},
+            int(row["ts"]), price, _dec(row.get("balChg")), contracts,
+        ))
+    first = next((b.price for b in out if b.price > _ZERO), _ZERO)
+    for bill in out:
+        if bill.price > _ZERO:
+            break
+        bill.price = first
+    return out
+
+
+def build_rounds(coin: str, rows: list[dict[str, Any]]) -> list[Round]:
+    """Split one coin's bills (oldest first) into positions. The last one may still be open."""
+    bills = _parse(rows)
+    first_coin = next((b for b in bills if not b.is_cash), None)
+    held = _dec(first_coin.raw.get("bal")) - first_coin.amount if first_coin else _ZERO
+    contracts = _ZERO
+    rounds: list[Round] = []
+    active: Round | None = None
+    for bill in bills:
+        before = held
+        if not bill.is_cash:
+            held += bill.amount
+        contracts += bill.contracts
+        flat = contracts == _ZERO and abs(held) * bill.price < DUST_USDT
+        if active is None:
+            last = rounds[-1] if rounds else None
+            if flat and last is None:
+                continue
+            if last is not None and (flat or bill.ts - (last.closed_ts or 0) <= MERGE_GAP_MS):
+                active = last  # dust clean-up, last interest, or an immediate re-entry
+            else:
+                active = Round(
+                    coin, bill.ts, before, bill.price,
+                    known_start=abs(before) * bill.price < DUST_USDT,
+                )
+                rounds.append(active)
+        active.bills.append(bill)
+        active.coin_end = held
+        if not flat:
+            active.closed_ts = None
+            continue
+        # Bills that only tidy up afterwards do not move the closing time.
+        if active.closed_ts is None or bill.raw["type"] in {TRADE, LIQUIDATION, ADL}:
+            active.closed_ts = bill.ts
+        active = None
+    return rounds
+
+
+def _closed_only(rounds: list[Round]) -> list[Round]:
+    return [r for r in rounds if r.closed_ts is not None]
+
+
+def _orders(position: Round, contract_values: dict[str, Decimal]) -> list[dict[str, Any]]:
+    """One line per order and leg; an order often fills in dozens of pieces."""
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    for bill in position.bills:
+        row, kind = bill.raw, bill.raw["type"]
+        if kind in {TRANSFER, INTEREST, FUNDING}:
+            continue
+        leg = "perp" if row.get("instType") == "SWAP" else "spot"
+        key = (str(row.get("ordId") or row["billId"]), leg)
+        if kind not in {TRADE, LIQUIDATION, ADL}:
+            key = (f"convert-{bill.ts}", leg)
+        item = grouped.setdefault(key, {
+            "ts_ms": bill.ts, "leg": leg, "signed": _ZERO, "notional": _ZERO,
+            "fee": _ZERO, "pnl": _ZERO,
+            "kind": {TRADE: "trade", LIQUIDATION: "liquidation", ADL: "adl"}.get(kind, "convert"),
+        })
+        fee = _dec(row.get("fee"))
+        item["fee"] += fee if bill.is_cash else fee * bill.price
+        if leg == "perp":
+            item["pnl"] += _dec(row.get("pnl"))
+            value = contract_values.get(str(row.get("instId") or ""))
+            if value is None:
+                item["signed"] = None
+            elif item["signed"] is not None:
+                item["signed"] += bill.contracts * value
+                item["notional"] += abs(bill.contracts) * value * _dec(row.get("px"))
+        elif not bill.is_cash:
+            gross = bill.amount - fee  # the coin fee is taken out of what was bought
+            item["signed"] += gross
+            item["notional"] += abs(gross) * bill.price
+    return sorted(grouped.values(), key=lambda x: x["ts_ms"])
+
+
+def _peak(position: Round, contract_values: dict[str, Decimal]) -> tuple[Decimal, Decimal]:
+    """Largest position in USDT, and the perpetual contracts held at its largest."""
+    held, contracts = position.coin_start, _ZERO
+    size = most = _ZERO
+    for bill in position.bills:
+        held += _ZERO if bill.is_cash else bill.amount
+        contracts += bill.contracts
+        if abs(contracts) > abs(most):
+            most = contracts
+        value = contract_values.get(f"{position.coin}-USDT-SWAP", _ZERO)
+        size = max(size, abs(contracts) * value * bill.price, abs(held) * bill.price)
+    return size, most
+
+
+def summarize(position: Round, contract_values: dict[str, Decimal]) -> dict[str, Any]:
+    size, contracts = _peak(position, contract_values)
+    parts = position.parts()
+    closed = position.closed_ts or position.bills[-1].ts
+    return {
+        "round_id": position.round_id,
+        "base_ccy": position.coin,
+        "direction": "negative" if contracts > 0 else "positive" if contracts < 0 else "other",
+        "opened_ts_ms": position.opened_ts,
+        "closed_ts_ms": closed,
+        "holding_hours": quantize_str(Decimal(closed - position.opened_ts) / 3_600_000, 1),
+        "peak_notional_usdt": quantize_str(size, 2),
+        "return_pct": quantize_str(parts["net_usdt"] / size * 100, 3) if size > 0 else None,
+        # The exchange had already dropped the opening trades when recording started.
+        "complete": position.known_start,
+        **{name: quantize_str(value, 4) for name, value in parts.items()},
+    }
+
+
+def describe(position: Round, contract_values: dict[str, Decimal]) -> dict[str, Any]:
+    orders = _orders(position, contract_values)
+    averages = {}
+    for leg in ("spot", "perp"):
+        for side, sign in (("buy", 1), ("sell", -1)):
+            picked = [o for o in orders if o["leg"] == leg and (o["signed"] or _ZERO) * sign > 0]
+            qty = sum((abs(o["signed"]) for o in picked), _ZERO)
+            averages[f"{leg}_{side}_avg"] = (
+                dec_to_str((sum((o["notional"] for o in picked), _ZERO) / qty).quantize(
+                    Decimal("1E-8"))) if qty > 0 else None
+            )
+    daily: dict[str, dict[str, Decimal]] = {}
+    for bill in position.bills:
+        name = {FUNDING: "funding_usdt", INTEREST: "interest_usdt"}.get(bill.raw["type"])
+        if name:
+            day = datetime.fromtimestamp(bill.ts / 1000, _BEIJING).date().isoformat()
+            slot = daily.setdefault(day, {"funding_usdt": _ZERO, "interest_usdt": _ZERO})
+            slot[name] += bill.usdt
+    return {
+        **summarize(position, contract_values),
+        "averages": averages,
+        "orders": [{
+            "ts_ms": o["ts_ms"], "leg": o["leg"], "kind": o["kind"],
+            "side": None if not o["signed"] else "buy" if o["signed"] > 0 else "sell",
+            "qty_base": dec_to_str(abs(o["signed"])) if o["signed"] is not None else None,
+            "avg_price": dec_to_str((o["notional"] / abs(o["signed"])).quantize(Decimal("1E-8")))
+            if o["signed"] else None,
+            "notional_usdt": quantize_str(o["notional"], 2) if o["signed"] is not None else None,
+            "fee_usdt": quantize_str(o["fee"], 4),
+            "realized_pnl_usdt": quantize_str(o["pnl"], 4) if o["leg"] == "perp" else None,
+        } for o in orders],
+        "daily": [
+            {"date": day, **{k: quantize_str(v, 4) for k, v in values.items()}}
+            for day, values in sorted(daily.items())
+        ],
+    }
+
+
+class ClosedPositionService:
+    """Keeps the bill archive up to date and answers from it."""
+
+    def __init__(
+        self, portfolio: Any, archive: BillArchive, *,
+        clock: Callable[[], int] = now_ms, page_pause_sec: float = 0.5,
+    ) -> None:
+        self.portfolio = portfolio
+        self.archive = archive
+        self._clock = clock
+        self._pause = page_pause_sec
+        self._lock = asyncio.Lock()
+        self._account: str | None = None
+        self._account_hint = ""
+        self._synced_ts: int | None = None
+        self._error: str | None = None
+        self._cache: dict[str, tuple[int, list[Round]]] = {}
+
+    async def _read(self, call: Callable[[Any], Any]) -> Any:
+        # One page per lock, so a long first import never holds up account reads.
+        async with self.portfolio._gateway_lock:
+            gateway = await self.portfolio._get_gateway()
+            return await call(gateway)
+
+    async def sync(self) -> int:
+        async with self._lock:
+            try:
+                added = await self._sync()
+            except Exception as exc:
+                self._error = f"账单读取失败：{type(exc).__name__}"
+                raise
+            self._error, self._synced_ts = None, self._clock()
+            return added
+
+    async def _sync(self) -> int:
+        if self._account is None:
+            profile = await self._read(lambda gw: gw.get_account_config())
+            if not profile.uid:
+                raise ValueError("无法识别账户")
+            self._account = profile.uid
+        span = await asyncio.to_thread(self.archive.span, self._account)
+        until = span[1] - OVERLAP_MS if span else 0
+        rows: list[dict[str, Any]] = []
+        cursor: str | None = None
+        for _ in range(MAX_PAGES):
+            page = await self._read(
+                lambda gw, after=cursor: gw.get_account_bills(
+                    None, after=after, limit=100, archive=True)
+            )
+            rows += page
+            if len(page) < 100 or int(page[-1]["ts"]) < until:
+                break
+            if str(page[-1]["billId"]) == cursor:
+                raise ValueError("账单分页没有前进")
+            cursor = str(page[-1]["billId"])
+            await asyncio.sleep(self._pause)
+        else:
+            raise ValueError("账单页数超过上限")
+        added = await asyncio.to_thread(self.archive.add, self._account, rows)
+        await self._learn_contracts(rows)
+        return added
+
+    async def _learn_contracts(self, rows: list[dict[str, Any]]) -> None:
+        known = await asyncio.to_thread(self.archive.contract_values)
+        for symbol in sorted({r["instId"] for r in rows if r.get("instType") == "SWAP"} - set(known)):
+            try:
+                meta = await self._read(
+                    lambda gw, s=symbol: gw.get_instrument_meta(s, InstrumentType.PERP))
+                value = str(meta.contract_val)
+            except Exception as exc:
+                # Only quantities need it; the profit itself does not.
+                logger.warning("{} 合约面值读取失败：{}", symbol, type(exc).__name__)
+                continue
+            await asyncio.to_thread(self.archive.save_contract_value, symbol, value)
+
+    async def run(self, interval_sec: float = 300.0) -> None:
+        while True:
+            try:
+                await self.sync()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("已平仓账单同步失败，稍后重试：{}", type(exc).__name__)
+            await asyncio.sleep(interval_sec)
+
+    def _load(self) -> tuple[dict[str, list[Round]], dict[str, Decimal]]:
+        if self._account is None:
+            # Right after a restart, or while the exchange is unreachable.
+            known = self.archive.accounts()
+            self._cache.clear()
+            if len(known) != 1:
+                return {}, {}
+            self._account_hint = known[0]
+        values = {k: Decimal(v) for k, v in self.archive.contract_values().items()}
+        rounds = {}
+        for coin, count in self.archive.counts(self._account or self._account_hint).items():
+            if coin in _CASH or not coin:
+                continue
+            cached = self._cache.get(coin)
+            if cached is None or cached[0] != count:
+                cached = (count, build_rounds(coin, self.archive.rows(self._account or self._account_hint, coin)))
+                self._cache[coin] = cached
+            rounds[coin] = cached[1]
+        return rounds, values
+
+    def _overview(self) -> dict[str, Any]:
+        rounds, values = self._load()
+        coins, totals = [], {}
+        names = ("funding_usdt", "interest_usdt", "fees_usdt", "spread_usdt", "net_usdt")
+        for coin, all_rounds in rounds.items():
+            closed = _closed_only(all_rounds)
+            if not closed:
+                continue
+            parts = [r.parts() for r in closed]
+            added = {n: sum((p[n] for p in parts), _ZERO) for n in names}
+            totals = {n: totals.get(n, _ZERO) + added[n] for n in names}
+            coins.append({
+                "base_ccy": coin,
+                "last_closed_ts_ms": max(r.closed_ts or 0 for r in closed),
+                "still_open": len(closed) < len(all_rounds),
+                **{n: quantize_str(v, 4) for n, v in added.items()},
+                "rounds": [summarize(r, values) for r in reversed(closed)],
+            })
+        coins.sort(key=lambda c: -c["last_closed_ts_ms"])
+        span = self.archive.span(self._account or self._account_hint)
+        earn = sum(
+            (_dec(r.get("balChg")) for r in self.archive.rows(self._account or self._account_hint, "USDT")
+             if r.get("subType") == AUTO_EARN), _ZERO,
+        )
+        return {
+            "synced_ts_ms": self._synced_ts, "error": self._error,
+            "since_ts_ms": span[0] if span else None, "coins": coins,
+            "totals": {n: quantize_str(totals.get(n, _ZERO), 4) for n in names},
+            "auto_earn_usdt": quantize_str(earn, 4),
+        }
+
+    async def overview(self) -> dict[str, Any]:
+        return await asyncio.to_thread(self._overview)
+
+    def _detail(self, round_id: str) -> dict[str, Any] | None:
+        rounds, values = self._load()
+        for position in _closed_only(rounds.get(round_id.split("-")[0], [])):
+            if position.round_id == round_id:
+                return describe(position, values)
+        return None
+
+    async def detail(self, round_id: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self._detail, round_id)

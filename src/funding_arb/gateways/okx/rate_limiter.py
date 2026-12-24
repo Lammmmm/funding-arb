@@ -34,6 +34,8 @@ OKX_RATE_LIMIT_RULES: dict[str, RateLimitRule] = {
     "algo_order_read": RateLimitRule(max_requests=20, window_sec=2.0, is_write=False),
     "open_order_read": RateLimitRule(max_requests=60, window_sec=2.0, is_write=False),
     "account_read": RateLimitRule(max_requests=10, window_sec=2.0, is_write=False),
+    # History import only (5/2s per UID); it must never queue ahead of balance reads.
+    "bills_archive": RateLimitRule(max_requests=4, window_sec=2.0, is_write=False),
     # Rule-data endpoints have independent, sometimes lower quotas than balance
     # reads. Separate them so a multi-currency preflight neither hits their
     # limits nor backs off every account read after one fee/tier rejection.
@@ -82,6 +84,7 @@ def classify_okx_endpoint_bucket(method: str, path: str) -> str:
         dedicated = {
             "/api/v5/trade/orders-algo-pending": "algo_order_read",
             "/api/v5/trade/orders-pending": "open_order_read",
+            "/api/v5/account/bills-archive": "bills_archive",
             "/api/v5/account/trade-fee": "trade_fee",
             "/api/v5/account/leverage-info": "leverage_info",
             "/api/v5/public/position-tiers": "position_tiers",

@@ -71,6 +71,7 @@ from funding_arb.risk.ledger import RiskLedger
 from funding_arb.risk.leverage_engine import apply_portfolio_leverage_plan, plan_portfolio_leverage
 from funding_arb.risk.market_snipe import MarketSnipeRisk, preview_batch_limits
 from funding_arb.risk.okx_v2 import read_frame
+from funding_arb.storage.bill_archive import BillArchive
 from funding_arb.storage.market_snipe import MarketSnipeStore
 from funding_arb.risk.v2 import PRESETS, RiskPolicy
 from funding_arb.risk.capital import CapitalSizingParams
@@ -94,6 +95,7 @@ from funding_arb.strategy.entry_basis import (
 from funding_arb.server.portfolio import OkxPortfolioService, VenuePortfolioService, _STABLECOINS
 from funding_arb.server.premium_watch import PremiumCloseWatcher
 from funding_arb.server.risk_monitor import AccountRiskMonitor
+from funding_arb.server.closed_positions import ClosedPositionService
 from funding_arb.server.daily_brief import build_daily_brief, run_daily_brief
 from funding_arb.server.drift_flattener import DriftFlattener
 from funding_arb.server.reporting import collect_daily_report
@@ -832,6 +834,13 @@ def create_app(
             get_spot_borrow_gateway, effective_notifier, mode=borrow_mode,
         )
 
+    closed_positions: ClosedPositionService | None = None
+    if okx_runtime is not None and not okx_runtime.simulated:
+        closed_positions = ClosedPositionService(
+            okx_runtime.portfolio,
+            BillArchive(Path(okx_runtime.db_path).with_name("account_bills.sqlite3")),
+        )
+
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
         monitors = []
@@ -890,6 +899,8 @@ def create_app(
                 save_last=_save_brief,
                 hour=brief_hour,
             ), name="daily-brief"))
+        if closed_positions is not None and okx_runtime.portfolio._has_credentials():
+            monitors.append(asyncio.create_task(closed_positions.run(), name="closed-positions"))
         if spot_borrow_queue is not None:
             monitors.append(asyncio.create_task(spot_borrow_queue.run(), name="spot-borrow"))
         app_instance.state.runtimes = runtimes
@@ -1963,6 +1974,26 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except GatewayError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    def _closed_positions() -> ClosedPositionService:
+        if closed_positions is None:
+            raise HTTPException(status_code=404, detail="已平仓盈亏仅支持 OKX 实盘账户")
+        return closed_positions
+
+    @app.get("/api/portfolio/closed", dependencies=[Depends(require_auth)])
+    async def get_closed_positions(refresh: bool = Query(default=False)) -> dict[str, Any]:
+        service = _closed_positions()
+        if refresh:
+            with suppress(Exception):  # the reason is part of the answer
+                await service.sync()
+        return await service.overview()
+
+    @app.get("/api/portfolio/closed/{round_id}", dependencies=[Depends(require_auth)])
+    async def get_closed_position(round_id: str) -> dict[str, Any]:
+        found = await _closed_positions().detail(round_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="没有这条平仓记录")
+        return found
 
     @app.get(
         "/api/portfolio/pair-detail",

@@ -126,6 +126,7 @@
     if (focus) page.querySelector("h1").focus({ preventScroll: true });
     scheduleScannerRefresh();
     refreshPositionEarnings();
+    loadClosedPositions();
     if (
       state.venueInitialized &&
       activeWorkspace === "leverage" &&
@@ -2971,6 +2972,172 @@
     syncPortfolioDetails();
   }
 
+  // Closed positions. Figures come from exchange bills, so they are final once shown.
+  const closed = {
+    data: null, sort: "last_closed_ts_ms", descending: true, busy: false,
+    openCoins: new Set(), openRounds: new Set(), details: new Map(),
+  };
+  const closedUsd = value => formatSignedUsdAmount(value).replace(" U", "");
+  const closedCell = value =>
+    `<td class="num ${signedRateColorClass(value)}">${escapeHtml(closedUsd(value))}</td>`;
+  const closedTime = (ts, from = 5) =>
+    new Date(Number(ts) + 8 * 3600000).toISOString().slice(from, 16).replace("T", " ");
+  const closedHold = hours => Number(hours) >= 48
+    ? `${(Number(hours) / 24).toFixed(1)} 天` : `${Number(hours).toFixed(1)} 小时`;
+  const closedKind = { negative: "反套", positive: "正套", other: "其他交易" };
+
+  async function loadClosedPositions(refresh = false) {
+    if (state.venue !== "okx" || activeWorkspace !== "maintenance" || closed.busy) return;
+    closed.busy = true;
+    try {
+      closed.data = await apiFetch(`/api/portfolio/closed${refresh ? "?refresh=true" : ""}`);
+      // A tidy-up bill can still land after closing: fetch again only what changed.
+      for (const r of closed.data.coins.flatMap(c => c.rounds)) {
+        const known = closed.details.get(r.round_id);
+        if (known && known.net_usdt !== r.net_usdt) closed.details.delete(r.round_id);
+      }
+      renderClosedPositions();
+    } catch (err) {
+      document.getElementById("closed-tbody").innerHTML =
+        `<tr><td colspan="8" class="empty-cell">${escapeHtml(err.message)}</td></tr>`;
+    } finally {
+      closed.busy = false;
+    }
+  }
+
+  async function loadClosedDetail(roundId) {
+    if (closed.details.has(roundId)) return;
+    closed.details.set(roundId, null);
+    try {
+      closed.details.set(roundId, await apiFetch(`/api/portfolio/closed/${encodeURIComponent(roundId)}`));
+    } catch (err) {
+      closed.details.set(roundId, { error: err.message });
+    }
+    renderClosedPositions();
+  }
+
+  function renderClosedDetail(round) {
+    const d = closed.details.get(round.round_id);
+    if (!d) return '<div class="kpi-label">正在加载明细...</div>';
+    if (d.error) return `<div class="text-warn">${escapeHtml(d.error)}</div>`;
+    const avg = d.averages;
+    const long = d.direction === "negative";
+    const legs = [
+      ["开仓", long ? avg.spot_sell_avg : avg.spot_buy_avg, long ? avg.perp_buy_avg : avg.perp_sell_avg],
+      ["平仓", long ? avg.spot_buy_avg : avg.spot_sell_avg, long ? avg.perp_sell_avg : avg.perp_buy_avg],
+    ];
+    const prices = d.direction === "other" ? "" : `<div class="closed-prices">${legs.map(([name, spot, perp]) => {
+      const gap = spot && perp ? formatSignedPct((Number(perp) / Number(spot) - 1) * 100, 3) : "--";
+      return `<div><span class="kpi-label">${name}均价</span> 现货 ${escapeHtml(spot ?? "--")} · 永续 ${escapeHtml(perp ?? "--")} · 溢价 ${escapeHtml(gap)}</div>`;
+    }).join("")}</div>`;
+    const daily = d.daily.map(x => `<tr><td>${escapeHtml(x.date)}</td>${closedCell(x.funding_usdt)}${closedCell(x.interest_usdt)}${closedCell(Number(x.funding_usdt) + Number(x.interest_usdt))}</tr>`).join("");
+    const kinds = { convert: "零头兑换", liquidation: "强平", adl: "自动减仓" };
+    const orders = d.orders.map(o => {
+      const leg = o.leg === "perp" ? "永续" : "现货";
+      const side = o.side === "buy" ? "买入" : o.side === "sell" ? "卖出" : "";
+      return `<tr>
+        <td class="mono">${closedTime(o.ts_ms)}</td>
+        <td>${side}${leg}${kinds[o.kind] ? ` <span class="tag">${kinds[o.kind]}</span>` : ""}</td>
+        <td class="num">${escapeHtml(o.qty_base ?? "--")}</td>
+        <td class="num">${escapeHtml(o.avg_price ?? "--")}</td>
+        <td class="num">${escapeHtml(o.notional_usdt ?? "--")}</td>
+        <td class="num">${escapeHtml(closedUsd(o.fee_usdt))}</td>
+        ${o.realized_pnl_usdt == null ? '<td class="num">--</td>' : closedCell(o.realized_pnl_usdt)}
+      </tr>`;
+    }).join("");
+    return `${prices}
+      ${daily ? `<h4>每天的资金费和利息</h4>
+      <div class="table-wrap table-scroll-sm"><table class="data-table"><thead><tr><th>日期</th><th class="num">资金费</th><th class="num">借币利息</th><th class="num">合计</th></tr></thead><tbody>${daily}</tbody></table></div>` : ""}
+      <h4>成交明细（${d.orders.length} 笔订单）</h4>
+      <div class="table-wrap table-scroll-sm"><table class="data-table"><thead><tr><th>时间</th><th>动作</th><th class="num">数量 (${escapeHtml(d.base_ccy)})</th><th class="num">均价</th><th class="num">金额 (U)</th><th class="num">手续费</th><th class="num" title="永续单腿的已实现盈亏，要和现货腿合起来看">永续腿盈亏</th></tr></thead><tbody>${orders}</tbody></table></div>`;
+  }
+
+  function renderClosedPositions() {
+    const data = closed.data;
+    if (!data) return;
+    const stat = (label, value) =>
+      `<div class="pf-stat"><span>${label}</span><strong class="${signedRateColorClass(value)}">${escapeHtml(closedUsd(value))}</strong></div>`;
+    const wins = data.coins.filter(c => Number(c.net_usdt) > 0).length;
+    const t = data.totals;
+    document.getElementById("closed-stats").innerHTML =
+      stat("净盈亏合计 (USDT)", t.net_usdt) + stat("资金费", t.funding_usdt) + stat("借币利息", t.interest_usdt) +
+      stat("手续费", t.fees_usdt) + stat("开平仓价差", t.spread_usdt) +
+      `<div class="pf-stat"><span>赚 / 亏的币</span><strong>${wins} / ${data.coins.length - wins}</strong></div>`;
+    const warning = document.getElementById("closed-warning");
+    warning.textContent = data.error ? `${data.error}，下面是上次同步的结果，系统会自动重试` : "";
+    warning.classList.toggle("hidden", !data.error);
+    document.getElementById("closed-meta").textContent = data.since_ts_ms
+      ? `账单从 ${closedTime(data.since_ts_ms, 0)} 开始记录${data.synced_ts_ms ? `，最近同步 ${closedTime(data.synced_ts_ms)}` : ""}（北京时间）。自动赚币利息 ${closedUsd(data.auto_earn_usdt)} U 不属于任何币种，未计入`
+      : "";
+    document.querySelectorAll("#closed-table [data-closed-sort]").forEach((button) => {
+      if (button.dataset.closedSort === closed.sort) button.dataset.order = closed.descending ? "descending" : "ascending";
+      else delete button.dataset.order;
+    });
+
+    const query = document.getElementById("closed-search").value.trim().toUpperCase();
+    const coins = data.coins.filter(c => c.base_ccy.includes(query))
+      .sort((a, b) => (Number(a[closed.sort]) - Number(b[closed.sort])) * (closed.descending ? -1 : 1));
+    const tbody = document.getElementById("closed-tbody");
+    // Refreshing must not throw the reader back to the top of a long list.
+    const scrolled = [...tbody.querySelectorAll(".table-scroll-sm")].map(el => el.scrollTop);
+    tbody.innerHTML = coins.map((c) => {
+      const open = closed.openCoins.has(c.base_ccy);
+      const peak = Math.max(...c.rounds.map(r => Number(r.peak_notional_usdt)));
+      const kind = closedKind[c.rounds[0].direction];
+      const rounds = open ? c.rounds.map((r) => {
+        const shown = c.rounds.length === 1 || closed.openRounds.has(r.round_id);
+        if (shown) loadClosedDetail(r.round_id);
+        return `<div class="closed-round">
+          <div class="closed-round-head">
+            <span>${closedTime(r.opened_ts_ms)} → ${closedTime(r.closed_ts_ms)}</span>
+            <span class="kpi-label">${closedHold(r.holding_hours)} · ${closedKind[r.direction]} · 最大 ${escapeHtml(r.peak_notional_usdt)} U</span>
+            <span class="kpi-label">资金费 ${escapeHtml(closedUsd(r.funding_usdt))} · 利息 ${escapeHtml(closedUsd(r.interest_usdt))} · 手续费 ${escapeHtml(closedUsd(r.fees_usdt))} · 价差 ${escapeHtml(closedUsd(r.spread_usdt))}</span>
+            <strong class="${signedRateColorClass(r.net_usdt)}">${escapeHtml(formatSignedUsdAmount(r.net_usdt))}${r.return_pct == null ? "" : ` (${escapeHtml(formatSignedPct(r.return_pct, 2))})`}</strong>
+            ${c.rounds.length > 1 ? `<button type="button" class="btn btn-secondary btn-xs" data-closed-round="${escapeHtml(r.round_id)}" aria-expanded="${shown}">${shown ? "收起" : "明细"}</button>` : ""}
+          </div>
+          ${r.complete ? "" : '<div class="text-warn">开仓早于账单记录，净盈亏不完整</div>'}
+          ${shown ? renderClosedDetail(r) : ""}
+        </div>`;
+      }).join("") : "";
+      return `<tr class="closed-row${open ? " is-open" : ""}">
+          <td><button type="button" class="pf-toggle" data-closed-coin="${escapeHtml(c.base_ccy)}" aria-expanded="${open}">
+            <span class="pf-chevron" aria-hidden="true"></span><strong>${escapeHtml(c.base_ccy)}</strong> <span class="tag">${kind}</span>${c.rounds.length > 1 ? ` <span class="kpi-label">${c.rounds.length} 次</span>` : ""}${c.still_open ? ' <span class="tag">又开仓了</span>' : ""}
+          </button></td>
+          <td>${closedTime(c.last_closed_ts_ms)}</td>
+          <td class="num">${peak.toFixed(0)}</td>
+          ${closedCell(c.funding_usdt)}${closedCell(c.interest_usdt)}${closedCell(c.fees_usdt)}${closedCell(c.spread_usdt)}
+          <td class="num ${signedRateColorClass(c.net_usdt)}"><strong>${escapeHtml(closedUsd(c.net_usdt))}</strong></td>
+        </tr>
+        ${open ? `<tr class="closed-detail"><td colspan="8">${rounds}</td></tr>` : ""}`;
+    }).join("") || `<tr><td colspan="8" class="empty-cell">${
+      query ? "没有这个币种的平仓记录" : data.synced_ts_ms ? "还没有已平仓的仓位" : data.error || "首次导入近 3 个月账单，约需 2 分钟"
+    }</td></tr>`;
+    tbody.querySelectorAll(".table-scroll-sm").forEach((el, i) => { el.scrollTop = scrolled[i] || 0; });
+  }
+
+  function bindClosedPositions() {
+    document.getElementById("closed-search").addEventListener("input", renderClosedPositions);
+    document.getElementById("btn-refresh-closed").addEventListener("click", async (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      await loadClosedPositions(true);
+      button.disabled = false;
+    });
+    document.getElementById("closed-table").addEventListener("click", (event) => {
+      const flip = (set, key) => { if (!set.delete(key)) set.add(key); };
+      const button = event.target.closest("button");
+      if (!button) return;
+      const { closedCoin, closedRound, closedSort } = button.dataset;
+      if (closedCoin) flip(closed.openCoins, closedCoin);
+      else if (closedRound) flip(closed.openRounds, closedRound);
+      else if (closedSort) {
+        closed.descending = closed.sort === closedSort ? !closed.descending : true;
+        closed.sort = closedSort;
+      }
+      renderClosedPositions();
+    });
+  }
+
   function sortPortfolioRows() {
     if (!portfolioSort) return;
     const tbody = document.getElementById("portfolio-tbody");
@@ -5611,6 +5778,7 @@
     });
     bindPortfolioSort();
     bindPortfolioDetails();
+    bindClosedPositions();
     document.getElementById("btn-refresh-portfolio").addEventListener("click", () => {
       for (const entry of positionEarnings.values()) entry.retryAt = 0;
       loadPortfolio(true);
@@ -6992,5 +7160,6 @@
     setInterval(refreshCountdowns, 1000);
     setInterval(loadStatus, 15000);
     setInterval(() => { if (!document.hidden) loadPortfolio(false); }, 15000);
+    setInterval(() => { if (!document.hidden) loadClosedPositions(); }, 60000);
   });
 })();

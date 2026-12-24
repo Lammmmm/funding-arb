@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Funding-Arb · OKX 低敞口套利控制台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=portfolio-ui-3" />
+  <link rel="stylesheet" href="/static/styles.css?v=closed-history-1" />
 </head>
 <body>
   <header class="topbar">
@@ -483,6 +483,38 @@
           </tbody>
         </table>
       </div>
+    </section>
+<section class="panel panel-closed" data-venue-only="okx" aria-labelledby="closed-title">
+      <div class="panel-header">
+        <div>
+          <h2 id="closed-title">已平仓盈亏</h2>
+          <p class="panel-desc">按 OKX 账单逐笔核算，资金费、利息、手续费、价差四项相加等于净盈亏。点击币种看每次开平仓和明细</p>
+        </div>
+        <div class="panel-actions">
+          <input id="closed-search" type="search" placeholder="查币种" aria-label="按币种筛选已平仓记录" autocomplete="off" />
+          <button id="btn-refresh-closed" class="btn btn-secondary btn-sm" type="button">刷新</button>
+        </div>
+      </div>
+      <div class="pf-stats" id="closed-stats"></div>
+      <div id="closed-warning" class="inline-alert hidden"></div>
+      <div class="table-wrap">
+        <table class="data-table" id="closed-table">
+          <thead>
+            <tr>
+              <th>币种</th>
+              <th><button type="button" class="pf-sort" data-closed-sort="last_closed_ts_ms">最近平仓</button></th>
+              <th class="num" title="单边名义金额的最大值">最大仓位 (USDT)</th>
+              <th class="num">资金费</th>
+              <th class="num">借币利息</th>
+              <th class="num">手续费</th>
+              <th class="num" title="开仓和平仓之间，现货与永续价差变化带来的盈亏，含滑点">开平仓价差</th>
+              <th class="num"><button type="button" class="pf-sort" data-closed-sort="net_usdt">净盈亏 (USDT)</button></th>
+            </tr>
+          </thead>
+          <tbody id="closed-tbody"><tr><td colspan="8" class="empty-cell">正在加载平仓记录...</td></tr></tbody>
+        </table>
+      </div>
+      <p class="kpi-label" id="closed-meta"></p>
     </section>
 <div id="v2-positions-panel" class="panel" data-venue-only="okx">
         <div class="panel-header" style="margin-bottom:6px">
@@ -1516,6 +1548,6 @@
       </div>
     </form>
   </dialog>
-  <script src="/static/app.js?v=portfolio-ui-3"></script>
+  <script src="/static/app.js?v=closed-history-1"></script>
 </body>
 </html>

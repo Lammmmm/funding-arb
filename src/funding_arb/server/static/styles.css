@@ -418,6 +418,29 @@ body {
 .pf-detail-grid dd .kpi-label { font-size: 11px; }
 .pf-detail-note { color: #fcd34d; }
 
+/* Closed positions */
+#closed-search { width: 130px; }
+#closed-table > tbody > tr > td { padding: 9px 10px; }
+#closed-table .closed-row.is-open > td { border-bottom-color: transparent; }
+#closed-table .closed-detail > td { padding: 0 10px 14px 27px; white-space: normal; }
+.panel-closed > .table-wrap { container: closed / inline-size; }
+/* On narrow screens the summary row scrolls sideways; the details stay in view. */
+.closed-round {
+  position: sticky;
+  left: 14px;
+  box-sizing: border-box;
+  max-width: calc(100cqw - 40px);
+  margin-top: 8px;
+  padding: 12px 16px;
+  border-radius: 8px;
+  background: var(--bg);
+}
+.closed-round-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; }
+.closed-round-head > strong { margin-left: auto; }
+.closed-prices { display: flex; flex-wrap: wrap; gap: 4px 28px; margin-top: 10px; }
+.closed-round h4 { margin: 14px 0 6px; font-size: 12px; font-weight: 600; }
+#closed-meta { margin: 10px 0 0; }
+
 /* Every action stays visible: exits, tools, then the premium target alongside. */
 #portfolio-table .pf-actions-head { text-align: center; }
 #portfolio-table .pf-col-actions { width: 1%; }
