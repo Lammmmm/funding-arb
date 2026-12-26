@@ -9,8 +9,9 @@ import asyncio
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, timedelta
 from decimal import Decimal
+from functools import lru_cache
 from typing import Any
 
 from loguru import logger
@@ -22,7 +23,6 @@ from funding_arb.storage.bill_archive import BillArchive
 
 _ZERO = Decimal("0")
 _CASH = frozenset({"USDT", "USDC", "USD"})
-_BEIJING = timezone(timedelta(hours=8))
 DUST_USDT = Decimal("1")
 # A retry or a second batch shortly after going flat is still the same position.
 MERGE_GAP_MS = 10 * 60_000
@@ -44,8 +44,21 @@ _FIELDS = ("billId", "type", "subType", "instType", "instId", "ccy", "fee", "pnl
            "ordId", "sz")
 
 
+PARTS = ("funding_usdt", "interest_usdt", "fees_usdt", "spread_usdt")
+
+
 def _dec(raw: Any) -> Decimal:
     return Decimal(str(raw)) if raw not in (None, "") else _ZERO
+
+
+@lru_cache(maxsize=1024)
+def _day_name(index: int) -> str:
+    return (date(1970, 1, 1) + timedelta(days=index)).isoformat()
+
+
+def _day(ts: int) -> str:
+    """Beijing calendar day."""
+    return _day_name((ts + 8 * 3_600_000) // 86_400_000)
 
 
 @dataclass(slots=True)
@@ -64,6 +77,20 @@ class _Bill:
     def usdt(self) -> Decimal:
         return self.amount if self.is_cash else self.amount * self.price
 
+    @property
+    def day(self) -> str:
+        return _day(self.ts)
+
+    def booked(self) -> tuple[str, Decimal]:
+        """Which part of the profit this bill states outright, and how much in USDT."""
+        kind = self.raw["type"]
+        if kind == FUNDING:
+            return "funding_usdt", self.usdt
+        if kind == INTEREST:
+            return "interest_usdt", self.usdt
+        fee = _dec(self.raw.get("fee"))
+        return "fees_usdt", fee if self.is_cash else fee * self.price
+
 
 @dataclass(slots=True)
 class Round:
@@ -77,34 +104,43 @@ class Round:
     bills: list[_Bill] = field(default_factory=list)
     closed_ts: int | None = None
     coin_end: Decimal = _ZERO
+    # Rounds are rebuilt when a bill arrives, so what one adds up to never changes.
+    _daily: dict[str, dict[str, Decimal]] | None = field(default=None, repr=False)
 
     @property
     def round_id(self) -> str:
         return f"{self.coin}-{self.opened_ts}"
 
     def parts(self) -> dict[str, Decimal]:
-        funding = interest = fees = cash = moved = moved_price = _ZERO
+        stated = dict.fromkeys(PARTS, _ZERO)
+        cash = moved = moved_price = _ZERO
         for bill in self.bills:
-            kind = bill.raw["type"]
-            if kind == TRANSFER:
+            if bill.raw["type"] == TRANSFER:
                 # Moving coins between own accounts is not profit; out and back cancels out.
                 moved, moved_price = moved + bill.amount, bill.price
                 continue
             if bill.is_cash:
                 cash += bill.amount
-            if kind == FUNDING:
-                funding += bill.usdt
-            elif kind == INTEREST:
-                interest += bill.usdt
-            else:
-                fee = _dec(bill.raw.get("fee"))
-                fees += fee if bill.is_cash else fee * bill.price
+            name, value = bill.booked()
+            stated[name] += value
         left_over = self.coin_end * self.bills[-1].price - self.coin_start * self.start_price
         net = cash + left_over - moved * moved_price
-        return {
-            "funding_usdt": funding, "interest_usdt": interest, "fees_usdt": fees,
-            "spread_usdt": net - funding - interest - fees, "net_usdt": net,
-        }
+        return {**stated, "spread_usdt": net - sum(stated.values(), _ZERO), "net_usdt": net}
+
+    def daily(self) -> dict[str, dict[str, Decimal]]:
+        """The same parts by Beijing day. The spread is only known, and booked, on closing."""
+        if self._daily is not None:
+            return self._daily
+        days: dict[str, dict[str, Decimal]] = {}
+        for bill in self.bills:
+            if bill.raw["type"] != TRANSFER:
+                name, value = bill.booked()
+                days.setdefault(bill.day, dict.fromkeys(PARTS, _ZERO))[name] += value
+        if self.closed_ts is not None:
+            closing = days.setdefault(_day(self.closed_ts), dict.fromkeys(PARTS, _ZERO))
+            closing["spread_usdt"] += self.parts()["spread_usdt"]
+        self._daily = days
+        return days
 
 
 def _parse(rows: list[dict[str, Any]]) -> list[_Bill]:
@@ -319,8 +355,7 @@ def describe(position: Round, contract_values: dict[str, Decimal]) -> dict[str, 
     for bill in position.bills:
         name = {FUNDING: "funding_usdt", INTEREST: "interest_usdt"}.get(bill.raw["type"])
         if name:
-            day = datetime.fromtimestamp(bill.ts / 1000, _BEIJING).date().isoformat()
-            slot = daily.setdefault(day, {"funding_usdt": _ZERO, "interest_usdt": _ZERO})
+            slot = daily.setdefault(bill.day, {"funding_usdt": _ZERO, "interest_usdt": _ZERO})
             slot[name] += bill.usdt
     return {
         **summarize(position, contract_values),
@@ -339,6 +374,51 @@ def describe(position: Round, contract_values: dict[str, Decimal]) -> dict[str, 
             {"date": day, **{k: quantize_str(v, 4) for k, v in values.items()}}
             for day, values in sorted(daily.items())
         ],
+    }
+
+
+def _with_totals(parts: dict[str, Decimal]) -> dict[str, str]:
+    carry = parts["funding_usdt"] + parts["interest_usdt"]
+    figures = {**parts, "carry_usdt": carry, "net_usdt": sum(parts.values(), _ZERO)}
+    return {name: quantize_str(value, 4) for name, value in figures.items()}
+
+
+def month_calendar(rounds: dict[str, list[Round]], month: str) -> dict[str, Any]:
+    """Profit per Beijing day of one month (YYYY-MM), and per coin within each day."""
+    days: dict[str, dict[str, dict[str, Decimal]]] = {}
+    closings: dict[tuple[str, str], int] = {}
+    incomplete: set[tuple[str, str]] = set()
+    month_total, all_time = dict.fromkeys(PARTS, _ZERO), dict.fromkeys(PARTS, _ZERO)
+    for coin, positions in rounds.items():
+        for position in positions:
+            for day, parts in position.daily().items():
+                for name, value in parts.items():
+                    all_time[name] += value
+                if not day.startswith(month):
+                    continue
+                slot = days.setdefault(day, {}).setdefault(coin, dict.fromkeys(PARTS, _ZERO))
+                for name, value in parts.items():
+                    slot[name] += value
+                    month_total[name] += value
+            if position.closed_ts is not None:
+                key = (_day(position.closed_ts), coin)
+                closings[key] = closings.get(key, 0) + 1
+                if not position.known_start:
+                    incomplete.add(key)
+    return {
+        "month": month,
+        "days": [{
+            "date": day,
+            **_with_totals({n: sum((c[n] for c in coins.values()), _ZERO) for n in PARTS}),
+            "coins": [{
+                "base_ccy": coin, **_with_totals(parts),
+                "closed_count": closings.get((day, coin), 0),
+                "complete": (day, coin) not in incomplete,
+            } for coin, parts in sorted(coins.items(), key=lambda kv: -sum(kv[1].values()))],
+        } for day, coins in sorted(days.items())],
+        "totals": _with_totals(month_total),
+        "all_time": _with_totals(all_time),
+        "open_coins": sorted(c for c, found in rounds.items() if found and found[-1].closed_ts is None),
     }
 
 
@@ -536,6 +616,19 @@ class ClosedPositionService:
 
     async def overview(self) -> dict[str, Any]:
         return await asyncio.to_thread(self._overview)
+
+    def _calendar(self, month: str | None) -> dict[str, Any]:
+        rounds, _ = self._load()
+        today = _day(self._clock())
+        span = self.archive.span(self._account or self._account_hint)
+        return {
+            "synced_ts_ms": self._synced_ts, "error": self._error, "today": today,
+            "first_day": _day(span[0]) if span else None,
+            **month_calendar(rounds, month or today[:7]),
+        }
+
+    async def calendar(self, month: str | None = None) -> dict[str, Any]:
+        return await asyncio.to_thread(self._calendar, month)
 
     def _detail(self, round_id: str) -> dict[str, Any] | None:
         rounds, values = self._load()

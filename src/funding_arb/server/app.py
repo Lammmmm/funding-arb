@@ -2083,6 +2083,17 @@ def create_app(
                 await service.sync()
         return await service.overview()
 
+    @app.get("/api/account/pnl-calendar", dependencies=[Depends(require_auth)])
+    async def get_pnl_calendar(
+        month: str | None = Query(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
+        refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        service = _closed_positions()
+        if refresh:
+            with suppress(Exception):  # the reason is part of the answer
+                await service.sync()
+        return await service.calendar(month)
+
     @app.get("/api/portfolio/closed/{round_id}", dependencies=[Depends(require_auth)])
     async def get_closed_position(round_id: str) -> dict[str, Any]:
         found = await _closed_positions().detail(round_id)

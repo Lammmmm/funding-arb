@@ -127,6 +127,7 @@
     scheduleScannerRefresh();
     refreshPositionEarnings();
     loadClosedPositions();
+    loadPnlCalendar();
     if (
       state.venueInitialized &&
       activeWorkspace === "leverage" &&
@@ -3116,6 +3117,155 @@
     tbody.querySelectorAll(".table-scroll-sm").forEach((el, i) => { el.scrollTop = scrolled[i] || 0; });
   }
 
+  // Profit per day, from the same bills as the closed positions.
+  const calendar = {
+    data: null, month: null, selected: null, seq: 0,  // month: null follows the current one
+    mode: localStorage.getItem("funding_arb_calendar_mode") === "carry" ? "carry" : "net",
+  };
+  const calCents = value => Math.round(Number(value) * 100) / 100 || 0;
+  const calUsd = value => closedUsd(calCents(value));
+  const calClass = value => signedRateColorClass(calCents(value));
+  const calValue = row => row[calendar.mode === "carry" ? "carry_usdt" : "net_usdt"];
+  const calShiftMonth = (month, step) => {
+    const [y, m] = month.split("-").map(Number);
+    return new Date(Date.UTC(y, m - 1 + step, 1)).toISOString().slice(0, 7);
+  };
+
+  async function loadPnlCalendar(refresh = false) {
+    if (state.venue !== "okx" || activeWorkspace !== "leverage") return;
+    const seq = ++calendar.seq;
+    const query = new URLSearchParams();
+    if (calendar.month) query.set("month", calendar.month);
+    if (refresh) query.set("refresh", "true");
+    try {
+      const data = await apiFetch(`/api/account/pnl-calendar?${query}`);
+      if (seq !== calendar.seq) return;
+      calendar.data = data;
+      renderPnlCalendar();
+    } catch (err) {
+      if (seq !== calendar.seq) return;
+      const warning = document.getElementById("cal-warning");
+      warning.textContent = `盈亏日历更新失败：${err.message}`;
+      warning.classList.remove("hidden");
+      if (!calendar.data) document.getElementById("cal-grid").innerHTML = '<div class="cal-empty">暂无数据</div>';
+    }
+  }
+
+  function renderPnlCalendar() {
+    const data = calendar.data;
+    if (!data) return;
+    const { month, today } = data;
+    const carry = calendar.mode === "carry";
+    const byDate = new Map(data.days.map(d => [d.date, d]));
+    const warning = document.getElementById("cal-warning");
+    warning.textContent = data.error ? `${data.error}，下面是上次同步的结果，系统会自动重试` : "";
+    warning.classList.toggle("hidden", !data.error);
+    document.querySelectorAll("[data-cal-mode]").forEach((button) => {
+      button.setAttribute("aria-pressed", String(button.dataset.calMode === calendar.mode));
+    });
+    document.getElementById("cal-month").textContent = `${month.slice(0, 4)} 年 ${Number(month.slice(5))} 月`;
+    document.querySelector('[data-cal-step="-1"]').disabled = !data.first_day || month <= data.first_day.slice(0, 7);
+    document.querySelector('[data-cal-step="1"]').disabled = month >= today.slice(0, 7);
+
+    const stat = (label, value, title = "") =>
+      `<div class="pf-stat"${title ? ` title="${title}"` : ""}><span>${label}</span><strong class="${calClass(value)}">${escapeHtml(calUsd(value))}</strong></div>`;
+    const t = data.totals;
+    // Today is still running, so it does not count towards the average.
+    const full = data.days.filter(d => d.date !== today);
+    const average = full.length ? full.reduce((sum, d) => sum + Number(calValue(d)), 0) / full.length : 0;
+    const won = data.days.filter(d => calCents(calValue(d)) > 0).length;
+    const lost = data.days.filter(d => calCents(calValue(d)) < 0).length;
+    document.getElementById("cal-stats").innerHTML =
+      stat(carry ? "本月资金费 − 利息 (USDT)" : "本月净盈亏 (USDT)", calValue(t)) +
+      stat("资金费", t.funding_usdt) + stat("借币利息", t.interest_usdt) +
+      (carry ? "" : stat("手续费", t.fees_usdt) + stat("平仓价差", t.spread_usdt)) +
+      stat("日均", average, "有收支的天数平均，不含今天") +
+      `<div class="pf-stat"><span>赚 / 亏的天数</span><strong>${won} / ${lost}</strong></div>`;
+
+    if (!byDate.has(calendar.selected)) calendar.selected = data.days.at(-1)?.date ?? null;
+    const largest = Math.max(...data.days.map(d => Math.abs(calCents(calValue(d)))), 0.01);
+    const [y, m] = month.split("-").map(Number);
+    const blanks = (new Date(Date.UTC(y, m - 1, 1)).getUTCDay() + 6) % 7;
+    const count = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    const grid = document.getElementById("cal-grid");
+    const focused = grid.contains(document.activeElement) ? document.activeElement.dataset.calDay : null;
+    grid.innerHTML = '<span class="cal-blank"></span>'.repeat(blanks) + Array.from({ length: count }, (_, i) => {
+      const date = `${month}-${String(i + 1).padStart(2, "0")}`;
+      const row = byDate.get(date);
+      const name = `<span class="cal-date">${i + 1}${date === today ? " <em>今天</em>" : ""}</span>`;
+      if (!row) return `<span class="cal-cell is-idle">${name}</span>`;
+      const value = calCents(calValue(row));
+      const closings = row.coins.reduce((sum, c) => sum + c.closed_count, 0);
+      const tone = value > 0 ? "is-pos" : value < 0 ? "is-neg" : "";
+      // Square root keeps ordinary days readable next to one exceptional day.
+      const tint = (4 + 26 * Math.sqrt(Math.abs(value) / largest)).toFixed(0);
+      return `<button type="button" class="cal-cell ${tone}" style="--tint:${tint}%" data-cal-day="${date}"
+        aria-pressed="${date === calendar.selected}" aria-label="${m} 月 ${i + 1} 日，${escapeHtml(calUsd(value))} USDT${closings ? `，平仓 ${closings} 次` : ""}">
+        ${name}${closings ? `<span class="cal-closed">平仓 ${closings}</span>` : ""}
+        <strong>${escapeHtml(Math.abs(value) >= 1000 ? calUsd(value).replace(/\.\d+$/, "") : calUsd(value))}</strong>
+      </button>`;
+    }).join("");
+    if (focused) grid.querySelector(`[data-cal-day="${focused}"]`)?.focus({ preventScroll: true });
+    renderCalendarDay(byDate.get(calendar.selected));
+
+    document.getElementById("cal-meta").textContent = data.first_day
+      ? `${carry ? "" : `平仓价差记在平仓当天${data.open_coins.length ? `，现在持仓的 ${data.open_coins.length} 个币平仓后才计入` : ""}。`}`
+        + `利息按入账时的币价折算，上方「昨日」卡片按当前币价折算，两者会有小差别。自动赚币利息未计入。`
+        + `从 ${data.first_day} 有账单起累计 ${calUsd(calValue(data.all_time))} U`
+        + (data.synced_ts_ms ? `，最近同步 ${closedTime(data.synced_ts_ms)}` : "")
+      : "";
+  }
+
+  function renderCalendarDay(day) {
+    const box = document.getElementById("cal-day");
+    if (!day) {
+      box.innerHTML = '<div class="cal-empty">这个月没有收支记录</div>';
+      return;
+    }
+    const names = ["funding_usdt", "interest_usdt",
+      ...(calendar.mode === "carry" ? [] : ["fees_usdt", "spread_usdt"])];
+    const heads = { funding_usdt: "资金费", interest_usdt: "借币利息", fees_usdt: "手续费", spread_usdt: "平仓价差" };
+    const cells = row => names.map(n => `<td class="num ${calClass(row[n])}">${escapeHtml(calUsd(row[n]))}</td>`).join("")
+      + `<td class="num ${calClass(calValue(row))}"><strong>${escapeHtml(calUsd(calValue(row)))}</strong></td>`;
+    const weekday = "日一二三四五六"[new Date(`${day.date}T00:00:00Z`).getUTCDay()];
+    // A coin's order follows the figure being shown, not the one the server sorted by.
+    const coins = [...day.coins].sort((a, b) => Number(calValue(b)) - Number(calValue(a)));
+    box.innerHTML = `
+      <div class="cal-day-head">
+        <h3>${Number(day.date.slice(5, 7))} 月 ${Number(day.date.slice(8))} 日 周${weekday}${day.date === calendar.data.today ? "（未结束）" : ""}</h3>
+        <strong class="${calClass(calValue(day))}">${escapeHtml(calUsd(calValue(day)))} USDT</strong>
+      </div>
+      <div class="table-wrap"><table class="data-table">
+        <thead><tr><th>币种</th>${names.map(n => `<th class="num">${heads[n]}</th>`).join("")}<th class="num">${calendar.mode === "carry" ? "合计" : "净盈亏"}</th></tr></thead>
+        <tbody>${coins.map(c => `<tr>
+          <td><strong>${escapeHtml(c.base_ccy)}</strong>${c.closed_count ? ' <span class="tag">平仓</span>' : ""}${
+            c.complete ? "" : ' <span class="tag tag-warn" title="开仓早于账单记录，平仓价差不完整">不完整</span>'}</td>${cells(c)}
+        </tr>`).join("")}</tbody>
+        <tfoot><tr><td>合计</td>${cells(day)}</tr></tfoot>
+      </table></div>`;
+  }
+
+  function bindPnlCalendar() {
+    document.getElementById("pnl-calendar").addEventListener("click", (event) => {
+      const button = event.target.closest("button");
+      if (!button || !calendar.data) return;
+      const { calDay, calMode, calStep } = button.dataset;
+      if (calStep) {
+        const month = calShiftMonth(calendar.month || calendar.data.month, Number(calStep));
+        calendar.month = month >= calendar.data.today.slice(0, 7) ? null : month;
+        calendar.selected = null;
+        loadPnlCalendar();
+        return;
+      }
+      if (calDay) calendar.selected = calDay;
+      if (calMode) {
+        calendar.mode = calMode;
+        localStorage.setItem("funding_arb_calendar_mode", calMode);
+      }
+      renderPnlCalendar();
+    });
+  }
+
   function bindClosedPositions() {
     document.getElementById("closed-search").addEventListener("input", renderClosedPositions);
     document.getElementById("btn-refresh-closed").addEventListener("click", async (event) => {
@@ -5672,7 +5822,7 @@
 
     connectDashboardWs();
     await loadStatus(v);
-    await Promise.all([loadAccountCapital(true), loadAccountOverview(true), loadPortfolio(true), loadTasks(), loadPremiumWatches()]);
+    await Promise.all([loadAccountCapital(true), loadAccountOverview(true), loadPnlCalendar(), loadPortfolio(true), loadTasks(), loadPremiumWatches()]);
     showToast(`已切换至 ${venueLabel()} 单所套利控制台`);
   }
 
@@ -5900,6 +6050,7 @@
     bindPortfolioDetails();
     bindPortfolioActions();
     bindClosedPositions();
+    bindPnlCalendar();
     document.getElementById("btn-refresh-portfolio").addEventListener("click", () => {
       positionEarnings.forEach((entry) => { entry.retryAt = 0; });
       loadPortfolio(true);
@@ -5909,6 +6060,7 @@
     });
     document.getElementById("btn-refresh-account-overview")?.addEventListener("click", () => {
       loadAccountOverview(true);
+      loadPnlCalendar(true);
     });
     document.addEventListener("visibilitychange", () => {
       scheduleScannerRefresh();
@@ -6156,6 +6308,7 @@
     await Promise.all([
       loadAccountCapital(true),
       loadAccountOverview(false),
+      loadPnlCalendar(),
       loadPortfolio(true),
       loadTasks(),
       loadPremiumWatches(),
@@ -7287,6 +7440,10 @@
       if (portfolio.venue === state.venue && Date.now() - portfolio.liveAt < 15000) loadAccountCapital(false);
       else loadPortfolio(false);
     }, 15000);
-    setInterval(() => { if (!document.hidden) loadClosedPositions(); }, 60000);
+    setInterval(() => {
+      if (document.hidden) return;
+      loadClosedPositions();
+      loadPnlCalendar();
+    }, 60000);
   });
 })();

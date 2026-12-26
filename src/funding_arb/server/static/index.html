@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Funding-Arb · OKX 低敞口套利控制台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=live-portfolio-1" />
+  <link rel="stylesheet" href="/static/styles.css?v=pnl-calendar-1" />
 </head>
 <body>
   <header class="topbar">
@@ -580,7 +580,7 @@
         <div>
           <div class="workspace-eyebrow">FUNDING ARBITRAGE / ACCOUNT</div>
           <h1 id="page-leverage-title" tabindex="-1">账户资产与盈亏</h1>
-          <p>精确 USDT 账户价值、昨日总资金费/利息与净盈亏，以及今日每 4 小时实收与预计收益。</p>
+          <p>精确 USDT 账户价值、昨日总资金费/利息与净盈亏、今日每 4 小时实收与预计收益，以及每日盈亏日历。</p>
         </div>
         <div class="panel-actions">
           <span id="ao-stream-badge" class="tag mono hidden">--</span>
@@ -750,6 +750,36 @@
           </details>
         </section>
       </div>
+
+      <section class="panel" id="pnl-calendar" data-venue-only="okx" aria-labelledby="cal-title">
+        <div class="panel-header">
+          <div>
+            <h2 id="cal-title">盈亏日历</h2>
+            <p class="panel-desc">按 OKX 账单入账时间（北京时间）归到每一天。点击日期看各币明细</p>
+          </div>
+          <div class="panel-actions">
+            <div class="cal-switch" role="group" aria-label="盈亏口径">
+              <button type="button" data-cal-mode="net" title="资金费、借币利息、手续费、平仓价差全部计入">净盈亏</button>
+              <button type="button" data-cal-mode="carry" title="只算资金费减借币利息，和上方「昨日」卡片同口径">资金费 − 利息</button>
+            </div>
+            <div class="cal-nav">
+              <button type="button" class="btn btn-secondary btn-sm" data-cal-step="-1" aria-label="上个月">‹</button>
+              <strong id="cal-month" aria-live="polite">--</strong>
+              <button type="button" class="btn btn-secondary btn-sm" data-cal-step="1" aria-label="下个月">›</button>
+            </div>
+          </div>
+        </div>
+        <div id="cal-warning" class="inline-alert hidden"></div>
+        <div class="pf-stats" id="cal-stats"></div>
+        <div class="cal-layout">
+          <div>
+            <div class="cal-week" aria-hidden="true"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
+            <div class="cal-grid" id="cal-grid"><div class="cal-empty">正在加载每日盈亏...</div></div>
+          </div>
+          <div class="cal-day" id="cal-day"></div>
+        </div>
+        <p class="kpi-label" id="cal-meta"></p>
+      </section>
 
       <details id="leverage-advanced-tools" class="advanced-drawer ao-legacy-drawer">
         <summary class="advanced-summary">
@@ -1548,6 +1578,6 @@
       </div>
     </form>
   </dialog>
-  <script src="/static/app.js?v=live-portfolio-1"></script>
+  <script src="/static/app.js?v=pnl-calendar-1"></script>
 </body>
 </html>

@@ -13,7 +13,7 @@ from funding_arb.core.enums import Environment, VenueId
 from funding_arb.gateways.okx.rate_limiter import classify_okx_endpoint_bucket
 from funding_arb.server.app import create_app
 from funding_arb.server.closed_positions import (
-    ClosedPositionService, build_rounds, describe, summarize,
+    ClosedPositionService, build_rounds, describe, month_calendar, summarize,
 )
 from funding_arb.storage.bill_archive import BillArchive, bill_coin
 
@@ -217,6 +217,62 @@ def service(tmp_path, gateway):
         portfolio, BillArchive(tmp_path / "bills.sqlite3"), page_pause_sec=0)
 
 
+def test_calendar_days_add_up_to_the_profit():
+    # T0 is 22:40 on 2026-12-11 in Beijing, so these positions run across midnight.
+    bard, other = reverse_round(Ledger()), reverse_round(Ledger("CRO"), 24 * HOUR)
+    other.funding(40 * HOUR, "9", "0.12")  # after closing: still income of its own day
+    closed = {"BARD": build_rounds("BARD", bard.rows), "CRO": build_rounds("CRO", other.rows)}
+    view = month_calendar(closed, "2026-12")
+    assert [d["date"] for d in view["days"]] == ["2026-12-11", "2026-12-12", "2026-12-13"]
+    nets = sum((D(d["net_usdt"]) for d in view["days"]), D(0))
+    assert abs(nets - bard.booked - other.booked) < D("0.001")
+    assert view["totals"] == view["all_time"]
+    for day in view["days"]:
+        parts = [day[n] for n in ("funding_usdt", "interest_usdt", "fees_usdt", "spread_usdt")]
+        assert abs(sum(map(D, parts)) - D(day["net_usdt"])) < D("0.001")
+        assert abs(sum(D(c["net_usdt"]) for c in day["coins"]) - D(day["net_usdt"])) < D("0.001")
+
+    opening, closing = view["days"][0], view["days"][1]
+    assert opening["funding_usdt"] == opening["spread_usdt"] == "0.0000"
+    assert D(opening["fees_usdt"]) < 0 and closing["funding_usdt"] == "1.5000"
+    [coin] = [c for c in closing["coins"] if c["base_ccy"] == "BARD"]
+    assert coin["closed_count"] == 1 and coin["complete"] and D(coin["spread_usdt"]) != 0
+    assert D(coin["carry_usdt"]) == D(coin["funding_usdt"]) + D(coin["interest_usdt"])
+    empty = month_calendar(closed, "2026-11")
+    assert empty["days"] == [] and empty["all_time"] == view["all_time"]
+
+
+def test_calendar_splits_days_at_beijing_midnight():
+    led = Ledger()
+    midnight = 80 * MIN  # T0 + 80 minutes = 00:00
+    led.spot(0, "-1000", "0.1")
+    led.perp(1000, 100, "0.1")
+    led.funding(midnight - 1, "1", "0.1")
+    led.funding(midnight, "2", "0.1")
+    view = month_calendar({"BARD": build_rounds("BARD", led.rows)}, "2026-12")
+    assert [(d["date"][-2:], d["funding_usdt"]) for d in view["days"]] == [
+        ("11", "1.0000"), ("12", "2.0000")]
+    # The price gap of a position still open is not profit yet.
+    assert view["open_coins"] == ["BARD"] and view["totals"]["spread_usdt"] == "0.0000"
+
+
+@pytest.mark.asyncio
+async def test_calendar_follows_new_bills_and_defaults_to_this_month(tmp_path):
+    led = reverse_round(Ledger())
+    unit = service(tmp_path, Gateway(led.rows))
+    unit._clock = lambda: T0 + 30 * HOUR
+    assert (await unit.calendar())["first_day"] is None
+    await unit.sync()
+    before = await unit.calendar()
+    assert before["month"] == "2026-12" and before["today"] == "2026-12-13"
+    assert before["first_day"] == "2026-12-11" and before["error"] is None
+    led.funding(12 * HOUR, "5", "0.12")
+    await unit.sync()
+    after = await unit.calendar("2026-12")
+    gained = D(after["totals"]["funding_usdt"]) - D(before["totals"]["funding_usdt"])
+    assert gained == 5 and (await unit.calendar("2026-11"))["days"] == []
+
+
 @pytest.mark.asyncio
 async def test_first_import_then_only_the_new_pages(tmp_path):
     led = Ledger()
@@ -291,13 +347,18 @@ def test_endpoints_need_auth_and_live_okx(tmp_path):
 
     with TestClient(app(False)) as client:
         assert client.get("/api/portfolio/closed").status_code == 401
+        assert client.get("/api/account/pnl-calendar").status_code == 401
         client.headers["X-Dashboard-Token"] = "tok"
         assert client.get("/api/portfolio/closed").json()["coins"] == []
         assert client.get("/api/portfolio/closed/BARD-1").status_code == 404
+        assert client.get("/api/account/pnl-calendar").json()["days"] == []
+        assert client.get("/api/account/pnl-calendar?month=2026-13").status_code == 422
+        assert 'id="cal-grid"' in client.get("/").text
         assert 'id="closed-table"' in client.get("/").text
     with TestClient(app(True)) as client:
         client.headers["X-Dashboard-Token"] = "tok"
         assert client.get("/api/portfolio/closed").status_code == 404
+        assert client.get("/api/account/pnl-calendar").status_code == 404
 
 
 def test_history_reads_never_use_the_trading_quota():
