@@ -211,7 +211,9 @@ async def test_probe_intervals_only_follow_explicit_inventory_rejection(tmp_path
             is_probe = previous.rejected and previous.error_code == '51008'
             assert ('probe_interval_ms' in current.timings) == is_probe
             if is_probe:
-                assert current.timings['probe_interval_ms'] >= 99
+                # A refused larger batch is halved at once; a 500 waits its turn.
+                spacing = current.timings['probe_interval_ms']
+                assert spacing < 99 if previous.budget > 500 else spacing >= 99
                 assert 'burst_gap_ms' not in current.timings
             else:
                 assert 'burst_gap_ms' in current.timings

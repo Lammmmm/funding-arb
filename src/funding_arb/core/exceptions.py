@@ -1,5 +1,7 @@
 """Hierarchical exception system for exchange gateways, execution, and risk guards."""
 
+from decimal import Decimal
+
 
 class FundingArbError(Exception):
     """Root exception for all funding arbitrage errors."""
@@ -124,6 +126,14 @@ class FundingRefreshPending(GatewayError):
 
 class AccountSamplePending(FundingArbError):
     """Transient failure confined to reading the pre-entry account snapshot."""
+
+
+class BatchCapacityReduced(FundingArbError):
+    """The account has room for a smaller batch only. Nothing was reserved or sent."""
+
+    def __init__(self, message: str, budget: Decimal) -> None:
+        super().__init__(message)
+        self.budget = budget
 
 
 class ExchangeRetryPending(GatewayError):

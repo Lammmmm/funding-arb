@@ -26,6 +26,17 @@ def isolated_risk_ledger(tmp_path, monkeypatch):
     monkeypatch.delenv("FUNDING_ARB_OKX_AUTO_REDUCE_LIVE", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def ordinary_minute(monkeypatch):
+    """Retry spacing must not depend on the minute the suite happens to run in."""
+    monkeypatch.setattr(
+        "funding_arb.execution.market_snipe.retry_delay_ms", lambda base_ms, ts_ms, running: base_ms
+    )
+    monkeypatch.setattr(
+        "funding_arb.risk.market_snipe.sample_before_peak", lambda ts_ms, sampled_ts_ms: False
+    )
+
+
 class InMemoryMockGateway(BaseExchangeGateway):
     """In-memory fake gateway allowing full execution & risk testing without network calls."""
 

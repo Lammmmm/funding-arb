@@ -9,13 +9,16 @@ batch's spot and perp legs settle.
 import asyncio
 import time
 from dataclasses import replace
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from typing import Any
+
+from loguru import logger
 
 from funding_arb.core.enums import ArbDirection, InstrumentType
 from funding_arb.core.exceptions import (
     AccountFrameInvalidated,
     AccountSamplePending,
+    BatchCapacityReduced,
     FundingRefreshPending,
     NetworkTransientError,
     RateLimitError,
@@ -23,6 +26,7 @@ from funding_arb.core.exceptions import (
     StaleMarketDataError,
 )
 from funding_arb.core.precision import base_qty_to_exchange_size, truncate_to_step
+from funding_arb.core.release_window import sample_before_peak
 from funding_arb.core.snipe_batches import BatchLimits
 from funding_arb.core.types import now_ms
 from funding_arb.gateways.okx.interest import cross_interest_since
@@ -39,6 +43,20 @@ D = Decimal
 ZERO = D("0")
 IDLE_REFRESH_MS = 15000
 FRAME_PRE_SEND_HEADROOM_MS = 2500
+# Quote budgets become base quantities at the fill price, not the sampled one.
+CAPACITY_USE = D("0.99")
+MIN_REDUCED_BATCH = D("100")
+_CAPACITY_LABELS = {
+    "tier_cap": "账户可借币额度或仓位档位",
+    "mm_floor": "保证金率底线",
+    "imr_cap": "保证金占用上限",
+    "available": "可用保证金",
+    "single_batch_liquidation": "单批冲击保护",
+}
+
+
+class LeverageFitDenied(AdmissionDenied):
+    """No leverage carries the whole remaining target. Nothing was changed."""
 
 
 class PreparationBlocked(ReconciliationPendingError, AdmissionDenied):
@@ -286,7 +304,9 @@ class MarketSnipeRisk:
         if t.spot_notional > baseline or t.pending or t.acc.in_flight_hedge_qty_base:
             return
         horizon = now_ms() + max(0, remaining_ms) + FRAME_PRE_SEND_HEADROOM_MS
-        if horizon > min(collected + IDLE_REFRESH_MS, f.ts_ms + 20000):
+        if horizon > min(collected + IDLE_REFRESH_MS, f.ts_ms + 20000) or sample_before_peak(
+            now_ms(), collected
+        ):
             # Don't queue multiple speculative refreshes behind a slow GET.
             # prepare() and authorize() still enforce both original limits.
             if (self._sample_lock.locked()
@@ -394,14 +414,14 @@ class MarketSnipeRisk:
                 self._check_close(t, frame.close_activity)
             if has_target_step_down:
                 if plan.target_exceeds_published_tiers:
-                    raise AdmissionDenied("完整目标超过交易所公开最高梯度档位，未自动调整杠杆")
+                    raise LeverageFitDenied("完整目标超过交易所公开最高梯度档位，未自动调整杠杆")
                 if not plan.admissible_after_plan:
                     mm_pct = (
                         f"{plan.projected_mm_after_plan * D('100'):.1f}%"
                         if plan.projected_mm_after_plan is not None
                         else "N/A"
                     )
-                    raise AdmissionDenied(
+                    raise LeverageFitDenied(
                         f"自动匹配杠杆前的保证金/MM(500%)复核未通过（预计 MM={mm_pct}，"
                         f"优化后 availEq 允许={plan.avail_margin_max_open_after_plan_usd:.2f} USD）"
                     )
@@ -726,15 +746,20 @@ class MarketSnipeRisk:
                 other_fees += max(ZERO, lp.fees)
 
             now = now_ms()
-            fast = ev.fast_admit_burst(
-                cumulative_burst_usd,
-                live_unhedged_plus_batch_usd,
-                now,
-                other_inflight_imr_usd=other_imr,
-                other_inflight_mmr_usd=other_mmr,
-                other_inflight_cash_usd=other_cash,
-                other_inflight_fees_usd=other_fees,
-            )
+
+            def admit(budget_usdt):
+                """The same check for any size of this batch, after this burst's fills."""
+                return ev.fast_admit_burst(
+                    cumulative_burst_usd - (batch_usdt - budget_usdt) * usd,
+                    live_unhedged_plus_batch_usd - (batch_usdt - budget_usdt) * usd,
+                    now,
+                    other_inflight_imr_usd=other_imr,
+                    other_inflight_mmr_usd=other_mmr,
+                    other_inflight_cash_usd=other_cash,
+                    other_inflight_fees_usd=other_fees,
+                )
+
+            fast = admit(batch_usdt)
 
             if not fast["ok"]:
                 cum_base_est = cumulative_burst_usd / target.px if target.px > ZERO else ZERO
@@ -746,6 +771,11 @@ class MarketSnipeRisk:
                     allow_tier_fit
                     and fast.get("reason_code") == "tier_cap"
                     and within_published
+                    # The account's own borrow limit is the same at any leverage.
+                    and (
+                        fast["tier_cap_usd"] < fast["published_tier_cap_usd"]
+                        or cumulative_burst_usd <= fast["published_tier_cap_usd"]
+                    )
                     and getattr(t.request, "auto_fit_leverage", True)
                 ):
                     return None
@@ -766,6 +796,7 @@ class MarketSnipeRisk:
                     )
                     if report["bottleneck"] == "exchange" and report.get("exchange_tier_limits"):
                         detail += "；" + "；".join(d["message"] for d in report["exchange_tier_limits"])
+                    self._reduce_batch(t, batch_usdt, cumulative_burst_usdt - batch_usdt, admit, detail)
                     raise AdmissionDenied(detail)
                 if report["projected_mm"] is not None and report["projected_mm"] < policy.post_open:
                     raise AdmissionDenied(
@@ -857,6 +888,34 @@ class MarketSnipeRisk:
                 f"本批 {budget} USDT 超过交易所单笔交易限额 {limit / usd} USDT，未发送订单"
             )
 
+    @staticmethod
+    def _reduce_batch(t, batch_usdt, filled_usdt, admit, detail):
+        """Size the batch to the room left under exactly the same admission check.
+
+        Returns only when size is not what blocks the batch.
+        """
+        smallest = min(MIN_REDUCED_BATCH, batch_usdt)
+        reason = admit(smallest).get("reason_code")
+        if reason is None and batch_usdt > smallest:
+            admitted, denied = smallest, batch_usdt
+            while denied - admitted > 1:
+                middle = (admitted + denied) / 2
+                if admit(middle)["ok"]:
+                    admitted = middle
+                else:
+                    denied = middle
+            budget = ((filled_usdt + admitted) * CAPACITY_USE - filled_usdt).to_integral_value(
+                rounding=ROUND_DOWN
+            )
+            if budget >= smallest:
+                raise BatchCapacityReduced(detail, budget)
+            reason = admit(batch_usdt).get("reason_code")
+        if reason in _CAPACITY_LABELS:
+            remaining = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
+            raise AdmissionDenied(
+                f"{_CAPACITY_LABELS[reason]}已用满，剩余 {remaining:.2f} USDT 暂时无法继续抢；{detail}"
+            )
+
     async def authorize(self, t, batch_usdt, unhedged_usdt, spot_price, perp_price):
         del unhedged_usdt
         if self.ledger is None:
@@ -901,7 +960,11 @@ class MarketSnipeRisk:
             if t.hedge_failed or now_ms() > deadline:
                 raise AdmissionDenied("触发盘中降杠杆时在途对冲未在时限内结清")
             await asyncio.sleep(0.02)
-        f = await self._fit_leverage(t, f, usd, spot_price=spot_price)
+        try:
+            f = await self._fit_leverage(t, f, usd, spot_price=spot_price)
+        except LeverageFitDenied as exc:
+            # Keep the current leverage and size this batch to what it allows.
+            logger.info("Market snipe {} keeps its leverage: {}", t.task_id, exc)
         f, usd, baseline_spot = await self._frame(t, force=True)
         self._check_order_limit(f, usd, batch_usdt, refreshed=True)
         return await self._admit_with_frame(

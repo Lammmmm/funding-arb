@@ -174,8 +174,9 @@ async def test_multiple_inventory_misses_and_repeated_growth_stay_inside_limit(t
         await engine.control(t.task_id, "start")
         snap = await finish_task(engine, t)
         assert snap["status"] == "completed", snap["failure_reason"]
-        assert entries(gw) == [500, 500, 1000, 1200, 500, 1000, 1200, 1000]
-        assert t.spot_notional == 5200 and t.successes == 6
+        # The refused 1200 is halved at once, then the ladder restarts from 500.
+        assert entries(gw) == [500, 500, 1000, 1200, 600, 500, 1000, 1200, 400]
+        assert t.spot_notional == 5200 and t.successes == 7
         assert gw.spot + gw.perp == 0 and not t.pending
     finally:
         await engine.shutdown()

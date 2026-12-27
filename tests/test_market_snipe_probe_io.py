@@ -98,7 +98,7 @@ def sample_gateway(symbols=("SOL", "BTC", "ETH", "APE", "BABY", "WLFI"), *, dela
                             rate="0.000001",
                             loanQuota="100000",
                             usedLmt="0",
-                            surplusLmt="100000",
+                            surplusLmt=state.get("surplus", "100000"),
                         )
                         for i in ids
                     ]

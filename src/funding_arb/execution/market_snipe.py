@@ -13,7 +13,7 @@ import time
 from collections import deque
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from datetime import datetime
 from typing import Any
 from uuid import uuid4
@@ -37,6 +37,7 @@ from funding_arb.core.enums import (
 from funding_arb.core.exceptions import (
     AccountFrameInvalidated,
     AccountSamplePending,
+    BatchCapacityReduced,
     ExchangeRetryPending,
     FundingRefreshPending,
     GatewayError,
@@ -46,6 +47,7 @@ from funding_arb.core.exceptions import (
     StaleMarketDataError,
 )
 from funding_arb.core.precision import base_qty_to_exchange_size
+from funding_arb.core.release_window import retry_delay_ms
 from funding_arb.core.snipe_batches import INITIAL_BATCH, BatchLimits
 from funding_arb.core.types import FillEvent, OrderBookSnapshot, OrderRequest, OrderState, PendingMarketHedge, now_ms
 from funding_arb.execution.accumulator import ExposureAccumulator
@@ -227,6 +229,7 @@ class MarketTask:
         self.stage_started_ts_ms = now_ms()
         self.created_ts_ms = now_ms()
         self.next_batch = INITIAL_BATCH
+        self.stepping_down = False
         self.current_batch = ZERO
         self.attempts = 0
         self.successes = 0
@@ -2080,7 +2083,7 @@ class MarketSnipeEngine:
         t.status, t.error = "waiting_basis", str(exc)
         t.basis_wait_count += 1
         t.last_basis_wait_ts_ms = now_ms()
-        delay_ms = t.request.retry_interval_ms
+        delay_ms = self._retry_delay_ms(t)
         t.next_retry_ts_ms = now_ms() + delay_ms
         self._notify(t)
         if changed:
@@ -2141,6 +2144,11 @@ class MarketSnipeEngine:
             await self._wait(t, t.request.retry_interval_ms)
         finally:
             t.next_retry_ts_ms = None
+
+    def _retry_delay_ms(self, t):
+        # A completed task keeps control == "run"; only a live runner sends entries.
+        running = sum(bool(o.runner and not o.runner.done()) for o in self.tasks.values())
+        return retry_delay_ms(t.request.retry_interval_ms, now_ms(), running)
 
     def _batch_limits(self, t):
         get_limits = getattr(self.risk, "batch_limits", None)
@@ -2354,6 +2362,15 @@ class MarketSnipeEngine:
                 t.current_batch = budget
                 try:
                     admission = await self._admit_batch(t, budget)
+                except BatchCapacityReduced as exc:
+                    # Strictly smaller each time, and it passes full admission again.
+                    # With under 500 U of room this repeats on every probe.
+                    logger.log(
+                        "INFO" if budget > INITIAL_BATCH else "DEBUG",
+                        "Market snipe {} batch {} -> {}: {}", t.task_id, budget, exc.budget, exc,
+                    )
+                    t.next_batch = exc.budget
+                    continue
                 except (AccountSamplePending, FundingRefreshPending, ExchangeRetryPending) as exc:
                     await self._wait_for_data(t, exc)
                     continue
@@ -2433,14 +2450,22 @@ class MarketSnipeEngine:
                         ))
                         continue
                     if inventory_exhausted(exc):
-                        t.next_batch = INITIAL_BATCH
                         t.last_inventory_wire_ns = t.last_wire_ns
                         t.last_spot_terminal_ns = None
+                        if budget > INITIAL_BATCH:
+                            # The pool may still hold less than this batch. Try
+                            # half at once, on the same frame and reservation.
+                            t.next_batch = max(
+                                INITIAL_BATCH, (budget / 2).to_integral_value(rounding=ROUND_DOWN)
+                            )
+                            t.stepping_down = True
+                            continue
+                        t.next_batch, t.stepping_down = INITIAL_BATCH, False
                         await self._settle_and_release_before_wait(t)
                         if t.control != "run" or t.hedge_failed:
                             break
                         t.status, t.error = "waiting_inventory", str(exc)
-                        t.retry_deadline_ns = (t.last_wire_ns or time.monotonic_ns()) + t.request.retry_interval_ms * 1_000_000
+                        t.retry_deadline_ns = (t.last_wire_ns or time.monotonic_ns()) + self._retry_delay_ms(t) * 1_000_000
                         t.next_retry_ts_ms = now_ms() + max(0, (t.retry_deadline_ns - time.monotonic_ns()) // 1_000_000)
                         self._queue("tasks", t, t.payload())
                         continue
@@ -2456,7 +2481,14 @@ class MarketSnipeEngine:
                 if t.spot_notional > t.request.target_notional_usdt + self._quote_rounding_tolerance(t):
                     raise RuntimeError("实际成交名义本金超出目标，停止新增订单并保留成交证据")
                 # Double the executed slice, consistent with restart recovery.
-                t.next_batch = budget * 2
+                # After a larger size was refused, less than this slice is left:
+                # keep halving, and grow again only from the smallest size.
+                t.stepping_down = t.stepping_down and budget > INITIAL_BATCH
+                t.next_batch = (
+                    max(INITIAL_BATCH, (budget / 2).to_integral_value(rounding=ROUND_DOWN))
+                    if t.stepping_down
+                    else budget * 2
+                )
                 self._queue("tasks", t, t.payload())
                 self._notify(t)
             await self._audit.join()
