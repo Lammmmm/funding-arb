@@ -440,6 +440,8 @@ class ClosedPositionService:
         self._error: str | None = None
         self._cache: dict[str, tuple[int, list[Round]]] = {}
         self._open: dict[str, OpenCarry] = {}
+        self._revision = 0  # grows whenever bills are added
+        self._fees: tuple[int, int, list[tuple[int, str, Decimal | None]]] | None = None
         self._wake = asyncio.Event()
         self._deep_ts = 0
 
@@ -457,6 +459,7 @@ class ClosedPositionService:
                 self._error = f"账单读取失败：{type(exc).__name__}"
                 raise
             self._error, self._synced_ts = None, self._clock()
+            self._revision += bool(added)
             if added or not self._open:
                 self._open = await asyncio.to_thread(self._load_open)
             return added
@@ -482,15 +485,53 @@ class ClosedPositionService:
 
     async def bills(self, coin: str, bill_type: str, since_ts: int) -> list[dict[str, Any]] | None:
         """Recorded bills, newest first, or None when the record cannot answer yet."""
-        if self._account is None or self._synced_ts is None:
-            return None
-        if self._clock() - self._synced_ts > BILLS_FRESH_MS:
-            return None
-        span = await asyncio.to_thread(self.archive.span, self._account)
-        if span is None or span[0] > since_ts:
+        if not await self._covers(since_ts):
             return None
         rows = await asyncio.to_thread(self.archive.rows, self._account, coin)
         return [r for r in reversed(rows) if r["type"] == bill_type and int(r["ts"]) >= since_ts]
+
+    def _is_fresh(self) -> bool:
+        return (self._synced_ts is not None
+                and self._clock() - self._synced_ts <= BILLS_FRESH_MS)
+
+    async def _covers(self, since_ts: int) -> bool:
+        """Whether the record is fresh and reaches back that far."""
+        if self._account is None or not self._is_fresh():
+            return False
+        span = await asyncio.to_thread(self.archive.span, self._account)
+        return span is not None and span[0] <= since_ts
+
+    async def fees_since(self, since_ts: int) -> dict[str, Decimal | None] | None:
+        """Trading fees paid per coin in USDT, or None when the record cannot answer yet.
+
+        A coin whose fee cannot be priced is None, not a smaller sum.
+        """
+        if self._account is None or not self._is_fresh():
+            return None
+        # The patrol asks every few seconds and shares its CPU with order placement, so the
+        # bills are only read again once new ones have arrived.
+        cached = self._fees
+        if cached is None or cached[0] != self._revision or cached[1] > since_ts:
+            if not await self._covers(since_ts):
+                return None
+            revision = self._revision
+            found = await asyncio.to_thread(self._read_fees, self._account, since_ts)
+            cached = self._fees = (revision, since_ts, found)
+        fees: dict[str, Decimal | None] = {}
+        for ts, coin, fee in cached[2]:
+            if ts >= since_ts:
+                known = fees.get(coin, _ZERO)
+                fees[coin] = None if known is None or fee is None else known + fee
+        return fees
+
+    def _read_fees(self, account: str, since_ts: int) -> list[tuple[int, str, Decimal | None]]:
+        return [
+            (bill.ts, coin,
+             None if not bill.is_cash and bill.price <= _ZERO else -bill.booked()[1])
+            for coin, rows in self.archive.since(account, since_ts).items()
+            for bill in _parse(rows)
+            if bill.raw["type"] not in {TRANSFER, FUNDING, INTEREST} and _dec(bill.raw["fee"])
+        ]
 
     async def recent(self, since_ts: int) -> tuple[dict[str, list[_Bill]], dict[str, Decimal]]:
         """Every coin's bills since then, with the contract values needed to size them."""

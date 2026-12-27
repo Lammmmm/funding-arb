@@ -2667,8 +2667,9 @@ class VenuePortfolioService:
     ) -> dict[str, Any]:
         """
         Fetch realized funding bills (`type="8"`), borrow interest bills (`type="7"`),
-        local SQLite trading fees, and OPEN fill entry basis prices since `since_ts_ms`
-        (default: the last 24 hours).
+        trading fees, and OPEN fill entry basis prices since `since_ts_ms`
+        (default: the last 24 hours). Fees come from the recorded account bills where they
+        are kept: local fills miss the sniper's trades and any made outside this program.
         Explicitly returns `None` (never `0` or a partial sum) when a data source is missing,
         the query fails, or the bills cannot be proven to cover the whole window.
         """
@@ -2715,7 +2716,7 @@ class VenuePortfolioService:
         if eff_store is not None:
             try:
                 all_fills = await eff_store.load_fills_since(eff_since, limit=5000)
-                fees_available = True
+                fees_available = self.ledger is None
                 spot_fills_acc: dict[str, list[tuple[Decimal, Decimal]]] = {}
                 perp_fills_acc: dict[str, list[tuple[Decimal, Decimal]]] = {}
                 for _, fill in all_fills:
@@ -2724,15 +2725,16 @@ class VenuePortfolioService:
                         continue
                     if fill.fill_price > Decimal("0") and ccy not in prices:
                         prices[ccy] = fill.fill_price
-                    fee_abs = abs(fill.fee)
-                    fee_ccy = fill.fee_ccy.upper()
-                    if fee_ccy in {"USDT", "USDC", "USD"}:
-                        fee_usd = fee_abs
-                    elif fee_ccy == ccy:
-                        fee_usd = fee_abs * (fill.fill_price or prices.get(ccy) or Decimal("0"))
-                    else:
-                        fee_usd = fee_abs * (prices.get(fee_ccy) or Decimal("0"))
-                    fees_by_ccy[ccy] = (fees_by_ccy.get(ccy) or Decimal("0")) + fee_usd
+                    if self.ledger is None:
+                        fee_abs = abs(fill.fee)
+                        fee_ccy = fill.fee_ccy.upper()
+                        if fee_ccy in {"USDT", "USDC", "USD"}:
+                            fee_usd = fee_abs
+                        elif fee_ccy == ccy:
+                            fee_usd = fee_abs * (fill.fill_price or prices.get(ccy) or Decimal("0"))
+                        else:
+                            fee_usd = fee_abs * (prices.get(fee_ccy) or Decimal("0"))
+                        fees_by_ccy[ccy] = (fees_by_ccy.get(ccy) or Decimal("0")) + fee_usd
                     if fill.leg_type == LegType.SPOT and fill.fill_price > Decimal("0"):
                         spot_fills_acc.setdefault(ccy, []).append(
                             (fill.fill_price, fill.fill_qty_base)
@@ -2754,6 +2756,21 @@ class VenuePortfolioService:
             except Exception as exc:
                 notes.append(f"成交手续费账本读取失败: {exc}")
 
+        if self.ledger is not None:
+            try:
+                recorded = await self.ledger.fees_since(eff_since)
+                if recorded is None:
+                    raise ValueError("账单尚未同步到最新")
+                fees_available = True
+                fees_by_ccy = {
+                    ccy: fee for ccy, fee in recorded.items()
+                    if not managed_ccys or ccy in managed_ccys
+                }
+                if unpriced := sorted(c for c, fee in fees_by_ccy.items() if fee is None):
+                    notes.append(f"手续费缺少折算价：{'、'.join(unpriced)}")
+            except Exception as exc:
+                notes.append(f"手续费未获取：{exc}")
+
         if managed_ccys:
             for ccy in managed_ccys:
                 if funding_by_ccy is not None:
@@ -2767,11 +2784,7 @@ class VenuePortfolioService:
             values = list(by_ccy.values()) if by_ccy is not None else [None]
             return None if None in values else sum(values, Decimal("0"))
 
-        total_fees: Decimal | None = (
-            sum((v for v in fees_by_ccy.values() if v is not None), Decimal("0"))
-            if fees_available
-            else None
-        )
+        total_fees = _total(fees_by_ccy if fees_available else None)
         return {
             "funding_available": funding_by_ccy is not None,
             "interest_available": interest_by_ccy is not None,
@@ -3596,6 +3609,7 @@ class VenuePortfolioService:
                      if n and n != "开仓基差未获取"]
             if pnl_data["note"] and None in (
                 row["realized_funding_usd"], row["realized_borrow_interest_usd"],
+                row["realized_trading_fee_usd"],
             ):
                 notes.append(pnl_data["note"])
             if fields["basis_pnl_scope"] != "full":
