@@ -122,6 +122,10 @@ class FundingRefreshPending(GatewayError):
         super().__init__(message, code="LOCAL_FUNDING_WAIT", retryable=True)
 
 
+class AccountSamplePending(FundingArbError):
+    """Transient failure confined to reading the pre-entry account snapshot."""
+
+
 class AccountFrameInvalidated(GatewayError):
     """A known local pre-send rejection after a settled reservation changed the account."""
 

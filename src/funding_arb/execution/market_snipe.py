@@ -36,6 +36,7 @@ from funding_arb.core.enums import (
 )
 from funding_arb.core.exceptions import (
     AccountFrameInvalidated,
+    AccountSamplePending,
     FundingRefreshPending,
     GatewayError,
     ReconciliationPendingError,
@@ -59,6 +60,7 @@ D = Decimal
 ZERO = D("0")
 PROGRESS_ALERT_USDT = D("500")
 MAX_CONCURRENT_MARKET_TASKS = 20
+PREPARE_TIMEOUT_SEC = 30
 _UNSENT_LOCAL_ABORT_CODES = frozenset(
     {"LOCAL_DEPTH_WAIT", "LOCAL_BASIS_WAIT", "LOCAL_RECONCILIATION_WAIT", "LOCAL_SUBMISSION_ABORT",
      "LOCAL_FRAME_INVALIDATED", "LOCAL_FUNDING_WAIT"}
@@ -270,7 +272,8 @@ class MarketTask:
         self.retry_deadline_ns: int | None = None
         self.last_spot_terminal_ns: int | None = None
         self.frame_retries = 0
-        self.funding_retries = 0
+        self.data_retries = 0
+        self.account_read_cancelled = False
         self.depth_retry_until_ns = 0
         self.hedge_ready_ns: int | None = None
         self.active_hedge_ns: int | None = None
@@ -1823,7 +1826,7 @@ class MarketSnipeEngine:
                     t.last_spot_terminal_ns = None
                 o.timings["frame_retries"] = t.frame_retries
                 t.frame_retries = 0
-                t.funding_retries = 0
+                t.data_retries = 0
                 t.depth_retry_until_ns = 0
                 t.last_wire_ns = sent_ns
                 t.wire_history.append(sent_ns)
@@ -2071,17 +2074,26 @@ class MarketSnipeEngine:
         finally:
             t.next_retry_ts_ms = None
 
-    async def _wait_funding(self, t, exc):
+    async def _wait_for_data(self, t, exc):
         # Outside both sampling and admission locks. A stale quote cannot
         # reset the batch or interrupt hedging of already executed entries.
         await self._settle_and_release_before_wait(t)
         if t.control != "run" or t.hedge_failed:
             return
-        delay = max(t.request.retry_interval_ms, min(30000, 1000 << min(t.funding_retries, 5)))
-        t.funding_retries += 1
-        if t.status != "waiting_funding":
-            logger.info("Market snipe {} waiting for funding: {}", t.task_id, exc)
-        t.status, t.error = "waiting_funding", str(exc)
+        status = "waiting_funding"
+        if isinstance(exc, AccountSamplePending):
+            if t.pending or t.acc.in_flight_hedge_qty_base or self._has_executable_unhedged(t):
+                raise ValueError("账户采样失败且原订单或对冲尚未结清，暂停新增抢币") from exc
+            # Keep the old baseline for settlement above, then force a fresh
+            # account read even if a speculative refresh failed before expiry.
+            self.risk.discard_sample(t)
+            status = "waiting_account"
+            t.set_phase("等待重新采集 V2 账户资料")
+        delay = max(t.request.retry_interval_ms, min(30000, 1000 << min(t.data_retries, 5)))
+        t.data_retries += 1
+        if t.status != status or t.data_retries % 10 == 0:
+            logger.info("Market snipe {} {} retry {} in {}ms: {}", t.task_id, status, t.data_retries, delay, exc)
+        t.status, t.error = status, str(exc)
         t.next_retry_ts_ms = now_ms() + delay
         self._notify(t)
         self._queue("tasks", t, t.payload())
@@ -2123,6 +2135,7 @@ class MarketSnipeEngine:
 
     async def _admit_batch(self, t, budget):
         admission_started_ns = time.monotonic_ns()
+        t.account_read_cancelled = False
         t.book_changed.clear()
         t.timings['book_rest_requests'] = 0
         t.timings['account_sample_ms'] = 0
@@ -2138,7 +2151,7 @@ class MarketSnipeEngine:
         try:
             if preparer:
                 prepare_started_ns = time.monotonic_ns()
-                async with asyncio.timeout(30):
+                async with asyncio.timeout(PREPARE_TIMEOUT_SEC):
                     prewarm = getattr(self.risk, 'prepare_retry', None)
                     if prewarm and t.retry_deadline_ns is not None:
                         remaining_ms = max(0, (t.retry_deadline_ns - time.monotonic_ns()) // 1_000_000)
@@ -2146,6 +2159,8 @@ class MarketSnipeEngine:
                     await preparer(t)
                 t.timings['risk_prepare_ms'] = (time.monotonic_ns() - prepare_started_ns) // 1_000_000
         except TimeoutError as exc:
+            if t.account_read_cancelled:
+                raise AccountSamplePending("V2 账户资料采集超时，本批尚未发送") from exc
             raise ValueError("V2 账户资料采集超时，本批尚未发送") from exc
         self._require_entry_enabled(t)
         # Startup, resume and periodic sampling can populate or replace the
@@ -2220,6 +2235,8 @@ class MarketSnipeEngine:
                     await self.risk.authorize(t, budget, required, spot_avg, perp.best_ask.price)
                 t.timings['risk_admit_ms'] = (time.monotonic_ns() - risk_started_ns) // 1_000_000
             except TimeoutError as exc:
+                if t.account_read_cancelled:
+                    raise AccountSamplePending("V2 账户资料采集超时，本批尚未发送") from exc
                 raise ValueError("V2 风控计算超时，本批尚未发送") from exc
             self._require_entry_enabled(t)
             # Every admission await may outlive a book, including a re-admission.
@@ -2303,7 +2320,7 @@ class MarketSnipeEngine:
         control_version = t.control_version
         try:
             t.patrol_history.clear()
-            t.funding_retries = 0
+            t.data_retries = 0
             t.frame_retries = 0
             t.depth_retry_until_ns = 0
             acquire = getattr(self.risk, "acquire_task", None)
@@ -2321,8 +2338,8 @@ class MarketSnipeEngine:
                 t.current_batch = budget
                 try:
                     admission = await self._admit_batch(t, budget)
-                except FundingRefreshPending as exc:
-                    await self._wait_funding(t, exc)
+                except (AccountSamplePending, FundingRefreshPending) as exc:
+                    await self._wait_for_data(t, exc)
                     continue
                 except AccountFrameInvalidated as exc:
                     await self._refresh_before_entry(t, exc)
@@ -2368,7 +2385,7 @@ class MarketSnipeEngine:
                         if exc.outcome_unknown or t.last_wire_ns != previous_wire:
                             raise
                         t.attempts = max(0, t.attempts - 1)
-                        await self._wait_funding(t, exc)
+                        await self._wait_for_data(t, exc)
                         continue
                     if exc.code in _UNSENT_LOCAL_ABORT_CODES and not exc.outcome_unknown:
                         t.attempts = max(0, t.attempts - 1)

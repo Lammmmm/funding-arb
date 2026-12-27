@@ -15,7 +15,10 @@ from typing import Any
 from funding_arb.core.enums import ArbDirection, InstrumentType
 from funding_arb.core.exceptions import (
     AccountFrameInvalidated,
+    AccountSamplePending,
     FundingRefreshPending,
+    NetworkTransientError,
+    RateLimitError,
     ReconciliationPendingError,
     StaleMarketDataError,
 )
@@ -479,7 +482,25 @@ class MarketSnipeRisk:
             await asyncio.sleep(0.01)
         return self._quiet_versions()
 
+    def discard_sample(self, t):
+        self._frames.pop(t.task_id, None)
+
     async def _frame(self, t, *, force: bool = False, periodic: bool = False):
+        # Only this read path is replayable. prepare/authorize may also write
+        # leverage or reservations, whose timeouts must still stop new entries.
+        try:
+            return await self._read_frame(t, force=force, periodic=periodic)
+        except asyncio.CancelledError:
+            # The enclosing asyncio.timeout converts its own cancellation to
+            # TimeoutError after this coroutine unwinds. Preserve shutdowns.
+            t.account_read_cancelled = True
+            raise
+        except (TimeoutError, NetworkTransientError, RateLimitError) as exc:
+            raise AccountSamplePending(
+                f"V2 账户资料采集暂不可用（{type(exc).__name__}），本批尚未发送"
+            ) from exc
+
+    async def _read_frame(self, t, *, force: bool, periodic: bool):
         if not force:
             ok, unpacked = self._is_hot_frame_valid(t)
             if ok:
