@@ -232,6 +232,24 @@ class PositionRiskManager:
             interval = max(1.0, float(self.risk_config.position_risk_poll_sec or 10.0))
             await asyncio.sleep(interval)
 
+    @staticmethod
+    def _exposed_ccys(
+        balances: dict[str, SpotBalanceSnapshot],
+        swap_positions: list[PerpPositionSnapshot],
+        managed_ccys: set[str] | None,
+    ) -> set[str]:
+        """Coins with a perpetual position or debt: the ones a patrol reports."""
+        ccys = {p.base_ccy.upper() for p in swap_positions if p.position_base != _ZERO}
+        for ccy, bal in balances.items():
+            u = ccy.upper()
+            if u in {"USDT", "USDC", "USD", "FDUSD", "TUSD", "DAI"}:
+                continue
+            if bal.liability_base > _ZERO or bal.interest_base > _ZERO:
+                ccys.add(u)
+        if managed_ccys is not None:
+            ccys &= {c.upper() for c in managed_ccys}
+        return ccys
+
     def evaluate_positions(
         self,
         *,
@@ -257,15 +275,7 @@ class PositionRiskManager:
                 self.record_entry_basis(k, v[0], v[1])
 
         pos_by_ccy = {p.base_ccy.upper(): p for p in swap_positions if p.position_base != _ZERO}
-        all_ccys = set(pos_by_ccy.keys())
-        for ccy, bal in balances.items():
-            u = ccy.upper()
-            if u in {"USDT", "USDC", "USD", "FDUSD", "TUSD", "DAI"}:
-                continue
-            if bal.liability_base > _ZERO or bal.interest_base > _ZERO:
-                all_ccys.add(u)
-        if managed_ccys is not None:
-            all_ccys = all_ccys & {c.upper() for c in managed_ccys}
+        all_ccys = self._exposed_ccys(balances, swap_positions, managed_ccys)
 
         forced_repay_global = bool(
             risk_state and str(risk_state.get("atRisk") or "").lower() in {"true", "1"}
@@ -730,7 +740,10 @@ class PositionRiskManager:
             for p in swap_positions:
                 if p.mark_price > _ZERO:
                     sp_prices.setdefault(p.base_ccy.upper(), p.mark_price)
-            for c_u in (managed_ccys or set()):
+            # Closed coins stay managed for good. Pricing them each round filled the
+            # order-book quota, so read only coins this patrol will report.
+            priced = self._exposed_ccys(balances, swap_positions, managed_ccys) if managed_ccys else set()
+            for c_u in sorted(priced):
                 if c_u not in sp_prices:
                     with suppress(Exception):
                         bk = await gw.get_orderbook(f"{c_u}-USDT-SWAP", InstrumentType.PERP, depth=1)

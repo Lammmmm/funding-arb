@@ -277,11 +277,17 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
                        or path == "public/instruments" and params.get("instType") == "MARGIN")
         if not cached_rule:
             return await fetch(path, params)
+        # Whole-exchange catalogs, 1.8 MB together: copying them froze the event loop,
+        # and with it every order, for 140 ms per sample. Rows are only looked up below.
+        catalog = path == "public/instruments" or (
+            path == "public/discount-rate-interest-free-quota" and not params
+        )
+        own = (lambda rows: rows) if catalog else deepcopy
         key = (path, tuple(sorted(params.items())))
         entry = cache.get(key)
         monotonic_ms = time.monotonic_ns() // 1_000_000
         if entry is not None and 0 <= monotonic_ms - entry[0] < rule_ttl_ms:
-            return deepcopy(entry[1])
+            return own(entry[1])
         pending_key = ("pending", asyncio.get_running_loop(), key)
         job = cache.get(pending_key)
         if job is None:
@@ -290,7 +296,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
                     rows = await fetch(path, params)
                     # Failed/empty responses must never poison the short cache.
                     if rows:
-                        cache[key] = (time.monotonic_ns() // 1_000_000, deepcopy(rows))
+                        cache[key] = (time.monotonic_ns() // 1_000_000, own(rows))
                     return rows
                 finally:
                     cache.pop(pending_key, None)
@@ -299,7 +305,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
             cache[pending_key] = job
             # Observe errors even if every caller was cancelled while the shared GET ran.
             job.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-        return deepcopy(await asyncio.shield(job))
+        return own(await asyncio.shield(job))
 
     async def one(path, **params):
         rows = await get(path, **params)

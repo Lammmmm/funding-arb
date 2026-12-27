@@ -1,0 +1,176 @@
+"""Entries, hedges and the account sample must not queue behind background reads."""
+
+import asyncio
+from dataclasses import replace
+from decimal import Decimal as D
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from funding_arb.config.loader import ExchangeCredentials
+from funding_arb.core.enums import OrderSide
+from funding_arb.core.types import now_ms
+from funding_arb.gateways.okx.http_client import OkxHttpClient, priority_reads
+from funding_arb.gateways.okx.rate_limiter import (
+    OKX_RATE_LIMIT_RULES,
+    OkxRateLimiter,
+    classify_okx_endpoint_bucket,
+)
+
+BOOKS = "/api/v5/market/books"
+# Documented on 2026-12-27: requests per two seconds.
+OFFICIAL = {
+    BOOKS: 40,
+    "/api/v5/public/time": 10,
+    "/api/v5/public/interest-rate-loan-quota": 2,
+    "/api/v5/public/discount-rate-interest-free-quota": 2,
+    "/api/v5/public/position-tiers": 10,
+    "/api/v5/account/trade-fee": 5,
+    "/api/v5/account/config": 5,
+    "/api/v5/account/interest-limits": 5,
+    "/api/v5/account/balance": 10,
+}
+
+
+def client(limiter, handler=None):
+    def ok(request):
+        if request.url.path == "/api/v5/public/time":
+            return httpx.Response(200, json={"code": "0", "data": [{"ts": "1798340000000"}]})
+        return httpx.Response(200, json={"code": "0", "data": [{}]})
+
+    return OkxHttpClient(
+        ExchangeCredentials("k", "s", "p", simulated=False),
+        transport=httpx.MockTransport(handler or ok), rate_limiter=limiter,
+    )
+
+
+@pytest.mark.parametrize("path, official", OFFICIAL.items())
+def test_no_bucket_exceeds_the_documented_limit(path, official):
+    rule = OKX_RATE_LIMIT_RULES[classify_okx_endpoint_bucket("GET", path)]
+    assert (rule.max_requests + rule.priority_extra) * 2 / rule.window_sec <= official
+
+
+@pytest.mark.asyncio
+async def test_orders_do_not_wait_for_a_market_data_cooldown():
+    """2026-12-27 02:59:02: an entry waited 6.5 s to synchronize the clock."""
+    limiter = OkxRateLimiter(jitter_ratio=0)
+    http = client(limiter)
+    await limiter.record_rate_limit("public_market", "ip")
+    try:
+        async with asyncio.timeout(1):
+            await http.post("/api/v5/trade/order", body={"instId": "SOL-USDT"})
+    finally:
+        await http.close()
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_catalog_does_not_block_prices_or_funding():
+    limiter = OkxRateLimiter(jitter_ratio=0)
+    path = "/api/v5/public/interest-rate-loan-quota"
+    await limiter.record_rate_limit(classify_okx_endpoint_bucket("GET", path), "ip")
+    http = client(limiter)
+    try:
+        async with asyncio.timeout(1):
+            await http.get("/api/v5/public/funding-rate", params={"instId": "SOL-USDT-SWAP"})
+    finally:
+        await http.close()
+
+
+@pytest.mark.asyncio
+async def test_background_books_leave_room_for_the_entry_runner():
+    limiter = OkxRateLimiter(jitter_ratio=0)
+    http = client(limiter)
+    try:
+        async with asyncio.timeout(1):
+            await asyncio.gather(*(http.get(BOOKS, params={"instId": str(i)}) for i in range(20)))
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.1):
+                await http.get(BOOKS, params={"instId": "background"})
+
+        async def runner():
+            priority_reads.set(True)
+            for i in range(8):
+                await http.get(BOOKS, params={"instId": str(i)})
+            with pytest.raises(TimeoutError):  # the shared total stays bounded
+                async with asyncio.timeout(0.1):
+                    await http.get(BOOKS, params={"instId": "9th"})
+
+        async with asyncio.timeout(1):
+            await asyncio.create_task(runner())
+        assert priority_reads.get() is False
+    finally:
+        await http.close()
+
+
+@pytest.mark.asyncio
+async def test_rejected_books_still_stop_every_caller():
+    limiter = OkxRateLimiter(jitter_ratio=0)
+    await limiter.record_rate_limit("orderbook_read", "ip")
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.05):
+            await limiter.acquire("orderbook_read", "ip", priority=True)
+
+
+@pytest.mark.asyncio
+async def test_snipe_runner_and_hedger_read_books_as_entries(tmp_path):
+    from test_market_snipe import finish_task, setup
+
+    engine, gw, task, _ = await setup(tmp_path, "1500")
+    lanes, book, place = [], gw.get_orderbook, gw.place_order
+
+    async def observe(*args, **kwargs):
+        lanes.append(priority_reads.get())
+        return await book(*args, **kwargs)
+
+    async def order(req, **kwargs):
+        if req.side == OrderSide.BUY:
+            lanes.append(priority_reads.get())
+        return await place(req, **kwargs)
+
+    gw.get_orderbook, gw.place_order = observe, order
+    # A quiet coin: the pushed book is too old, so every batch reads one by REST.
+    cached = gw.get_cached_orderbook
+    gw.get_cached_orderbook = lambda *args, **kwargs: replace(
+        cached(*args, **kwargs), ts_ms=now_ms() - 1100)
+    try:
+        await engine.control(task.task_id, "start")
+        assert (await finish_task(engine, task))["status"] == "completed"
+        assert len(lanes) > 3 and all(lanes)
+        assert priority_reads.get() is False
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_patrol_prices_only_coins_it_reports(tmp_path):
+    """Nine coins closed days ago were looked up every round, which filled the book quota."""
+    from funding_arb.risk.global_risk import GlobalRiskConfig
+    from funding_arb.risk.position_manager import PositionRiskManager
+
+    looked_up = []
+
+    async def book(symbol, *args, **kwargs):
+        looked_up.append(symbol)
+        return SimpleNamespace(mid_price=D(2))
+
+    def balance(debt, equity="0"):
+        return SimpleNamespace(liability_base=D(debt), interest_base=D(0),
+                               equity_base=D(equity), cash_balance_base=D(equity))
+
+    gw = SimpleNamespace(
+        get_orderbook=book,
+        get_all_swap_positions=AsyncMock(return_value=[]),
+        get_account_health_and_balances=AsyncMock(return_value=(None, {
+            "BARD": balance("0", "0.01"), "NOT": balance("100", "-100"),
+        })),
+    )
+    manager = PositionRiskManager(risk_config=GlobalRiskConfig())
+    manager.configure_runtime(
+        gateway_provider=AsyncMock(return_value=gw),
+        managed_ccys_provider=AsyncMock(return_value=["BARD", "EGLD", "NOT"]),
+    )
+    reports = await manager.run_patrol_once()
+    assert looked_up == ["NOT-USDT-SWAP"]
+    assert [r.base_ccy for r in reports] == ["NOT"] and reports[0].net_delta_usdt == D(-200)

@@ -16,6 +16,9 @@ class RateLimitRule:
     max_requests: int
     window_sec: float
     is_write: bool = False
+    # Slots only a priority caller (snipe entry, hedge) may use on top of the
+    # shared ones. Both kinds count in the same window.
+    priority_extra: int = 0
 
 
 OKX_RATE_LIMIT_RULES: dict[str, RateLimitRule] = {
@@ -43,15 +46,25 @@ OKX_RATE_LIMIT_RULES: dict[str, RateLimitRule] = {
     "leverage_info": RateLimitRule(max_requests=10, window_sec=2.0, is_write=False),
     "position_tiers": RateLimitRule(max_requests=5, window_sec=2.0, is_write=False),
     "discount_rate": RateLimitRule(max_requests=1, window_sec=2.0, is_write=False),
+    # 5/2s per UID. A rejection here must not back off balance and position reads.
+    "account_config": RateLimitRule(max_requests=4, window_sec=2.0, is_write=False),
+    # 2/2s per IP, far below the other public endpoints. Sharing their bucket got it
+    # rejected, and the back-off then stopped prices, funding and the clock.
+    "loan_quota": RateLimitRule(max_requests=1, window_sec=1.2, is_write=False),
+    # 10/2s per IP. Every signed request, orders included, depends on this clock.
+    "server_time": RateLimitRule(max_requests=8, window_sec=2.0, is_write=False),
     # OKX documents separate quotas for order details and recent fills (60/2s).
     # Keep the order quota UID-wide (stricter than UID+instrument) and independent
     # of account scans and fill audits so hedge confirmation cannot queue behind them.
     "order_read": RateLimitRule(max_requests=60, window_sec=2.0, is_write=False),
     "fills_read": RateLimitRule(max_requests=60, window_sec=2.0, is_write=False),
     "public_market": RateLimitRule(max_requests=20, window_sec=2.0, is_write=False),
-    # /market/books has its own 40/2s per-IP quota. Keep our existing
-    # conservative 20/2s ceiling, independently of funding/index/ticker scans.
-    "orderbook_read": RateLimitRule(max_requests=20, window_sec=2.0, is_write=False),
+    # /market/books has its own 40/2s per-IP quota. Background readers keep our
+    # conservative 20/2s ceiling; entries and hedges get 8 more. The remaining 12
+    # belong to the paper observer, a separate process on the same address.
+    "orderbook_read": RateLimitRule(
+        max_requests=20, window_sec=2.0, is_write=False, priority_extra=8,
+    ),
     "trade_write": RateLimitRule(max_requests=60, window_sec=2.0, is_write=True),
     "account_write": RateLimitRule(max_requests=5, window_sec=2.0, is_write=True),
 }
@@ -89,6 +102,9 @@ def classify_okx_endpoint_bucket(method: str, path: str) -> str:
             "/api/v5/account/leverage-info": "leverage_info",
             "/api/v5/public/position-tiers": "position_tiers",
             "/api/v5/public/discount-rate-interest-free-quota": "discount_rate",
+            "/api/v5/account/config": "account_config",
+            "/api/v5/public/interest-rate-loan-quota": "loan_quota",
+            "/api/v5/public/time": "server_time",
         }
         if clean_path in dedicated:
             return dedicated[clean_path]
@@ -168,6 +184,7 @@ class OkxRateLimiter:
         *,
         apply_jitter: bool = True,
         market_entry: bool = False,
+        priority: bool = False,
     ) -> float:
         """
         Wait until a slot in `(bucket, identity_key)` is available and return total waited seconds.
@@ -179,6 +196,8 @@ class OkxRateLimiter:
         limit = rule.max_requests
         if market_entry and bucket == "trade_write":
             limit = max(1, limit - max(1, limit // 10))
+        if priority:
+            limit += rule.priority_extra
         waited = 0.0
 
         while True:

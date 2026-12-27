@@ -46,6 +46,10 @@ from funding_arb.gateways.okx.rate_limiter import (
 # only the context lookup and never share counters across concurrent tasks.
 request_timings: ContextVar[dict[str, int] | None] = ContextVar('okx_request_timings', default=None)
 
+# Set inside a snipe runner; its hedger and account sample inherit it. Their reads
+# may use the slots that background readers must leave free.
+priority_reads: ContextVar[bool] = ContextVar('okx_priority_reads', default=False)
+
 
 def utc_iso_timestamp() -> str:
     """Return OKX V5 UTC ISO-8601 timestamp with millisecond precision."""
@@ -276,6 +280,8 @@ class OkxHttpClient:
         if self.rate_limiter is not None:
             if bucket == "trade_write" and getattr(before_send, "market_entry", False) is True:
                 await self.rate_limiter.acquire(bucket, identity_key, market_entry=True)
+            elif priority_reads.get():
+                await self.rate_limiter.acquire(bucket, identity_key, priority=True)
             else:
                 await self.rate_limiter.acquire(bucket, identity_key)
         send_timings = getattr(before_send, 'timings', None)

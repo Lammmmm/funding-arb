@@ -29,6 +29,7 @@ from funding_arb.core.precision import base_qty_to_exchange_size, truncate_to_st
 from funding_arb.core.release_window import sample_before_peak
 from funding_arb.core.snipe_batches import BatchLimits
 from funding_arb.core.types import now_ms
+from funding_arb.gateways.okx.http_client import request_timings
 from funding_arb.gateways.okx.interest import cross_interest_since
 from funding_arb.risk.admission import Simulation, assess
 from funding_arb.risk.ledger import AdmissionDenied, ReleasedFrame
@@ -43,6 +44,11 @@ D = Decimal
 ZERO = D("0")
 IDLE_REFRESH_MS = 15000
 FRAME_PRE_SEND_HEADROOM_MS = 2500
+# An idle sample is renewed in the background from this age on, long before the
+# limits above, so probes never wait and a burst starts with most of its 20 s left.
+BACKGROUND_REFRESH_MS = 8000
+BACKGROUND_READ_TIMEOUT_SEC = 15
+BACKGROUND_RETRY_MS = 1000
 # Quote budgets become base quantities at the fill price, not the sampled one.
 CAPACITY_USE = D("0.99")
 MIN_REDUCED_BATCH = D("100")
@@ -116,6 +122,12 @@ class MarketSnipeRisk:
         self._sampling_owner = None
         self._account_generation = 0
         self._adjusting_leverage = False
+        # At most one speculative read at a time, for whichever idle task is due.
+        self._read_ahead_job: asyncio.Task | None = None
+        self._read_ahead_owner = None
+        self._read_ahead_versions = None
+        self._read_ahead_not_before: dict[str, int] = {}
+        self._fresh = {}
         self._tasks = {}
 
     def _cfg(self):
@@ -191,6 +203,7 @@ class MarketSnipeRisk:
         self._tasks[t.task_id] = t
         self._approvals.pop(t.task_id, None)
         self._frames.pop(t.task_id, None)
+        self._fresh.pop(t.task_id, None)
         self._fitted_tasks.discard(t.task_id)
 
     def validate_entry(self, t, spot, perp):
@@ -262,8 +275,11 @@ class MarketSnipeRisk:
         if deadline is not None and now >= deadline:
             raise FundingRefreshPending("账户资金费率已过期，重新采样后再准入")
 
-    def _is_hot_frame_valid(self, t, *, allow_stale_collected_idle: bool = False) -> tuple[bool, Any]:
-        entry = self._frames.get(t.task_id)
+    def _is_hot_frame_valid(
+        self, t, *, allow_stale_collected_idle: bool = False, entry=None
+    ) -> tuple[bool, Any]:
+        if entry is None:
+            entry = self._frames.get(t.task_id)
         if entry is None:
             return False, None
         f, usd, baseline, collected, sampled_rev = self._unpack_frame(entry)
@@ -297,6 +313,7 @@ class MarketSnipeRisk:
         No validity window is extended. Only a clean periodic refresh can
         overlap another currency's inventory probes.
         """
+        self._use_read_ahead(t)
         ok, unpacked = self._is_hot_frame_valid(t, allow_stale_collected_idle=True)
         if not ok or t.task_id not in self._fitted_tasks:
             return
@@ -304,9 +321,7 @@ class MarketSnipeRisk:
         if t.spot_notional > baseline or t.pending or t.acc.in_flight_hedge_qty_base:
             return
         horizon = now_ms() + max(0, remaining_ms) + FRAME_PRE_SEND_HEADROOM_MS
-        if horizon > min(collected + IDLE_REFRESH_MS, f.ts_ms + 20000) or sample_before_peak(
-            now_ms(), collected
-        ):
+        if horizon > min(collected + IDLE_REFRESH_MS, f.ts_ms + 20000):
             # Don't queue multiple speculative refreshes behind a slow GET.
             # prepare() and authorize() still enforce both original limits.
             if (self._sample_lock.locked()
@@ -327,7 +342,9 @@ class MarketSnipeRisk:
             raise PreparationBlocked("等待其他任务平仓或核对完成后自动继续")
         self._check_close(t)
         # Fast path: task already completed initial leverage fitting and holds a warm frame.
-        # Refresh only if idle past IDLE_REFRESH_MS, without open orders or burst fills.
+        # Wait for a refresh only if idle past IDLE_REFRESH_MS, without open orders or
+        # burst fills. Normally the background read has replaced the frame before that.
+        self._use_read_ahead(t)
         ok, unpacked = self._is_hot_frame_valid(t, allow_stale_collected_idle=True)
         if ok and t.task_id in self._fitted_tasks:
             f, usd, baseline, collected, _ = unpacked
@@ -340,6 +357,8 @@ class MarketSnipeRisk:
                 f, usd, _ = await self._frame(t, force=True, periodic=True)
                 target = next(c for c in f.coins if c.symbol == t.ccy)
                 t.entry_fee_rate = max(ZERO, target.fee)
+            elif not in_burst:
+                self._read_ahead_if_due(t, collected)
             return
 
         # Collect the relatively slow account/tier data and the official fee
@@ -485,13 +504,17 @@ class MarketSnipeRisk:
         """Unfilled inventory rejections leave these account versions unchanged."""
         if self._adjusting_leverage:
             return None
-        versions = {}
-        for key, task in self._tasks.items():
+        for task in self._tasks.values():
             if (task.pending or task.acc.in_flight_hedge_qty_base or task.hedge_failed
                     or self.has_unsettled_burst_fills(task)):
                 return None
-            versions[key] = (task, task.activity_version, task.control_version)
-        return self._account_generation, versions
+        return self._account_versions()
+
+    def _account_versions(self):
+        return self._account_generation, {
+            key: (task, task.activity_version, task.control_version)
+            for key, task in self._tasks.items()
+        }
 
     async def _settled_versions(self):
         # A concurrent 51008 reply normally settles within a few tens of ms.
@@ -504,6 +527,72 @@ class MarketSnipeRisk:
 
     def discard_sample(self, t):
         self._frames.pop(t.task_id, None)
+        self._fresh.pop(t.task_id, None)
+
+    def _read_ahead_if_due(self, t, collected):
+        now = now_ms()
+        if now - collected < BACKGROUND_REFRESH_MS and not sample_before_peak(now, collected):
+            return
+        if (self._sample_lock.locked() or now < self._read_ahead_not_before.get(t.task_id, 0)
+                or (self._read_ahead_job is not None and not self._read_ahead_job.done())):
+            return
+        self._read_ahead_owner = t.task_id
+        self._read_ahead_job = asyncio.create_task(
+            self._read_ahead(t), name="market-sample-" + t.task_id
+        )
+
+    async def _read_ahead(self, t):
+        """Read the account while the current sample, unextended, keeps admitting batches.
+
+        The result only waits in `_fresh`; `_use_read_ahead` decides between two
+        batches whether it may replace the current sample.
+        """
+        request_timings.set(None)  # These requests belong to no batch.
+        kept = False
+        try:
+            async with asyncio.timeout(BACKGROUND_READ_TIMEOUT_SEC), self._sample_lock:
+                versions = await self._settled_versions()
+                if versions is None:
+                    return
+                self._read_ahead_versions = versions
+                released = self._ledger_watermark()[1]
+                entry, funding = await self._sample_account(t)
+                # An order still unresolved here may have filled during the read.
+                if (versions == await self._settled_versions()
+                        and released == self._ledger_watermark()[1]):
+                    self._fresh[t.task_id] = entry, funding, versions, released
+                    kept = True
+        except Exception as exc:
+            # Entries go on with the current sample. Should it expire, the
+            # required read reports the problem and makes the task wait.
+            logger.info("Market snipe {} background account read failed: {!r}", t.task_id, exc)
+        finally:
+            self._read_ahead_versions = None
+            if not kept:
+                self._read_ahead_not_before[t.task_id] = now_ms() + BACKGROUND_RETRY_MS
+
+    def _use_read_ahead(self, t) -> bool:
+        """Between batches only: one batch is checked and sent on a single sample."""
+        fresh = self._fresh.pop(t.task_id, None)
+        if fresh is None:
+            return False
+        entry, funding, versions, released = fresh
+        if (versions != self._account_versions() or released != self._ledger_watermark()[1]
+                or not self._is_hot_frame_valid(t, entry=entry)[0]):
+            return False
+        self._store_sample(t, entry, funding)
+        return True
+
+    def _stop_useless_read_ahead(self, t):
+        """A required read must not queue behind a speculative one it cannot use."""
+        job = self._read_ahead_job
+        if job is None or job.done():
+            return
+        if self._read_ahead_owner == t.task_id and self._read_ahead_versions in (
+            None, self._account_versions()
+        ):
+            return
+        job.cancel()
 
     async def _frame(self, t, *, force: bool = False, periodic: bool = False):
         # Only this read path is replayable. prepare/authorize may also write
@@ -533,11 +622,15 @@ class MarketSnipeRisk:
         # Briefly fence new entries while collecting an account-wide frame.
         # Independent hedgers keep running so already filled legs can settle.
         lock_started_ns = time.monotonic_ns()
+        self._stop_useless_read_ahead(t)
         async with self._sample_lock:
             if hasattr(t, "timings"):
                 t.timings["sample_lock_ms"] = t.timings.get("sample_lock_ms", 0) + (
                     time.monotonic_ns() - lock_started_ns
                 ) // 1_000_000
+            if self._use_read_ahead(t):
+                f, usd, baseline, _, _ = self._unpack_frame(self._frames[t.task_id])
+                return f, usd, baseline
             # Keep samples serialized, but do not fence healthy siblings for a
             # slow periodic GET. Only publish if all legs are still settled,
             # task identities and fills are unchanged and no capital was freed.
@@ -599,6 +692,20 @@ class MarketSnipeRisk:
             if t.hedge_failed or now_ms() > deadline:
                 raise AdmissionDenied("在途订单未终结，无法更新 V2 风控快照")
             await asyncio.sleep(0.02)
+        try:
+            entry, funding = await self._sample_account(t)
+        finally:
+            if hasattr(t, 'timings'):
+                t.timings['account_sample_ms'] = (
+                    time.monotonic_ns() - sample_started_ns
+                ) // 1_000_000
+        self._store_sample(t, entry, funding)
+        f, usd, committed, _, _ = entry
+        return f, usd, committed
+
+    async def _sample_account(self, t):
+        """Read and check one account sample without publishing it."""
+        sample_started_ns = time.monotonic_ns()
         for attempt in range(2):
             closes = self._check_close(t)
             version = t.activity_version
@@ -625,11 +732,6 @@ class MarketSnipeRisk:
                     if closes.symbols:
                         raise PreparationBlocked("平仓期间账户变动，等待稳定后重新采样") from exc
                 raise
-            finally:
-                if hasattr(t, 'timings'):
-                    t.timings['account_sample_ms'] = (
-                        time.monotonic_ns() - sample_started_ns
-                    ) // 1_000_000
         if version != t.activity_version:
             raise StaleMarketDataError("采样期间本任务成交已变化")
         if self.close_provider:
@@ -642,15 +744,15 @@ class MarketSnipeRisk:
                 f"V2 账户资料快照已过期或时间异常（交易所数据年龄{now_ms() - f.ts_ms}ms，"
                 f"本次采样耗时{elapsed_ms}ms）"
             )
+        return (f, usd, committed, now_ms(), pre_rev), funding
+
+    def _store_sample(self, t, entry, funding):
         self._invalidated.discard(t.task_id)
-        self._frames[t.task_id] = (f, usd, committed, now_ms(), pre_rev)
-        if hasattr(t, 'timings'):
-            t.timings['account_sample_ms'] = (time.monotonic_ns() - sample_started_ns) // 1_000_000
+        self._frames[t.task_id] = entry
         t.rates.update(
             funding_rate_pct=str(funding.funding_rate * 100),
             funding_interval_hours=str(funding.interval_hours),
         )
-        return f, usd, committed
 
     async def release_unfilled_inflight(self, t) -> None:
         """Roll back an unfilled batch reservation without invalidating warm account frames."""
@@ -1101,6 +1203,12 @@ class MarketSnipeRisk:
 
     async def finish(self, t):
         self._invalidated.discard(t.task_id)
+        self._fresh.pop(t.task_id, None)
+        self._read_ahead_not_before.pop(t.task_id, None)
+        job = self._read_ahead_job
+        if job is not None and not job.done() and self._read_ahead_owner == t.task_id:
+            job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
         if t.baseline_spot is None:
             await self.release_inflight(t)
             self._approvals.pop(t.task_id, None)

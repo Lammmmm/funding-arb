@@ -52,7 +52,7 @@ from funding_arb.core.snipe_batches import INITIAL_BATCH, BatchLimits
 from funding_arb.core.types import FillEvent, OrderBookSnapshot, OrderRequest, OrderState, PendingMarketHedge, now_ms
 from funding_arb.execution.accumulator import ExposureAccumulator
 from funding_arb.gateways.okx.order_evidence import verify_empty_entry
-from funding_arb.gateways.okx.http_client import request_timings
+from funding_arb.gateways.okx.http_client import priority_reads, request_timings
 from funding_arb.storage.market_snipe import MarketSnipeStore
 from funding_arb.strategy.entry_basis import (
     compute_locked_entry_basis as _compute_locked_entry_basis,
@@ -2339,6 +2339,8 @@ class MarketSnipeEngine:
         return executable_hedge <= ZERO
 
     async def _run(self, t):
+        # Task-local: the hedger and the account sample created below inherit it.
+        priority_reads.set(True)
         hedger = None
         dust_candidate, tail_batch = False, False
         control_version = t.control_version
