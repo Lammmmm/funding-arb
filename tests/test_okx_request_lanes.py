@@ -16,6 +16,7 @@ from funding_arb.gateways.okx.http_client import OkxHttpClient, priority_reads
 from funding_arb.gateways.okx.rate_limiter import (
     OKX_RATE_LIMIT_RULES,
     OkxRateLimiter,
+    build_identity_key,
     classify_okx_endpoint_bucket,
 )
 
@@ -31,6 +32,9 @@ OFFICIAL = {
     "/api/v5/account/config": 5,
     "/api/v5/account/interest-limits": 5,
     "/api/v5/account/balance": 10,
+    "/api/v5/account/positions": 10,
+    "/api/v5/account/max-size": 20,
+    "/api/v5/market/index-tickers": 20,
 }
 
 
@@ -174,3 +178,55 @@ async def test_patrol_prices_only_coins_it_reports(tmp_path):
     reports = await manager.run_patrol_once()
     assert looked_up == ["NOT-USDT-SWAP"]
     assert [r.base_ccy for r in reports] == ["NOT"] and reports[0].net_delta_usdt == D(-200)
+
+
+EIGHT = ("SOL", "MOVE", "CRO", "GALA", "GRAM", "NOT", "TRUMP", "WLD")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [False, True])
+async def test_an_account_sample_is_not_slowed_by_its_own_or_background_reads(busy):
+    """One sample of eight coins needs more public reads than the old shared 20 per 2 s."""
+    from test_market_snipe_probe_io import sample_gateway
+
+    from funding_arb.core.enums import ArbDirection
+    from funding_arb.risk.okx_v2 import read_frame
+
+    gw, state = sample_gateway(EIGHT, delay=0.02, limited=True)
+    state["bulk_stale_ms"] = 17000  # the usual case: every index price is read again
+    state["single_price_stale_ms"] = 0
+    get = gw.http.get
+
+    async def fresh_marks(path, params=None, **kwargs):  # unlike index prices, never old
+        rows = await get(path, params=params, **kwargs)
+        return [{**r, "ts": str(now_ms())} for r in rows] if path.endswith("mark-price") else rows
+
+    gw.http.get = fresh_marks
+
+    async def sample():
+        priority_reads.set(True)
+        started = asyncio.get_running_loop().time()
+        await read_frame(gw, "SOL", ArbDirection.NEGATIVE, D(20), market_snipe=True)
+        return asyncio.get_running_loop().time() - started
+
+    async def background(bucket, identity):
+        while True:
+            await gw.http.rate_limiter.acquire(bucket, identity)
+
+    jobs = []
+    try:
+        await asyncio.create_task(sample())  # rules are cached from here on
+        await asyncio.sleep(2.1)
+        if busy:
+            uid = build_identity_key(auth=True, api_key=gw.http.credentials.api_key, uid=gw.http._uid)
+            jobs = [asyncio.create_task(background(*key)) for key in (
+                ("public_market", "ip"), ("orderbook_read", "ip"), ("index_read", "ip"),
+                ("account_read", uid), ("positions_read", uid),
+            )]
+            await asyncio.sleep(0.1)
+        assert await asyncio.create_task(sample()) < 1
+    finally:
+        for job in jobs:
+            job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
+        await gw.close()

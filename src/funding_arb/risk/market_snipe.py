@@ -47,6 +47,11 @@ FRAME_PRE_SEND_HEADROOM_MS = 2500
 # An idle sample is renewed in the background from this age on, long before the
 # limits above, so probes never wait and a burst starts with most of its 20 s left.
 BACKGROUND_REFRESH_MS = 8000
+# The 20 s limit counts from the oldest exchange timestamp in the sample, which can be
+# seconds before it was collected. Renew by that age too, 7 s before it is too old.
+BACKGROUND_DATA_AGE_MS = 10500
+# A price OKX itself updates rarely stays old however often it is read.
+BACKGROUND_MIN_SPACING_MS = 3000
 BACKGROUND_READ_TIMEOUT_SEC = 15
 BACKGROUND_RETRY_MS = 1000
 # Quote budgets become base quantities at the fill price, not the sampled one.
@@ -358,7 +363,7 @@ class MarketSnipeRisk:
                 target = next(c for c in f.coins if c.symbol == t.ccy)
                 t.entry_fee_rate = max(ZERO, target.fee)
             elif not in_burst:
-                self._read_ahead_if_due(t, collected)
+                self._read_ahead_if_due(t, collected, f.ts_ms)
             return
 
         # Collect the relatively slow account/tier data and the official fee
@@ -529,9 +534,12 @@ class MarketSnipeRisk:
         self._frames.pop(t.task_id, None)
         self._fresh.pop(t.task_id, None)
 
-    def _read_ahead_if_due(self, t, collected):
+    def _read_ahead_if_due(self, t, collected, data_ts):
         now = now_ms()
-        if now - collected < BACKGROUND_REFRESH_MS and not sample_before_peak(now, collected):
+        aging = (now - data_ts >= BACKGROUND_DATA_AGE_MS
+                 and now - collected >= BACKGROUND_MIN_SPACING_MS)
+        if (now - collected < BACKGROUND_REFRESH_MS and not aging
+                and not sample_before_peak(now, collected)):
             return
         if (self._sample_lock.locked() or now < self._read_ahead_not_before.get(t.task_id, 0)
                 or (self._read_ahead_job is not None and not self._read_ahead_job.done())):
@@ -643,7 +651,7 @@ class MarketSnipeRisk:
                     released = self._ledger_watermark()[1]
                     self._frames.pop(t.task_id, None)
                     frame = await self._collect_frame(t)
-                    if (versions == self._quiet_versions()
+                    if (versions == await self._settled_versions()
                             and released == self._ledger_watermark()[1]
                             and self._is_hot_frame_valid(t)[0]):
                         return frame

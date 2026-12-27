@@ -36,7 +36,15 @@ OKX_RATE_LIMIT_RULES: dict[str, RateLimitRule] = {
     # behind balance/position reads during a coherent admission sample.
     "algo_order_read": RateLimitRule(max_requests=20, window_sec=2.0, is_write=False),
     "open_order_read": RateLimitRule(max_requests=60, window_sec=2.0, is_write=False),
-    "account_read": RateLimitRule(max_requests=10, window_sec=2.0, is_write=False),
+    # Balance and positions allow 10/2s each per UID. A sample reads both twice; those
+    # slots stay free for it because snipe entries wait for the result.
+    "account_read": RateLimitRule(
+        max_requests=8, window_sec=2.0, is_write=False, priority_extra=2,
+    ),
+    "positions_read": RateLimitRule(
+        max_requests=8, window_sec=2.0, is_write=False, priority_extra=2,
+    ),
+    "max_size": RateLimitRule(max_requests=10, window_sec=2.0, is_write=False),
     # History import only (5/2s per UID); it must never queue ahead of balance reads.
     "bills_archive": RateLimitRule(max_requests=4, window_sec=2.0, is_write=False),
     # Rule-data endpoints have independent, sometimes lower quotas than balance
@@ -58,7 +66,16 @@ OKX_RATE_LIMIT_RULES: dict[str, RateLimitRule] = {
     # of account scans and fill audits so hedge confirmation cannot queue behind them.
     "order_read": RateLimitRule(max_requests=60, window_sec=2.0, is_write=False),
     "fills_read": RateLimitRule(max_requests=60, window_sec=2.0, is_write=False),
-    "public_market": RateLimitRule(max_requests=20, window_sec=2.0, is_write=False),
+    # One account sample reads the funding rate of every held coin, which OKX limits
+    # per instrument, plus a few whole lists. The extra slots cover one sample.
+    "public_market": RateLimitRule(
+        max_requests=20, window_sec=2.0, is_write=False, priority_extra=12,
+    ),
+    # 20/2s per IP. A sample reads the list, USDT-USD and then nearly every coin again,
+    # because the list lags by up to 30 s: ten reads with eight coins.
+    "index_read": RateLimitRule(
+        max_requests=9, window_sec=2.0, is_write=False, priority_extra=10,
+    ),
     # /market/books has its own 40/2s per-IP quota. Background readers keep our
     # conservative 20/2s ceiling; entries and hedges get 8 more. The remaining 12
     # belong to the paper observer, a separate process on the same address.
@@ -103,6 +120,9 @@ def classify_okx_endpoint_bucket(method: str, path: str) -> str:
             "/api/v5/public/position-tiers": "position_tiers",
             "/api/v5/public/discount-rate-interest-free-quota": "discount_rate",
             "/api/v5/account/config": "account_config",
+            "/api/v5/account/max-size": "max_size",
+            "/api/v5/account/positions": "positions_read",
+            "/api/v5/market/index-tickers": "index_read",
             "/api/v5/public/interest-rate-loan-quota": "loan_quota",
             "/api/v5/public/time": "server_time",
         }

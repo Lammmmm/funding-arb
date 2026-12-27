@@ -360,3 +360,56 @@ async def test_rules_are_renewed_before_they_expire_without_making_a_sample_wait
         release.set()
         await settle()
         await gw.close()
+
+
+@pytest.mark.asyncio
+async def test_background_read_starts_early_when_the_sample_was_already_old(tmp_path, monkeypatch):
+    """2026-12-27 12:37:45: OKX's index time was seconds old, so the sample expired before its renewal."""
+    risk, ledger, (owner, sibling), started, release, calls = await warm_tasks(tmp_path, monkeypatch)
+    try:
+        now = now_ms()
+        for task, data_age in ((owner, 11000), (sibling, 4000)):
+            risk._frames[task.task_id] = (
+                _make_frame(now - data_age, task.ccy), D(1), D(0), now - 4000, 0)
+        await risk.prepare(sibling)
+        assert risk._read_ahead_job is None  # young in both respects
+        # A price that stays old must not cause one read after the other.
+        risk._frames[sibling.task_id] = (
+            _make_frame(now - 12000, sibling.ccy), D(1), D(0), now - 500, 0)
+        await risk.prepare(sibling)
+        assert risk._read_ahead_job is None
+        await risk.prepare(owner)
+        await asyncio.wait_for(started.wait(), 1)
+        release.set()
+        await asyncio.wait_for(risk._read_ahead_job, 2)
+        await risk.prepare(owner)
+        assert risk._frames[owner.task_id][1] == 9 and calls == ["SOL"]
+    finally:
+        release.set()
+        for task in (owner, sibling):
+            ledger.unlock_executor(task.task_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome, reads", [("refused", 1), ("filled", 2)])
+async def test_required_read_waits_briefly_for_a_sibling_reply_instead_of_starting_over(
+    tmp_path, monkeypatch, outcome, reads
+):
+    risk, ledger, (owner, sibling), started, release, calls = await warm_tasks(
+        tmp_path, monkeypatch, age_ms=16000)
+    try:
+        required = asyncio.create_task(risk.prepare(owner))
+        await asyncio.wait_for(started.wait(), 1)
+        unknown_order(sibling)  # sent while the account was being read
+        release.set()
+        await asyncio.sleep(0.03)
+        if outcome == "filled":
+            sibling.activity_version += 1
+        for order in sibling.pending:
+            order.rejected = True
+        await asyncio.wait_for(required, 2)
+        assert len(calls) == reads and risk._frames[owner.task_id][1] == 9
+    finally:
+        release.set()
+        for task in (owner, sibling):
+            ledger.unlock_executor(task.task_id)
