@@ -1,6 +1,7 @@
 """The account sample is renewed in the background, so probes and bursts never wait for it."""
 
 import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -14,6 +15,7 @@ from funding_arb.core.enums import InstrumentType, OrderSide, OrderType, VenueId
 from funding_arb.core.exceptions import NetworkTransientError
 from funding_arb.core.types import OrderRequest, now_ms
 from funding_arb.execution.market_snipe import MarketOrder, MarketSnipeRequest, MarketTask
+from funding_arb.risk.ledger import ReleasedFrame
 
 MODULE = "funding_arb.risk.market_snipe."
 
@@ -411,5 +413,82 @@ async def test_required_read_waits_briefly_for_a_sibling_reply_instead_of_starti
         assert len(calls) == reads and risk._frames[owner.task_id][1] == 9
     finally:
         release.set()
+        for task in (owner, sibling):
+            ledger.unlock_executor(task.task_id)
+
+
+@pytest.mark.asyncio
+async def test_first_probe_after_a_burst_does_not_wait_for_newer_prices(tmp_path, monkeypatch):
+    """2026-12-27 16:39 MOVE: every new sample was refused for 6 s because of its oldest index price."""
+    engine, gw, task, state = await sample_pipeline(tmp_path, monkeypatch, target="3500", thin=False)
+    task.request = task.request.model_copy(update={"retry_interval_ms": 200})
+    # OKX index prices often lag by a few seconds. The balance in the sample is current.
+    state["bulk_stale_ms"] = state["single_price_stale_ms"] = 3000
+    # 500 and 1000 fill, then 2000, 1000 and 500 are refused and the burst is settled.
+    gw.fail_spot_at = {n: pool_empty() for n in (3, 4, 5)}
+    try:
+        await engine.control(task.task_id, "start")
+        await asyncio.wait_for(task.runner, 15)
+        assert task.status == "completed", task.snapshot()
+        assert budgets(gw)[:6] == [500, 1000, 2000, 1000, 500, 500]
+        assert wire_gaps(task)[4] < 1200, wire_gaps(task)
+        assert gw.spot + gw.perp == 0 and engine.risk.ledger.other_reserved_usd() == 0
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.parametrize("read_after, balance_after, usable", [
+    (True, True, True),     # Read after the settlement: old index prices alone do not matter.
+    (True, False, False),   # The balance itself is older than the settlement.
+    (False, True, False),   # The read began before it: the positions may be missing.
+])
+def test_sample_with_old_prices_counts_only_when_read_after_the_settlement(
+    tmp_path, read_after, balance_after, usable
+):
+    risk, ledger, _, _ = _make_risk(tmp_path)
+    task = MarketTask(MarketSnipeRequest(ccy="SOL", target_notional_usdt=D(500)))
+    before = ledger.snapshot()["revision"]
+    settled = now_ms() - 1000
+    ledger.claim("other", D(100), before, settled - 1, settled, symbol="NOT")
+    ledger.release("other", settled)
+    revision = ledger.snapshot()["revision"]
+    assert revision > before
+    frame = replace(_make_frame(settled - 3000), balance_ts=settled + (500 if balance_after else -500))
+    sampled = revision if read_after else before
+    risk._frames[task.task_id] = (frame, D(1), D(0), now_ms(), sampled)
+
+    assert risk._is_hot_frame_valid(task)[0] is usable
+
+    def claim():
+        ledger.claim(task.task_id, D(100), revision, frame.ts_ms, now_ms(), symbol="SOL",
+                     sampled_revision=sampled, account_stamp=frame.balance_ts)
+    if usable:
+        claim()
+    else:
+        with pytest.raises(ReleasedFrame):
+            claim()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["none", "sibling fill"])
+async def test_read_after_a_settlement_does_not_hold_up_the_other_coin(tmp_path, monkeypatch, change):
+    risk, ledger, (owner, sibling), started, release, calls = await warm_tasks(tmp_path, monkeypatch)
+    # Another task's settlement dropped this coin's sample. Its sibling already has a new one.
+    risk._frames.pop(owner.task_id)
+    reading = asyncio.create_task(risk.prepare(owner))
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        await asyncio.wait_for(risk.wait_entry(sibling), 0.25)
+        assert not reading.done()
+        if change == "sibling fill":
+            sibling.activity_version += 1
+        release.set()
+        await asyncio.wait_for(reading, 2)
+        # A fill meanwhile may be missing from the sample, so that one is read again.
+        assert calls == (["SOL"] if change == "none" else ["SOL", "SOL"])
+        assert risk._is_hot_frame_valid(owner)[0] and risk._sampling_owner is None
+    finally:
+        release.set()
+        await asyncio.gather(reading, return_exceptions=True)
         for task in (owner, sibling):
             ledger.unlock_executor(task.task_id)

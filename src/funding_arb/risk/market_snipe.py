@@ -32,7 +32,7 @@ from funding_arb.core.types import now_ms
 from funding_arb.gateways.okx.http_client import request_timings
 from funding_arb.gateways.okx.interest import cross_interest_since
 from funding_arb.risk.admission import Simulation, assess
-from funding_arb.risk.ledger import AdmissionDenied, ReleasedFrame
+from funding_arb.risk.ledger import AdmissionDenied, ReleasedFrame, sample_predates_release
 from funding_arb.risk.leverage_engine import (
     apply_portfolio_leverage_plan,
     plan_portfolio_leverage,
@@ -251,9 +251,7 @@ class MarketSnipeRisk:
 
         # A different executor can release a reservation after approval without
         # touching our in-process cache. Check again at the actual send boundary.
-        rev, released = self._ledger_watermark()
-        sampled = self._unpack_frame(cached)[4]
-        if cached[0].ts_ms < released or (cached[0].ts_ms == released and sampled != rev):
+        if self._predates_release(cached):
             self._frames.pop(t.task_id, None)
             raise AccountFrameInvalidated("最新结清时间晚于账户快照，未发送订单")
 
@@ -282,6 +280,12 @@ class MarketSnipeRisk:
         snap = self.ledger.snapshot()
         return int(snap.get("revision", 0)), int(snap.get("released", 0))
 
+    def _predates_release(self, entry) -> bool:
+        frame, _, _, _, sampled_rev = self._unpack_frame(entry)
+        return sample_predates_release(
+            frame.ts_ms, frame.balance_ts, sampled_rev, *self._ledger_watermark()
+        )
+
     @staticmethod
     def _check_funding(frame, now: int) -> None:
         deadline = getattr(frame, "funding_valid_until_ms", None)
@@ -304,9 +308,7 @@ class MarketSnipeRisk:
         deadline = getattr(f, "funding_valid_until_ms", None)
         if deadline is not None and now >= deadline:
             return False, None
-        rev, released = self._ledger_watermark()
-        same_ms_fresh = sampled_rev is not None and sampled_rev == rev
-        if f.ts_ms < released or (f.ts_ms == released and not same_ms_fresh):
+        if self._predates_release(entry):
             return False, None
         in_burst = t.spot_notional > baseline or bool(t.pending or t.acc.in_flight_hedge_qty_base)
         if not allow_stale_collected_idle and not in_burst and not 0 <= now - collected <= IDLE_REFRESH_MS:
@@ -651,12 +653,16 @@ class MarketSnipeRisk:
                 f, usd, baseline, _, _ = self._unpack_frame(self._frames[t.task_id])
                 return f, usd, baseline
             # Keep samples serialized, but do not fence healthy siblings for a
-            # slow periodic GET. Only publish if all legs are still settled,
-            # task identities and fills are unchanged and no capital was freed.
-            # A conflict restarts under the exclusive startup fence below.
-            if (periodic and force and t.task_id in self._fitted_tasks
-                    and self._tasks.get(t.task_id) is t
-                    and self._is_hot_frame_valid(t, allow_stale_collected_idle=True)[0]):
+            # slow GET, neither a periodic one nor the one after a settlement
+            # (the coin that just borrowed must not wait for its sibling's).
+            # Only publish if all legs are still settled, task identities and
+            # fills are unchanged and no capital was freed. A conflict restarts
+            # under the exclusive startup fence below.
+            renewal = not force or (
+                periodic and self._is_hot_frame_valid(t, allow_stale_collected_idle=True)[0]
+            )
+            if (renewal and t.task_id in self._fitted_tasks
+                    and self._tasks.get(t.task_id) is t):
                 versions = await self._settled_versions()
                 if versions is not None:
                     released = self._ledger_watermark()[1]
@@ -681,15 +687,10 @@ class MarketSnipeRisk:
                         raise StaleMarketDataError("其他任务原订单或对冲尚未终结，启动采样等待超时")
                     await asyncio.sleep(0.02)
                 for _ in range(2):
-                    rev, released = self._ledger_watermark()
+                    released = self._ledger_watermark()[1]
                     previous = self._frames.get(t.task_id)
-                    if previous is not None:
-                        prev_f, _, _, _, prev_rev = self._unpack_frame(previous)
-                        same_ms_fresh = prev_rev is not None and prev_rev == rev
-                        if force or prev_f.ts_ms < released or (
-                            prev_f.ts_ms == released and not same_ms_fresh
-                        ):
-                            self._frames.pop(t.task_id, None)
+                    if previous is not None and (force or self._predates_release(previous)):
+                        self._frames.pop(t.task_id, None)
                     frame = await self._collect_frame(t)
                     if self.ledger is None or released == self._ledger_watermark()[1]:
                         return frame
@@ -985,6 +986,7 @@ class MarketSnipeRisk:
                     cash_usd=ZERO,
                     fees_usd=claim_fees,
                     sampled_revision=sampled_rev,
+                    account_stamp=f.balance_ts,
                 )
             except ReleasedFrame as exc:
                 self._frames.pop(t.task_id, None)

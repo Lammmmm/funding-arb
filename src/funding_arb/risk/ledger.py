@@ -51,6 +51,21 @@ def _dedup_reserved_total(rows) -> Decimal:
     return sum((Decimal(str(r["reserved_usd"] or "0")) for r in _dedup_reservation_rows(rows)), Decimal("0"))
 
 
+def sample_predates_release(
+    stamp: int, account_stamp: int | None, sampled_revision: int | None, revision: int, released: int
+) -> bool:
+    """Whether an account sample may still lack the positions of the latest settlement.
+
+    Every settlement raises the revision, so an unchanged one proves that the whole
+    sample was requested afterwards. Then the time of its balance decides: index prices
+    often lag by seconds, and an older one says nothing about the positions. Without
+    that proof even the oldest part of the sample must be newer than the settlement.
+    """
+    if sampled_revision is None or sampled_revision != revision:
+        return stamp <= released
+    return (account_stamp or stamp) < released
+
+
 class RiskLedger:
     def __init__(self, path=None):
         self.path = Path(
@@ -459,12 +474,14 @@ class RiskLedger:
         cash_usd: Decimal = Decimal("0"),
         fees_usd: Decimal = Decimal("0"),
         sampled_revision: int | None = None,
+        account_stamp: int | None = None,
     ):
         sym = symbol.strip().upper()
         with self.transaction() as db:
             row = db.execute("SELECT * FROM risk_state").fetchone()
-            same_ms_fresh = sampled_revision is not None and sampled_revision == row["revision"]
-            stale_release = (stamp < row["released"]) if same_ms_fresh else (stamp <= row["released"])
+            stale_release = sample_predates_release(
+                stamp, account_stamp, sampled_revision, row["revision"], row["released"]
+            )
             if (
                 row["revision"] != revision
                 or db.execute("SELECT 1 FROM reduction_batch").fetchone()
