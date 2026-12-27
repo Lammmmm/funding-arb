@@ -1,6 +1,8 @@
 """Batch sizing at the account limit, smaller retries inside a burst, and :58-:59 pacing."""
 
 import asyncio
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -51,6 +53,43 @@ async def test_batch_shrinks_to_the_account_borrow_limit(tmp_path, monkeypatch):
         assert abs(gw.spot + gw.perp) < task.perp_meta.lot_size and not task.pending
         assert engine.risk.ledger.other_reserved_usd() == 0
     finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_sizing_a_batch_down_never_holds_up_the_burst(tmp_path, monkeypatch):
+    """2026-12-27 16:39 MOVE: the full limit report froze every task and hedge for 0.47 s."""
+    engine, gw, task, state = await sample_pipeline(tmp_path, monkeypatch, target="6000", thin=False)
+    task.request = task.request.model_copy(update={"auto_fit_leverage": True})
+    state["surplus"] = "31.16"  # at a price of 100
+    report, reports, gaps = Evaluator.report, [], []
+
+    def slow(self, *args, **kwargs):
+        reports.append((len(budgets(gw)), threading.current_thread() is threading.main_thread()))
+        time.sleep(0.3)  # eight held coins with about 90 tiers a leg take this long
+        return report(self, *args, **kwargs)
+
+    async def heartbeat():
+        while True:
+            started = time.monotonic()
+            await asyncio.sleep(0.005)
+            gaps.append(time.monotonic() - started)
+
+    monkeypatch.setattr(Evaluator, "report", slow)
+    beat = asyncio.create_task(heartbeat())
+    try:
+        await engine.control(task.task_id, "start")
+        await asyncio.wait_for(task.runner, 10)
+        sent = budgets(gw)
+        assert sent[:2] == [500, 1000] and len(sent) == 3 and 1550 <= sent[2] <= 1616, sent
+        # A smaller batch needs no report. Only the final refusal explains itself.
+        assert [count for count, _ in reports if 0 < count < 3] == []
+        assert reports and not any(on_loop for _, on_loop in reports)
+        assert max(gaps) < 0.2, max(gaps)
+        assert task.status == "paused" and "可借币额度" in task.error, task.error
+        assert abs(gw.spot + gw.perp) < task.perp_meta.lot_size and not task.pending
+    finally:
+        beat.cancel()
         await engine.shutdown()
 
 

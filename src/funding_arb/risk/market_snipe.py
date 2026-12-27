@@ -66,6 +66,14 @@ _CAPACITY_LABELS = {
 }
 
 
+class _BatchRefused(Exception):
+    """No smaller batch fits either. ``explain`` builds the slow full report."""
+
+    def __init__(self, reason, explain, describe):
+        super().__init__(reason)
+        self.reason, self.explain, self.describe = reason, explain, describe
+
+
 class LeverageFitDenied(AdmissionDenied):
     """No leverage carries the whole remaining target. Nothing was changed."""
 
@@ -405,7 +413,10 @@ class MarketSnipeRisk:
             other_mmr += max(ZERO, leg_p.maintenance - base_p.maintenance)
             other_fees += max(ZERO, leg_p.fees)
 
-        plan = plan_portfolio_leverage(
+        # The same binary searches as the full report: off the loop, so starting one
+        # task or fitting its leverage never freezes another task or a hedge.
+        plan = await asyncio.to_thread(
+            plan_portfolio_leverage,
             frame=frame,
             policy=policy,
             target_symbol=t.ccy,
@@ -802,7 +813,23 @@ class MarketSnipeRisk:
                 )
             t.rates["inflight_reserved_usdt"] = "0"
 
-    async def _admit_with_frame(
+    async def _admit_with_frame(self, t, *args, **kwargs):
+        try:
+            return await self._admit_locked(t, *args, **kwargs)
+        except _BatchRefused as refused:
+            # Binary searches and stress tests take about 0.5 s with eight held
+            # coins. They only word the refusal, so they run off the event loop
+            # and outside the lock: hedges and other tasks carry on meanwhile.
+            detail = refused.describe(await asyncio.to_thread(refused.explain))
+            if refused.reason in _CAPACITY_LABELS:
+                remaining = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
+                detail = (
+                    f"{_CAPACITY_LABELS[refused.reason]}已用满，"
+                    f"剩余 {remaining:.2f} USDT 暂时无法继续抢；{detail}"
+                )
+            raise AdmissionDenied(detail) from None
+
+    async def _admit_locked(
         self, t, f, usd, baseline_spot, batch_usdt, net_basis, spot_price, *, allow_tier_fit: bool
     ):
         target = next(c for c in f.coins if c.symbol == t.ccy)
@@ -889,25 +916,39 @@ class MarketSnipeRisk:
                     and getattr(t.request, "auto_fit_leverage", True)
                 ):
                     return None
-                report = ev.report(
-                    cumulative_burst_usd,
-                    now,
-                    other_reserved_usd=other_marginal["notional_usd"],
-                    other_inflight_imr_usd=other_imr,
-                    other_inflight_mmr_usd=other_mmr,
-                    other_inflight_cash_usd=other_cash,
-                    other_inflight_fees_usd=other_fees,
-                    actual_batch_usd=live_unhedged_plus_batch_usd,
-                )
-                if report["reasons"] or report["max_open"] < cumulative_burst_usd:
+
+                def explain():
+                    return ev.report(
+                        cumulative_burst_usd,
+                        now,
+                        other_reserved_usd=other_marginal["notional_usd"],
+                        other_inflight_imr_usd=other_imr,
+                        other_inflight_mmr_usd=other_mmr,
+                        other_inflight_cash_usd=other_cash,
+                        other_inflight_fees_usd=other_fees,
+                        actual_batch_usd=live_unhedged_plus_batch_usd,
+                    )
+
+                def describe(report):
                     max_usdt = (report["max_open"] / usd).quantize(D("0.01"))
                     detail = "；".join(report["reasons"]) or (
-                        f"{report['bottleneck']}：本批累计 {cumulative_burst_usd:.2f} USDT 超出可用额度 {max_usdt:.2f} USDT"
+                        f"{report['bottleneck']}：本批累计 {cumulative_burst_usdt:.2f} USDT 超出可用额度 {max_usdt:.2f} USDT"
                     )
                     if report["bottleneck"] == "exchange" and report.get("exchange_tier_limits"):
                         detail += "；" + "；".join(d["message"] for d in report["exchange_tier_limits"])
-                    self._reduce_batch(t, batch_usdt, cumulative_burst_usdt - batch_usdt, admit, detail)
-                    raise AdmissionDenied(detail)
+                    return detail
+
+                if fast["reason_code"] != "policy_slow_path":
+                    # The fast check is the whole decision here; no report is needed to size down.
+                    raise _BatchRefused(
+                        self._reduce_batch(batch_usdt, cumulative_burst_usdt - batch_usdt, admit),
+                        explain, describe,
+                    )
+                # Optional limits exist only in the report, which may still admit the
+                # batch. Nothing may be awaited between the ledger read and the claim.
+                report = explain()
+                if report["reasons"] or report["max_open"] < cumulative_burst_usd:
+                    raise AdmissionDenied(describe(report))
                 if report["projected_mm"] is not None and report["projected_mm"] < policy.post_open:
                     raise AdmissionDenied(
                         f"本批成交后预计 MM {report['projected_mm'] * D('100'):.1f}% "
@@ -999,10 +1040,10 @@ class MarketSnipeRisk:
             )
 
     @staticmethod
-    def _reduce_batch(t, batch_usdt, filled_usdt, admit, detail):
+    def _reduce_batch(batch_usdt, filled_usdt, admit):
         """Size the batch to the room left under exactly the same admission check.
 
-        Returns only when size is not what blocks the batch.
+        Returns, with the reason, only when no useful smaller batch passes.
         """
         smallest = min(MIN_REDUCED_BATCH, batch_usdt)
         reason = admit(smallest).get("reason_code")
@@ -1014,17 +1055,17 @@ class MarketSnipeRisk:
                     admitted = middle
                 else:
                     denied = middle
+            reason = admit(batch_usdt).get("reason_code")
             budget = ((filled_usdt + admitted) * CAPACITY_USE - filled_usdt).to_integral_value(
                 rounding=ROUND_DOWN
             )
             if budget >= smallest:
-                raise BatchCapacityReduced(detail, budget)
-            reason = admit(batch_usdt).get("reason_code")
-        if reason in _CAPACITY_LABELS:
-            remaining = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
-            raise AdmissionDenied(
-                f"{_CAPACITY_LABELS[reason]}已用满，剩余 {remaining:.2f} USDT 暂时无法继续抢；{detail}"
-            )
+                raise BatchCapacityReduced(
+                    f"{_CAPACITY_LABELS.get(reason, reason)}：本批累计 {filled_usdt + batch_usdt:.2f} USDT "
+                    f"超出可用额度 {filled_usdt + admitted:.2f} USDT",
+                    budget,
+                )
+        return reason
 
     async def authorize(self, t, batch_usdt, unhedged_usdt, spot_price, perp_price):
         del unhedged_usdt
@@ -1112,7 +1153,8 @@ class MarketSnipeRisk:
         remaining_base = (amount * usd / c.px) if c.px > ZERO else ZERO
         other_marginal = self.ledger.other_reserved_marginal(owner=t.task_id)
         closes = self.close_provider() if self.close_provider else CloseActivity()
-        lev_plan = plan_portfolio_leverage(
+        lev_plan = await asyncio.to_thread(
+            plan_portfolio_leverage,
             frame=f,
             pending_order_symbols=closes.symbols,
             policy=policy,

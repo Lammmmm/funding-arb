@@ -752,7 +752,7 @@ async def test_five_concurrent_waiting_tasks_zero_reservation_and_exact_marginal
     await risk.authorize(tasks[1], D("1000"), D("0"), D("100"), D("100"))
 
     # SOL batch pushes MMR to 320 -> projected MM ~ 4.68 < 5.0 -> precisely blocked by MM floor
-    with pytest.raises(BatchCapacityReduced, match="MM：本批") as reduced:
+    with pytest.raises(BatchCapacityReduced, match="保证金率底线：本批") as reduced:
         await risk.authorize(tasks[2], D("1000"), D("0"), D("100"), D("100"))
     assert not ledger.has_owner("t-3")
     # The room is 475: the smaller size passes the same floor, and then nothing is left.
