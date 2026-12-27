@@ -45,6 +45,7 @@ from funding_arb.core.exceptions import (
     RateLimitError,
     ReconciliationPendingError,
     StaleMarketDataError,
+    UnfavorableYieldWait,
 )
 from funding_arb.core.precision import base_qty_to_exchange_size
 from funding_arb.core.release_window import retry_delay_ms
@@ -99,6 +100,8 @@ class MarketSnipeRequest(BaseModel):
     retry_interval_ms: int = Field(default=1000, ge=100, le=60000)
     max_slippage_bps: Decimal = Field(default=D("20"), ge=1, le=200, multiple_of=1)
     min_acceptable_basis_bps: Decimal = Field(default=D("-5"), ge=D("-500"), le=D("500"))
+    # Funding received minus loan interest, before trading costs.
+    min_net_apr_pct: Decimal = Field(default=ZERO, ge=D("-1000"), le=D("1000"))
     # None disables this task's independent cap. Shared V2 risk and hedge-failure
     # interlocks still apply; existing explicit numeric requests remain valid.
     max_unhedged_usdt: Decimal | None = Field(default=None, ge=1, le=D("1000000"))
@@ -111,6 +114,7 @@ class MarketSnipeUpdate(BaseModel):
     retry_interval_ms: int = Field(ge=100, le=60000)
     max_slippage_bps: Decimal = Field(ge=1, le=200, multiple_of=1)
     min_acceptable_basis_bps: Decimal = Field(default=D("-5"), ge=D("-500"), le=D("500"))
+    min_net_apr_pct: Decimal = Field(default=ZERO, ge=D("-1000"), le=D("1000"))
 
 
 def inventory_exhausted(exc: Exception) -> bool:
@@ -466,6 +470,7 @@ class MarketTask:
             basis_wait_count=self.basis_wait_count,
             last_basis_wait_ts_ms=self.last_basis_wait_ts_ms,
             min_acceptable_basis_bps=str(self.request.min_acceptable_basis_bps),
+            min_net_apr_pct=_fmt_plain_decimal(self.request.min_net_apr_pct),
             next_retry_ts_ms=self.next_retry_ts_ms,
             timings=self.timings.copy(),
             wire_attempts_last_minute=sum(ns >= time.monotonic_ns() - 60_000_000_000
@@ -2079,10 +2084,12 @@ class MarketSnipeEngine:
                 await self._release_inflight_if_settled(t, positions_changed=False)
         else:
             await self._release_inflight_if_settled(t, positions_changed=had_burst_fills)
-        changed = t.status != "waiting_basis" or t.error != str(exc)
-        t.status, t.error = "waiting_basis", str(exc)
-        t.basis_wait_count += 1
-        t.last_basis_wait_ts_ms = now_ms()
+        status = "waiting_yield" if isinstance(exc, UnfavorableYieldWait) else "waiting_basis"
+        changed = t.status != status or t.error != str(exc)
+        t.status, t.error = status, str(exc)
+        if status == "waiting_basis":
+            t.basis_wait_count += 1
+            t.last_basis_wait_ts_ms = now_ms()
         delay_ms = self._retry_delay_ms(t)
         t.next_retry_ts_ms = now_ms() + delay_ms
         self._notify(t)
@@ -2382,7 +2389,7 @@ class MarketSnipeEngine:
                 except ReconciliationPendingError as exc:
                     await self._wait_reconciliation(t, exc)
                     continue
-                except UnfavorableBasisWait as exc:
+                except (UnfavorableBasisWait, UnfavorableYieldWait) as exc:
                     await self._wait_basis(t, exc)
                     continue
                 except (InsufficientDepth, StaleMarketDataError) as exc:

@@ -623,6 +623,7 @@ async def test_market_snipe_mid_run_dynamic_tier_step_down_and_resampling(tmp_pa
             debt=str(t.spot_notional / D("100")),
             perp_lever=str(lev_state["perp"]),
             spot_lever=str(lev_state["borrow"]),
+            funding_apr="-300",
             perp_tiers=(
                 Tier(D("10"), D("0.005"), D("0.05"), D("20")),
                 Tier(D("100"), D("0.02"), D("0.20"), D("3")),
@@ -683,6 +684,7 @@ async def test_five_concurrent_waiting_tasks_zero_reservation_and_exact_marginal
             self.spot_symbol = f"{ccy}-USDT"
             self.perp_symbol = f"{ccy}-USDT-SWAP"
             self.request = SimpleNamespace(
+                min_net_apr_pct=D("0"),
                 target_notional_usdt=D(target),
                 max_slippage_bps=D("20"),
                 auto_fit_leverage=False,
@@ -715,6 +717,7 @@ async def test_five_concurrent_waiting_tasks_zero_reservation_and_exact_marginal
     coins = tuple(
         _coin(
             sym,
+            funding_apr="-300",
             perp_lever="10",
             spot_lever="10",
             perp_tiers=(Tier(D("1000"), D("0.02"), D("0.10"), D("10")),),

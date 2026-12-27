@@ -24,6 +24,7 @@ from funding_arb.core.exceptions import (
     RateLimitError,
     ReconciliationPendingError,
     StaleMarketDataError,
+    UnfavorableYieldWait,
 )
 from funding_arb.core.precision import base_qty_to_exchange_size, truncate_to_step
 from funding_arb.core.release_window import sample_before_peak
@@ -850,6 +851,14 @@ class MarketSnipeRisk:
             basis_bps=str(net_basis),
             snapshot_ts_ms=f.ts_ms,
         )
+        net_apr = -target.funding_apr - target.borrow_apr
+        if net_apr < t.request.min_net_apr_pct:
+            # Every sample renews both rates, so the task goes on by itself.
+            raise UnfavorableYieldWait(
+                f"当前净年化 {net_apr:.1f}% 低于门槛 {t.request.min_net_apr_pct:f}%"
+                f"（资金费 {-target.funding_apr:.1f}%，借币利息 {target.borrow_apr:.1f}%），"
+                "暂不借币，恢复后自动继续"
+            )
 
         async with self._admission_lock:
             if self.close_provider:

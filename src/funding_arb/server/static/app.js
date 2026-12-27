@@ -1255,7 +1255,8 @@
       p.entry_spot_vwap != null || p.entry_perp_vwap != null
         ? `开仓现均 ${p.entry_spot_vwap ?? "--"} / 约均 ${p.entry_perp_vwap ?? "--"}` : "",
       p.spot_price != null || p.perp_price != null
-        ? `当前现价 ${p.spot_price ?? "--"} / 约价 ${p.perp_price ?? "--"}` : "",
+        ? `当前现价 ${p.spot_price ?? "--"} / 约价 ${p.perp_price ?? "--"}（买卖中间价）` : "",
+      hasEntry ? "左边是开仓实际成交价差，右边按当前中间价计算；刚开仓时两者的差额主要是盘口买卖价差，不是行情变动" : "",
       p.basis_pnl_note,
     ].filter(Boolean).join("\n");
     const current = `<strong class="${cls}">${escapeHtml(formatSignedPct(p.premium_pct, 2))}</strong>`;
@@ -6730,7 +6731,7 @@
 
   function marketSnipeTaskCategory(task) {
     if (["completed", "stopped", "draft"].includes(task.status)) return task.status;
-    if (["preparing", "running", "waiting_inventory", "waiting_depth", "waiting_basis", "waiting_hedge", "waiting_reconcile", "waiting_funding",
+    if (["preparing", "running", "waiting_inventory", "waiting_depth", "waiting_basis", "waiting_yield", "waiting_hedge", "waiting_reconcile", "waiting_funding",
       "waiting_account", "waiting_exchange", "pausing", "stopping"].includes(task.status)) return "active";
     return "attention";
   }
@@ -6789,7 +6790,7 @@
     loadingMarketSnipe = true;
     const labels = {draft:"待启动", preparing:"准备与对账", running:"正在抢币", waiting_inventory:"库存不足，循环重试", waiting_depth:"盘口不足或快速变化，自动继续",
       waiting_account:"等待账户资料，重新核验后自动继续", waiting_exchange:"交易所接口繁忙，稍后自动继续",
-      waiting_basis:"等待有利基差", waiting_funding:"等待资金费率更新，核验后自动继续", waiting_reconcile:"等待其他任务平仓或核对，完成后自动继续", waiting_hedge:"等待永续对冲释放敞口", paused:"已暂停", pausing:"暂停中，完成当前对冲", stopping:"停止中，完成当前对冲",
+      waiting_basis:"等待有利基差", waiting_yield:"净收益低于门槛，暂不借币，恢复后自动继续", waiting_funding:"等待资金费率更新，核验后自动继续", waiting_reconcile:"等待其他任务平仓或核对，完成后自动继续", waiting_hedge:"等待永续对冲释放敞口", paused:"已暂停", pausing:"暂停中，完成当前对冲", stopping:"停止中，完成当前对冲",
       stopped:"已停止，保留仓位", completed:"目标已完成", error:"异常暂停", reconciling:"需核对订单或仓位"};
     const value = (x) => escapeHtml(x == null ? "—" : String(x));
     try {
@@ -6827,7 +6828,7 @@
             ${rates.leverage_adjustment ? metric("智能梯度匹配杠杆", (rates.leverage_adjustment.changes || []).map((c) => `${c.symbol || t.ccy} ${c.leg === "borrow" ? "借币" : "永续"} ${c.direction === "up" ? "↑" : "↓"} ${c.previous}x → ${c.confirmed}x`).join("；")) : ""}
             ${metric(`启动资金费率 % / ${rates.funding_interval_hours ?? "—"} 小时`, rates.funding_rate_pct)}
             ${metric("启动借币小时利率 % / APR %", `${rates.borrow_hourly_pct ?? "—"} / ${rates.borrow_apr_pct ?? "—"}`)}
-            ${metric("预估净 APR %（摊销交易费）", rates.net_apr_pct)}
+            ${metric("预估净 APR %（未扣手续费）/ 最低要求", `${rates.net_apr_pct == null ? "—" : Number(rates.net_apr_pct).toFixed(1)} / ${t.min_net_apr_pct ?? "0"}`)}
             ${metric("已配对仓位预计日净收益 (USDT)", rates.estimated_daily_net_usdt)}
           </div>
           ${t.completed_with_dust ? `<p class="text-muted">${value(t.completion_note)}</p>` : ""}
@@ -7009,6 +7010,7 @@
         retry_interval_ms: Number(fields.get("retry_interval_ms")),
         max_slippage_bps: String(fields.get("max_slippage_bps")).trim(),
         min_acceptable_basis_bps: String(fields.get("min_acceptable_basis_bps") ?? "-5").trim(),
+        min_net_apr_pct: String(fields.get("min_net_apr_pct") ?? "0").trim(),
       };
       editError.hidden = true;
       const positive = compareTaskAmounts(parameters.target_notional_usdt, "0");
@@ -7081,6 +7083,7 @@
           retry_interval_ms:Number(fields.get("retry_interval_ms")),
           max_slippage_bps:String(fields.get("max_slippage_bps")),
           min_acceptable_basis_bps:String(fields.get("min_acceptable_basis_bps") ?? "-5").trim(),
+          min_net_apr_pct:String(fields.get("min_net_apr_pct") ?? "0").trim(),
           max_unhedged_usdt:null,
         })});
         marketSnipeDraftId = null;
@@ -7104,6 +7107,7 @@
         if (minBasisField) {
           minBasisField.value = task.min_acceptable_basis_bps ?? "-5";
         }
+        editForm.elements.namedItem("min_net_apr_pct").value = task.min_net_apr_pct ?? "0";
         editStatus.textContent = `已成交 ${task.spot_notional_usdt || "0"} USDT；任务 ${task.task_id}`;
         editError.hidden = true;
         editDialog.showModal();

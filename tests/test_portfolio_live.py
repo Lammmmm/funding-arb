@@ -177,8 +177,15 @@ async def test_closing_and_opening_show_up_at_once(rig):
     o.positions["NEW"], o.seen["position", "NEW"] = position("NEW"), rig.now
     [pair] = rig.live.view().pairs
     assert pair.base_ccy == "NEW" and "核算" in pair.margin_note
+    # The costly full read waits until the sniper has most likely finished with the coin,
+    # and showing the pair again does not start the wait over.
     rig.live._tried_mono = float("-inf")
+    assert not rig.live._due()
+    rig.live._new_pair_mono -= 3.1
+    rig.live.view()
     assert rig.live._due()
+    await rig.live.refresh(force=True)
+    assert rig.live._new_pair_mono is None
 
 
 @pytest.mark.asyncio

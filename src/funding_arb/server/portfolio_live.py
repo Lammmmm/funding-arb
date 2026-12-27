@@ -34,6 +34,9 @@ STALE_MS = 45_000
 UNWATCHED_REFRESH_SEC = 60.0
 PATROL_LATE_SEC = 25.0
 KEEP_MARGIN_SEC = 300.0
+# A full read holds the CPU for up to 0.4 s. A pair usually appears while the coin
+# sniper is still borrowing and hedging it, so let that finish first.
+NEW_PAIR_WAIT_SEC = 3.0
 NUDGE_MS = 10_000
 
 # Need tier tables or account limits: refreshed with each full read, carried in between.
@@ -83,7 +86,7 @@ class PortfolioLive:
         self._base_mono = 0.0
         self._source_mono = 0.0
         self._tried_mono = float("-inf")
-        self._new_pair = False
+        self._new_pair_mono: float | None = None
         self._margins: dict[tuple[str, str], tuple[float, PortfolioPairResponse]] = {}
         self._tickers: dict[str, tuple[int, Decimal]] = {}
         self._ticker_tries: dict[str, float] = {}
@@ -98,7 +101,7 @@ class PortfolioLive:
             self._keep_known_margins(base)
             self._base, self._base_mono = base, time.monotonic()
             self._source_mono = self.portfolio._cached_portfolio_mono
-            self._new_pair = False
+            self._new_pair_mono = None
 
     def _keep_known_margins(self, base: PortfolioSummaryResponse) -> None:
         """One failed tier lookup should not blank columns that were just correct."""
@@ -121,8 +124,10 @@ class PortfolioLive:
 
     def _due(self) -> bool:
         now = time.monotonic()
-        if self._base is None or self._new_pair:
+        if self._base is None:
             return now - self._tried_mono > 5
+        if self._new_pair_mono is not None:
+            return now - self._new_pair_mono > NEW_PAIR_WAIT_SEC and now - self._tried_mono > 5
         source = self.portfolio._cached_portfolio_mono
         if source > self._source_mono:
             return self._watched() or now - self._base_mono > UNWATCHED_REFRESH_SEC
@@ -135,7 +140,7 @@ class PortfolioLive:
             try:
                 await self._subscribe_tickers()
                 if self._due():
-                    await self.refresh(force=self._new_pair)
+                    await self.refresh(force=self._new_pair_mono is not None)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -296,7 +301,7 @@ class PortfolioLive:
         for pair in summary.pairs:
             before = known.get(_key(pair))
             if before is None:
-                self._new_pair = True
+                self._new_pair_mono = self._new_pair_mono or time.monotonic()
                 pair.margin_note = "刚开仓，保证金正在核算"
             else:
                 _copy(before, pair, (*_MARGIN_FIELDS, *_BORROW_FIELDS))
