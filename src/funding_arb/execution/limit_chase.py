@@ -1,9 +1,16 @@
-"""Sell a locked loan quota with resting limit orders, a little cheaper every few seconds.
+"""Sell a locked loan quota with resting limit orders, one slice after the other.
 
 OKX takes the loan quota, in coins, when it accepts a borrow-to-sell limit order and gives
 it back when the order is cancelled. A price change keeps it. So the sniper takes the quota
 at once and this module only moves the price: never below the task's minimum basis, never
 deeper than the current best bid. The engine's own hedger covers every fill.
+
+Where to rest and when to follow the market is decided by ``MakerQuoter``, as for opening and
+closing positions. Two things differ: a bad basis raises the price instead of cancelling,
+which would lose the quota, and without buyers the price gives way towards the best bid.
+
+Only the first slice stands at that price. The quota does not depend on the price, so the
+others wait a few steps behind, where they press less on the market, and move up in turn.
 """
 
 import asyncio
@@ -12,30 +19,49 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from decimal import ROUND_CEILING, Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from zoneinfo import ZoneInfo
 
 from loguru import logger
 
-from funding_arb.core.enums import OrderSide, OrderStatus, VenueId
+from funding_arb.config.schema import QuotingConfig
+from funding_arb.core.enums import OrderSide, OrderStatus, PricingMode, VenueId
 from funding_arb.core.exceptions import FundingArbError, GatewayError, OrderNotFoundError
 from funding_arb.core.precision import round_price_to_tick
-from funding_arb.core.types import AmendOrderRequest, now_ms
+from funding_arb.core.snipe_batches import INITIAL_BATCH
+from funding_arb.core.types import AmendOrderRequest, OrderState, PriceLevel, now_ms
+from funding_arb.strategy.quoter import (
+    MakerQuoter,
+    close_perp_value,
+    compute_basis_limit_price,
+)
 
 ZERO = Decimal("0")
 BPS = Decimal("10000")
 
+# The settings of the real opening and closing tasks. Orders in front that add up to less
+# than 25 USDT are ignored, as when closing.
+QUOTING = QuotingConfig(
+    pricing_mode=PricingMode.INSIDE_SPREAD, post_only=True, chase_immediately_on_undercut=True,
+    requote_tolerance_bps=Decimal("1.5"), min_requote_interval_ms=400,
+    min_anchor_notional_usdt=Decimal("25"),
+)
 # OKX cancels this task's orders by itself when the service stops renewing.
 KEEP_ALIVE_SEC, KEEP_ALIVE_EVERY_SEC, UNPROTECTED_SEC = 30, 7, 20
-# From the best ask to the best bid in about a minute, however many ticks that is.
+# From the quote to the best bid in about a minute, however many ticks that is.
 CROSS_SEC, MIN_STEP_SEC, MAX_STEP_SEC = 60, 3, 30
-REJOIN_SEC = 1
+# A quote that stays lower for this long is the new market. Until then, what was given away
+# is kept, so someone who undercuts and leaves does not start the waiting all over.
+LOWER_MARKET_SEC = 10
+BEHIND_BPS = Decimal("10")  # From one waiting slice to the next.
+BOOK_LAG_SEC = 3  # For this long a book may still show the previous price or quantity.
 REACTION_SEC, AMEND_SPACING_PER_ORDER_SEC = 0.2, 0.01
 # A price that sold this share of the rest since the last step is good enough to keep.
 SELLING_SHARE = Decimal("0.05")
 RATES_EVERY_SEC, POLL_EVERY_SEC = 20, 3
 BOOK_GAP_SEC, BELOW_FLOOR_SEC, CANCEL_SEC = 10, 3, 10
-# The approval was sized at the lock price. Above this, take the quota back and size again.
+# The approval was sized at the lock price. A better market never moves the price further up.
+# When the minimum basis needs more than this, take the quota back and size again.
 MAX_RISE = Decimal("1.05")
 NOT_FOUND_MS = 5000
 PRICE_LOG_EVERY_SEC = 3
@@ -58,88 +84,150 @@ def chase_tag(task_id: str) -> str:
     return "ms" + hashlib.sha256(task_id.encode()).hexdigest()[:14]
 
 
-def average_price(levels, qty):
-    """What buying ``qty`` costs on the visible levels."""
-    left, paid = qty, ZERO
-    for level in levels:
-        take = min(left, level.qty_base)
-        paid += take * level.price
-        left -= take
-        if left <= ZERO:
-            break
-    return paid / (qty - left) if qty > left else levels[0].price
-
-
-def next_price(current, *, floor, bid, ask, tick, waited_sec, selling):
-    """The price for the next few seconds. ``bid`` and ``ask`` are other traders' quotes."""
-    highest, lowest = max(floor, ask), max(floor, bid)
-    if current < floor:
-        return floor
-    if current > highest:
-        return highest if waited_sec >= REJOIN_SEC else current
-    if current <= lowest or selling:
-        return current
-    step = max(tick, (current / BPS / tick).to_integral_value(rounding=ROUND_CEILING) * tick)
-    share = float(step / max(step, highest - lowest))  # Seconds, not money.
+def give_way(given, *, room, quote, tick, waited_sec, selling):
+    """How far below the market to sell. ``room`` is the way down to the lowest price allowed."""
+    if selling or given >= room:
+        return given
+    step = max(tick, (quote / BPS / tick).to_integral_value(rounding=ROUND_CEILING) * tick)
+    share = float(step / max(step, room))  # Seconds, not money.
     pause = min(MAX_STEP_SEC, max(MIN_STEP_SEC, CROSS_SEC * share))
-    return max(lowest, current - step) if waited_sec >= pause else current
+    return min(room, given + step) if waited_sec >= pause else given
+
+
+def line_up(orders, front, step):
+    """The price for every order: a slice at the front, the next ones a step behind each other.
+
+    The next one moves up when less than half a slice is left before it.
+    """
+    enough = max(INITIAL_BATCH / front, max(o.request.qty_base for o in orders)) / 2
+    prices, price, held = [], front, ZERO
+    for o in sorted(orders, key=lambda o: o.limit_price):
+        if held >= enough:
+            price, held = price + step, ZERO
+        prices.append((o, price))
+        held += o.unfilled
+    return prices
 
 
 class LimitChaser:
     def __init__(self, engine):
         self.engine = engine
+        self.quoter = MakerQuoter(QUOTING)
 
     # Prices
 
     @staticmethod
-    def _other_quotes(t, spot):
-        """Best bid and ask without this task's own orders."""
-        own: dict[Decimal, Decimal] = {}
-        rest = sum((o.unfilled for o in t.resting), ZERO)
-        now = time.monotonic()
-        for price, since in t.chase_prices:
-            # A book read just before the last change still shows the previous price.
-            if price == t.chase_price or now - since < 3:
-                own[price] = rest
-        bid = spot.best_bid.price
-        for level in spot.asks:
-            if level.qty_base > own.get(level.price, ZERO):
-                return bid, level.price
-        return bid, max(t.chase_price or ZERO, bid + t.spot_meta.tick_size)
+    def _without_own(t, spot):
+        """The book of the other traders.
+
+        The quoter can leave out one order at its present price. Here several rest, below the
+        quote, and a late book would show their previous price: they would chase themselves.
+        """
+        now, own, shown = time.monotonic(), {}, {}
+        for o in t.resting:
+            shown[o.limit_price] = shown.get(o.limit_price, ZERO) + o.unfilled
+        if t.chase_shown and t.chase_shown[-1][1] == shown:
+            t.chase_shown.pop()
+        t.chase_shown.append((now, shown))
+        while now - t.chase_shown[0][0] > BOOK_LAG_SEC:
+            t.chase_shown.popleft()
+        for _, quantities in t.chase_shown:
+            for price, qty in quantities.items():
+                own[price] = max(own.get(price, ZERO), qty)
+        return replace(spot, asks=tuple(
+            replace(level, qty_base=level.qty_base - own.get(level.price, ZERO))
+            for level in spot.asks if level.qty_base > own.get(level.price, ZERO)
+        ))
+
+    def quote(self, t, spot):
+        """Where an opening or closing task would rest: a tick before the next real order."""
+        others = self._without_own(t, spot)
+        if others.asks:
+            return self.quoter.compute_maker_price(others, OrderSide.SELL, t.spot_meta)
+        if t.resting and t.chase_price:
+            return max(t.chase_price, t.chase_top)  # Alone in the book: nothing to follow.
+        return spot.best_bid.price + t.spot_meta.tick_size
 
     def lowest_price(self, t, spot, perp):
         """The lowest sale that still meets the minimum basis after hedging one bite of it."""
-        hedge = average_price(perp.asks, spot.best_bid.qty_base)
-        lowest = hedge * (1 + t.request.min_acceptable_basis_bps / BPS)
+        bite = min(spot.best_bid.qty_base, sum((x.qty_base for x in perp.asks), ZERO))
+        value = close_perp_value(perp, OrderSide.SELL, bite) if bite > ZERO else None
+        hedge = value / bite if value else perp.best_ask.price
+        tick = t.spot_meta.tick_size
+        lowest = compute_basis_limit_price(
+            taker_book=replace(perp, asks=(PriceLevel(hedge, bite),)), maker_side=OrderSide.SELL,
+            min_acceptable_basis_bps=t.request.min_acceptable_basis_bps, tick_size=tick,
+            post_only=False,
+        )
+        if lowest is None:
+            raise ValueError("无法按当前永续盘口计算最低限价")
         limit = getattr(self.engine.risk, "lowest_entry_price", None)
         if limit:
-            lowest = max(lowest, limit(hedge))
-        return round_price_to_tick(lowest, t.spot_meta.tick_size, OrderSide.SELL)
+            lowest = max(lowest, round_price_to_tick(limit(hedge), tick, OrderSide.SELL))
+        return lowest
+
+    @staticmethod
+    def _step(t, price):
+        return round_price_to_tick(price * BEHIND_BPS / BPS, t.spot_meta.tick_size, OrderSide.SELL)
+
+    def lock_prices(self, t, front, count):
+        """Where new orders start: one step each, behind those that already rest."""
+        step = self._step(t, front)
+        if t.resting:
+            front = max(o.limit_price for o in t.resting) + step
+        return [front + step * number for number in range(count)]
 
     def entry_price(self, t, spot, perp):
-        _, ask = self._other_quotes(t, spot)
-        price = t.chase_price if t.resting and t.chase_price else ask
+        """The price of the first slice."""
+        price = t.chase_price if t.resting and t.chase_price else self.quote(t, spot)
         return max(price, self.lowest_price(t, spot, perp))
+
+    def next_price(self, t, orders, *, quote, floor, bid):
+        """Follow the quote like the shared module, and give way when nobody buys.
+
+        Both never add up: someone undercutting moves the price to the quote, not below it.
+        """
+        now, tick = time.monotonic(), t.spot_meta.tick_size
+        if quote >= t.chase_top:
+            t.chase_top, t.chase_top_at = quote, now
+        elif now - t.chase_top_at > LOWER_MARKET_SEC:
+            t.chase_top, t.chase_top_at = quote, now
+            self._wait(t, max(ZERO, quote - t.chase_price))  # Go on from the present price.
+        rest = sum((o.unfilled for o in orders), ZERO)
+        selling = t.acc.gross_maker_filled_base - t.chase_sold >= rest * SELLING_SHARE
+        waited = now - t.chase_since
+        given = give_way(t.chase_given, room=t.chase_top - max(floor, bid), quote=t.chase_top,
+                         tick=tick, waited_sec=waited, selling=selling)
+        if given != t.chase_given or selling and waited >= MAX_STEP_SEC:
+            self._wait(t, given)
+        highest = min(o.request.price for o in orders) * MAX_RISE
+        highest = (highest / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
+        return max(floor, min(highest, max(bid, min(quote, t.chase_top - given))))
 
     @staticmethod
     def _set_price(t, price):
-        t.chase_price = price
-        t.chase_since = time.monotonic()
-        t.chase_sold = t.acc.gross_maker_filled_base
-        t.chase_prices.append((price, t.chase_since))
+        t.chase_price, t.chase_moved_ms = price, int(time.monotonic() * 1000)
 
-    def accepted(self, t, orders, refused=0):
+    @staticmethod
+    def _wait(t, given):
+        """Give buyers some time at ``given`` below the market."""
+        t.chase_given, t.chase_since = given, time.monotonic()
+        t.chase_sold = t.acc.gross_maker_filled_base
+
+    def accepted(self, t, orders, front, refused=0):
         """The exchange holds the quota of these orders from now on."""
         if t.chase_price is None or not any(o not in orders for o in t.resting):
-            self._set_price(t, orders[0].limit_price)
+            self._set_price(t, front)
+            self._wait(t, ZERO)
+            t.chase_top, t.chase_top_at = t.chase_price, t.chase_since
         if t.limit_run is None:
             t.limit_run = LimitRun(int(orders[0].request.client_order_id[21:], 16))
         t.limit_run.orders += orders
         times, since_first = orders[0].timings, time.monotonic() - t.first_accepted
         logger.info(
-            "Market snipe {} locked {} {} at {} with {} of {} orders ({} U: {}) in {} ms{}; "
+            "Market snipe {} locked {} {} from {} up with {} of {} orders ({} U: {}) in {} ms{}; "
             "{} U of the target left",
-            t.task_id, sum(o.request.qty_base for o in orders), t.ccy, orders[0].limit_price,
+            t.task_id, sum(o.request.qty_base for o in orders), t.ccy, t.chase_price,
             len(orders), len(orders) + refused, sum(o.budget for o in orders),
             "/".join(f"{o.budget:.0f}" for o in orders),
             now_ms() - times.get("wire_send_ts_ms", now_ms()),
@@ -206,40 +294,39 @@ class LimitChaser:
             t.chase_wake.clear()
             try:
                 spot, perp = await self.engine._books(t)
+                floor, quote = self.lowest_price(t, spot, perp), self.quote(t, spot)
             except (FundingArbError, ValueError) as exc:
                 if now - book_at > BOOK_GAP_SEC:
                     return await self.cancel(t, f"连续 {BOOK_GAP_SEC} 秒读不到盘口（{exc}）")
                 await asyncio.sleep(REACTION_SEC)
                 continue
             now = book_at = time.monotonic()
-            floor = self.lowest_price(t, spot, perp)
-            bid, ask = self._other_quotes(t, spot)
-            sold = t.acc.gross_maker_filled_base - t.chase_sold
-            rest = sum((o.unfilled for o in orders), ZERO)
-            price = next_price(
-                t.chase_price, floor=floor, bid=bid, ask=ask, tick=t.spot_meta.tick_size,
-                waited_sec=now - t.chase_since, selling=sold >= rest * SELLING_SHARE,
-            )
-            if any(price > o.request.price * MAX_RISE for o in orders):
-                return await self.cancel(t, "价格比锁定时高出 5%，按最新价格重新核算")
-            if price != t.chase_price:
+            bid = spot.best_bid.price
+            if floor > min(o.request.price for o in orders) * MAX_RISE:
+                return await self.cancel(t, "底线价比锁定时高出 5%，按最新价格重新核算")
+            price = self.next_price(t, orders, quote=quote, floor=floor, bid=bid)
+            if price != t.chase_price and (
+                t.chase_price < floor or self._should_move(t, orders[0], price)
+            ):
                 if run := t.limit_run:
                     run.moves += 1
                     if now - run.logged >= PRICE_LOG_EVERY_SEC:
                         run.logged = now
                         logger.info(
-                            "Market snipe {} price {} -> {} (others bid {} ask {}, floor {}), "
-                            "{} {} left", t.task_id, t.chase_price, price, bid, ask, floor,
-                            rest, t.ccy,
+                            "Market snipe {} price {} -> {} (quote {}, bid {}, floor {}, gave "
+                            "way {}), {} {} left", t.task_id, t.chase_price, price, quote, bid,
+                            floor, t.chase_given, sum(o.unfilled for o in orders), t.ccy,
                         )
                 self._set_price(t, price)
-            elif sold >= rest * SELLING_SHARE and now - t.chase_since >= MAX_STEP_SEC:
-                self._set_price(t, price)  # Still selling here: start a new wait.
-            late = [o for o in orders if o.limit_price != t.chase_price]
+            step = self._step(t, t.chase_price)
+            # Those behind only move when they are off by a whole step.
+            late = [(o, price) for o, price in line_up(orders, t.chase_price, step)
+                    if (o.limit_price != price if price == t.chase_price
+                        else abs(o.limit_price - price) >= step)]
             spacing = max(REACTION_SEC, AMEND_SPACING_PER_ORDER_SEC * len(orders))
             if late and now - amended >= spacing:
                 amended = now
-                await self._amend(t, late, t.chase_price)
+                await self._amend(t, late)
             # A sale below the floor would lock in a basis the user refused.
             if any(o.limit_price < floor for o in t.resting):
                 below_since = below_since or now
@@ -251,22 +338,32 @@ class LimitChaser:
                 await asyncio.wait_for(t.chase_wake.wait(), REACTION_SEC)
             await asyncio.sleep(0.02)
 
-    async def _amend(self, t, orders, price):
+    def _should_move(self, t, order, price):
+        return self.quoter.should_requote(
+            OrderState(
+                order.request.client_order_id, "", VenueId.OKX, t.spot_symbol,
+                order.request.inst_type, OrderSide.SELL, order.request.order_type,
+                t.chase_price, order.request.qty_base,
+            ),
+            price, int(time.monotonic() * 1000), t.chase_moved_ms, t.spot_meta.tick_size,
+        )
+
+    async def _amend(self, t, moves):
         """Move the price only: this keeps the quota, cancelling would give it back."""
         results = await t.gw.amend_orders([AmendOrderRequest(
             VenueId.OKX, o.request.symbol, o.request.inst_type,
             client_order_id=o.request.client_order_id, new_price=price, side=OrderSide.SELL,
-        ) for o in orders])
+        ) for o, price in moves])
         unclear = []
-        for o, result in zip(orders, results, strict=True):
+        for (o, price), result in zip(moves, results, strict=True):
             if not isinstance(result, GatewayError):
                 o.limit_price = price
             elif o.pending:  # Filled or cancelled meanwhile, or the reply was lost.
                 unclear.append(o)
                 failed = result
         if unclear:
-            logger.info("Market snipe {} price change to {} failed for {} of {} orders: {}",
-                        t.task_id, price, len(unclear), len(orders), failed)
+            logger.info("Market snipe {} price change failed for {} of {} orders: {}",
+                        t.task_id, len(unclear), len(moves), failed)
             await asyncio.gather(*(self.refresh(t, o) for o in unclear))
 
     # Side jobs. None of them may delay a price change, and none may end the chase by failing.

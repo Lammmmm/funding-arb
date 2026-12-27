@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from collections import deque
 from dataclasses import replace
 from decimal import ROUND_DOWN
 from types import SimpleNamespace
@@ -10,7 +11,14 @@ import pytest
 from loguru import logger
 from test_market_snipe import D, FakeGateway, FakeRisk
 
-from funding_arb.core.enums import InstrumentType, OrderSide, OrderStatus, OrderType, VenueId
+from funding_arb.core.enums import (
+    InstrumentType,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    PricingMode,
+    VenueId,
+)
 from funding_arb.core.exceptions import (
     GatewayError,
     NetworkTransientError,
@@ -21,7 +29,7 @@ from funding_arb.core.exceptions import (
 from funding_arb.core.snipe_batches import ladder
 from funding_arb.core.types import OrderBookSnapshot, OrderState, PriceLevel, now_ms
 from funding_arb.execution import limit_chase
-from funding_arb.execution.limit_chase import average_price, chase_tag, next_price
+from funding_arb.execution.limit_chase import LimitChaser, chase_tag, give_way, line_up
 from funding_arb.execution.market_snipe import (
     MarketSnipeEngine,
     MarketSnipeRequest,
@@ -30,6 +38,7 @@ from funding_arb.execution.market_snipe import (
 from funding_arb.gateways.okx.gateway import OkxExchangeGateway
 from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter, classify_okx_endpoint_bucket
 from funding_arb.storage.market_snipe import MarketSnipeStore
+from funding_arb.strategy.quoter import compute_basis_limit_price, compute_effective_basis_bps
 
 
 def pool_empty():
@@ -43,6 +52,7 @@ class Exchange(FakeGateway):
     def __init__(self, pool="1000", bid="99.9", ask="100.3", buyers=True):
         super().__init__()
         self.pool, self.bid, self.ask = D(pool), D(bid), D(ask)
+        self.front = {}  # Orders of others in front of the best ask.
         self.buyers = buyers  # Whether the best bid takes a limit order that reaches it.
         self.perp_ask = D("99.5")
         self.live, self.tags, self.tried = {}, {}, []
@@ -55,7 +65,8 @@ class Exchange(FakeGateway):
         if kind == InstrumentType.PERP:
             bids, asks = {self.perp_ask - D(".1"): D(10**6)}, {self.perp_ask: D(10**6)}
         else:
-            bids, asks = {self.bid: D(10**6)}, {self.ask: D(50), self.ask + 1: D(10**6)}
+            bids, asks = {self.bid: D(10**6)}, {
+                **self.front, self.ask: D(50), self.ask + 1: D(10**6)}
             for state in self.live.values():
                 asks[state.price] = asks.get(state.price, D(0)) + state.remaining_qty_base
         return (tuple(PriceLevel(p, asks_or_bids[p]) for p in order)
@@ -202,10 +213,12 @@ def fast(request, monkeypatch):
     if not request.node.get_closest_marker("asyncio"):
         return  # The price rules are tested with the real numbers.
     for name, value in dict(CROSS_SEC=.4, MIN_STEP_SEC=.05, MAX_STEP_SEC=.2, REACTION_SEC=.02,
-                            REJOIN_SEC=.02, AMEND_SPACING_PER_ORDER_SEC=.01, POLL_EVERY_SEC=.1,
+                            BOOK_LAG_SEC=.1, AMEND_SPACING_PER_ORDER_SEC=.01, POLL_EVERY_SEC=.1,
                             RATES_EVERY_SEC=.1, KEEP_ALIVE_EVERY_SEC=.05, UNPROTECTED_SEC=.6,
                             BOOK_GAP_SEC=.4, BELOW_FLOOR_SEC=.3, CANCEL_SEC=1).items():
         monkeypatch.setattr(limit_chase, name, value)
+    monkeypatch.setattr(limit_chase, "QUOTING", limit_chase.QUOTING.model_copy(
+        update={"min_requote_interval_ms": 30}))
 
 
 async def start(tmp_path, gw, target="3500", **options):
@@ -227,6 +240,11 @@ async def until(condition, seconds=3):
             await asyncio.sleep(0.005)
 
 
+def front(gw):
+    """What buyers see first."""
+    return min((s.price for s in gw.live.values()), default=None)
+
+
 def flat(gw):
     return abs(gw.spot + gw.perp) < D(".1")
 
@@ -234,30 +252,167 @@ def flat(gw):
 # Prices
 
 
-def test_price_walks_from_ask_to_bid_and_never_below_the_floor():
-    step = dict(bid=D(98), ask=D(100), tick=D(1), selling=False)
-    assert next_price(D(100), floor=D(90), waited_sec=29, **step) == 100
-    assert next_price(D(100), floor=D(90), waited_sec=31, **step) == 99
-    assert next_price(D(98), floor=D(90), waited_sec=999, **step) == 98  # never through the book
-    assert next_price(D(100), floor=D(100), waited_sec=999, **step) == 100
-    assert next_price(D(99), floor=D(101), waited_sec=0, **step) == 101  # at once
-    # Undercut by someone else: join after a moment.
-    assert next_price(D(102), floor=D(90), waited_sec=.5, **step) == 102
-    assert next_price(D(102), floor=D(90), waited_sec=1, **step) == 100
-    assert next_price(D(100), floor=D(90), waited_sec=99, **{**step, "selling": True}) == 100
+def test_price_gives_way_from_the_quote_to_the_bid():
+    step = dict(room=D(2), quote=D(100), tick=D(1), selling=False)
+    assert give_way(D(0), waited_sec=29, **step) == 0
+    assert give_way(D(0), waited_sec=31, **step) == 1
+    assert give_way(D(2), waited_sec=999, **step) == 2  # never through the book
+    assert give_way(D(0), waited_sec=99, **{**step, "selling": True}) == 0
+    assert give_way(D(3), waited_sec=99, **step) == 3  # A narrow moment forgets nothing.
+    assert give_way(D(0), waited_sec=99, **{**step, "room": D(-1)}) == 0
 
 
 def test_fine_ticks_move_by_a_basis_point_and_no_faster_than_every_three_seconds():
-    step = dict(floor=D(0), bid=D("99.5"), ask=D(100), tick=D("0.0001"), selling=False)
-    assert next_price(D(100), waited_sec=2.9, **step) == 100
-    assert next_price(D(100), waited_sec=3, **step) == D("99.99")
+    step = dict(room=D("0.5"), quote=D(100), tick=D("0.0001"), selling=False)
+    assert give_way(D(0), waited_sec=2.9, **step) == 0
+    assert give_way(D(0), waited_sec=3, **step) == D("0.01")
 
 
-def test_hedge_price_covers_the_quantity():
-    levels = (PriceLevel(D(10), D(1)), PriceLevel(D(11), D(1)))
-    assert average_price(levels, D(2)) == D("10.5")
-    assert average_price(levels, D(9)) == D("10.5")  # Only what is visible.
-    assert average_price(levels, D("0.5")) == 10
+class Pricing:
+    """A task with orders at given prices, and a book with lots of buyers at 0.01290."""
+
+    def __init__(self, *resting, tick="0.00001", basis="-5"):
+        self.chaser = LimitChaser(SimpleNamespace(risk=SimpleNamespace()))
+        self.t = SimpleNamespace(
+            resting=[], chase_shown=deque(), chase_price=None, chase_given=D(0),
+            chase_top=D(0), chase_top_at=0.0, chase_since=0.0, chase_sold=D(0),
+            acc=SimpleNamespace(gross_maker_filled_base=D(0)),
+            spot_meta=SimpleNamespace(tick_size=D(tick), symbol="MOVE-USDT"),
+            request=SimpleNamespace(min_acceptable_basis_bps=D(basis)))
+        self.rest(*resting)
+
+    def rest(self, *orders):
+        self.t.resting = [
+            SimpleNamespace(limit_price=D(p), unfilled=D(q), request=SimpleNamespace(price=D(p)))
+            for p, q in orders]
+        self.t.chase_price = D(orders[-1][0]) if orders else None
+
+    @staticmethod
+    def book(*asks, bids=(("0.01290", "900000"),)):
+        return OrderBookSnapshot(VenueId.OKX, "MOVE-USDT", *(
+            tuple(PriceLevel(D(p), D(q)) for p, q in side) for side in (bids, asks)))
+
+    def quote(self, *asks):
+        return self.chaser.quote(self.t, self.book(*asks))
+
+
+def test_small_orders_in_front_are_ignored_as_when_closing():
+    wall, tick = ("0.01300", "300000"), D("0.00001")
+    assert Pricing().quote(wall) == D("0.01300") - tick
+    # 10 USDT in front changes nothing, 26 USDT is worth following, also in two pieces.
+    assert Pricing().quote(("0.01292", "770"), wall) == D("0.01300") - tick
+    assert Pricing().quote(("0.01295", "2010"), wall) == D("0.01295") - tick
+    assert Pricing().quote(("0.01292", "1000"), ("0.01295", "1010"), wall) == D("0.01295") - tick
+    # Never at the bid, where it would sell at once.
+    assert Pricing().quote(("0.01291", "300000")) == D("0.01291")
+
+
+def test_own_orders_are_never_chased(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(limit_chase, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    wall, quote = ("0.01300", "300000"), D("0.01299")
+    p = Pricing(("0.01296", "50000"), ("0.01296", "20000"))
+    assert p.quote(("0.01296", "70000"), wall) == quote
+    # Partly sold or moved: the book may still show how it was before.
+    p.rest(("0.01296", "40000"))
+    clock[0] += 1
+    assert p.quote(("0.01296", "70000"), wall) == quote
+    p.rest(("0.01294", "40000"))
+    clock[0] += 1
+    assert p.quote(("0.01296", "70000"), wall) == quote
+    # Later, what still stands there belongs to someone else.
+    clock[0] += 4
+    assert p.quote(("0.01294", "40000"), ("0.01296", "70000"), wall) == D("0.01295")
+    # Somebody joins at the own price.
+    assert p.quote(("0.01294", "90000"), wall) == D("0.01293")
+    # Alone in the book it stays where it is.
+    p.t.chase_top = D("0.01297")
+    assert p.quote(("0.01294", "40000")) == D("0.01297")
+
+
+def test_one_slice_stands_in_front_and_the_next_ones_move_up():
+    def orders(*rest):  # Coins left of 5 each, in the order of their prices.
+        return [SimpleNamespace(limit_price=D(100 + n), unfilled=D(q),
+                                request=SimpleNamespace(qty_base=D(5)))
+                for n, q in enumerate(rest)]
+
+    def prices(*rest):
+        return [price for _, price in line_up(orders(*rest), D(100), D("0.1"))]
+
+    assert prices(5, 5, 5) == [100, D("100.1"), D("100.2")]
+    assert prices("2.5", 5, 5) == [100, D("100.1"), D("100.2")]
+    # Less than half a slice left: the next one joins it.
+    assert prices("2.4", 5, 5) == [100, 100, D("100.1")]
+    # The small ones at the end stand together.
+    assert prices(5, "2.5", "1.2", "0.6", "0.7") == [100, D("100.1")] + [D("100.2")] * 3
+    # Whoever is cheapest already goes first, whatever its place in the list.
+    first, second = orders(5, 5)
+    assert [o for o, _ in line_up([second, first], D(100), D(1))] == [first, second]
+
+
+def test_new_orders_start_behind_the_others():
+    p = Pricing()
+    step = D("0.00002")  # 10 bps, in whole ticks.
+    assert p.chaser.lock_prices(p.t, D("0.01299"), 3) == [
+        D("0.01299"), D("0.01299") + step, D("0.01299") + 2 * step]
+    p.rest(("0.01310", "1"), ("0.01299", "1"))
+    assert p.chaser.lock_prices(p.t, D("0.01299"), 1) == [D("0.01312")]
+
+
+def test_undercutting_and_giving_way_never_add_up(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(limit_chase, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    p, start = Pricing(("0.01299", "300000")), D("0.01299")
+    p.chaser._wait(p.t, D(0))
+    p.t.chase_top, p.t.chase_top_at = start, clock[0]
+    tick, bid, floor = D("0.00001"), D("0.01290"), D("0.01200")
+
+    def after(seconds, quote, **limits):
+        clock[0] += seconds
+        orders = p.t.resting
+        price = p.chaser.next_price(p.t, orders, **{
+            "quote": D(quote), "floor": floor, "bid": bid, **limits})
+        p.t.chase_price = price
+        return price
+
+    assert [after(7, "0.01299") for _ in range(4)] == [start - tick * n for n in (1, 2, 3, 4)]
+    # Undercut at 0.01294: in front of it by one tick, not at the bid.
+    assert after(1, "0.01293") == D("0.01293")
+    assert after(1, "0.01299") == D("0.01295")  # It left at once: back to where it was.
+    # It stays: after a while the waiting goes on from here, still not at the bid.
+    assert {after(1, "0.01293") for _ in range(12)} == {D("0.01293")}
+    assert after(20, "0.01293") == D("0.01292")
+    # A rising market takes the price along, buyers at the present price hold it.
+    assert after(1, "0.01310") == D("0.01309")
+    p.t.acc.gross_maker_filled_base += 20000
+    assert after(29, "0.01310") == D("0.01309")
+    # Down to the bid in the end, never below the floor.
+    assert [after(31, "0.01310") for _ in range(25)][-1] == bid
+    assert after(1, "0.01310", floor=D("0.01301")) == D("0.01301")
+
+
+def test_lowest_price_is_the_basis_limit_of_the_shared_module():
+    perp = Pricing.book(("0.01295", "1000000"), bids=(("0.01294", "1"),))
+    p = Pricing()
+    lowest = p.chaser.lowest_price(p.t, p.book(("0.013", "1")), perp)
+    assert lowest == compute_basis_limit_price(
+        taker_book=perp, maker_side=OrderSide.SELL, min_acceptable_basis_bps=D(-5),
+        tick_size=D("0.00001"), post_only=False)
+    assert compute_effective_basis_bps(buy_leg_price=D("0.01295"), sell_leg_price=lowest) >= -5
+    # It counts the depth that hedging everything the best bid takes would use.
+    thin = Pricing.book(("0.01295", "450000"), ("0.01315", "450000"), bids=(("0.01294", "1"),))
+    assert p.chaser.lowest_price(p.t, p.book(("0.013", "1")), thin) == D("0.01305")
+    # Only what is visible, and the global limit when that is stricter.
+    p.chaser.engine.risk.lowest_entry_price = lambda perp_price: perp_price * 2
+    visible = Pricing.book(("0.01295", "10"), bids=(("0.01294", "1"),))
+    assert p.chaser.lowest_price(p.t, p.book(("0.013", "1")), visible) == D("0.02590")
+
+
+def test_rules_are_those_of_the_real_closing_tasks():
+    config = limit_chase.QUOTING
+    assert (config.pricing_mode, config.post_only) == (PricingMode.INSIDE_SPREAD, True)
+    assert (config.min_requote_interval_ms, config.requote_tolerance_bps) == (400, D("1.5"))
+    assert (config.min_anchor_notional_usdt, config.chase_immediately_on_undercut) == (25, True)
 
 
 def test_every_task_has_its_own_valid_tag():
@@ -293,19 +448,18 @@ async def test_first_order_is_market_and_the_rest_is_locked_then_sold_by_limit(t
     engine, t = await start(tmp_path, gw)
     try:
         await until(lambda: gw.batches)
-        assert [kind for kind, _, _ in gw.tried] == [OrderType.MARKET] + [OrderType.LIMIT] * 6
-        # The whole rest in one request, in coins, at the best ask and not at the bid.
-        assert gw.batches == [[D(q) for q in ("14.9", "7.4", "3.7", "1.8", "0.9", "1.2")]]
-        price = D("100.3")
-        assert {p for _, _, p in gw.tried[1:]} == {price} and len(gw.live) == 6
+        assert [kind for kind, _, _ in gw.tried] == [OrderType.MARKET] + [OrderType.LIMIT] * 9
+        # The whole rest in one request, in coins. The first a tick before the best ask.
+        assert gw.batches == [[D(q) for q in (["4.9"] * 5 + ["2.4", "1.2", "0.6", "1.1"])]]
+        price = D("100.29")
+        assert min(p for _, _, p in gw.tried[1:]) == gw.tried[1][2] == price
         shown = t.snapshot()
-        assert shown["limit_follow"] and shown["resting_orders"] == 6
-        assert D(shown["resting_base"]) == D("29.9") and shown["next_batch_usdt"] == "0"
+        assert shown["limit_follow"] and shown["resting_orders"] == 9
+        assert D(shown["resting_base"]) == D("29.8") and shown["next_batch_usdt"] == "0"
         await until(lambda: gw.countdown == {chase_tag(t.task_id): 30})
         # The price comes down step by step; nothing is cancelled for it.
-        await until(lambda: len(gw.amends) >= 2)
-        prices = [p for _, p in gw.amends]
-        assert prices == sorted(prices, reverse=True) and prices[0] < price and not gw.cancels
+        await until(lambda: front(gw) < price - D("0.05"))
+        assert not gw.cancels
         await gw.buy("5")
         await until(lambda: gw.perp >= 10)  # Hedged while the rest still waits.
         assert t.status == "waiting_sale" and t.resting
@@ -317,12 +471,12 @@ async def test_first_order_is_market_and_the_rest_is_locked_then_sold_by_limit(t
         assert shown["resting_orders"] == 0 and shown["resting_price"] is None
         # What happened can be read later, in the log and on the page.
         note = shown["limit_note"]
-        assert "限价单卖出 29.9 / 锁定 29.9 SOL" in note and "已撤回" not in note
+        assert "限价单卖出 29.8 / 锁定 29.8 SOL" in note and "已撤回" not in note
         assert "比首笔市价 +" in note and "对冲均价 99.5，基差 +" in note and "底线 -50" in note
         text = "\n".join(line for line in lines if "mstest123456" in line)
-        assert "locked 29.9 SOL at 100.3 with 6 of 6 orders" in text
+        assert "locked 29.8 SOL from 100.29 up with 9 of 9 orders" in text
         assert "ms after the first order was accepted" in text
-        assert "price 100.3 -> " in text and f"limit orders done: {note}" in text
+        assert "price 100.29 -> " in text and f"limit orders done: {note}" in text
     finally:
         logger.remove(sink)
         await engine.shutdown()
@@ -340,15 +494,17 @@ async def test_a_small_pool_is_taken_in_one_request_and_more_is_locked_while_wai
     try:
         await until(lambda: t.status == "waiting_inventory")
         # 12 are left after the first 5: what fits is taken, the rest is refused.
-        assert gw.batches[0] == [None, D("7.4"), D("3.7"), None, D("0.9"), None]
-        assert D(t.snapshot()["resting_base"]) == 12 and gw.pool == 0
+        taken = [D(q) for q in ("4.9", "4.9", "1.2", "0.6")]
+        assert gw.batches[0] == [*taken[:2], *[None] * 4, *taken[2:], None]
+        assert D(t.snapshot()["resting_base"]) == sum(taken) and gw.pool < D("0.6")
+        assert front(gw) == t.chase_price
         # The next release is caught while the first orders still wait for buyers.
         held = set(gw.live)
         gw.pool += 100
         await until(lambda: len(gw.live) > len(held) and t.status == "waiting_sale")
         assert held <= set(gw.live) and all(k == OrderType.LIMIT for k, _, _ in gw.tried[1:])
         assert abs(t.progress_notional - 3500) < D("0.01") and engine._unlocked(t) < D("0.01")
-        await until(lambda: len({s.price for s in gw.live.values()}) == 1)
+        await until(lambda: front(gw) == t.chase_price)
         await gw.buy(100)
         await asyncio.wait_for(t.runner, 8)
         assert t.status == "completed" and flat(gw), t.snapshot()
@@ -366,7 +522,7 @@ async def test_target_counts_locked_coins_not_the_later_price(tmp_path, ask):
         await until(lambda: t.resting and gw.perp >= 5)
         gw.ask, gw.bid, gw.perp_ask = D(ask), D(ask) - 1, D(ask) + (0 if D(ask) > 100 else -1)
         await until(lambda: t.chase_price is not None and abs(t.chase_price - D(ask)) < 1)
-        await until(lambda: all(s.price == t.chase_price for s in gw.live.values()))
+        await until(lambda: front(gw) == t.chase_price)
         await gw.buy(100)
         await asyncio.wait_for(t.runner, 8)
         shown = t.snapshot()
@@ -391,6 +547,65 @@ async def test_price_rises_with_the_perpetual_before_the_basis_gets_too_bad(tmp_
         await until(lambda: flat(gw))
         sold = [f.fill_price for cid in gw.live for f in gw.fills[cid]]
         assert sold and min(sold) >= D(101) * D("0.9995")
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_buyers_see_one_slice_at_a_time(tmp_path, monkeypatch):
+    for name in ("CROSS_SEC", "MIN_STEP_SEC", "MAX_STEP_SEC"):
+        monkeypatch.setattr(limit_chase, name, 60)
+    gw = Exchange(buyers=False)
+    engine, t = await start(tmp_path, gw)
+    try:
+        await until(lambda: len(gw.live) == 9 and gw.perp >= 5)
+        price, step = D("100.29"), D("0.11")
+        level = lambda n: sum(  # noqa: E731
+            s.remaining_qty_base for s in gw.live.values() if s.price == price + step * n)
+        # From the first moment on, each slice one step behind the one before.
+        assert [level(n) for n in range(5)] == [D("4.9")] * 5
+        sent = [p for kind, _, p in gw.tried if kind == OrderType.LIMIT]
+        assert sent == [price + step * n for n in range(9)]
+        await until(lambda: len({s.price for s in gw.live.values()}) == 7)  # The small ones meet.
+        # Half of it sold: the second one joins, the others move up.
+        await gw.buy(3)
+        await until(lambda: level(0) == D("6.8") and level(1) == D("4.9"), 1)
+        # A large buyer gets the next ones too, at their higher prices.
+        await gw.buy(10)
+        await until(lambda: flat(gw) and front(gw) == price and level(0) >= D("2.5"), 1)
+        assert not gw.cancels and max(f.fill_price for x in gw.fills.values() for f in x) > price
+        for _ in range(12):
+            await gw.buy(5)
+            await asyncio.sleep(.05)
+        await asyncio.wait_for(t.runner, 8)
+        assert t.status == "completed" and flat(gw) and not gw.cancels, t.snapshot()
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_price_follows_real_orders_both_ways_and_no_small_ones(tmp_path, monkeypatch):
+    for name in ("CROSS_SEC", "MIN_STEP_SEC", "MAX_STEP_SEC"):
+        monkeypatch.setattr(limit_chase, name, 60)  # Only the market moves the price here.
+    gw = Exchange(buyers=False)
+    engine, t = await start(tmp_path, gw)
+    try:
+        await until(lambda: t.resting and gw.perp >= 5)
+        gw.front = {D(100): D("0.2")}  # 20 USDT.
+        await asyncio.sleep(.3)
+        assert front(gw) == t.chase_price == D("100.29")
+        gw.front = {D(100): D(5)}
+        await until(lambda: front(gw) == D("99.99"), 1)
+        gw.front = {}
+        await until(lambda: front(gw) == D("100.29"), 1)
+        # A jump of the spot market alone never costs the quota.
+        gw.ask, gw.bid = D(120), D("99.9")
+        await until(lambda: front(gw) == D("105.30"), 1)
+        await asyncio.sleep(.2)
+        assert t.resting and not gw.cancels and t.chase_price == D("105.30")
+        # The minimum basis needing as much does: the approval was for a lower price.
+        gw.perp_ask = D(120)
+        await until(lambda: "底线价比锁定时高出 5%" in t.limit_note)
     finally:
         await engine.shutdown()
 
@@ -425,7 +640,7 @@ async def test_switch_is_off_by_default_and_survives_storage_and_editing(tmp_pat
 @pytest.mark.parametrize("total", [60, 100, 333, 3000, 5500, 20000])
 def test_ladder_takes_whatever_a_pool_holds(total):
     sizes = ladder(D(total), D(50))
-    assert sum(sizes) == total and sizes[-1] < 100 and len(sizes) <= 10
+    assert sum(sizes) == total and sizes[-1] < 100 and len(sizes) <= 20
     assert all(a >= b - 1 for a, b in zip(sizes, sizes[1:], strict=False))
     for pool in range(0, total + 200, 7):
         left = D(pool)
@@ -435,10 +650,12 @@ def test_ladder_takes_whatever_a_pool_holds(total):
 
 
 def test_ladder_respects_the_largest_order():
-    assert ladder(D(3000), D(50), D(1000))[:3] == [1000, 1000, 500]
+    assert ladder(D(3000), D(50)) == [500] * 5 + [250, 125, 62, 63]
+    assert ladder(D(3000), D(50), D(400))[:7] == [400] * 6 + [300]
     assert ladder(D(90), D(50)) == [90]
+    assert max(ladder(D(20000), D(50))) == 1429  # Larger slices, still one request.
     huge = ladder(D(10**6), D(50), D(1000))
-    assert huge == [1000] * 10  # The next request takes the rest.
+    assert huge == [1000] * 20  # The next request takes the rest.
 
 
 @pytest.mark.asyncio
@@ -506,11 +723,11 @@ async def test_an_empty_pool_is_tried_with_all_sizes_a_few_times_then_with_one(t
     engine, t = await start(tmp_path, gw)
     try:
         await until(lambda: len(gw.batches) >= 8)
-        assert [len(b) for b in gw.batches[:8]] == [6] * 5 + [1] * 3 and t.misses >= 8
+        assert [len(b) for b in gw.batches[:8]] == [9] * 5 + [1] * 3 and t.misses >= 8
         assert not t.resting and t.status in {"waiting_inventory", "running"}
         gw.pool = D(1000)  # One hit, and the rest follows at once.
         await until(lambda: engine._unlocked(t) < 1 and t.status == "waiting_sale")
-        assert [len(b) for b in gw.batches if b[0]] == [1, 6] and t.misses == 0
+        assert [len(b) for b in gw.batches if b[0]] == [1, 8] and t.misses == 0
     finally:
         await engine.shutdown()
 
@@ -521,7 +738,7 @@ async def test_another_refusal_keeps_the_accepted_orders_and_names_the_reason(tm
     place = gw.place_order
 
     async def margin(req, **kwargs):
-        if req.order_type == OrderType.LIMIT and req.qty_base > 5:
+        if req.order_type == OrderType.LIMIT and req.qty_base > 3:
             raise GatewayError("OKX API error [51008]: Insufficient available margin", code="51008")
         return await place(req, **kwargs)
 
@@ -579,7 +796,7 @@ async def test_pause_returns_the_quota_and_keeps_what_was_sold_hedged(tmp_path, 
         assert t.status == {"pause": "paused", "stop": "stopped"}[action] and not t.pending
         assert not gw.live and flat(gw) and gw.pool == 1000 + gw.spot and gw.perp > 7
         assert not t.unaudited and not engine.reconcile_blocked
-        assert "限价单卖出 3 / 锁定 29.9 SOL" in t.limit_note and "任务已暂停或停止" in t.limit_note
+        assert "限价单卖出 3 / 锁定 29.8 SOL" in t.limit_note and "任务已暂停或停止" in t.limit_note
         if action == "pause":
             # The cancelled rest counts as open again: market first, then limit.
             assert t.can_edit_parameters
@@ -721,7 +938,7 @@ async def test_lost_reply_is_resolved_by_the_original_id(tmp_path):
         gw.lose_reply = True
         await until(lambda: t.resting and t.status == "waiting_sale")
         gw.lose_reply = False
-        assert len(gw.live) == 6 and len(gw.batches) == 1
+        assert len(gw.live) == 9 and len(gw.batches) == 1
         await gw.buy(100)
         await asyncio.wait_for(t.runner, 5)
         assert t.status == "completed" and flat(gw)

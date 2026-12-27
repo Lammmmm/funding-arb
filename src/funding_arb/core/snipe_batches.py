@@ -1,28 +1,31 @@
 """Quote-currency budgets shared by market-snipe execution and read-only planning."""
 
 from dataclasses import dataclass
-from decimal import ROUND_DOWN, Decimal
+from decimal import ROUND_DOWN, ROUND_UP, Decimal
 
 from funding_arb.core.precision import truncate_to_step
 
 ZERO = Decimal("0")
 INITIAL_BATCH = Decimal("500")
-LADDER_ORDERS = 10
+# OKX takes 20 orders per request. Up to 14 full slices leave enough for the halves after them.
+LADDER_ORDERS, FULL_SLICES = 20, 14
 
 
 def ladder(total: Decimal, smallest: Decimal, cap: Decimal | None = None) -> list[Decimal]:
-    """Split into halves of halves, largest first, for one request.
+    """Split into slices of 500 USDT and halves of the last one, for one request.
 
     The exchange takes the orders in turn. Whatever the pool holds, those that fit add up
     to all of it but less than the smallest one, so no second try is needed to find out.
+    Slices, because only one of them is offered to buyers at a time (see ``limit_chase``).
     """
+    size = max(INITIAL_BATCH, (total / FULL_SLICES).to_integral_value(rounding=ROUND_UP))
+    cap = size if cap is None else min(cap, size)
     sizes: list[Decimal] = []
     left = total
     while len(sizes) < LADDER_ORDERS - 1 and left >= smallest * 2:
-        size = (left / 2).to_integral_value(rounding=ROUND_DOWN)
-        sizes.append(size if cap is None else min(size, cap))
+        sizes.append(min(cap, (left / 2).to_integral_value(rounding=ROUND_DOWN)))
         left -= sizes[-1]
-    sizes.append(left if cap is None else min(left, cap))
+    sizes.append(min(left, cap))
     return sizes
 
 

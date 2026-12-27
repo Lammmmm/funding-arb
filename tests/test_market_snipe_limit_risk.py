@@ -69,8 +69,9 @@ async def test_reservation_covers_what_rests_until_everything_is_done(tmp_path, 
     gw.pool = D(20)  # 5 sold at market, then most of the remaining 15 fit.
     try:
         await engine.control(t.task_id, "start")
-        await until(lambda: t.resting and t.status == "waiting_inventory", 6)
-        assert flat(gw) and reserved() >= t.spot_notional + t.resting_notional - 1
+        # The first hedge may still be on its way when the rest is already locked.
+        await until(lambda: t.resting and t.status == "waiting_inventory" and flat(gw), 6)
+        assert reserved() >= t.spot_notional + t.resting_notional - 1
         covered = lambda: reserved() >= t.spot_notional + t.resting_notional - 1  # noqa: E731
         # Its account sample is renewed while the order rests, and knows it as its own.
         before = len(own_orders)

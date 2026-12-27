@@ -337,9 +337,12 @@ class MarketTask:
         self.chase_wake = asyncio.Event()
         self.cancel_lock = asyncio.Lock()
         self.chase_price: Decimal | None = None
-        self.chase_prices: deque[tuple[Decimal, float]] = deque(maxlen=8)
+        self.chase_moved_ms = 0
+        self.chase_top, self.chase_top_at = ZERO, 0.0  # The market price it gives way from.
+        self.chase_given = ZERO  # How far below that it sells by now, and since when.
         self.chase_since = 0.0
         self.chase_sold = ZERO
+        self.chase_shown: deque[tuple[float, dict[Decimal, Decimal]]] = deque()
         self.chase_stop = ""
         self.protected_at = 0.0
 
@@ -1931,20 +1934,21 @@ class MarketSnipeEngine:
             raise GatewayError(str(exc), code="LOCAL_SUBMISSION_ABORT") from exc
 
     async def _submit_limits(self, t, rungs, price):
-        """Take quota with resting sales, all in one request.
+        """Take quota with resting sales, all in one request, the first one at ``price``.
 
         Returns once the exchange has answered. Raises the refusal if there was any, also
         when some of the orders were accepted: the pool is empty then, or something else
         forbids more, and the caller treats both the same way as without a success.
         """
         orders = []
-        for qty, budget in rungs:
+        prices = self.chaser.lock_prices(t, price, len(rungs))
+        for (qty, budget), at in zip(rungs, prices, strict=True):
             o = MarketOrder(t.task_id, OrderRequest(
                 self._client_id(t, "s"), VenueId.OKX, t.spot_symbol, InstrumentType.MARGIN,
-                OrderSide.SELL, OrderType.LIMIT, qty, price, margin_mode=MarginMode.CROSS,
+                OrderSide.SELL, OrderType.LIMIT, qty, at, margin_mode=MarginMode.CROSS,
                 auto_borrow_repay=True, tag=chase_tag(t.task_id),
             ), budget)
-            o.limit_price = price
+            o.limit_price = at
             t.track_order(o)
             orders.append(o)
         await self._persist_intent(t, *orders)
@@ -1979,13 +1983,14 @@ class MarketSnipeEngine:
         held = [o for o in orders if o.state is not None]
         if held:
             t.misses = 0
-            self.chaser.accepted(t, held, refused=len(refusals))
+            self.chaser.accepted(t, held, price, refused=len(refusals))
         elif any(inventory_exhausted(refusal) for refusal in refusals):
             t.misses += 1
             if t.misses == 1:
                 logger.info("Market snipe {} found the pool empty, no room for any order of {} U",
                             t.task_id, "/".join(f"{o.budget:.0f}" for o in orders))
-        await self._recover_limits(t, [o for o in orders if o.pending and o.state is None])
+        await self._recover_limits(
+            t, [o for o in orders if o.pending and o.state is None], price)
         if held and all(o.state.status.is_terminal and o.state.status != OrderStatus.FILLED
                         for o in held):
             await self._wait(t, 1000)  # The exchange cancelled them at once. Do not race it.
@@ -1993,7 +1998,7 @@ class MarketSnipeEngine:
         for refusal in sorted(refusals, key=inventory_exhausted):
             raise refusal
 
-    async def _recover_limits(self, t, missing):
+    async def _recover_limits(self, t, missing, price):
         """The reply was lost. The private stream or a query knows which orders exist."""
         deadline = time.monotonic_ns() + self.confirmation_timeout_ms * 1_000_000
         while missing:
@@ -2001,7 +2006,7 @@ class MarketSnipeEngine:
             if found := [o for o in missing if o.state is not None]:
                 for o in found:
                     o.error = ""
-                self.chaser.accepted(t, found)
+                self.chaser.accepted(t, found, price)
             missing = [o for o in missing if o.pending and o.state is None]
             if missing:
                 if time.monotonic_ns() > deadline:
@@ -2636,16 +2641,18 @@ class MarketSnipeEngine:
         amounts = [min(budget, cap or budget)]
         if t.misses < LADDER_MISSES:
             amounts = ladder(budget, smallest, cap)
-        rungs, coins = [], sum(amounts) / price
-        for number, amount in enumerate(amounts, 1):
-            # The last order also takes the coins that rounding left over.
-            wanted = min(coins, (cap or budget) / price) if number == len(amounts) else amount / price
+        rungs, left = [], sum(amounts)
+        for number, (amount, at) in enumerate(
+            zip(amounts, self.chaser.lock_prices(t, price, len(amounts)), strict=True), 1
+        ):
+            # The last order also takes what rounding left over.
+            wanted = min(left, cap or budget) if number == len(amounts) else amount
             _, qty = base_qty_to_exchange_size(
-                wanted, t.spot_meta, strict_min_check=False, ref_price=price)
-            coins -= qty
+                wanted / at, t.spot_meta, strict_min_check=False, ref_price=at)
+            left -= qty * at
             _, hedge = base_qty_to_exchange_size(
-                qty, t.perp_meta, strict_min_check=False, ref_price=price)
-            if min(qty, hedge) > ZERO and qty * price >= max(
+                qty, t.perp_meta, strict_min_check=False, ref_price=at)
+            if min(qty, hedge) > ZERO and qty * at >= max(
                 t.spot_meta.min_notional, t.perp_meta.min_notional
             ):
                 rungs.append((qty, amount))
