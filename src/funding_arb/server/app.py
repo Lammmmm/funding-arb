@@ -100,6 +100,7 @@ from funding_arb.server.risk_monitor import AccountRiskMonitor
 from funding_arb.server.closed_positions import ClosedPositionService
 from funding_arb.server.daily_brief import build_daily_brief, run_daily_brief
 from funding_arb.server.funding_push import run_funding_push
+from funding_arb.server.snipe_push import run_snipe_push
 from funding_arb.server.drift_flattener import DriftFlattener
 from funding_arb.server.reporting import collect_daily_report
 from funding_arb.server.scan_margin import PlanLimits
@@ -989,6 +990,25 @@ def create_app(
                     load_last=_last_funding,
                     save_last=_save_funding,
                 ), name="funding-push"))
+        if (
+            okx_runtime is not None
+            and okx_runtime.market_snipe is not None
+            and not okx_runtime.simulated
+            and okx_runtime.portfolio._has_credentials()
+            and effective_notifier.configured
+        ):
+            async def _load_caught() -> dict[str, list[str]] | None:
+                return await okx_runtime.store.load_global_risk_config(config_key="snipe_push")
+
+            async def _save_caught(reported: dict[str, list[str]]) -> None:
+                await okx_runtime.store.save_global_risk_config(reported, config_key="snipe_push")
+
+            monitors.append(asyncio.create_task(run_snipe_push(
+                push=effective_notifier,
+                tasks=okx_runtime.market_snipe.tasks.values,
+                load_reported=_load_caught,
+                save_reported=_save_caught,
+            ), name="snipe-push"))
         if spot_borrow_queue is not None:
             monitors.append(asyncio.create_task(spot_borrow_queue.run(), name="spot-borrow"))
         app_instance.state.runtimes = runtimes

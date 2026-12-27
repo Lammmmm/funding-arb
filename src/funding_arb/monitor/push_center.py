@@ -2,8 +2,8 @@
 
 Rule: push on *account state that needs the owner*, never on task events.
 Everything a task does (start, stop, progress, retry, completion) stays in the log.
-What reaches the phone: an unresolved incident, the daily brief, and the income of each
-funding settlement, which the owner asked for.
+What reaches the phone: an unresolved incident, the daily brief, and two things the owner
+asked for: the income of each funding settlement and each release the coin sniper caught.
 """
 
 from collections.abc import Callable
