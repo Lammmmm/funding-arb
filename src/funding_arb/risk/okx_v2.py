@@ -17,6 +17,9 @@ from funding_arb.risk.v2 import ONE, ZERO, Coin, Frame, Tier
 D = Decimal
 RULE_TTL_MS = 20000
 MARKET_SNIPE_RULE_TTL_MS = 120000
+# Renew in the background from this age. Reading all tiers and fees again takes about
+# ten seconds at their low quotas, too long for a sample that entries depend on.
+MARKET_SNIPE_RULE_REFRESH_MS = 60000
 _RULE_CACHES: dict[tuple[str, bool, str], dict] = {}
 
 
@@ -286,7 +289,8 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         key = (path, tuple(sorted(params.items())))
         entry = cache.get(key)
         monotonic_ms = time.monotonic_ns() // 1_000_000
-        if entry is not None and 0 <= monotonic_ms - entry[0] < rule_ttl_ms:
+        valid = entry is not None and 0 <= monotonic_ms - entry[0] < rule_ttl_ms
+        if valid and not (market_snipe and monotonic_ms - entry[0] >= MARKET_SNIPE_RULE_REFRESH_MS):
             return own(entry[1])
         pending_key = ("pending", asyncio.get_running_loop(), key)
         job = cache.get(pending_key)
@@ -305,6 +309,8 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
             cache[pending_key] = job
             # Observe errors even if every caller was cancelled while the shared GET ran.
             job.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        if valid:
+            return own(entry[1])  # Its own age limit still applies; the renewal replaces it.
         return own(await asyncio.shield(job))
 
     async def one(path, **params):

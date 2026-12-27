@@ -289,3 +289,74 @@ async def test_reading_the_account_never_copies_or_changes_the_shared_catalogs()
     for path, rows in plain.items():
         assert cached[path.removeprefix("/api/v5/")] == rows
     await gw.close()
+
+
+@pytest.mark.asyncio
+async def test_rules_are_renewed_before_they_expire_without_making_a_sample_wait():
+    """2026-12-27 11:50:05: every 120 s all rules expired together and both coins stopped."""
+    from test_market_snipe_probe_io import sample_gateway
+
+    from funding_arb.core.enums import ArbDirection
+    from funding_arb.risk.okx_v2 import MARKET_SNIPE_RULE_REFRESH_MS, _rule_cache, read_frame
+
+    gw, _ = sample_gateway()
+    get, release, calls, broken = gw.http.get, asyncio.Event(), [], []
+
+    async def slow_rules(path, params=None, **kwargs):
+        if path.endswith(("public/position-tiers", "account/trade-fee")):
+            calls.append(path)
+            await release.wait()
+            if broken:
+                raise RuntimeError("rules unavailable")
+        return await get(path, params=params, **kwargs)
+
+    async def sample():
+        async with asyncio.timeout(2):
+            return await read_frame(gw, "SOL", ArbDirection.NEGATIVE, D("20"), market_snipe=True)
+
+    def age(ms):
+        for key, (stamp, rows) in [(k, v) for k, v in cache.items() if k[0] != "pending"]:
+            cache[key] = stamp - ms, rows
+
+    def stamps():
+        return {k: v[0] for k, v in cache.items() if k[0] == "public/position-tiers"}
+
+    async def settle():
+        jobs = [v for k, v in cache.items() if k[0] == "pending"]
+        await asyncio.gather(*jobs, return_exceptions=True)
+
+    gw.http.get = slow_rules
+    try:
+        cache = _rule_cache(gw)
+        release.set()
+        await sample()
+        first = len(calls)
+        await sample()
+        assert first and len(calls) == first  # still young: nothing is read again
+
+        release.clear()
+        age(MARKET_SNIPE_RULE_REFRESH_MS + 1)
+        aged = stamps()
+        await sample()  # served at once although OKX has not answered
+        await sample()  # and a second sample does not ask twice
+        await asyncio.sleep(0)
+        assert len(calls) == 2 * first and stamps() == aged
+
+        broken.append(True)  # a failed renewal keeps the still valid rules
+        release.set()
+        await settle()
+        assert stamps() == aged
+        broken.clear()
+        await sample()
+        await settle()
+        assert all(stamps()[k] > aged[k] for k in aged)
+
+        # Past the unchanged limit a sample must wait for new rules.
+        release.clear()
+        age(120_001)
+        with pytest.raises(TimeoutError):
+            await sample()
+    finally:
+        release.set()
+        await settle()
+        await gw.close()
