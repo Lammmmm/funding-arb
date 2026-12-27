@@ -495,6 +495,10 @@ class MarketSnipeRisk:
             # TimeoutError after this coroutine unwinds. Preserve shutdowns.
             t.account_read_cancelled = True
             raise
+        except StaleMarketDataError as exc:
+            # The account moved or aged while being read. Nothing was approved
+            # from this sample, so discard it and collect a new one.
+            raise AccountSamplePending(f"{exc}，本批尚未发送") from exc
         except (TimeoutError, NetworkTransientError, RateLimitError) as exc:
             raise AccountSamplePending(
                 f"V2 账户资料采集暂不可用（{type(exc).__name__}），本批尚未发送"
@@ -542,7 +546,7 @@ class MarketSnipeRisk:
                     for other in self._tasks.values()
                 ):
                     if now_ms() > deadline:
-                        raise AdmissionDenied("其他任务原订单或对冲尚未终结，启动采样等待超时")
+                        raise StaleMarketDataError("其他任务原订单或对冲尚未终结，启动采样等待超时")
                     await asyncio.sleep(0.02)
                 for _ in range(2):
                     rev, released = self._ledger_watermark()
@@ -558,7 +562,7 @@ class MarketSnipeRisk:
                     if self.ledger is None or released == self._ledger_watermark()[1]:
                         return frame
                     self._frames.pop(t.task_id, None)
-                raise AdmissionDenied("采样期间其他任务释放预占，请重新评估")
+                raise StaleMarketDataError("采样期间其他任务释放预占")
             finally:
                 self._sampling_owner = None
 
@@ -607,16 +611,16 @@ class MarketSnipeRisk:
                         time.monotonic_ns() - sample_started_ns
                     ) // 1_000_000
         if version != t.activity_version:
-            raise AdmissionDenied("采样期间本任务成交已变化，暂停等待重新评估")
+            raise StaleMarketDataError("采样期间本任务成交已变化")
         if self.close_provider:
             self._check_close(t, closes)
             f = replace(f, close_activity=closes)
         self._check_funding(f, now_ms())
         if not 0 <= now_ms() - f.ts_ms <= 20000:
             elapsed_ms = (time.monotonic_ns() - sample_started_ns) // 1_000_000
-            raise AdmissionDenied(
+            raise StaleMarketDataError(
                 f"V2 账户资料快照已过期或时间异常（交易所数据年龄{now_ms() - f.ts_ms}ms，"
-                f"本次采样耗时{elapsed_ms}ms），未发送订单"
+                f"本次采样耗时{elapsed_ms}ms）"
             )
         self._invalidated.discard(t.task_id)
         self._frames[t.task_id] = (f, usd, committed, now_ms(), pre_rev)

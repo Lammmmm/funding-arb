@@ -126,6 +126,13 @@ class AccountSamplePending(FundingArbError):
     """Transient failure confined to reading the pre-entry account snapshot."""
 
 
+class ExchangeRetryPending(GatewayError):
+    """A temporary API failure with proof that no entry order was accepted."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="LOCAL_EXCHANGE_WAIT", retryable=True)
+
+
 class AccountFrameInvalidated(GatewayError):
     """A known local pre-send rejection after a settled reservation changed the account."""
 

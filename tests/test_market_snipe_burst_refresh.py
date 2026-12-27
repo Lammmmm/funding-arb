@@ -113,6 +113,16 @@ async def test_sibling_release_during_admission(tmp_path, monkeypatch, stage):
     gw.place_order = post
     try:
         await engine.control(t.task_id, "start")
+        if stage == "persistent":
+            # Immediate rechecks stay bounded, then the task backs off with
+            # nothing sent or reserved. It keeps running until told to pause.
+            async with asyncio.timeout(5):
+                while t.status != "waiting_account":
+                    await asyncio.sleep(0.005)
+            assert t.control == "run" and t.next_retry_ts_ms - now_ms() > 500
+            assert len(invalidations) == 3 and "连续失效" in t.error
+            assert risk.ledger.other_reserved_usd() == 0
+            await engine.control(t.task_id, "pause")
         await asyncio.wait_for(t.runner, 5)
         assert invalidations
         if stage in {"claim", "before_wire", "external"}:
@@ -124,7 +134,7 @@ async def test_sibling_release_during_admission(tmp_path, monkeypatch, stage):
             assert t.status == "paused", t.error
             assert not gw.requests and t.attempts == 0
             if stage == "persistent":
-                assert 1 < len(invalidations) <= 3
+                assert len(invalidations) == 3
         assert not t.pending and gw.spot + gw.perp == 0
         assert risk.ledger.other_reserved_usd() == 0
     finally:

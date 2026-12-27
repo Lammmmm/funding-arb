@@ -37,8 +37,11 @@ from funding_arb.core.enums import (
 from funding_arb.core.exceptions import (
     AccountFrameInvalidated,
     AccountSamplePending,
+    ExchangeRetryPending,
     FundingRefreshPending,
     GatewayError,
+    NetworkTransientError,
+    RateLimitError,
     ReconciliationPendingError,
     StaleMarketDataError,
 )
@@ -63,7 +66,7 @@ MAX_CONCURRENT_MARKET_TASKS = 20
 PREPARE_TIMEOUT_SEC = 30
 _UNSENT_LOCAL_ABORT_CODES = frozenset(
     {"LOCAL_DEPTH_WAIT", "LOCAL_BASIS_WAIT", "LOCAL_RECONCILIATION_WAIT", "LOCAL_SUBMISSION_ABORT",
-     "LOCAL_FRAME_INVALIDATED", "LOCAL_FUNDING_WAIT"}
+     "LOCAL_FRAME_INVALIDATED", "LOCAL_FUNDING_WAIT", "LOCAL_EXCHANGE_WAIT"}
 )
 
 
@@ -726,7 +729,7 @@ class MarketSnipeEngine:
                         for o in reversed(entries)
                         if not (o.rejected and o.error_code in {
                             "LOCAL_DEPTH_WAIT", "LOCAL_BASIS_WAIT", "LOCAL_FRAME_INVALIDATED",
-                            "LOCAL_FUNDING_WAIT", "LOCAL_RECONCILIATION_WAIT",
+                            "LOCAL_FUNDING_WAIT", "LOCAL_RECONCILIATION_WAIT", "LOCAL_EXCHANGE_WAIT",
                         })
                     ),
                     None,
@@ -1488,7 +1491,12 @@ class MarketSnipeEngine:
                         raise InsufficientDepth("近期深盘口已失效，等待新鲜行情后重新获取")
             if cached is not None:
                 return cached
-            result = await t.gw.get_orderbook(symbol, kind, depth=requested_depth or 20)
+            try:
+                result = await t.gw.get_orderbook(symbol, kind, depth=requested_depth or 20)
+            except (TimeoutError, NetworkTransientError, RateLimitError) as exc:
+                raise ExchangeRetryPending(
+                    f"盘口读取暂不可用（{type(exc).__name__}），本批尚未发送"
+                ) from exc
             t.timings['book_rest_requests'] = int(t.timings.get('book_rest_requests', 0)) + 1
             previous = t.deep_books.get((symbol, kind))
             if previous is None or result.ts_ms >= previous.ts_ms:
@@ -1528,7 +1536,7 @@ class MarketSnipeEngine:
             # and immediately interlocks new entries if exposure already exists.
             raise InsufficientDepth("双腿盘口过期，等待新鲜行情后自动继续")
         if not spot.best_bid or not perp.best_ask:
-            raise ValueError("双腿盘口缺失")
+            raise InsufficientDepth("双腿盘口缺失，等待新鲜行情后自动继续")
         t.ref_price = max(spot.best_bid.price, perp.best_ask.price)
         return spot, perp
 
@@ -1775,7 +1783,11 @@ class MarketSnipeEngine:
                             and (worst_qty + abs(t.acc.confirmed_net_exposure_base)) * ref
                             > t.request.max_unhedged_usdt
                         ):
-                            raise ValueError("发送前盘口变化超出已批准数量或敞口，未发送订单")
+                            # The approval no longer covers this price. Size and
+                            # admit the batch again instead of stopping the task.
+                            raise StaleMarketDataError(
+                                "发送前盘口变化超出已批准数量或敞口，未发送订单，按最新盘口重新核算"
+                            )
                         try:
                             self._entry_depth(t, budget, sb, pb)
                         except InsufficientDepth:
@@ -1987,7 +1999,11 @@ class MarketSnipeEngine:
         # Only local rejections before wire_send may enter this path. No order is replayed.
         self._require_entry_enabled(t)
         if t.frame_retries >= 2:
-            raise ValueError("账户快照连续失效，已停止新增抢币") from exc
+            # Immediate rechecks keep losing the race. Back off, then take a
+            # fresh sample; the wait still pauses if an order is unsettled.
+            t.frame_retries = 0
+            await self._wait_for_data(t, AccountSamplePending(f"账户快照连续失效：{exc}"))
+            return
         t.frame_retries += 1
         t.set_phase("其他任务结清，重新采样并检查新批次")
         logger.info("Market snipe {} recheck {}/2: {}", t.task_id, t.frame_retries, exc)
@@ -2080,7 +2096,7 @@ class MarketSnipeEngine:
         await self._settle_and_release_before_wait(t)
         if t.control != "run" or t.hedge_failed:
             return
-        status = "waiting_funding"
+        status = "waiting_exchange" if isinstance(exc, ExchangeRetryPending) else "waiting_funding"
         if isinstance(exc, AccountSamplePending):
             if t.pending or t.acc.in_flight_hedge_qty_base or self._has_executable_unhedged(t):
                 raise ValueError("账户采样失败且原订单或对冲尚未结清，暂停新增抢币") from exc
@@ -2253,7 +2269,7 @@ class MarketSnipeEngine:
             self._require_entry_enabled(t)
             t.timings['admission_ms'] = (time.monotonic_ns() - admission_started_ns) // 1_000_000
             return qty, spot.best_bid.price
-        raise ValueError("连续盘口变化超出本批已批准数量，尚未发送订单，请核对后继续")
+        raise StaleMarketDataError("连续盘口变化超出本批已批准数量，尚未发送订单，按最新盘口重新核算")
 
     @staticmethod
     def _quote_rounding_tolerance(t):
@@ -2338,7 +2354,7 @@ class MarketSnipeEngine:
                 t.current_batch = budget
                 try:
                     admission = await self._admit_batch(t, budget)
-                except (AccountSamplePending, FundingRefreshPending) as exc:
+                except (AccountSamplePending, FundingRefreshPending, ExchangeRetryPending) as exc:
                     await self._wait_for_data(t, exc)
                     continue
                 except AccountFrameInvalidated as exc:
@@ -2381,7 +2397,7 @@ class MarketSnipeEngine:
                         await self._wait_depth(t, exc)
                     continue
                 except GatewayError as exc:
-                    if isinstance(exc, FundingRefreshPending):
+                    if isinstance(exc, (FundingRefreshPending, ExchangeRetryPending)):
                         if exc.outcome_unknown or t.last_wire_ns != previous_wire:
                             raise
                         t.attempts = max(0, t.attempts - 1)
@@ -2406,6 +2422,15 @@ class MarketSnipeEngine:
                             await self._wait_sampling(t)
                         else:
                             await self._wait_depth(t, exc)
+                        continue
+                    if isinstance(exc, (RateLimitError, NetworkTransientError)) and not exc.outcome_unknown:
+                        # Rejected by the rate limit, or never sent at all. An
+                        # ambiguous reply is outcome_unknown and still freezes.
+                        if t.last_wire_ns == previous_wire:
+                            t.attempts = max(0, t.attempts - 1)
+                        await self._wait_for_data(t, ExchangeRetryPending(
+                            f"下单接口暂不可用（{type(exc).__name__}），本笔未成交"
+                        ))
                         continue
                     if inventory_exhausted(exc):
                         t.next_batch = INITIAL_BATCH

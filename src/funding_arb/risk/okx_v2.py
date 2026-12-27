@@ -8,7 +8,7 @@ from dataclasses import replace
 from decimal import Decimal
 
 from funding_arb.core.enums import ArbDirection, InstrumentType
-from funding_arb.core.exceptions import FundingRefreshPending, RateLimitError
+from funding_arb.core.exceptions import FundingRefreshPending, RateLimitError, StaleMarketDataError
 from funding_arb.core.precision import exchange_size_to_base_qty, paired_order_increment
 from funding_arb.core.types import now_ms
 from funding_arb.gateways.okx.mapper import parse_okx_funding_snapshot, parse_okx_instrument_meta, parse_okx_order_state
@@ -361,7 +361,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
     if any(algo_pending):
         raise ValueError("存在未触发的算法委托，无法确认新增风险")
     if usd <= 0 or not 0 <= now_ms() - int(number(fx, "ts")) <= 20000:
-        raise ValueError("USDT/USD 价格无效或过期")
+        raise StaleMarketDataError("USDT/USD 价格无效或过期")
     details = {r["ccy"]: r for r in balance["details"]}
     usdt = details.get("USDT")
     if usdt is None or debt(usdt) != 0:
@@ -693,7 +693,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
     if cash_signature(balance) != cash_signature(end_balance) or position_signature(
         positions
     ) != position_signature(end_positions):
-        raise ValueError("采样期间现货余额、负债或持仓已变化")
+        raise StaleMarketDataError("采样期间现货余额、负债或持仓已变化")
     pending = [*pending, *end_orders]
     balance = end_balance
     end_u_time = int(number(balance, "uTime"))
