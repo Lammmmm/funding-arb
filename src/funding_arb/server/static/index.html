@@ -352,6 +352,7 @@
   <p>每批检查盘口、滑点和交易限额。对冲失败即暂停新增抢币，未知订单须核对后解除拦截。暂停或停止会确认已受理订单并完成可执行对冲，保留已建仓位。尾差低于最小可执行量且对账通过时，保留真实尾差并标记完成。</p>
   <p>过去的额度多在每小时 58、59 分放出，因此 57:58 到 59:30 自动加快到最快每 0.2 秒一次，多个任务同时运行时按任务数放慢。其余时间按任务设置的间隔。</p>
   <p>资金费减去借币利息后低于“最低净 APR”时先不借币，费率恢复后自动继续。默认 0，即不做亏损的单；已有任务也按 0 执行。</p>
+  <p>勾选“首笔成交后改用限价单”后，第一笔 500 U 仍用市价抢，成交后立刻用限价单按币数锁住剩余额度，借不到就减半再试。价格从卖一开始，约一分钟降到买一，不会低于“最小准入基差”，只改价、不撤单，每成交一点就市价对冲一点。净 APR 低于门槛、保证金率低于开仓底线、连续 10 秒读不到盘口、暂停或停止任务时，自动撤回没成交的部分并退还额度。服务断线时，OKX 约 30 秒后自动撤单。</p>
   <p>启停、进度和完成情况在本页查看，不再推送。费率和收益按最近一次账户采样估算。</p>
 </details>
 <form id="market-snipe-form" class="inline-filter-bar">
@@ -362,6 +363,7 @@
         <label title="按方向性可执行基差 (现货卖价VWAP - 永续买价VWAP)/永续买价VWAP * 10000 校验，默认 -5 最多容忍微亏 5 bps">最小准入基差（bps）<input name="min_acceptable_basis_bps" type="number" step="0.5" min="-500" max="500" value="-5" required /></label>
         <label title="收到的资金费年化减去借币利息年化，未扣手续费。低于这个数就先不借币，恢复后自动继续">最低净 APR（%）<input name="min_net_apr_pct" type="number" step="any" min="-1000" max="1000" value="0" required /></label>
         <label>未对冲敞口上限<input value="已禁用" disabled aria-label="本模块独立敞口上限已禁用" /></label>
+        <label class="filter-check" title="第一笔 500 U 市价抢，成交后用限价单一次锁住剩余额度，再慢慢降价卖出。成交更慢，滑点更小"><input name="limit_follow" type="checkbox" /><span>首笔成交后改用限价单</span></label>
         <div class="snipe-submit-row">
           <div id="market-snipe-basis-banner" class="entry-basis-banner hidden" aria-live="polite"></div>
           <button id="market-snipe-submit" class="btn btn-primary" type="submit">创建任务</button>
@@ -393,6 +395,7 @@
     <label>最大预估滑点（bps）<input name="max_slippage_bps" type="number" min="1" max="200" step="1" required /></label>
     <label>最小准入基差（bps）<input name="min_acceptable_basis_bps" type="number" min="-500" max="500" step="0.5" value="-5" required /></label>
     <label>最低净 APR（%，资金费减借币利息）<input name="min_net_apr_pct" type="number" min="-1000" max="1000" step="any" value="0" required /></label>
+    <label style="display:flex;flex-direction:row;align-items:center;gap:8px"><input name="limit_follow" type="checkbox" style="width:auto" /><span>首笔成交后改用限价单（先锁住额度，再慢慢降价卖出）</span></label>
     <p id="market-snipe-edit-status" role="status" class="panel-desc"></p>
     <p id="market-snipe-edit-error" role="alert" class="text-neg" hidden></p>
     <div class="row-actions"><button type="button" id="market-snipe-edit-cancel" class="btn btn-secondary">取消</button><button type="submit" class="btn btn-primary">暂停并保存参数</button></div>
@@ -1582,6 +1585,6 @@
       </div>
     </form>
   </dialog>
-  <script src="/static/app.js?v=snipe-yield-gate-1"></script>
+  <script src="/static/app.js?v=snipe-limit-follow-1"></script>
 </body>
 </html>

@@ -1,6 +1,7 @@
 """Spot-market inventory capture with an independent, fill-driven perpetual hedger.
 
-No transfer, manual borrow, maker, repricing or automatic position unwind is used.
+No transfer, manual borrow or automatic position unwind is used. With ``limit_follow`` the
+orders after the first market fill are limit orders, repriced by ``limit_chase``.
 Every order intent is durable before submission; an unknown outcome is reconciled
 by its original client ID and is never resubmitted under a new ID.
 """
@@ -52,6 +53,7 @@ from funding_arb.core.release_window import retry_delay_ms
 from funding_arb.core.snipe_batches import INITIAL_BATCH, BatchLimits
 from funding_arb.core.types import FillEvent, OrderBookSnapshot, OrderRequest, OrderState, PendingMarketHedge, now_ms
 from funding_arb.execution.accumulator import ExposureAccumulator
+from funding_arb.execution.limit_chase import LimitChaser, chase_tag
 from funding_arb.gateways.okx.order_evidence import verify_empty_entry
 from funding_arb.gateways.okx.http_client import priority_reads, request_timings
 from funding_arb.storage.market_snipe import MarketSnipeStore
@@ -67,6 +69,9 @@ ZERO = D("0")
 PROGRESS_ALERT_USDT = D("500")
 MAX_CONCURRENT_MARKET_TASKS = 20
 PREPARE_TIMEOUT_SEC = 30
+# With orders resting, a smaller unlocked rest waits until they have sold.
+MIN_LOCK_USDT = D("50")
+LOCK_RETRY_SEC = 30
 _UNSENT_LOCAL_ABORT_CODES = frozenset(
     {"LOCAL_DEPTH_WAIT", "LOCAL_BASIS_WAIT", "LOCAL_RECONCILIATION_WAIT", "LOCAL_SUBMISSION_ABORT",
      "LOCAL_FRAME_INVALIDATED", "LOCAL_FUNDING_WAIT", "LOCAL_EXCHANGE_WAIT"}
@@ -106,6 +111,8 @@ class MarketSnipeRequest(BaseModel):
     # interlocks still apply; existing explicit numeric requests remain valid.
     max_unhedged_usdt: Decimal | None = Field(default=None, ge=1, le=D("1000000"))
     auto_fit_leverage: bool = True
+    # After the first market fill, take the rest of the quota with limit orders.
+    limit_follow: bool = False
 
 
 class MarketSnipeUpdate(BaseModel):
@@ -115,6 +122,7 @@ class MarketSnipeUpdate(BaseModel):
     max_slippage_bps: Decimal = Field(ge=1, le=200, multiple_of=1)
     min_acceptable_basis_bps: Decimal = Field(default=D("-5"), ge=D("-500"), le=D("500"))
     min_net_apr_pct: Decimal = Field(default=ZERO, ge=D("-1000"), le=D("1000"))
+    limit_follow: bool = False
 
 
 def inventory_exhausted(exc: Exception) -> bool:
@@ -179,6 +187,7 @@ class MarketOrder:
     error_code: str = ""
     timings: dict[str, int] = field(default_factory=dict)
     reconciliation: dict = field(default_factory=dict)
+    limit_price: Decimal = ZERO  # Last price the exchange confirmed, while it rests.
     _terminal_event: asyncio.Event | None = field(default=None, init=False, repr=False, compare=False)
     _on_change: Any = field(default=None, repr=False, compare=False)
 
@@ -200,6 +209,20 @@ class MarketOrder:
         return not self.rejected and (
             self.unknown or self.state is None or not self.state.status.is_terminal
         )
+
+    @property
+    def limit(self):
+        return self.request.order_type == OrderType.LIMIT
+
+    @property
+    def resting(self):
+        """Accepted and waiting for buyers, possibly for a long time."""
+        return self.limit and not self.unknown and self.state is not None and self.pending
+
+    @property
+    def unfilled(self):
+        filled = self.state.filled_qty_base if self.state else ZERO
+        return max(ZERO, self.request.qty_base - filled)
 
     def payload(self):
         return dict(
@@ -292,6 +315,20 @@ class MarketTask:
         self.wire_history: deque = deque()
         self.timings: dict[str, int | str] = {}
         self.request_timings: dict[str, int] = {}
+        # Limit follow-up. `limit_mode` starts with this run's first market fill.
+        self.limit_mode = False
+        self.limit_held = False
+        self.limit_note = ""
+        self._limit_orders: dict[str, MarketOrder] = {}
+        self.resting_added = asyncio.Event()
+        self.chase_wake = asyncio.Event()
+        self.cancel_lock = asyncio.Lock()
+        self.chase_price: Decimal | None = None
+        self.chase_prices: deque[tuple[Decimal, float]] = deque(maxlen=8)
+        self.chase_since = 0.0
+        self.chase_sold = ZERO
+        self.chase_stop = ""
+        self.protected_at = 0.0
 
     def track_order(self, order):
         """Update small live indexes at every order transition; retain all audit history."""
@@ -317,6 +354,11 @@ class MarketTask:
             else:
                 index.discard(cid)
         self.successes = len(self._successful_ids)
+        if order.limit:
+            if order.rejected:
+                self._limit_orders.pop(cid, None)
+            else:
+                self._limit_orders[cid] = order
         if (order.request.side == OrderSide.SELL and order.state
                 and order.state.filled_qty_base > ZERO):
             price = order.state.avg_fill_price
@@ -331,6 +373,7 @@ class MarketTask:
         self._unaudited_orders.clear()
         self._accepted_ids.clear()
         self._successful_ids.clear()
+        self._limit_orders.clear()
         self._entry_prices.clear()
         self._entry_price_heap.clear()
         for order in self.orders.values():
@@ -388,6 +431,43 @@ class MarketTask:
     def pending(self):
         self._ensure_order_indexes()
         return [o for o in self._pending_orders.values() if o.pending]
+
+    @property
+    def resting(self):
+        return [o for o in self.pending if o.resting]
+
+    @property
+    def in_flight(self):
+        """Orders whose result is due within moments, unlike a resting limit order."""
+        return [o for o in self.pending if not o.resting]
+
+    def _applied(self, o):
+        entry = self.acc._orders.get((o.request.client_order_id, o.request.inst_type, o.request.symbol))
+        return (entry.applied_qty_base, entry.applied_notional_usdt) if entry else (ZERO, ZERO)
+
+    @property
+    def resting_notional(self):
+        """Quota held by unfilled limit orders, at the price it was locked."""
+        self._ensure_order_indexes()
+        return sum((
+            o.budget * (1 - min(D("1"), self._applied(o)[0] / o.request.qty_base))
+            for o in self._limit_orders.values() if o.pending
+        ), ZERO)
+
+    @property
+    def progress_notional(self):
+        """Progress towards the target, with limit orders counted at their lock price.
+
+        They lock a number of coins. Counting what they later sell for would leave a
+        small rest after a lower price, or exceed the target after a higher one.
+        """
+        self._ensure_order_indexes()
+        total = self.spot_notional
+        for o in self._limit_orders.values():
+            qty, paid = self._applied(o)
+            share = D("1") if o.pending else min(D("1"), qty / o.request.qty_base)
+            total += o.budget * share - paid
+        return total
 
     @property
     def can_edit_parameters(self):
@@ -453,9 +533,11 @@ class MarketTask:
 
         # A pending entry reserves its whole budget until terminal confirmation.
         outstanding = sum(
-            (o.budget for o in self.pending if o.request.side == OrderSide.SELL), ZERO
+            (o.budget for o in self.pending if o.request.side == OrderSide.SELL and not o.limit), ZERO
         )
-        available = max(ZERO, self.request.target_notional_usdt - self.spot_notional - outstanding)
+        available = max(ZERO, self.request.target_notional_usdt - self.progress_notional - outstanding)
+        resting = self.resting
+        resting_base = sum((o.unfilled for o in resting), ZERO)
         if self.status == "completed":
             available = ZERO
         locked = serialize_locked_entry_basis(self.compute_locked_entry_basis())
@@ -471,6 +553,12 @@ class MarketTask:
             last_basis_wait_ts_ms=self.last_basis_wait_ts_ms,
             min_acceptable_basis_bps=str(self.request.min_acceptable_basis_bps),
             min_net_apr_pct=_fmt_plain_decimal(self.request.min_net_apr_pct),
+            limit_follow=self.request.limit_follow,
+            resting_orders=len(resting),
+            resting_base=_fmt_plain_decimal(resting_base),
+            resting_price=str(self.chase_price) if resting and self.chase_price else None,
+            resting_usdt=str((resting_base * (self.chase_price or ZERO)).quantize(D("0.01"))),
+            limit_note=self.limit_note,
             next_retry_ts_ms=self.next_retry_ts_ms,
             timings=self.timings.copy(),
             wire_attempts_last_minute=sum(ns >= time.monotonic_ns() - 60_000_000_000
@@ -556,6 +644,7 @@ class MarketSnipeEngine:
         self._closing = False
         self._pending_posts: set[asyncio.Task] = set()
         self._reconciliation_locks: dict[str, asyncio.Lock] = {}
+        self.chaser = LimitChaser(self)
 
     def patrol_hedges(self) -> dict[str, PendingMarketHedge]:
         """Expose exact leg values while a hedge is active or just settled."""
@@ -745,7 +834,7 @@ class MarketSnipeEngine:
                 if last is not None:
                     t.next_batch = (
                         last.budget * 2
-                        if last.state and last.state.status == OrderStatus.FILLED
+                        if last.state and last.state.status == OrderStatus.FILLED and not last.limit
                         else INITIAL_BATCH
                     )
         self._writer = asyncio.create_task(self._write_audit(), name="market-snipe-audit")
@@ -884,7 +973,10 @@ class MarketSnipeEngine:
             return t.snapshot()
 
     async def reconcile_task(self, task_id):
-        """Settle an idle original intent with GETs only; never resume or hedge."""
+        """Settle an idle original intent; never resume or hedge.
+
+        Read-only, except that limit orders left resting by a crash are cancelled.
+        """
         t = self.tasks[task_id]
         lock = self._reconciliation_locks.setdefault(task_id, asyncio.Lock())
         async with lock:
@@ -965,7 +1057,10 @@ class MarketSnipeEngine:
                     ledger.unlock_executor(t.task_id)
 
     async def _reconcile_filled_task(self, t):
-        """Recover delayed trade evidence with GETs only, including after restart."""
+        """Recover delayed trade evidence, including after restart."""
+        if any(o.limit for o in t.pending):
+            t.gw = await self.gateway_provider()
+            await self.chaser.cancel(t, "服务重启前留下的挂单")
         if t.pending or t.hedge_failed or t.acc.in_flight_hedge_qty_base:
             return t.snapshot()
         if t.baseline_spot is None or t.baseline_perp is None:
@@ -995,7 +1090,7 @@ class MarketSnipeEngine:
             t._ensure_order_indexes()
             t.successes = len(t._successful_ids)
             await self._books(t)
-            if t.spot_notional > t.request.target_notional_usdt + self._quote_rounding_tolerance(t):
+            if t.progress_notional > t.request.target_notional_usdt + self._quote_rounding_tolerance(t):
                 raise ValueError("成交本金超出交易粒度允许的尾差，需核对")
             completed = await self._dust_remainder(t)
             await self.risk.finish(t)
@@ -1059,6 +1154,7 @@ class MarketSnipeEngine:
 
     def _notify(self, t):
         t.changed.set()
+        t.chase_wake.set()
         if self.on_change:
             self.on_change()
 
@@ -1323,7 +1419,8 @@ class MarketSnipeEngine:
             if self._initialized:
                 o.timings.setdefault('terminal_seen_ts_ms', now_ms())
             o.terminal_event.set()
-            if self._initialized and first_terminal and o.request.side == OrderSide.SELL:
+            if (self._initialized and first_terminal and o.request.side == OrderSide.SELL
+                    and not o.limit):
                 if state.status == OrderStatus.FILLED:
                     t.last_spot_terminal_ns = time.monotonic_ns()
         role = LegRole.MAKER if o.request.side == OrderSide.SELL else LegRole.TAKER
@@ -1412,6 +1509,7 @@ class MarketSnipeEngine:
         for t in self.tasks.values():
             if book.symbol in {t.spot_symbol, t.perp_symbol}:
                 t.book_changed.set()
+                t.chase_wake.set()
                 if t.status == 'waiting_depth':
                     t.changed.set()
 
@@ -1440,6 +1538,7 @@ class MarketSnipeEngine:
                 t.gw.get_net_position_base(t.perp_symbol, InstrumentType.PERP),
             )
             t.baseline_ts_ms = now_ms()
+        await self.chaser.cancel(t, "继续前先撤回上次留下的挂单")
         # Resume reconciles every original ID before permitting another sell.
         for o in list(t.pending):
             await self._confirm(t, o)
@@ -1716,6 +1815,116 @@ class MarketSnipeEngine:
             self._queue("fetch_fills", t, {}, o.request.client_order_id)
         return o.state
 
+    @staticmethod
+    def _note_entry_sent(t, o, sent_ns):
+        o.timings.update(t.request_timings)
+        if t.last_inventory_wire_ns is not None:
+            o.timings['probe_interval_ms'] = (sent_ns - t.last_inventory_wire_ns) // 1_000_000
+            t.last_inventory_wire_ns = None
+        if t.last_spot_terminal_ns is not None:
+            o.timings['burst_gap_ms'] = (sent_ns - t.last_spot_terminal_ns) // 1_000_000
+            t.last_spot_terminal_ns = None
+        o.timings["frame_retries"] = t.frame_retries
+        t.frame_retries = 0
+        t.data_retries = 0
+        t.depth_retry_until_ns = 0
+        t.last_wire_ns = sent_ns
+        t.wire_history.append(sent_ns)
+        while t.wire_history and t.wire_history[0] < sent_ns - 60_000_000_000:
+            t.wire_history.popleft()
+        t.next_retry_ts_ms = None
+        t.timings.update(o.timings)
+        costs = {key: o.timings.get(key, 0) for key in (
+            'risk_prepare_ms', 'risk_admit_ms', 'book_read_ms',
+            'intent_persist_ms', 'http_rate_limit_ms', 'http_time_sync_ms',
+        )}
+        slowest = max(costs, key=costs.get)
+        t.timings['slow_loop_reason'] = slowest if costs[slowest] >= 50 else ''
+
+    @staticmethod
+    def _client_id(t, kind):
+        t.sequence += 1
+        return f"ms{hashlib.sha256(t.task_id.encode()).hexdigest()[:18]}{kind}{t.sequence:x}"
+
+    async def _persist_intent(self, t, o):
+        """The intent and its sequence must survive a crash BEFORE any order is sent."""
+        started_ns = time.monotonic_ns()
+        await self.store.save_intent(t.task_id, t.payload(), o.payload(), o.request.client_order_id)
+        o.timings.update({key: t.timings[key] for key in (
+            'admission_ms', 'risk_prepare_ms', 'risk_admit_ms',
+            'account_sample_ms', 'book_read_ms', 'book_rest_requests',
+            'sample_lock_ms', 'sibling_wait_ms',
+            'sample_conflicts',
+        ) if key in t.timings})
+        o.timings['intent_persist_ms'] = (time.monotonic_ns() - started_ns) // 1_000_000
+        o.timings['intent_durable_ts_ms'] = now_ms()
+
+    def _check_limit_entry(self, t, price):
+        """The last look before the network request. No REST or await here."""
+        try:
+            self._require_entry_enabled(t)
+            spot = self._cached_book(t, t.spot_symbol, InstrumentType.MARGIN)
+            perp = self._cached_book(t, t.perp_symbol, InstrumentType.PERP)
+            if spot is None or perp is None or not spot.best_bid or not perp.best_ask:
+                raise InsufficientDepth("发送前双腿盘口过期或缺失，未发送订单，等待新鲜行情")
+            if price < self.chaser.lowest_price(t, spot, perp):
+                raise StaleMarketDataError("发送前基差变差，限价已低于门槛，按最新盘口重新定价")
+            validator = getattr(self.risk, "validate_entry", None)
+            if validator:
+                validator(t, spot, perp)
+        except (InsufficientDepth, StaleMarketDataError) as exc:
+            raise GatewayError(str(exc), code="LOCAL_DEPTH_WAIT") from exc
+        except GatewayError:
+            raise
+        except Exception as exc:
+            raise GatewayError(str(exc), code="LOCAL_SUBMISSION_ABORT") from exc
+
+    async def _submit_limit(self, t, *, qty, price, budget):
+        """Take quota with one resting sale. Returns once the exchange has accepted it."""
+        cid = self._client_id(t, "s")
+        o = MarketOrder(t.task_id, OrderRequest(
+            cid, VenueId.OKX, t.spot_symbol, InstrumentType.MARGIN, OrderSide.SELL,
+            OrderType.LIMIT, qty, price, margin_mode=MarginMode.CROSS,
+            auto_borrow_repay=True, tag=chase_tag(t.task_id),
+        ), budget)
+        o.limit_price = price
+        t.track_order(o)
+        await self._persist_intent(t, o)
+        started_ns = time.monotonic_ns()
+
+        def before_send():
+            self._check_limit_entry(t, price)
+            sent_ns = time.monotonic_ns()
+            o.timings['wire_send_ts_ms'] = now_ms()
+            o.timings['pre_wire_wait_ms'] = (sent_ns - started_ns) // 1_000_000
+            self._note_entry_sent(t, o, sent_ns)
+
+        before_send.timings = o.timings
+        before_send.market_entry = True
+        try:
+            self._account_order(t, o, await t.gw.place_order(o.request, pre_submit_check=before_send))
+        except GatewayError as exc:
+            o.error, o.error_code = str(exc), exc.code or ""
+            if not exc.outcome_unknown and o.state is None:
+                o.unknown, o.rejected = False, True
+                raise
+            # The reply was lost. The private stream or a query knows the order.
+            deadline = time.monotonic_ns() + self.confirmation_timeout_ms * 1_000_000
+            while o.state is None and time.monotonic_ns() < deadline:
+                with suppress(GatewayError):
+                    self._account_order(t, o, await t.gw.get_order(
+                        t.spot_symbol, InstrumentType.MARGIN, client_order_id=cid))
+                    break
+                await asyncio.sleep(0.2)
+            if o.state is None:
+                raise RuntimeError("限价单结果未确认；冻结原订单 ID，禁止重复下单") from exc
+            o.error = ""
+        finally:
+            o.timings['http_return_ts_ms'] = now_ms()
+            self._queue("orders", t, o.payload(), cid)
+        self.chaser.accepted(t, o)
+        return o.state
+
     async def _submit(self, t, *, spot, qty, budget=ZERO, reference_price=ZERO):
         hedge_trigger_ns = t.hedge_ready_ns if not spot else None
         if not spot:
@@ -1723,9 +1932,7 @@ class MarketSnipeEngine:
             # timestamp the next hedge while this intent/HTTP is in flight.
             t.active_hedge_ns = hedge_trigger_ns
             t.hedge_ready_ns = None
-        t.sequence += 1
-        prefix = "ms" + hashlib.sha256(t.task_id.encode()).hexdigest()[:18]
-        cid = f"{prefix}{'s' if spot else 'h'}{t.sequence:x}"
+        cid = self._client_id(t, "s" if spot else "h")
         req = OrderRequest(
             cid,
             VenueId.OKX,
@@ -1745,17 +1952,7 @@ class MarketSnipeEngine:
         t.track_order(o)
         if not spot:
             t.acc.lock_in_flight_hedge(cid, qty)
-        # Intent/sequence must survive a crash BEFORE any order is sent.
-        intent_started_ns = time.monotonic_ns()
-        await self.store.save_intent(t.task_id, t.payload(), o.payload(), cid)
-        o.timings.update({key: t.timings[key] for key in (
-            'admission_ms', 'risk_prepare_ms', 'risk_admit_ms',
-            'account_sample_ms', 'book_read_ms', 'book_rest_requests',
-            'sample_lock_ms', 'sibling_wait_ms',
-            'sample_conflicts',
-        ) if key in t.timings})
-        o.timings['intent_persist_ms'] = (time.monotonic_ns() - intent_started_ns) // 1_000_000
-        o.timings['intent_durable_ts_ms'] = now_ms()
+        await self._persist_intent(t, o)
         send_check = None
         if spot:
             try:
@@ -1837,32 +2034,11 @@ class MarketSnipeEngine:
             o.timings['wire_send_ts_ms'] = now_ms()
             o.timings['pre_wire_wait_ms'] = (sent_ns - submit_started_ns) // 1_000_000
             if spot:
-                o.timings.update(t.request_timings)
-                if t.last_inventory_wire_ns is not None:
-                    o.timings['probe_interval_ms'] = (sent_ns - t.last_inventory_wire_ns) // 1_000_000
-                    t.last_inventory_wire_ns = None
-                if t.last_spot_terminal_ns is not None:
-                    o.timings['burst_gap_ms'] = (sent_ns - t.last_spot_terminal_ns) // 1_000_000
-                    t.last_spot_terminal_ns = None
-                o.timings["frame_retries"] = t.frame_retries
-                t.frame_retries = 0
-                t.data_retries = 0
-                t.depth_retry_until_ns = 0
-                t.last_wire_ns = sent_ns
-                t.wire_history.append(sent_ns)
-                while t.wire_history and t.wire_history[0] < sent_ns - 60_000_000_000:
-                    t.wire_history.popleft()
-                t.next_retry_ts_ms = None
-            elif hedge_trigger_ns is not None:
+                self._note_entry_sent(t, o, sent_ns)
+                return
+            if hedge_trigger_ns is not None:
                 o.timings['hedge_dispatch_ms'] = (sent_ns - hedge_trigger_ns) // 1_000_000
             t.timings.update(o.timings)
-            if spot:
-                costs = {key: o.timings.get(key, 0) for key in (
-                    'risk_prepare_ms', 'risk_admit_ms', 'book_read_ms',
-                    'intent_persist_ms', 'http_rate_limit_ms', 'http_time_sync_ms',
-                )}
-                slowest = max(costs, key=costs.get)
-                t.timings['slow_loop_reason'] = slowest if costs[slowest] >= 50 else ''
 
         before_send.timings = o.timings
         before_send.market_entry = spot
@@ -2016,10 +2192,13 @@ class MarketSnipeEngine:
         t.set_phase("其他任务结清，重新采样并检查新批次")
         logger.info("Market snipe {} recheck {}/2: {}", t.task_id, t.frame_retries, exc)
         # Do not release earlier fills or cancel an independent hedge during resampling.
-        if t.pending or t.acc.in_flight_hedge_qty_base or t.hedge_ready_ns is not None:
+        if t.in_flight or t.acc.in_flight_hedge_qty_base or t.hedge_ready_ns is not None:
             await self._drain(t)
         self._require_entry_enabled(t)
-        if t.pending or t.acc.in_flight_hedge_qty_base or t.hedge_ready_ns is not None:
+        # A resting order may sell, and be hedged, at any moment.
+        if t.in_flight or not t.resting and (
+            t.acc.in_flight_hedge_qty_base or t.hedge_ready_ns is not None
+        ):
             raise ValueError("原订单尚未结清，未重新准入")
 
     async def _wait_depth(self, t, exc):
@@ -2108,7 +2287,9 @@ class MarketSnipeEngine:
             return
         status = "waiting_exchange" if isinstance(exc, ExchangeRetryPending) else "waiting_funding"
         if isinstance(exc, AccountSamplePending):
-            if t.pending or t.acc.in_flight_hedge_qty_base or self._has_executable_unhedged(t):
+            if t.in_flight or not t.resting and (
+                t.acc.in_flight_hedge_qty_base or self._has_executable_unhedged(t)
+            ):
                 raise ValueError("账户采样失败且原订单或对冲尚未结清，暂停新增抢币") from exc
             # Keep the old baseline for settlement above, then force a fresh
             # account read even if a speculative refresh failed before expiry.
@@ -2151,6 +2332,24 @@ class MarketSnipeEngine:
             await self._wait(t, t.request.retry_interval_ms)
         finally:
             t.next_retry_ts_ms = None
+
+    @staticmethod
+    def _unlocked(t):
+        """The part of the target that is neither filled nor held by a limit order."""
+        return max(ZERO, t.request.target_notional_usdt - t.progress_notional)
+
+    async def _wait_for_sales(self, t, reason="", seconds=1):
+        """Keep the quota that rests. ``reason`` says why more cannot be locked now."""
+        if t.control != "run" or t.hedge_failed:
+            return
+        changed = t.status != "waiting_sale" or t.error != reason
+        t.status, t.error = "waiting_sale", reason
+        if changed:
+            self._queue("tasks", t, t.payload())
+            self._notify(t)
+        deadline = time.monotonic() + seconds
+        while t.control == "run" and t.resting and time.monotonic() < deadline:
+            await self._wait(t, 500)
 
     def _retry_delay_ms(self, t):
         # A completed task keeps control == "run"; only a live runner sends entries.
@@ -2197,8 +2396,7 @@ class MarketSnipeEngine:
         # Startup, resume and periodic sampling can populate or replace the
         # frame *after* the producer chose a budget. Re-enter sizing before
         # depth, admission or intent creation, keeping the retry deadline.
-        remaining = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
-        if self._batch_limits(t).next_budget(remaining, t.next_batch) != budget:
+        if self._batch_limits(t).next_budget(self._unlocked(t), t.next_batch) != budget:
             return None
         if t.retry_deadline_ns is not None:
             remaining_ms = max(0, (t.retry_deadline_ns - time.monotonic_ns()) // 1_000_000)
@@ -2222,6 +2420,8 @@ class MarketSnipeEngine:
             await self._wait(t, max(0, (t.retry_deadline_ns - time.monotonic_ns() + 999_999) // 1_000_000))
             t.retry_deadline_ns = None
             self._require_entry_enabled(t)
+        if t.limit_mode:
+            return await self._admit_limit(t, budget, admission_started_ns)
         for _ in range(3):
             t.set_phase("读取双腿盘口并检查深度")
             spot, perp = await self._books(t)
@@ -2286,6 +2486,47 @@ class MarketSnipeEngine:
             return qty, spot.best_bid.price
         raise StaleMarketDataError("连续盘口变化超出本批已批准数量，尚未发送订单，按最新盘口重新核算")
 
+    async def _admit_limit(self, t, budget, admission_started_ns):
+        """Size a limit sale in coins at its own price. It needs no depth to be accepted."""
+        t.set_phase("按当前盘口计算限价和币数")
+        spot, perp = await self._books(t)
+        price = self.chaser.entry_price(t, spot, perp)
+        _, qty = base_qty_to_exchange_size(
+            budget / price, t.spot_meta, strict_min_check=False, ref_price=price)
+        _, hedge = base_qty_to_exchange_size(
+            qty, t.perp_meta, strict_min_check=False, ref_price=price)
+        if min(qty, hedge) <= ZERO or qty * price < max(
+            t.spot_meta.min_notional, t.perp_meta.min_notional
+        ):
+            raise MinimumSizeRemainder("剩余目标低于双腿最小下单粒度，保留真实剩余金额")
+        # Everything that rests could be bought at the same moment, before its hedge.
+        held = abs(t.acc.confirmed_net_exposure_base) + sum((o.unfilled for o in t.resting), ZERO)
+        required = (held + qty) * max(price, t.ref_price)
+        cap = t.request.max_unhedged_usdt
+        if cap is not None and required > cap:
+            room = (cap / max(price, t.ref_price) - held) * price
+            room = room.to_integral_value(rounding=ROUND_DOWN)
+            if MIN_LOCK_USDT <= room < budget:
+                raise BatchCapacityReduced("未对冲敞口上限只容得下较小的限价单", budget=room)
+            raise ValueError("限价单已达到任务的未对冲敞口上限")
+        t.set_phase("检查 V2 风控准入")
+        started_ns = time.monotonic_ns()
+        try:
+            async with asyncio.timeout(20):
+                await self.risk.authorize(t, budget, required, price, perp.best_ask.price)
+        except TimeoutError as exc:
+            if t.account_read_cancelled:
+                raise AccountSamplePending("V2 账户资料采集超时，本批尚未发送") from exc
+            raise ValueError("V2 风控计算超时，本批尚未发送") from exc
+        t.timings['risk_admit_ms'] = (time.monotonic_ns() - started_ns) // 1_000_000
+        self._require_entry_enabled(t)
+        spot, perp = await self._books(t)
+        latest = self.chaser.entry_price(t, spot, perp)
+        if latest > price * D("1.01"):
+            raise StaleMarketDataError("准入期间价格上涨超过 1%，尚未发送订单，按最新盘口重新核算")
+        t.timings['admission_ms'] = (time.monotonic_ns() - admission_started_ns) // 1_000_000
+        return qty, latest
+
     @staticmethod
     def _quote_rounding_tolerance(t):
         # quote_ccy market sells can cross the quote target by one BASE lot.
@@ -2305,6 +2546,11 @@ class MarketSnipeEngine:
             f"已按最小交易粒度正常完成；真实剩余目标 {remaining} USDT，"
             f"交易尾差 {t.acc.confirmed_net_exposure_base} {t.ccy}，保留原数值"
         )
+        if t.progress_notional != t.spot_notional:
+            t.completion_note = (
+                f"锁定的币数已全部卖出并对冲，实际成交 {t.spot_notional:.2f} USDT；"
+                f"与目标的差额来自挂单期间的价格变化，交易尾差 {t.acc.confirmed_net_exposure_base} {t.ccy}"
+            )
 
     async def _dust_remainder(self, t):
         if (
@@ -2314,13 +2560,14 @@ class MarketSnipeEngine:
             or t.acc.in_flight_hedge_qty_base
             or any(
                 not o.rejected
-                and (not o.audited or not o.state or o.state.status != OrderStatus.FILLED)
+                and (not o.audited or not o.state or o.state.status != OrderStatus.FILLED
+                     and not (o.limit and o.state.status.is_terminal))
                 for o in t.orders.values()
             )
         ):
             return False
         spot, _ = await self._books(t)
-        remaining = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
+        remaining = self._unlocked(t)
         if remaining > ZERO:
             needed = (
                 remaining
@@ -2348,7 +2595,7 @@ class MarketSnipeEngine:
     async def _run(self, t):
         # Task-local: the hedger and the account sample created below inherit it.
         priority_reads.set(True)
-        hedger = None
+        hedger = chaser = None
         dust_candidate, tail_batch = False, False
         control_version = t.control_version
         try:
@@ -2356,14 +2603,31 @@ class MarketSnipeEngine:
             t.data_retries = 0
             t.frame_retries = 0
             t.depth_retry_until_ns = 0
+            t.limit_mode, t.limit_held, t.limit_note, t.chase_price = False, False, "", None
+            if t.request.limit_follow:
+                t.next_batch = INITIAL_BATCH
             acquire = getattr(self.risk, "acquire_task", None)
             if acquire:
                 acquire(t)
             await self._prepare(t)
             hedger = asyncio.create_task(self._hedger(t), name="market-hedge-" + t.task_id)
             t.hedge_ready.set()
+            if t.request.limit_follow:
+                chaser = asyncio.create_task(self.chaser.run(t), name="market-chase-" + t.task_id)
             while t.control == "run":
-                remaining = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
+                if t.limit_held and not t.resting:
+                    # Sold or taken back. Free the reservation, and judge the next
+                    # entry by a new account sample with new rates.
+                    t.limit_held, t.stepping_down, t.next_batch = False, False, INITIAL_BATCH
+                    await self._settle_and_release_before_wait(t)
+                    discard = getattr(self.risk, "discard_sample", None)
+                    if discard:
+                        discard(t)
+                    continue
+                remaining = self._unlocked(t)
+                if t.resting and remaining < MIN_LOCK_USDT:
+                    await self._wait_for_sales(t)
+                    continue
                 if remaining <= ZERO:
                     break
                 budget = self._batch_limits(t).next_budget(remaining, t.next_batch)
@@ -2390,6 +2654,8 @@ class MarketSnipeEngine:
                     await self._wait_reconciliation(t, exc)
                     continue
                 except (UnfavorableBasisWait, UnfavorableYieldWait) as exc:
+                    if isinstance(exc, UnfavorableYieldWait):
+                        t.chase_stop = str(exc)  # Quota at a loss is not worth holding.
                     await self._wait_basis(t, exc)
                     continue
                 except (InsufficientDepth, StaleMarketDataError) as exc:
@@ -2397,6 +2663,13 @@ class MarketSnipeEngine:
                         await self._wait_sampling(t)
                     else:
                         await self._wait_depth(t, exc)
+                    continue
+                except ValueError as exc:
+                    if not t.resting:
+                        raise
+                    # No room for more, or too small a rest. That is no reason to
+                    # give back the quota already held.
+                    await self._wait_for_sales(t, f"暂时不再加锁额度：{exc}", LOCK_RETRY_SEC)
                     continue
                 if admission is None:
                     continue
@@ -2406,9 +2679,14 @@ class MarketSnipeEngine:
                 previous_wire = t.last_wire_ns
                 started = now_ms()
                 try:
-                    result = await self._submit(
-                        t, spot=True, qty=qty, budget=budget, reference_price=reference_price
-                    )
+                    if t.limit_mode:
+                        result = await self._submit_limit(
+                            t, qty=qty, price=reference_price, budget=budget
+                        )
+                    else:
+                        result = await self._submit(
+                            t, spot=True, qty=qty, budget=budget, reference_price=reference_price
+                        )
                 except UnfavorableBasisWait as exc:
                     t.attempts = max(0, t.attempts - 1)
                     t.last_capture_ms = now_ms() - started
@@ -2478,16 +2756,32 @@ class MarketSnipeEngine:
                         t.next_retry_ts_ms = now_ms() + max(0, (t.retry_deadline_ns - time.monotonic_ns()) // 1_000_000)
                         self._queue("tasks", t, t.payload())
                         continue
+                    if t.resting and not exc.outcome_unknown:
+                        await self._wait_for_sales(t, f"暂时不再加锁额度：{exc}", LOCK_RETRY_SEC)
+                        continue
                     await self._settle_and_release_before_wait(t)
                     raise
                 t.last_capture_ms = now_ms() - started
+                if t.limit_mode:
+                    # Accepted: the quota is held. Take the whole rest next, or half of
+                    # this size if a larger one has just been refused.
+                    if result.status.is_terminal and result.status != OrderStatus.FILLED:
+                        await self._wait(t, 1000)
+                    t.stepping_down = t.stepping_down and budget > INITIAL_BATCH
+                    t.next_batch = max(INITIAL_BATCH, (
+                        (budget / 2).to_integral_value(rounding=ROUND_DOWN)
+                        if t.stepping_down else self._unlocked(t)
+                    ))
+                    self._queue("tasks", t, t.payload())
+                    self._notify(t)
+                    continue
                 if (
                     result.status != OrderStatus.FILLED
                     or result.filled_qty_base <= ZERO
                     or not result.avg_fill_price
                 ):
                     raise RuntimeError("现货市价单未完整成交；已成交部分继续对冲，不自动重下")
-                if t.spot_notional > t.request.target_notional_usdt + self._quote_rounding_tolerance(t):
+                if t.progress_notional > t.request.target_notional_usdt + self._quote_rounding_tolerance(t):
                     raise RuntimeError("实际成交名义本金超出目标，停止新增订单并保留成交证据")
                 # Double the executed slice, consistent with restart recovery.
                 # After a larger size was refused, less than this slice is left:
@@ -2498,15 +2792,20 @@ class MarketSnipeEngine:
                     if t.stepping_down
                     else budget * 2
                 )
+                if t.request.limit_follow:
+                    # There is quota. Hold the rest of it with limit orders at once.
+                    t.limit_mode = True
+                    t.next_batch = max(INITIAL_BATCH, self._unlocked(t))
                 self._queue("tasks", t, t.payload())
                 self._notify(t)
+            await self.chaser.cancel(t)
             await self._audit.join()
             await self._drain(t)
             await self._audit.join()
             await self._drain(t)
             # Native fills can replace an earlier average-price watermark while
             # draining. Recheck the real amount before choosing a final status.
-            if t.spot_notional > t.request.target_notional_usdt + self._quote_rounding_tolerance(t):
+            if t.progress_notional > t.request.target_notional_usdt + self._quote_rounding_tolerance(t):
                 raise RuntimeError("实际成交名义本金超出目标，停止新增订单并保留成交证据")
             if t.control == "stop":
                 t.status = "stopped"
@@ -2517,7 +2816,7 @@ class MarketSnipeEngine:
                 t.status = "completed"
             else:
                 t.status, t.error = "paused", "目标已下满，但尾差未完全配对，未计入已完成金额"
-                dust_candidate = t.spot_notional >= t.request.target_notional_usdt
+                dust_candidate = self._unlocked(t) <= ZERO
         except Exception as exc:
             dust_candidate = (
                 isinstance(exc, MinimumSizeRemainder) and tail_batch and t.control == "run"
@@ -2527,6 +2826,7 @@ class MarketSnipeEngine:
             )
             if t.control != "stop":
                 t.control = "pause"
+            await self.chaser.cancel(t)
             if t.status != "error":
                 t.status = (
                     "reconciling" if t.pending else ("stopped" if t.control == "stop" else "paused")
@@ -2538,9 +2838,10 @@ class MarketSnipeEngine:
             if t.status == "reconciling" and not t.pending and not t.hedge_failed:
                 t.status = "paused"
         finally:
-            if hedger:
-                hedger.cancel()
-                await asyncio.gather(hedger, return_exceptions=True)
+            jobs = [job for job in (hedger, chaser) if job]
+            for job in jobs:
+                job.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
             await self._audit.join()
             try:
                 dust_ok = (
@@ -2595,7 +2896,7 @@ class MarketSnipeEngine:
             _, qty = base_qty_to_exchange_size(
                 need, t.perp_meta, strict_min_check=False, ref_price=t.ref_price
             )
-            if qty <= ZERO and not t.pending:
+            if qty <= ZERO and not t.in_flight:
                 break
             t.changed.clear()
             with suppress(TimeoutError):

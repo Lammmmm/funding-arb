@@ -211,6 +211,33 @@ def test_message_text():
     )
 
 
+@pytest.mark.asyncio
+async def test_slow_limit_sales_ring_twice_and_not_at_every_fill():
+    task = new_task()
+    task.chase_price = D("0.01")
+
+    class Selling:
+        """The parts of a resting order the message reads."""
+
+        unfilled = D("400000.0")
+
+    resting = [Selling()]
+    task.__class__ = type("Task", (type(task),), {"resting": property(lambda _t: list(resting))})
+    world = World(task)
+
+    def first():
+        catch(task, 500, world.now)
+
+    def trickle():
+        catch(task, 100, world.now)
+
+    plan = {10: first, **{at: trickle for at in range(60, 600, 60)}, 700: resting.clear}
+    await world.run(900, plan)
+    assert world.titles == ["🎯 抢到 MOVE 500.00U", "🎯 抢到 MOVE 900.00U"]
+    texts = [m[1] for m in world.phone.messages]
+    assert "另有 400,000 MOVE 的额度已锁定（约 4,000U）" in texts[0] and "已锁定" not in texts[1]
+
+
 def test_refused_orders_are_never_walked():
     class Orders(dict):
         def values(self):

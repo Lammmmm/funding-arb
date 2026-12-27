@@ -1,7 +1,9 @@
 """One message per release the coin sniper caught: how much, at what prices, and is it hedged.
 
 A release is taken by a burst of doubling orders within seconds, so the orders of one burst
-are merged. This only reads the engine's totals and never touches the order paths.
+are merged. Limit orders that follow a catch sell for minutes: they are announced with it and
+reported once more when all of them are done, not fill by fill. This only reads the engine's
+totals and never touches the order paths.
 """
 
 import asyncio
@@ -93,6 +95,11 @@ def build_snipe_message(task: Any, caught: Totals) -> tuple[str, str]:
         lines.append(
             f"{'⚠️ ' if daily < _ZERO else ''}按当前费率，这笔每天净 {_money(daily)}U"
             f"（年化 {Decimal(apr):+.1f}%）")
+    if resting := getattr(task, "resting", None):
+        coins = sum((order.unfilled for order in resting), _ZERO)
+        lines.append(
+            f"另有 {coins.normalize():,f} {task.ccy} 的额度已锁定（约 {coins * task.chase_price:,.0f}U），"
+            "限价单慢慢卖，卖完再报一次")
     lines.append(
         f"任务累计 {task.spot_notional:,.0f} / {task.request.target_notional_usdt:,.0f}U，"
         f"{_progress(task)}")
@@ -110,6 +117,7 @@ async def run_snipe_push(
 ) -> None:
     """Send each catch once. A restart neither repeats one nor loses one."""
     seen: dict[str, tuple[Totals, int]] = {}
+    announced: set[str] = set()  # Tasks whose resting orders have been mentioned.
 
     async def save(done: dict[str, Totals]) -> None:
         await save_reported({task_id: totals.dump() for task_id, totals in done.items()})
@@ -145,12 +153,16 @@ async def run_snipe_push(
                     continue
                 if now - known[1] < SETTLE_MS:
                     continue
+                resting = bool(getattr(task, "resting", None))
+                if resting and task.task_id in announced:
+                    continue
                 title, text = build_snipe_message(task, caught)
                 silent = _at(now).hour < QUIET_UNTIL_HOUR
                 if not await push.report(title, text, silent=silent):
                     failed = True
                     break
                 reported[task.task_id] = totals
+                (announced.add if resting else announced.discard)(task.task_id)
                 await save(reported)
             except Exception as exc:
                 # One unreadable task must not keep the others from being reported.

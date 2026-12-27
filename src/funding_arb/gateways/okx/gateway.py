@@ -1982,6 +1982,16 @@ class OkxExchangeGateway(BaseExchangeGateway):
         self._ensure_okx_item_ok(data, "cancel_order")
         return True
 
+    async def cancel_all_after(self, timeout_sec: int, *, tag: str) -> None:
+        """Dead man's switch: OKX cancels the orders with this tag unless renewed in time.
+
+        0 disarms it, otherwise 10 to 120 seconds. One request per second and tag.
+        """
+        await self.http.post(
+            "/api/v5/trade/cancel-all-after",
+            body={"timeOut": str(timeout_sec), "tag": tag}, auth=True,
+        )
+
     async def cancel_all_orders(self, symbol: str, inst_type: InstrumentType) -> int:
         """Cancel all open orders on the given instrument. Returns count canceled."""
         open_orders = await self.get_open_orders(symbol, inst_type)

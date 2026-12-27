@@ -83,6 +83,8 @@ OKX_RATE_LIMIT_RULES: dict[str, RateLimitRule] = {
         max_requests=20, window_sec=2.0, is_write=False, priority_extra=8,
     ),
     "trade_write": RateLimitRule(max_requests=60, window_sec=2.0, is_write=True),
+    # 1/s per UID and tag. Apart from the orders, or a refusal here would hold back hedges.
+    "cancel_all_after": RateLimitRule(max_requests=1, window_sec=1.1, is_write=True),
     "account_write": RateLimitRule(max_requests=5, window_sec=2.0, is_write=True),
 }
 
@@ -100,6 +102,8 @@ def classify_okx_endpoint_bucket(method: str, path: str) -> str:
             return "asset_transfer"
         if clean_path == "/api/v5/account/position-builder":
             return "account_read"
+        if clean_path == "/api/v5/trade/cancel-all-after":
+            return "cancel_all_after"
         if clean_path.startswith("/api/v5/trade/"):
             return "trade_write"
         return "account_write"

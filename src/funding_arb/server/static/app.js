@@ -6731,7 +6731,7 @@
 
   function marketSnipeTaskCategory(task) {
     if (["completed", "stopped", "draft"].includes(task.status)) return task.status;
-    if (["preparing", "running", "waiting_inventory", "waiting_depth", "waiting_basis", "waiting_yield", "waiting_hedge", "waiting_reconcile", "waiting_funding",
+    if (["preparing", "running", "waiting_inventory", "waiting_depth", "waiting_basis", "waiting_yield", "waiting_sale", "waiting_hedge", "waiting_reconcile", "waiting_funding",
       "waiting_account", "waiting_exchange", "pausing", "stopping"].includes(task.status)) return "active";
     return "attention";
   }
@@ -6790,7 +6790,7 @@
     loadingMarketSnipe = true;
     const labels = {draft:"待启动", preparing:"准备与对账", running:"正在抢币", waiting_inventory:"库存不足，循环重试", waiting_depth:"盘口不足或快速变化，自动继续",
       waiting_account:"等待账户资料，重新核验后自动继续", waiting_exchange:"交易所接口繁忙，稍后自动继续",
-      waiting_basis:"等待有利基差", waiting_yield:"净收益低于门槛，暂不借币，恢复后自动继续", waiting_funding:"等待资金费率更新，核验后自动继续", waiting_reconcile:"等待其他任务平仓或核对，完成后自动继续", waiting_hedge:"等待永续对冲释放敞口", paused:"已暂停", pausing:"暂停中，完成当前对冲", stopping:"停止中，完成当前对冲",
+      waiting_sale:"额度已锁定，限价单慢慢卖出", waiting_basis:"等待有利基差", waiting_yield:"净收益低于门槛，暂不借币，恢复后自动继续", waiting_funding:"等待资金费率更新，核验后自动继续", waiting_reconcile:"等待其他任务平仓或核对，完成后自动继续", waiting_hedge:"等待永续对冲释放敞口", paused:"已暂停", pausing:"暂停中，完成当前对冲", stopping:"停止中，完成当前对冲",
       stopped:"已停止，保留仓位", completed:"目标已完成", error:"异常暂停", reconciling:"需核对订单或仓位"};
     const value = (x) => escapeHtml(x == null ? "—" : String(x));
     try {
@@ -6822,6 +6822,8 @@
             ${t.depth_wait_count ? metric("盘口等待次数 / 重试间隔 (ms)", `${t.depth_wait_count} / ${t.retry_interval_ms}`) : ""}
             ${metric("最近抢币 / 对冲耗时 (ms)", `${t.last_capture_ms ?? "—"} / ${t.last_hedge_ms ?? "—"}`)}
             ${metric("现货 / 永续成交均价", `${t.spot_avg_price ?? "—"} / ${t.perp_avg_price ?? "—"}`)}
+            ${t.resting_orders ? metric("限价挂单：已锁定 (币) / 现价 / 约 USDT", `${t.resting_base} / ${t.resting_price ?? "—"} / ${t.resting_usdt}`) : ""}
+            ${t.limit_follow ? metric("下单方式", "首笔市价，后续限价") : ""}
             ${metric("最小准入基差 (bps)", t.min_acceptable_basis_bps ?? "-5")}
             ${t.basis_wait_count ? metric("基差等待次数", t.basis_wait_count) : ""}
             ${metric("累计交易手续费", fees)}
@@ -6832,6 +6834,7 @@
             ${metric("已配对仓位预计日净收益 (USDT)", rates.estimated_daily_net_usdt)}
           </div>
           ${t.completed_with_dust ? `<p class="text-muted">${value(t.completion_note)}</p>` : ""}
+          ${t.limit_note ? `<p class="text-muted">${value(t.limit_note)}</p>` : ""}
           <p class="market-snipe-reason" role="status">${value(t.failure_reason || (t.status === "preparing" ? `${t.preparation_stage || "正在准备账户与风控"}；本阶段耗时 ${t.stage_elapsed_ms ?? 0} ms，尚未下单` : "正常；仅双腿真实成交计入已完成金额"))}</p>
         </article>`;
       });
@@ -7011,6 +7014,7 @@
         max_slippage_bps: String(fields.get("max_slippage_bps")).trim(),
         min_acceptable_basis_bps: String(fields.get("min_acceptable_basis_bps") ?? "-5").trim(),
         min_net_apr_pct: String(fields.get("min_net_apr_pct") ?? "0").trim(),
+        limit_follow: fields.has("limit_follow"),
       };
       editError.hidden = true;
       const positive = compareTaskAmounts(parameters.target_notional_usdt, "0");
@@ -7084,11 +7088,12 @@
           max_slippage_bps:String(fields.get("max_slippage_bps")),
           min_acceptable_basis_bps:String(fields.get("min_acceptable_basis_bps") ?? "-5").trim(),
           min_net_apr_pct:String(fields.get("min_net_apr_pct") ?? "0").trim(),
+          limit_follow:fields.has("limit_follow"),
           max_unhedged_usdt:null,
         })});
         marketSnipeDraftId = null;
         marketSnipeBasisConfirmed = false;
-        showToast("任务已创建，点击启动后执行实盘双腿市价套利");
+        showToast("任务已创建，点击启动后执行实盘双腿套利");
         await loadMarketSnipeTasks();
       } catch (err) { showToast(err.message, "error"); }
       finally { button.disabled = false; }
@@ -7108,6 +7113,7 @@
           minBasisField.value = task.min_acceptable_basis_bps ?? "-5";
         }
         editForm.elements.namedItem("min_net_apr_pct").value = task.min_net_apr_pct ?? "0";
+        editForm.elements.namedItem("limit_follow").checked = task.limit_follow === true;
         editStatus.textContent = `已成交 ${task.spot_notional_usdt || "0"} USDT；任务 ${task.task_id}`;
         editError.hidden = true;
         editDialog.showModal();

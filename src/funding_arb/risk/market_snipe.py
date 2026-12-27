@@ -57,6 +57,7 @@ BACKGROUND_READ_TIMEOUT_SEC = 15
 BACKGROUND_RETRY_MS = 1000
 # Quote budgets become base quantities at the fill price, not the sampled one.
 CAPACITY_USE = D("0.99")
+BLOCKED_GRACE_SEC = 10
 MIN_REDUCED_BATCH = D("100")
 _CAPACITY_LABELS = {
     "tier_cap": "账户可借币额度或仓位档位",
@@ -65,6 +66,16 @@ _CAPACITY_LABELS = {
     "available": "可用保证金",
     "single_batch_liquidation": "单批冲击保护",
 }
+
+
+def _resting(t):
+    """Limit orders that hold loan quota and may sell for many minutes."""
+    return getattr(t, "resting", ())
+
+
+def _in_flight(t):
+    """Orders whose result is due within moments. Only these can hold up a sample."""
+    return t.in_flight if _resting(t) else t.pending
 
 
 class _BatchRefused(Exception):
@@ -143,6 +154,10 @@ class MarketSnipeRisk:
         self._read_ahead_not_before: dict[str, int] = {}
         self._fresh = {}
         self._tasks = {}
+        # Limit follow-up: the filled amount when the current reservation began, and
+        # since when another part of the system has been waiting for a reconciliation.
+        self._claimed_from: dict[str, Decimal] = {}
+        self._blocked_since: dict[str, float] = {}
 
     def _cfg(self):
         return self.risk_config_provider()
@@ -150,6 +165,28 @@ class MarketSnipeRisk:
     def check_start(self, t):
         if self.close_provider and t.ccy in self.close_provider().symbols:
             raise AdmissionDenied(f"{t.ccy} 正在平仓，不能同时抢同一币种")
+
+    def lowest_entry_price(self, perp_price: Decimal) -> Decimal:
+        """The spot price at the global limit for an adverse basis."""
+        return perp_price / (1 + self._cfg().basis_alert_adverse_pct / D("100"))
+
+    def margin_floor(self) -> Decimal:
+        return self.ledger.snapshot()["policy"].post_open
+
+    def resting_refusal(self, t) -> str:
+        """Why resting orders must be cancelled now, although each was admitted before."""
+        cfg = self._cfg()
+        if cfg.pause_new_tasks or cfg.reduce_only_mode:
+            return "全局已暂停开仓或处于仅减仓模式"
+        closes = self.close_provider() if self.close_provider else CloseActivity()
+        if t.ccy in closes.symbols:
+            return "该币种正在平仓"
+        if not closes.blocked and not (self.blocked_provider and self.blocked_provider(t.task_id)):
+            self._blocked_since.pop(t.task_id, None)
+            return ""
+        # Usually settled within a second or two. The quota would be gone for good.
+        since = self._blocked_since.setdefault(t.task_id, time.monotonic())
+        return "其他订单或敞口迟迟未核对完成" if time.monotonic() - since > BLOCKED_GRACE_SEC else ""
 
     def _check_close(self, t, sampled: CloseActivity | None = None) -> CloseActivity:
         current = self.close_provider() if self.close_provider else CloseActivity()
@@ -219,6 +256,8 @@ class MarketSnipeRisk:
         self._frames.pop(t.task_id, None)
         self._fresh.pop(t.task_id, None)
         self._fitted_tasks.discard(t.task_id)
+        self._claimed_from.pop(t.task_id, None)
+        self._blocked_since.pop(t.task_id, None)
 
     def validate_entry(self, t, spot, perp):
         if self._sampling_owner not in (None, t.task_id):
@@ -321,7 +360,18 @@ class MarketSnipeRisk:
         if entry is None:
             return False
         _, _, baseline, _, _ = self._unpack_frame(entry)
+        if getattr(t, "limit_mode", False):
+            # Samples renewed while its orders rest already contain earlier fills,
+            # but the samples of other tasks may not.
+            baseline = min(baseline, self._claimed_from.get(t.task_id, baseline))
         return t.spot_notional > baseline
+
+    @staticmethod
+    def _is_bursting(t, baseline) -> bool:
+        """Orders are following each other right now, so do not stop to renew the sample."""
+        if _resting(t):
+            return bool(_in_flight(t) or t.acc.in_flight_hedge_qty_base)
+        return t.spot_notional > baseline or bool(t.pending or t.acc.in_flight_hedge_qty_base)
 
     async def prepare_retry(self, t, remaining_ms: int):
         """Refresh an idle frame before it crosses its TTL during a known wait.
@@ -334,7 +384,7 @@ class MarketSnipeRisk:
         if not ok or t.task_id not in self._fitted_tasks:
             return
         f, _, baseline, collected, _ = unpacked
-        if t.spot_notional > baseline or t.pending or t.acc.in_flight_hedge_qty_base:
+        if self._is_bursting(t, baseline):
             return
         horizon = now_ms() + max(0, remaining_ms) + FRAME_PRE_SEND_HEADROOM_MS
         if horizon > min(collected + IDLE_REFRESH_MS, f.ts_ms + 20000):
@@ -364,7 +414,7 @@ class MarketSnipeRisk:
         ok, unpacked = self._is_hot_frame_valid(t, allow_stale_collected_idle=True)
         if ok and t.task_id in self._fitted_tasks:
             f, usd, baseline, collected, _ = unpacked
-            in_burst = t.spot_notional > baseline or bool(t.pending or t.acc.in_flight_hedge_qty_base)
+            in_burst = self._is_bursting(t, baseline)
             now = now_ms()
             if not in_burst and (
                 now - collected > IDLE_REFRESH_MS
@@ -524,8 +574,10 @@ class MarketSnipeRisk:
         if self._adjusting_leverage:
             return None
         for task in self._tasks.values():
-            if (task.pending or task.acc.in_flight_hedge_qty_base or task.hedge_failed
-                    or self.has_unsettled_burst_fills(task)):
+            # Hedged fills of a resting order are ordinary positions. A new fill
+            # during the read changes the versions compared below.
+            if (_in_flight(task) or task.acc.in_flight_hedge_qty_base or task.hedge_failed
+                    or not _resting(task) and self.has_unsettled_burst_fills(task)):
                 return None
         return self._account_versions()
 
@@ -539,7 +591,7 @@ class MarketSnipeRisk:
         # A concurrent 51008 reply normally settles within a few tens of ms.
         # Never accept the sample with an unresolved order at either boundary.
         for _ in range(10):
-            if not any(t.pending for t in self._tasks.values()):
+            if not any(_in_flight(t) for t in self._tasks.values()):
                 break
             await asyncio.sleep(0.01)
         return self._quiet_versions()
@@ -681,7 +733,7 @@ class MarketSnipeRisk:
                 deadline = now_ms() + 15000
                 while any(
                     other.task_id != t.task_id
-                    and (other.pending or other.acc.in_flight_hedge_qty_base)
+                    and (_in_flight(other) or other.acc.in_flight_hedge_qty_base)
                     for other in self._tasks.values()
                 ):
                     if now_ms() > deadline:
@@ -709,7 +761,7 @@ class MarketSnipeRisk:
         # Refresh only after accepted orders settle. A hedge in progress is never
         # cancelled merely to obtain a prettier account snapshot.
         deadline = now_ms() + 15000
-        while t.pending or t.acc.in_flight_hedge_qty_base:
+        while _in_flight(t) or t.acc.in_flight_hedge_qty_base:
             if t.hedge_failed or now_ms() > deadline:
                 raise AdmissionDenied("在途订单未终结，无法更新 V2 风控快照")
             await asyncio.sleep(0.02)
@@ -732,6 +784,7 @@ class MarketSnipeRisk:
             version = t.activity_version
             committed = t.spot_notional
             pre_rev, _ = self._ledger_watermark()
+            own = tuple((o.request.client_order_id, o.state.exchange_order_id) for o in _resting(t))
             try:
                 (f, usd), funding = await asyncio.gather(
                     read_frame(
@@ -740,6 +793,7 @@ class MarketSnipeRisk:
                         ArbDirection.NEGATIVE,
                         t.request.max_slippage_bps,
                         market_snipe=True,
+                        **({"renewal_orders": own} if own else {}),
                     ),
                     t.gw.get_funding_snapshot(t.perp_symbol),
                 )
@@ -784,6 +838,7 @@ class MarketSnipeRisk:
                 await asyncio.to_thread(
                     self.ledger.release, t.task_id, now_ms(), positions_changed=False
                 )
+            self._claimed_from.pop(t.task_id, None)
             t.rates["inflight_reserved_usdt"] = "0"
 
     async def release_inflight(self, t, *, positions_changed: bool = True) -> None:
@@ -813,18 +868,25 @@ class MarketSnipeRisk:
                     now_ms(),
                     positions_changed=positions_changed,
                 )
+            self._claimed_from.pop(t.task_id, None)
             t.rates["inflight_reserved_usdt"] = "0"
 
     async def _admit_with_frame(self, t, *args, **kwargs):
         try:
             return await self._admit_locked(t, *args, **kwargs)
         except _BatchRefused as refused:
+            holders = "、".join(o.ccy for o in self._tasks.values() if o is not t and _resting(o))
+            if holders:
+                # Its reservation covers unfilled orders and shrinks once they are done.
+                raise ReconciliationPendingError(
+                    f"账户剩余额度正被 {holders} 的限价挂单占用，成交或撤单后自动继续"
+                ) from None
             # Binary searches and stress tests take about 0.5 s with eight held
             # coins. They only word the refusal, so they run off the event loop
             # and outside the lock: hedges and other tasks carry on meanwhile.
             detail = refused.describe(await asyncio.to_thread(refused.explain))
             if refused.reason in _CAPACITY_LABELS:
-                remaining = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
+                remaining = self._open_target(t)
                 detail = (
                     f"{_CAPACITY_LABELS[refused.reason]}已用满，"
                     f"剩余 {remaining:.2f} USDT 暂时无法继续抢；{detail}"
@@ -835,10 +897,12 @@ class MarketSnipeRisk:
         self, t, f, usd, baseline_spot, batch_usdt, net_basis, spot_price, *, allow_tier_fit: bool
     ):
         target = next(c for c in f.coins if c.symbol == t.ccy)
-        cumulative_burst_usdt = max(ZERO, t.spot_notional - baseline_spot) + batch_usdt
+        # The whole resting quantity can fill at any moment, before its hedges.
+        resting_usdt = getattr(t, "resting_notional", ZERO)
+        cumulative_burst_usdt = max(ZERO, t.spot_notional - baseline_spot) + resting_usdt + batch_usdt
         cumulative_burst_usd = cumulative_burst_usdt * usd
         unhedged_usd = abs(t.acc.confirmed_net_exposure_base) * spot_price * usd
-        live_unhedged_plus_batch_usd = unhedged_usd + batch_usdt * usd
+        live_unhedged_plus_batch_usd = unhedged_usd + (resting_usdt + batch_usdt) * usd
         t.entry_fee_rate = max(ZERO, target.fee)
         t.rates.update(
             funding_apr_pct=str(target.funding_apr),
@@ -979,12 +1043,22 @@ class MarketSnipeRisk:
                 max_open_usdt = batch_usdt
                 report = {}
 
+            claim_usd = cumulative_burst_usd
+            claimed_from = self._claimed_from.setdefault(t.task_id, baseline_spot)
+            if getattr(t, "limit_mode", False) and baseline_spot > claimed_from:
+                # This task's sample was renewed and contains its earlier fills. Samples
+                # of other tasks may not, so keep reserving them until the release.
+                claim_usd += (baseline_spot - claimed_from) * usd
+                share = claim_usd / cumulative_burst_usd
+                claim_imr, claim_mmr, claim_fees = (
+                    v * share for v in (claim_imr, claim_mmr, claim_fees)
+                )
             cached_entry = self._frames.get(t.task_id)
             sampled_rev = self._unpack_frame(cached_entry)[4] if cached_entry is not None else None
             try:
                 self.ledger.claim(
                     t.task_id,
-                    cumulative_burst_usd,
+                    claim_usd,
                     revision,
                     f.ts_ms,
                     now_ms(),
@@ -1035,6 +1109,11 @@ class MarketSnipeRisk:
                 inflight_checked_ts_ms=now_ms(),
             )
             return report
+
+    @staticmethod
+    def _open_target(t):
+        done = getattr(t, "progress_notional", t.spot_notional)
+        return max(ZERO, t.request.target_notional_usdt - done)
 
     @staticmethod
     def _check_order_limit(frame, usd, budget, *, refreshed):
@@ -1089,7 +1168,7 @@ class MarketSnipeRisk:
             raise ReconciliationPendingError("其他任务尚有订单或敞口待核对，等待核对通过后自动继续")
         self._check_close(t)
 
-        amount = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
+        amount = self._open_target(t)
         if batch_usdt > amount or amount <= ZERO:
             raise AdmissionDenied("本批超过剩余目标金额")
         net_basis = (spot_price - perp_price) / spot_price * D("10000")
@@ -1114,6 +1193,8 @@ class MarketSnipeRisk:
         )
         if admitted is not None:
             return admitted
+        if _resting(t):
+            raise AdmissionDenied("继续加码需要调整杠杆，等限价挂单成交后再处理")
 
         # Hit tier ceiling during burst/mid-run: settle parallel in-flight hedges first,
         # step down leverage via REST, re-sample actual frame, and admit once more.
@@ -1324,3 +1405,5 @@ class MarketSnipeRisk:
             self._approvals.pop(t.task_id, None)
             self._tasks.pop(t.task_id, None)
             self._fitted_tasks.discard(t.task_id)
+            self._claimed_from.pop(t.task_id, None)
+            self._blocked_since.pop(t.task_id, None)
