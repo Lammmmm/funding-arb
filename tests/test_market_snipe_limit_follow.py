@@ -7,6 +7,7 @@ from decimal import ROUND_DOWN
 from types import SimpleNamespace
 
 import pytest
+from loguru import logger
 from test_market_snipe import D, FakeGateway, FakeRisk
 
 from funding_arb.core.enums import InstrumentType, OrderSide, OrderStatus, OrderType, VenueId
@@ -17,6 +18,7 @@ from funding_arb.core.exceptions import (
     ReconciliationPendingError,
     UnfavorableYieldWait,
 )
+from funding_arb.core.snipe_batches import ladder
 from funding_arb.core.types import OrderBookSnapshot, OrderState, PriceLevel, now_ms
 from funding_arb.execution import limit_chase
 from funding_arb.execution.limit_chase import average_price, chase_tag, next_price
@@ -45,6 +47,7 @@ class Exchange(FakeGateway):
         self.perp_ask = D("99.5")
         self.live, self.tags, self.tried = {}, {}, []
         self.amends, self.cancels, self.countdown = [], [], {}
+        self.batches = []  # Accepted quantities of every request, None for a refusal.
         self.net_apr, self.margin = D(500), D(9)
         self.lose_reply = self.refuse_amend = self.offline = False
 
@@ -100,6 +103,19 @@ class Exchange(FakeGateway):
             raise NetworkTransientError("lost acknowledgement", outcome_unknown=True)
         return replace(state)
 
+    async def place_orders(self, reqs, *, pre_submit_check=None):
+        """Like OKX: one request, the orders taken in turn, each accepted or refused alone."""
+        if pre_submit_check:
+            pre_submit_check()
+        results = []
+        for req in reqs:
+            try:
+                results.append(await self.place_order(req))
+            except GatewayError as exc:
+                results.append(exc)
+        self.batches.append([None if isinstance(r, GatewayError) else r.qty_base for r in results])
+        return results
+
     async def fill(self, state, qty, price):
         self.price = price
         last = state.filled_qty_base + qty >= state.qty_base
@@ -128,6 +144,20 @@ class Exchange(FakeGateway):
             left -= take
             if take > 0:
                 await self.fill(state, take, state.price)
+
+    async def amend_orders(self, reqs):
+        results = []
+        for req in reqs:
+            try:
+                results.append(await self.amend_order(req))
+            except GatewayError as exc:
+                results.append(exc)
+        return results
+
+    async def cancel_orders(self, symbol, client_order_ids):
+        for cid in client_order_ids:
+            if cid in self.live:
+                await self.cancel_order(symbol, None, client_order_id=cid)
 
     async def amend_order(self, req):
         state = self.live.get(req.client_order_id)
@@ -258,16 +288,18 @@ async def test_a_refused_keep_alive_never_holds_back_orders():
 
 @pytest.mark.asyncio
 async def test_first_order_is_market_and_the_rest_is_locked_then_sold_by_limit(tmp_path):
-    gw = Exchange()
+    gw, lines = Exchange(), []
+    sink = logger.add(lambda m: lines.append(m.record["message"]), level="INFO")
     engine, t = await start(tmp_path, gw)
     try:
-        await until(lambda: t.resting)
-        assert [kind for kind, _, _ in gw.tried] == [OrderType.MARKET, OrderType.LIMIT]
-        _, coins, price = gw.tried[1]
-        # The whole rest at once, in coins, at the best ask and not at the bid.
-        assert price == D("100.3") and coins == D("29.9") and gw.live
+        await until(lambda: gw.batches)
+        assert [kind for kind, _, _ in gw.tried] == [OrderType.MARKET] + [OrderType.LIMIT] * 6
+        # The whole rest in one request, in coins, at the best ask and not at the bid.
+        assert gw.batches == [[D(q) for q in ("14.9", "7.4", "3.7", "1.8", "0.9", "1.2")]]
+        price = D("100.3")
+        assert {p for _, _, p in gw.tried[1:]} == {price} and len(gw.live) == 6
         shown = t.snapshot()
-        assert shown["limit_follow"] and shown["resting_orders"] == 1
+        assert shown["limit_follow"] and shown["resting_orders"] == 6
         assert D(shown["resting_base"]) == D("29.9") and shown["next_batch_usdt"] == "0"
         await until(lambda: gw.countdown == {chase_tag(t.task_id): 30})
         # The price comes down step by step; nothing is cancelled for it.
@@ -281,28 +313,41 @@ async def test_first_order_is_market_and_the_rest_is_locked_then_sold_by_limit(t
         shown = t.snapshot()
         assert shown["status"] == "completed", shown
         assert min(p for _, p in gw.amends) >= gw.bid and flat(gw) and not gw.cancels
-        assert len(gw.tried) == 2 and gw.countdown == {chase_tag(t.task_id): 0}
+        assert len(gw.batches) == 1 and gw.countdown == {chase_tag(t.task_id): 0}
         assert shown["resting_orders"] == 0 and shown["resting_price"] is None
+        # What happened can be read later, in the log and on the page.
+        note = shown["limit_note"]
+        assert "限价单卖出 29.9 / 锁定 29.9 SOL" in note and "已撤回" not in note
+        assert "比首笔市价 +" in note and "对冲均价 99.5，基差 +" in note and "底线 -50" in note
+        text = "\n".join(line for line in lines if "mstest123456" in line)
+        assert "locked 29.9 SOL at 100.3 with 6 of 6 orders" in text
+        assert "ms after the first order was accepted" in text
+        assert "price 100.3 -> " in text and f"limit orders done: {note}" in text
     finally:
+        logger.remove(sink)
         await engine.shutdown()
+    again = MarketSnipeEngine(store=MarketSnipeStore(tmp_path / "market.sqlite"), risk=FakeRisk(),
+                              gateway_provider=lambda: asyncio.sleep(0, result=gw))
+    await again.initialize()
+    assert again.tasks[t.task_id].snapshot()["limit_note"] == note
+    await again.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_a_small_pool_is_taken_by_halving_and_more_is_locked_while_waiting(tmp_path):
+async def test_a_small_pool_is_taken_in_one_request_and_more_is_locked_while_waiting(tmp_path):
     gw = Exchange(pool="17", buyers=False)
     engine, t = await start(tmp_path, gw)
     try:
         await until(lambda: t.status == "waiting_inventory")
-        limits = [coins for kind, coins, _ in gw.tried[1:] if kind == OrderType.LIMIT]
-        assert limits[0] == D("29.9") and limits[1] == D("14.9")
-        assert sum(s.qty_base for s in gw.live.values()) == D("7.4")  # 17 - 5 sold, 4.6 left
-        assert D(t.snapshot()["resting_base"]) == D("7.4")
+        # 12 are left after the first 5: what fits is taken, the rest is refused.
+        assert gw.batches[0] == [None, D("7.4"), D("3.7"), None, D("0.9"), None]
+        assert D(t.snapshot()["resting_base"]) == 12 and gw.pool == 0
         # The next release is caught while the first orders still wait for buyers.
         held = set(gw.live)
         gw.pool += 100
         await until(lambda: len(gw.live) > len(held) and t.status == "waiting_sale")
         assert held <= set(gw.live) and all(k == OrderType.LIMIT for k, _, _ in gw.tried[1:])
-        assert t.progress_notional == 3500 and engine._unlocked(t) == 0
+        assert abs(t.progress_notional - 3500) < D("0.01") and engine._unlocked(t) < D("0.01")
         await until(lambda: len({s.price for s in gw.live.values()}) == 1)
         await gw.buy(100)
         await asyncio.wait_for(t.runner, 8)
@@ -326,7 +371,7 @@ async def test_target_counts_locked_coins_not_the_later_price(tmp_path, ask):
         await asyncio.wait_for(t.runner, 8)
         shown = t.snapshot()
         assert shown["status"] == "completed" and flat(gw), shown
-        assert abs(t.spot_notional - 3500) > 50 and len(gw.tried) == 2
+        assert abs(t.spot_notional - 3500) > 50 and len(gw.batches) == 1
         assert "锁定的币数已全部卖出" in shown["completion_note"] or t.hedged_notional >= 3500
     finally:
         await engine.shutdown()
@@ -374,6 +419,144 @@ async def test_switch_is_off_by_default_and_survives_storage_and_editing(tmp_pat
         await engine.shutdown()
 
 
+# Locking the rest
+
+
+@pytest.mark.parametrize("total", [60, 100, 333, 3000, 5500, 20000])
+def test_ladder_takes_whatever_a_pool_holds(total):
+    sizes = ladder(D(total), D(50))
+    assert sum(sizes) == total and sizes[-1] < 100 and len(sizes) <= 10
+    assert all(a >= b - 1 for a, b in zip(sizes, sizes[1:], strict=False))
+    for pool in range(0, total + 200, 7):
+        left = D(pool)
+        for size in sizes:  # The exchange takes them in turn.
+            left -= size if size <= left else 0
+        assert left <= sizes[-1] or left == pool - total, (pool, sizes)
+
+
+def test_ladder_respects_the_largest_order():
+    assert ladder(D(3000), D(50), D(1000))[:3] == [1000, 1000, 500]
+    assert ladder(D(90), D(50)) == [90]
+    huge = ladder(D(10**6), D(50), D(1000))
+    assert huge == [1000] * 10  # The next request takes the rest.
+
+
+@pytest.mark.asyncio
+async def test_the_rest_is_locked_before_the_first_order_is_reported_filled(tmp_path):
+    gw = Exchange(buyers=False)
+    release = asyncio.Event()
+    fill = gw.fill
+
+    async def slow(state, qty, price):
+        if state.order_type == OrderType.MARKET:  # Accepted now, filled later.
+            await gw.event_bus.publish(replace(state))
+            asyncio.get_running_loop().create_task(later(state, qty, price))
+        else:
+            await fill(state, qty, price)
+
+    async def later(state, qty, price):
+        await release.wait()
+        await fill(state, qty, price)
+
+    gw.fill = slow
+    engine, t = await start(tmp_path, gw)
+    try:
+        await until(lambda: t.resting)
+        assert t.spot_notional == 0 and t.opening_job and gw.perp == 0
+        # The accepted order counts in full, so nothing is locked beyond the target.
+        assert t.opening_notional == 500 and engine._unlocked(t) < 1
+        shown = t.snapshot()
+        assert D(shown["next_batch_usdt"]) == 0 and t.status in {"running", "waiting_sale"}
+        release.set()
+        await until(lambda: gw.perp >= D("4.9"))
+        assert t.opening_notional == 0 and flat(gw)
+        await gw.buy(100)
+        await asyncio.wait_for(t.runner, 8)
+        assert t.status == "completed" and flat(gw), t.snapshot()
+    finally:
+        release.set()
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_first_order_that_does_not_fill_completely_gives_everything_back(tmp_path):
+    gw = Exchange(buyers=False)
+    fill = gw.fill
+
+    async def partial(state, qty, price):
+        if state.order_type != OrderType.MARKET:
+            return await fill(state, qty, price)
+        await fill(state, D(2), price)
+        state.status = OrderStatus.CANCELED
+        await gw.event_bus.publish(replace(state))
+
+    gw.fill = partial
+    engine, t = await start(tmp_path, gw)
+    try:
+        await asyncio.wait_for(t.runner, 5)
+        assert t.status == "paused" and "未完整成交" in t.error
+        assert not gw.live and not t.pending and gw.spot == -2 and flat(gw)
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_an_empty_pool_is_tried_with_all_sizes_a_few_times_then_with_one(tmp_path):
+    gw = Exchange(pool="5", buyers=False)
+    engine, t = await start(tmp_path, gw)
+    try:
+        await until(lambda: len(gw.batches) >= 8)
+        assert [len(b) for b in gw.batches[:8]] == [6] * 5 + [1] * 3 and t.misses >= 8
+        assert not t.resting and t.status in {"waiting_inventory", "running"}
+        gw.pool = D(1000)  # One hit, and the rest follows at once.
+        await until(lambda: engine._unlocked(t) < 1 and t.status == "waiting_sale")
+        assert [len(b) for b in gw.batches if b[0]] == [1, 6] and t.misses == 0
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_another_refusal_keeps_the_accepted_orders_and_names_the_reason(tmp_path):
+    gw = Exchange(buyers=False)
+    place = gw.place_order
+
+    async def margin(req, **kwargs):
+        if req.order_type == OrderType.LIMIT and req.qty_base > 5:
+            raise GatewayError("OKX API error [51008]: Insufficient available margin", code="51008")
+        return await place(req, **kwargs)
+
+    gw.place_order = margin
+    engine, t = await start(tmp_path, gw)
+    try:
+        await until(lambda: t.status == "waiting_sale" and "available margin" in t.error)
+        assert t.control == "run" and len(gw.batches) == 1 and len(gw.live) == 4
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_lock_does_not_wait_for_a_new_book(tmp_path):
+    """On a quiet market the pushed book may be two seconds old. Reading it takes too long."""
+    gw = Exchange(buyers=False)
+    engine, t = await start(tmp_path, gw)
+    try:
+        await until(lambda: t.resting)
+        pushed = gw.get_cached_orderbook
+        gw.get_cached_orderbook = lambda s, k, max_age_ms=1000, **kw: (
+            replace(pushed(s, k), ts_ms=now_ms() - 2000) if max_age_ms >= 2000 else None)
+        t.deep_books.clear()
+        spot, perp = engine._known_books(t)
+        assert spot.best_ask and perp.best_ask
+        assert engine._check_limit_entry(t, D(101)) is None
+        gw.get_cached_orderbook = lambda s, k, **kw: replace(pushed(s, k), ts_ms=now_ms() - 3500)
+        t.deep_books.clear()
+        assert engine._known_books(t) is None
+        with pytest.raises(GatewayError, match="盘口过期"):
+            engine._check_limit_entry(t, D(101))
+    finally:
+        await engine.shutdown()
+
+
 # Giving the quota back
 
 
@@ -396,6 +579,7 @@ async def test_pause_returns_the_quota_and_keeps_what_was_sold_hedged(tmp_path, 
         assert t.status == {"pause": "paused", "stop": "stopped"}[action] and not t.pending
         assert not gw.live and flat(gw) and gw.pool == 1000 + gw.spot and gw.perp > 7
         assert not t.unaudited and not engine.reconcile_blocked
+        assert "限价单卖出 3 / 锁定 29.9 SOL" in t.limit_note and "任务已暂停或停止" in t.limit_note
         if action == "pause":
             # The cancelled rest counts as open again: market first, then limit.
             assert t.can_edit_parameters
@@ -403,7 +587,7 @@ async def test_pause_returns_the_quota_and_keeps_what_was_sold_hedged(tmp_path, 
             await engine.control(t.task_id, "resume")
             await until(lambda: t.resting and t.status == "waiting_sale")
             kinds = [k for k, _, _ in gw.tried[tried:]]
-            assert kinds == [OrderType.MARKET, OrderType.LIMIT]
+            assert kinds[0] == OrderType.MARKET and set(kinds[1:]) == {OrderType.LIMIT}
             assert abs(t.progress_notional - 3500) < D("0.01")
     finally:
         await engine.shutdown()
@@ -537,7 +721,7 @@ async def test_lost_reply_is_resolved_by_the_original_id(tmp_path):
         gw.lose_reply = True
         await until(lambda: t.resting and t.status == "waiting_sale")
         gw.lose_reply = False
-        assert len(gw.live) == 1 and len(gw.tried) == 2
+        assert len(gw.live) == 6 and len(gw.batches) == 1
         await gw.buy(100)
         await asyncio.wait_for(t.runner, 5)
         assert t.status == "completed" and flat(gw)

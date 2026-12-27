@@ -734,8 +734,8 @@ class OkxWsManager:
             if not future.done():
                 future.set_exception(NetworkTransientError(reason, outcome_unknown=True))
 
-    async def amend_order(self, payload: dict[str, Any], *, timeout_ms: int = 1500) -> list[dict]:
-        """Await the private WS acknowledgement; execution remains authoritative on orders."""
+    async def _acknowledged(self, op: str, args: list[dict[str, Any]], timeout_ms: int) -> dict:
+        """Send one private operation and return its answer. Nothing is ever sent twice."""
         if not self.is_private_connected:
             raise GatewayError("OKX Private WS is not ready", code="ws_not_ready")
         request_id = uuid.uuid4().hex
@@ -744,31 +744,48 @@ class OkxWsManager:
         try:
             try:
                 await self._private_ws.send(json.dumps({
-                    "id": request_id, "op": "amend-order", "args": [payload],
+                    "id": request_id, "op": op, "args": args,
                 }))
-                response = await asyncio.wait_for(future, timeout=timeout_ms / 1000)
+                return await asyncio.wait_for(future, timeout=timeout_ms / 1000)
             except Exception as exc:
                 raise NetworkTransientError("OKX WS amend acknowledgement unavailable", outcome_unknown=True) from exc
-            rows = response.get("data")
-            # Match REST: a generic envelope failure may contain the specific
-            # Post-Only / missing-order error in the item-level sCode.
-            if isinstance(rows, list):
-                for item in rows:
-                    item_code = str(item.get("sCode", "0"))
-                    if item_code != "0":
-                        raise_for_okx_error(item_code, str(item.get("sMsg", "")))
-            code = str(response.get("code", "0"))
-            if code != "0":
-                raise_for_okx_error(code, str(response.get("msg", "")))
-            if not isinstance(rows, list) or len(rows) != 1:
-                raise GatewayError("OKX WS amend response missing a single result", outcome_unknown=True)
-            return rows
         finally:
             self._pending_requests.pop(request_id, None)
             if not future.done():
                 future.cancel()
             elif not future.cancelled():
                 future.exception()
+
+    async def amend_order(self, payload: dict[str, Any], *, timeout_ms: int = 1500) -> list[dict]:
+        """Await the private WS acknowledgement; execution remains authoritative on orders."""
+        response = await self._acknowledged("amend-order", [payload], timeout_ms)
+        rows = response.get("data")
+        # Match REST: a generic envelope failure may contain the specific
+        # Post-Only / missing-order error in the item-level sCode.
+        if isinstance(rows, list):
+            for item in rows:
+                item_code = str(item.get("sCode", "0"))
+                if item_code != "0":
+                    raise_for_okx_error(item_code, str(item.get("sMsg", "")))
+        code = str(response.get("code", "0"))
+        if code != "0":
+            raise_for_okx_error(code, str(response.get("msg", "")))
+        if not isinstance(rows, list) or len(rows) != 1:
+            raise GatewayError("OKX WS amend response missing a single result", outcome_unknown=True)
+        return rows
+
+    async def amend_orders(
+        self, payloads: list[dict[str, Any]], *, timeout_ms: int = 1500
+    ) -> list[dict]:
+        """Amend up to 20 orders at once. Every row carries its own ``sCode``."""
+        response = await self._acknowledged("batch-amend-orders", payloads, timeout_ms)
+        rows = response.get("data")
+        if isinstance(rows, list) and len(rows) == len(payloads):
+            return rows
+        code = str(response.get("code", "0"))
+        if code not in {"0", "1", "2"}:
+            raise_for_okx_error(code, str(response.get("msg", "")))
+        raise GatewayError("OKX WS batch amend response is incomplete", outcome_unknown=True)
 
     def _complete_account_row(
         self, payload: dict[str, Any], row: dict[str, Any]

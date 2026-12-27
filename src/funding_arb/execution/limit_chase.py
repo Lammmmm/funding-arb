@@ -10,7 +10,7 @@ import asyncio
 import hashlib
 import time
 from contextlib import suppress
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import ROUND_CEILING, Decimal
 from zoneinfo import ZoneInfo
@@ -30,7 +30,7 @@ KEEP_ALIVE_SEC, KEEP_ALIVE_EVERY_SEC, UNPROTECTED_SEC = 30, 7, 20
 # From the best ask to the best bid in about a minute, however many ticks that is.
 CROSS_SEC, MIN_STEP_SEC, MAX_STEP_SEC = 60, 3, 30
 REJOIN_SEC = 1
-REACTION_SEC, AMEND_SPACING_PER_ORDER_SEC = 0.2, 0.1
+REACTION_SEC, AMEND_SPACING_PER_ORDER_SEC = 0.2, 0.01
 # A price that sold this share of the rest since the last step is good enough to keep.
 SELLING_SHARE = Decimal("0.05")
 RATES_EVERY_SEC, POLL_EVERY_SEC = 20, 3
@@ -38,6 +38,19 @@ BOOK_GAP_SEC, BELOW_FLOOR_SEC, CANCEL_SEC = 10, 3, 10
 # The approval was sized at the lock price. Above this, take the quota back and size again.
 MAX_RISE = Decimal("1.05")
 NOT_FOUND_MS = 5000
+PRICE_LOG_EVERY_SEC = 3
+
+
+@dataclass
+class LimitRun:
+    """From the first locked quota until nothing rests, for one summary at the end."""
+
+    after_sequence: int
+    started: float = field(default_factory=time.monotonic)
+    orders: list = field(default_factory=list)
+    moves: int = 0
+    logged: float = 0.0
+    reason: str = ""
 
 
 def chase_tag(task_id: str) -> str:
@@ -115,10 +128,25 @@ class LimitChaser:
         t.chase_sold = t.acc.gross_maker_filled_base
         t.chase_prices.append((price, t.chase_since))
 
-    def accepted(self, t, order):
-        """The exchange holds this order's quota from now on."""
-        if t.chase_price is None or not any(o is not order for o in t.resting):
-            self._set_price(t, order.limit_price)
+    def accepted(self, t, orders, refused=0):
+        """The exchange holds the quota of these orders from now on."""
+        if t.chase_price is None or not any(o not in orders for o in t.resting):
+            self._set_price(t, orders[0].limit_price)
+        if t.limit_run is None:
+            t.limit_run = LimitRun(int(orders[0].request.client_order_id[21:], 16))
+        t.limit_run.orders += orders
+        times, since_first = orders[0].timings, time.monotonic() - t.first_accepted
+        logger.info(
+            "Market snipe {} locked {} {} at {} with {} of {} orders ({} U: {}) in {} ms{}; "
+            "{} U of the target left",
+            t.task_id, sum(o.request.qty_base for o in orders), t.ccy, orders[0].limit_price,
+            len(orders), len(orders) + refused, sum(o.budget for o in orders),
+            "/".join(f"{o.budget:.0f}" for o in orders),
+            now_ms() - times.get("wire_send_ts_ms", now_ms()),
+            f", {since_first * 1000:.0f} ms after the first order was accepted"
+            if since_first < 10 else "",
+            self.engine._unlocked(t),
+        )
         t.limit_held = True
         t.resting_added.set()
 
@@ -195,6 +223,15 @@ class LimitChaser:
             if any(price > o.request.price * MAX_RISE for o in orders):
                 return await self.cancel(t, "价格比锁定时高出 5%，按最新价格重新核算")
             if price != t.chase_price:
+                if run := t.limit_run:
+                    run.moves += 1
+                    if now - run.logged >= PRICE_LOG_EVERY_SEC:
+                        run.logged = now
+                        logger.info(
+                            "Market snipe {} price {} -> {} (others bid {} ask {}, floor {}), "
+                            "{} {} left", t.task_id, t.chase_price, price, bid, ask, floor,
+                            rest, t.ccy,
+                        )
                 self._set_price(t, price)
             elif sold >= rest * SELLING_SHARE and now - t.chase_since >= MAX_STEP_SEC:
                 self._set_price(t, price)  # Still selling here: start a new wait.
@@ -202,7 +239,7 @@ class LimitChaser:
             spacing = max(REACTION_SEC, AMEND_SPACING_PER_ORDER_SEC * len(orders))
             if late and now - amended >= spacing:
                 amended = now
-                await asyncio.gather(*(self._amend(t, o, t.chase_price) for o in late))
+                await self._amend(t, late, t.chase_price)
             # A sale below the floor would lock in a basis the user refused.
             if any(o.limit_price < floor for o in t.resting):
                 below_since = below_since or now
@@ -214,17 +251,23 @@ class LimitChaser:
                 await asyncio.wait_for(t.chase_wake.wait(), REACTION_SEC)
             await asyncio.sleep(0.02)
 
-    async def _amend(self, t, o, price):
+    async def _amend(self, t, orders, price):
         """Move the price only: this keeps the quota, cancelling would give it back."""
-        try:
-            await t.gw.amend_order(AmendOrderRequest(
-                VenueId.OKX, o.request.symbol, o.request.inst_type,
-                client_order_id=o.request.client_order_id, new_price=price, side=OrderSide.SELL,
-            ))
-            o.limit_price = price
-        except GatewayError as exc:
-            logger.info("Market snipe {} price change to {} failed: {}", t.task_id, price, exc)
-            await self._refresh(t, o)  # Filled or cancelled meanwhile, or the reply was lost.
+        results = await t.gw.amend_orders([AmendOrderRequest(
+            VenueId.OKX, o.request.symbol, o.request.inst_type,
+            client_order_id=o.request.client_order_id, new_price=price, side=OrderSide.SELL,
+        ) for o in orders])
+        unclear = []
+        for o, result in zip(orders, results, strict=True):
+            if not isinstance(result, GatewayError):
+                o.limit_price = price
+            elif o.pending:  # Filled or cancelled meanwhile, or the reply was lost.
+                unclear.append(o)
+                failed = result
+        if unclear:
+            logger.info("Market snipe {} price change to {} failed for {} of {} orders: {}",
+                        t.task_id, price, len(unclear), len(orders), failed)
+            await asyncio.gather(*(self.refresh(t, o) for o in unclear))
 
     # Side jobs. None of them may delay a price change, and none may end the chase by failing.
 
@@ -279,9 +322,9 @@ class LimitChaser:
         """A fill the private stream missed would stay unhedged."""
         while True:
             await asyncio.sleep(POLL_EVERY_SEC)
-            await asyncio.gather(*(self._refresh(t, o) for o in t.resting), return_exceptions=True)
+            await asyncio.gather(*(self.refresh(t, o) for o in t.resting), return_exceptions=True)
 
-    async def _refresh(self, t, o):
+    async def refresh(self, t, o):
         cid, asked = o.request.client_order_id, o.limit_price
         try:
             state = await t.gw.get_order(o.request.symbol, o.request.inst_type, client_order_id=cid)
@@ -313,21 +356,70 @@ class LimitChaser:
                 return
             deadline = time.monotonic() + CANCEL_SEC
             while (orders := [o for o in t.pending if o.limit]) and time.monotonic() < deadline:
-                await asyncio.gather(*(self._close(t, o) for o in orders))
+                await self._close(t, orders)
             left = [o.request.client_order_id for o in t.pending if o.limit]
             if left:
                 logger.error("Market snipe {} orders not confirmed closed: {}", t.task_id, left)
             if reason:
-                stamp = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%H:%M:%S")
-                t.limit_note = f"{stamp} 已撤回限价挂单：{reason}"
+                if t.limit_run:
+                    t.limit_run.reason = reason
+                t.limit_note = f"{self._stamp()} 已撤回限价挂单：{reason}"
                 logger.info("Market snipe {} took its limit orders back: {}", t.task_id, reason)
             self.engine._notify(t)
 
-    async def _close(self, t, o):
+    @staticmethod
+    def _stamp():
+        return datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%m-%d %H:%M:%S")
+
+    def report(self, t):
+        """Say how it went, once everything is sold or taken back and hedged."""
+        run = t.limit_run
+        if run is None or t.resting:
+            return
+        t.limit_run = None
+        try:
+            t.limit_note = f"{self._stamp()} {self._summary(t, run)}"
+        except Exception:  # A summary must never disturb the task.
+            logger.exception("Market snipe {} limit summary failed", t.task_id)
+            return
+        logger.info("Market snipe {} limit orders done: {}", t.task_id, t.limit_note)
+        self.engine._queue("tasks", t, t.payload())
+        self.engine._notify(t)
+
+    @staticmethod
+    def _summary(t, run):
+        locked = sum((o.request.qty_base for o in run.orders), ZERO)
+        sold = sum((t._applied(o)[0] for o in run.orders), ZERO)
+        paid = sum((t._applied(o)[1] for o in run.orders), ZERO)
+        took = time.monotonic() - run.started
+        parts = [f"限价单卖出 {sold.normalize():f} / 锁定 {locked.normalize():f} {t.ccy}"]
+        if sold > ZERO:
+            price = paid / sold
+            parts.append(f"均价 {price:.6g}")
+            first = t.first_order.state.avg_fill_price if t.first_order else None
+            if first:
+                parts.append(f"比首笔市价 {(price / first - 1) * 100:+.2f}%")
+            # The hedge of the market fill may be among them when it was sent later.
+            hedges = [o.state for o in (t.orders.get(cid) for cid in t._accepted_ids)
+                      if o and o.request.side == OrderSide.BUY and o.state
+                      and o.state.avg_fill_price
+                      and int(o.request.client_order_id[21:], 16) > run.after_sequence]
+            hedged = sum((s.filled_qty_base for s in hedges), ZERO)
+            if hedged > ZERO:
+                cost = sum((s.filled_qty_base * s.avg_fill_price for s in hedges), ZERO) / hedged
+                parts.append(f"对冲均价 {cost:.6g}，基差 {(price / cost - 1) * BPS:+.1f} bps"
+                             f"（底线 {t.request.min_acceptable_basis_bps:f}）")
+        parts.append(f"用时 {took:.0f} 秒，改价 {run.moves} 次")
+        if sold < locked:
+            why = run.reason or ("交易所撤单" if t.control == "run" else "任务已暂停或停止")
+            parts.append(f"其余已撤回：{why}")
+        return "；".join(parts)
+
+    async def _close(self, t, orders):
         with suppress(GatewayError):  # Already closed, or tried again by the caller.
-            await t.gw.cancel_order(
-                o.request.symbol, o.request.inst_type, client_order_id=o.request.client_order_id)
+            await t.gw.cancel_orders(t.spot_symbol, [o.request.client_order_id for o in orders])
         with suppress(TimeoutError):
-            await asyncio.wait_for(o.terminal_event.wait(), 0.3)
-        if o.pending:
-            await self._refresh(t, o)
+            async with asyncio.timeout(0.3):
+                for o in orders:
+                    await o.terminal_event.wait()
+        await asyncio.gather(*(self.refresh(t, o) for o in orders if o.pending))

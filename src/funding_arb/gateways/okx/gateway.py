@@ -1820,10 +1820,8 @@ class OkxExchangeGateway(BaseExchangeGateway):
             raise_for_okx_error(s_code, str(item.get("sMsg") or context))
         return item
 
-    async def place_order(
-        self, req: OrderRequest, *, pre_submit_check: Callable[[], None] | None = None,
-    ) -> OrderState:
-        """Submit a new Maker or Taker order."""
+    async def _order_payload(self, req: OrderRequest) -> tuple[dict[str, Any], Decimal]:
+        """The request body and the base quantity after rounding to whole lots."""
         meta = await self.get_instrument_meta(req.symbol, req.inst_type)
         spot_td_mode = "cash"
         needs_multi_ccy_cross_check = (
@@ -1852,13 +1850,50 @@ class OkxExchangeGateway(BaseExchangeGateway):
             self.ws.register_order_role(req.client_order_id, LegRole.TAKER)
         elif req.tag in {"arbmaker", "arb_maker"}:
             self.ws.register_order_role(req.client_order_id, LegRole.MAKER)
+        return payload, actual_base_qty
 
+    async def place_order(
+        self, req: OrderRequest, *, pre_submit_check: Callable[[], None] | None = None,
+    ) -> OrderState:
+        """Submit a new Maker or Taker order."""
+        payload, actual_base_qty = await self._order_payload(req)
         data = await self.http.post(
             "/api/v5/trade/order", body=payload, auth=True,
             **({"before_send": pre_submit_check} if pre_submit_check else {}),
         )
         item = self._ensure_okx_item_ok(data, "place_order")
+        return self._accepted_order(req, payload, actual_base_qty, item)
 
+    async def place_orders(
+        self, reqs: list[OrderRequest], *, pre_submit_check: Callable[[], None] | None = None,
+    ) -> list[OrderState | GatewayError]:
+        """Submit up to 20 orders in one request. OKX takes them in turn, each on its own.
+
+        Returns the state or the refusal of every order. (Only portfolio margin accounts
+        have all of them refused together.)
+        """
+        prepared = [await self._order_payload(req) for req in reqs]
+        data = await self.http.post(
+            "/api/v5/trade/batch-orders", body=[payload for payload, _ in prepared], auth=True,
+            item_results=True, **({"before_send": pre_submit_check} if pre_submit_check else {}),
+        )
+        if len(data) != len(reqs) or any(
+            (item.get("clOrdId") or req.client_order_id) != req.client_order_id
+            for req, item in zip(reqs, data, strict=True)
+        ):
+            raise GatewayError("OKX batch order response is incomplete", outcome_unknown=True)
+        results: list[OrderState | GatewayError] = []
+        for req, (payload, qty), item in zip(reqs, prepared, data, strict=True):
+            try:
+                item = self._ensure_okx_item_ok([item], "place_orders")
+                results.append(self._accepted_order(req, payload, qty, item))
+            except GatewayError as exc:
+                results.append(exc)
+        return results
+
+    def _accepted_order(
+        self, req: OrderRequest, payload: dict[str, Any], qty: Decimal, item: dict[str, Any],
+    ) -> OrderState:
         placed_px = Decimal(payload["px"]) if "px" in payload else req.price
         ts = now_ms()
         ex_ord_id = str(item.get("ordId") or "")
@@ -1881,7 +1916,7 @@ class OkxExchangeGateway(BaseExchangeGateway):
             side=req.side,
             order_type=req.order_type,
             price=placed_px,
-            qty_base=actual_base_qty,
+            qty_base=qty,
             status=OrderStatus.OPEN,
             created_ts_ms=ts,
             updated_ts_ms=ts,
@@ -1922,7 +1957,65 @@ class OkxExchangeGateway(BaseExchangeGateway):
         else:
             data = await self.http.post("/api/v5/trade/amend-order", body=payload, auth=True)
         item = self._ensure_okx_item_ok(data, "amend_order")
+        return self._amended_order(req, meta, item, prev, effective_side)
 
+    async def amend_orders(self, reqs: list[AmendOrderRequest]) -> list[OrderState | GatewayError]:
+        """Move orders of one instrument together. Returns the state or the refusal of each."""
+        results: list[OrderState | GatewayError] = []
+        for start in range(0, len(reqs), 20):
+            chunk = reqs[start : start + 20]
+            try:
+                results += await self._amend_chunk(chunk)
+            except GatewayError as exc:
+                results += [exc] * len(chunk)
+        return results
+
+    async def _amend_chunk(self, reqs: list[AmendOrderRequest]) -> list[OrderState | GatewayError]:
+        meta = await self.get_instrument_meta(reqs[0].symbol, reqs[0].inst_type)
+        previous = [
+            self._order_cache.get(r.client_order_id) or self._order_cache.get(r.exchange_order_id)
+            for r in reqs
+        ]
+        sides = [
+            r.side or (prev.side if prev else OrderSide.BUY)
+            for r, prev in zip(reqs, previous, strict=True)
+        ]
+        payloads = [
+            build_okx_amend_payload(r, meta, side=side) for r, side in zip(reqs, sides, strict=True)
+        ]
+        data = None
+        if self.ws.is_private_connected and meta.inst_id_code is not None:
+            identity = build_identity_key(
+                auth=True, api_key=self.credentials.api_key, uid=self.http._uid)
+            if self.rate_limiter is not None:
+                await self.rate_limiter.acquire("batch_amend", identity, apply_jitter=False)
+            try:
+                data = await self.ws.amend_orders([
+                    {**{k: v for k, v in p.items() if k != "instId"}, "instIdCode": meta.inst_id_code}
+                    for p in payloads
+                ])
+            except GatewayError as exc:
+                if exc.code != "ws_not_ready" or exc.outcome_unknown:
+                    raise  # Never replay an ambiguous write.
+            if self.rate_limiter is not None and any(
+                str(item.get("sCode")) == "50011" for item in data or ()
+            ):
+                await self.rate_limiter.record_rate_limit("batch_amend", identity)
+        if data is None:
+            data = await self.http.post(
+                "/api/v5/trade/amend-batch-orders", body=payloads, auth=True, item_results=True)
+        if len(data) != len(reqs):
+            raise GatewayError("OKX batch amend response is incomplete", outcome_unknown=True)
+        results: list[OrderState | GatewayError] = []
+        for req, item, prev, side in zip(reqs, data, previous, sides, strict=True):
+            try:
+                item = self._ensure_okx_item_ok([item], "amend_orders")
+                results.append(self._amended_order(req, meta, item, prev, side))
+            except GatewayError as exc:
+                results.append(exc)
+        return results
+
+    def _amended_order(self, req, meta, item, prev, effective_side) -> OrderState:
         cl_ord_id = str(item.get("clOrdId") or req.client_order_id or "")
         ex_ord_id = str(item.get("ordId") or req.exchange_order_id or "")
         latest = self._order_cache.get(cl_ord_id) or self._order_cache.get(ex_ord_id) or prev
@@ -1981,6 +2074,15 @@ class OkxExchangeGateway(BaseExchangeGateway):
         data = await self.http.post("/api/v5/trade/cancel-order", body=body, auth=True)
         self._ensure_okx_item_ok(data, "cancel_order")
         return True
+
+    async def cancel_orders(self, symbol: str, client_order_ids: list[str]) -> None:
+        """Ask to cancel these orders. An order that is already closed is no error."""
+        for start in range(0, len(client_order_ids), 20):
+            await self.http.post(
+                "/api/v5/trade/cancel-batch-orders", auth=True, item_results=True,
+                body=[{"instId": symbol, "clOrdId": cid}
+                      for cid in client_order_ids[start : start + 20]],
+            )
 
     async def cancel_all_after(self, timeout_sec: int, *, tag: str) -> None:
         """Dead man's switch: OKX cancels the orders with this tag unless renewed in time.

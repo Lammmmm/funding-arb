@@ -1,12 +1,29 @@
 """Quote-currency budgets shared by market-snipe execution and read-only planning."""
 
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 
 from funding_arb.core.precision import truncate_to_step
 
 ZERO = Decimal("0")
 INITIAL_BATCH = Decimal("500")
+LADDER_ORDERS = 10
+
+
+def ladder(total: Decimal, smallest: Decimal, cap: Decimal | None = None) -> list[Decimal]:
+    """Split into halves of halves, largest first, for one request.
+
+    The exchange takes the orders in turn. Whatever the pool holds, those that fit add up
+    to all of it but less than the smallest one, so no second try is needed to find out.
+    """
+    sizes: list[Decimal] = []
+    left = total
+    while len(sizes) < LADDER_ORDERS - 1 and left >= smallest * 2:
+        size = (left / 2).to_integral_value(rounding=ROUND_DOWN)
+        sizes.append(size if cap is None else min(size, cap))
+        left -= sizes[-1]
+    sizes.append(left if cap is None else min(left, cap))
+    return sizes
 
 
 @dataclass(frozen=True, slots=True)

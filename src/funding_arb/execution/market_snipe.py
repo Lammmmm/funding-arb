@@ -49,8 +49,8 @@ from funding_arb.core.exceptions import (
     UnfavorableYieldWait,
 )
 from funding_arb.core.precision import base_qty_to_exchange_size
-from funding_arb.core.release_window import retry_delay_ms
-from funding_arb.core.snipe_batches import INITIAL_BATCH, BatchLimits
+from funding_arb.core.release_window import FAST_RETRY_MS, retry_delay_ms
+from funding_arb.core.snipe_batches import INITIAL_BATCH, BatchLimits, ladder
 from funding_arb.core.types import FillEvent, OrderBookSnapshot, OrderRequest, OrderState, PendingMarketHedge, now_ms
 from funding_arb.execution.accumulator import ExposureAccumulator
 from funding_arb.execution.limit_chase import LimitChaser, chase_tag
@@ -72,6 +72,11 @@ PREPARE_TIMEOUT_SEC = 30
 # With orders resting, a smaller unlocked rest waits until they have sold.
 MIN_LOCK_USDT = D("50")
 LOCK_RETRY_SEC = 30
+# After this many empty tries in a row, one small order per interval is enough to look.
+LADDER_MISSES = 5
+# A limit order is protected by its own price, which is corrected within moments. It does
+# not need a new book from the exchange, which takes 50 to 450 ms on a quiet market.
+LIMIT_BOOK_AGE_MS = 3000
 _UNSENT_LOCAL_ABORT_CODES = frozenset(
     {"LOCAL_DEPTH_WAIT", "LOCAL_BASIS_WAIT", "LOCAL_RECONCILIATION_WAIT", "LOCAL_SUBMISSION_ABORT",
      "LOCAL_FRAME_INVALIDATED", "LOCAL_FUNDING_WAIT", "LOCAL_EXCHANGE_WAIT"}
@@ -189,6 +194,8 @@ class MarketOrder:
     reconciliation: dict = field(default_factory=dict)
     limit_price: Decimal = ZERO  # Last price the exchange confirmed, while it rests.
     _terminal_event: asyncio.Event | None = field(default=None, init=False, repr=False, compare=False)
+    # Set at the first report of any kind, once someone waits for it.
+    accepted_event: asyncio.Event | None = field(default=None, init=False, repr=False, compare=False)
     _on_change: Any = field(default=None, repr=False, compare=False)
 
     def __setattr__(self, name, value):
@@ -315,10 +322,16 @@ class MarketTask:
         self.wire_history: deque = deque()
         self.timings: dict[str, int | str] = {}
         self.request_timings: dict[str, int] = {}
-        # Limit follow-up. `limit_mode` starts with this run's first market fill.
+        # Limit follow-up. `limit_mode` starts once this run's first market order is
+        # accepted. `opening_job` then confirms its fills while the rest is being locked.
         self.limit_mode = False
+        self.first_order: MarketOrder | None = None
+        self.first_accepted = 0.0
+        self.opening_job: asyncio.Task | None = None
+        self.misses = 0  # Requests in a row that found the pool empty.
         self.limit_held = False
-        self.limit_note = ""
+        self.limit_note = ""  # How the last limit orders went, for the page and the log.
+        self.limit_run: Any = None
         self._limit_orders: dict[str, MarketOrder] = {}
         self.resting_added = asyncio.Event()
         self.chase_wake = asyncio.Event()
@@ -455,6 +468,12 @@ class MarketTask:
         ), ZERO)
 
     @property
+    def opening_notional(self):
+        """What the first market order may still sell after it was accepted."""
+        o = self.first_order
+        return max(ZERO, o.budget - self._applied(o)[1]) if o is not None and o.pending else ZERO
+
+    @property
     def progress_notional(self):
         """Progress towards the target, with limit orders counted at their lock price.
 
@@ -462,7 +481,7 @@ class MarketTask:
         small rest after a lower price, or exceed the target after a higher one.
         """
         self._ensure_order_indexes()
-        total = self.spot_notional
+        total = self.spot_notional + self.opening_notional
         for o in self._limit_orders.values():
             qty, paid = self._applied(o)
             share = D("1") if o.pending else min(D("1"), qty / o.request.qty_base)
@@ -518,6 +537,7 @@ class MarketTask:
             reconciled_interest_base=str(self.reconciled_interest_base),
             completed_with_dust=self.completed_with_dust,
             completion_note=self.completion_note,
+            limit_note=self.limit_note,
             depth_wait_count=self.depth_wait_count,
             last_depth_wait_ts_ms=self.last_depth_wait_ts_ms,
             basis_wait_count=self.basis_wait_count,
@@ -533,7 +553,8 @@ class MarketTask:
 
         # A pending entry reserves its whole budget until terminal confirmation.
         outstanding = sum(
-            (o.budget for o in self.pending if o.request.side == OrderSide.SELL and not o.limit), ZERO
+            (o.budget for o in self.pending if o.request.side == OrderSide.SELL
+             and not o.limit and o is not self.first_order), ZERO
         )
         available = max(ZERO, self.request.target_notional_usdt - self.progress_notional - outstanding)
         resting = self.resting
@@ -645,6 +666,7 @@ class MarketSnipeEngine:
         self._pending_posts: set[asyncio.Task] = set()
         self._reconciliation_locks: dict[str, asyncio.Lock] = {}
         self.chaser = LimitChaser(self)
+        self._quiet_until = 0.0  # Audit writes wait while quota is being locked.
 
     def patrol_hedges(self) -> dict[str, PendingMarketHedge]:
         """Expose exact leg values while a hedge is active or just settled."""
@@ -744,6 +766,7 @@ class MarketSnipeEngine:
             task.reconciled_interest_base = D(row.get("reconciled_interest_base", "0"))
             task.completed_with_dust = bool(row.get("completed_with_dust", False))
             task.completion_note = row.get("completion_note", "")
+            task.limit_note = row.get("limit_note", "")
             task.depth_wait_count = row.get("depth_wait_count", 0)
             task.last_depth_wait_ts_ms = row.get("last_depth_wait_ts_ms")
             task.basis_wait_count = row.get("basis_wait_count", 0)
@@ -1320,6 +1343,8 @@ class MarketSnipeEngine:
             carry = None
             table, tid, payload, key = item
             batch = [item]
+            while time.monotonic() < self._quiet_until:
+                await asyncio.sleep(0.005)  # The disk belongs to the next intent.
             try:
                 if table == "fetch_fills":
                     t = self.tasks[tid]
@@ -1413,6 +1438,8 @@ class MarketSnipeEngine:
         first_terminal = not o.terminal_event.is_set()
         o.state = replace(state, inst_type=o.request.inst_type)
         o.unknown = False
+        if o.accepted_event is not None:
+            o.accepted_event.set()
         if self._initialized and state.filled_qty_base > ZERO:
             o.timings.setdefault('first_fill_seen_ts_ms', now_ms())
         if state.status.is_terminal:
@@ -1512,6 +1539,24 @@ class MarketSnipeEngine:
                 t.chase_wake.set()
                 if t.status == 'waiting_depth':
                     t.changed.set()
+
+    async def _wait_after_ladder(self, t, exc):
+        """No more quota for now. What is already held keeps selling meanwhile."""
+        t.next_batch = INITIAL_BATCH if t.misses >= LADDER_MISSES else max(
+            INITIAL_BATCH, self._unlocked(t))
+        if not t.resting:
+            await self._settle_and_release_before_wait(t)
+        if t.control != "run" or t.hedge_failed:
+            return
+        t.status, t.error = "waiting_inventory", str(exc)
+        delay_ms = self._retry_delay_ms(t)
+        if t.misses < LADDER_MISSES:
+            delay_ms = min(delay_ms, FAST_RETRY_MS)
+        sent_ns = t.last_wire_ns or time.monotonic_ns()
+        t.retry_deadline_ns = sent_ns + delay_ms * 1_000_000
+        t.next_retry_ts_ms = now_ms() + max(0, (t.retry_deadline_ns - time.monotonic_ns()) // 1_000_000)
+        self._queue("tasks", t, t.payload())
+        self._notify(t)
 
     async def _prepare(self, t):
         t.gw = await self.gateway_provider()
@@ -1846,32 +1891,38 @@ class MarketSnipeEngine:
         t.sequence += 1
         return f"ms{hashlib.sha256(t.task_id.encode()).hexdigest()[:18]}{kind}{t.sequence:x}"
 
-    async def _persist_intent(self, t, o):
+    async def _persist_intent(self, t, *orders):
         """The intent and its sequence must survive a crash BEFORE any order is sent."""
         started_ns = time.monotonic_ns()
-        await self.store.save_intent(t.task_id, t.payload(), o.payload(), o.request.client_order_id)
-        o.timings.update({key: t.timings[key] for key in (
-            'admission_ms', 'risk_prepare_ms', 'risk_admit_ms',
-            'account_sample_ms', 'book_read_ms', 'book_rest_requests',
-            'sample_lock_ms', 'sibling_wait_ms',
-            'sample_conflicts',
-        ) if key in t.timings})
-        o.timings['intent_persist_ms'] = (time.monotonic_ns() - started_ns) // 1_000_000
-        o.timings['intent_durable_ts_ms'] = now_ms()
+        if len(orders) == 1:
+            o = orders[0]
+            await self.store.save_intent(t.task_id, t.payload(), o.payload(), o.request.client_order_id)
+        else:
+            await self.store.save_intents(
+                t.task_id, t.payload(), {o.request.client_order_id: o.payload() for o in orders})
+        for o in orders:
+            o.timings.update({key: t.timings[key] for key in (
+                'admission_ms', 'risk_prepare_ms', 'risk_admit_ms',
+                'account_sample_ms', 'book_read_ms', 'book_rest_requests',
+                'sample_lock_ms', 'sibling_wait_ms',
+                'sample_conflicts',
+            ) if key in t.timings})
+            o.timings['intent_persist_ms'] = (time.monotonic_ns() - started_ns) // 1_000_000
+            o.timings['intent_durable_ts_ms'] = now_ms()
 
     def _check_limit_entry(self, t, price):
         """The last look before the network request. No REST or await here."""
         try:
             self._require_entry_enabled(t)
-            spot = self._cached_book(t, t.spot_symbol, InstrumentType.MARGIN)
-            perp = self._cached_book(t, t.perp_symbol, InstrumentType.PERP)
-            if spot is None or perp is None or not spot.best_bid or not perp.best_ask:
+            books = self._known_books(t)
+            if books is None:
                 raise InsufficientDepth("发送前双腿盘口过期或缺失，未发送订单，等待新鲜行情")
+            spot, perp = books
             if price < self.chaser.lowest_price(t, spot, perp):
                 raise StaleMarketDataError("发送前基差变差，限价已低于门槛，按最新盘口重新定价")
             validator = getattr(self.risk, "validate_entry", None)
             if validator:
-                validator(t, spot, perp)
+                validator(t, spot, perp, book_age_ms=LIMIT_BOOK_AGE_MS)
         except (InsufficientDepth, StaleMarketDataError) as exc:
             raise GatewayError(str(exc), code="LOCAL_DEPTH_WAIT") from exc
         except GatewayError:
@@ -1879,51 +1930,83 @@ class MarketSnipeEngine:
         except Exception as exc:
             raise GatewayError(str(exc), code="LOCAL_SUBMISSION_ABORT") from exc
 
-    async def _submit_limit(self, t, *, qty, price, budget):
-        """Take quota with one resting sale. Returns once the exchange has accepted it."""
-        cid = self._client_id(t, "s")
-        o = MarketOrder(t.task_id, OrderRequest(
-            cid, VenueId.OKX, t.spot_symbol, InstrumentType.MARGIN, OrderSide.SELL,
-            OrderType.LIMIT, qty, price, margin_mode=MarginMode.CROSS,
-            auto_borrow_repay=True, tag=chase_tag(t.task_id),
-        ), budget)
-        o.limit_price = price
-        t.track_order(o)
-        await self._persist_intent(t, o)
+    async def _submit_limits(self, t, rungs, price):
+        """Take quota with resting sales, all in one request.
+
+        Returns once the exchange has answered. Raises the refusal if there was any, also
+        when some of the orders were accepted: the pool is empty then, or something else
+        forbids more, and the caller treats both the same way as without a success.
+        """
+        orders = []
+        for qty, budget in rungs:
+            o = MarketOrder(t.task_id, OrderRequest(
+                self._client_id(t, "s"), VenueId.OKX, t.spot_symbol, InstrumentType.MARGIN,
+                OrderSide.SELL, OrderType.LIMIT, qty, price, margin_mode=MarginMode.CROSS,
+                auto_borrow_repay=True, tag=chase_tag(t.task_id),
+            ), budget)
+            o.limit_price = price
+            t.track_order(o)
+            orders.append(o)
+        await self._persist_intent(t, *orders)
         started_ns = time.monotonic_ns()
 
         def before_send():
             self._check_limit_entry(t, price)
             sent_ns = time.monotonic_ns()
-            o.timings['wire_send_ts_ms'] = now_ms()
-            o.timings['pre_wire_wait_ms'] = (sent_ns - started_ns) // 1_000_000
-            self._note_entry_sent(t, o, sent_ns)
+            for o in orders:
+                o.timings['wire_send_ts_ms'] = now_ms()
+                o.timings['pre_wire_wait_ms'] = (sent_ns - started_ns) // 1_000_000
+            self._note_entry_sent(t, orders[0], sent_ns)
 
-        before_send.timings = o.timings
+        before_send.timings = orders[0].timings
         before_send.market_entry = True
         try:
-            self._account_order(t, o, await t.gw.place_order(o.request, pre_submit_check=before_send))
+            results = await t.gw.place_orders([o.request for o in orders], pre_submit_check=before_send)
         except GatewayError as exc:
-            o.error, o.error_code = str(exc), exc.code or ""
-            if not exc.outcome_unknown and o.state is None:
-                o.unknown, o.rejected = False, True
-                raise
-            # The reply was lost. The private stream or a query knows the order.
-            deadline = time.monotonic_ns() + self.confirmation_timeout_ms * 1_000_000
-            while o.state is None and time.monotonic_ns() < deadline:
-                with suppress(GatewayError):
-                    self._account_order(t, o, await t.gw.get_order(
-                        t.spot_symbol, InstrumentType.MARGIN, client_order_id=cid))
-                    break
-                await asyncio.sleep(0.2)
-            if o.state is None:
-                raise RuntimeError("限价单结果未确认；冻结原订单 ID，禁止重复下单") from exc
-            o.error = ""
-        finally:
+            results = [exc] * len(orders)
+        self._quiet_until = 0.0
+        refusals = []
+        for o, result in zip(orders, results, strict=True):
             o.timings['http_return_ts_ms'] = now_ms()
-            self._queue("orders", t, o.payload(), cid)
-        self.chaser.accepted(t, o)
-        return o.state
+            if not isinstance(result, GatewayError):
+                self._account_order(t, o, result)
+            elif o.state is None:
+                o.error, o.error_code = str(result), result.code or ""
+                if not result.outcome_unknown:
+                    o.unknown, o.rejected = False, True
+                    refusals.append(result)
+            self._queue("orders", t, o.payload(), o.request.client_order_id)
+        held = [o for o in orders if o.state is not None]
+        if held:
+            t.misses = 0
+            self.chaser.accepted(t, held, refused=len(refusals))
+        elif any(inventory_exhausted(refusal) for refusal in refusals):
+            t.misses += 1
+            if t.misses == 1:
+                logger.info("Market snipe {} found the pool empty, no room for any order of {} U",
+                            t.task_id, "/".join(f"{o.budget:.0f}" for o in orders))
+        await self._recover_limits(t, [o for o in orders if o.pending and o.state is None])
+        if held and all(o.state.status.is_terminal and o.state.status != OrderStatus.FILLED
+                        for o in held):
+            await self._wait(t, 1000)  # The exchange cancelled them at once. Do not race it.
+        # Several reasons at once: an empty pool is the usual one, so name the other.
+        for refusal in sorted(refusals, key=inventory_exhausted):
+            raise refusal
+
+    async def _recover_limits(self, t, missing):
+        """The reply was lost. The private stream or a query knows which orders exist."""
+        deadline = time.monotonic_ns() + self.confirmation_timeout_ms * 1_000_000
+        while missing:
+            await asyncio.gather(*(self.chaser.refresh(t, o) for o in missing))
+            if found := [o for o in missing if o.state is not None]:
+                for o in found:
+                    o.error = ""
+                self.chaser.accepted(t, found)
+            missing = [o for o in missing if o.pending and o.state is None]
+            if missing:
+                if time.monotonic_ns() > deadline:
+                    raise RuntimeError("限价单结果未确认；冻结原订单 ID，禁止重复下单")
+                await asyncio.sleep(0.5)  # Hedges share the quota for order queries.
 
     async def _submit(self, t, *, spot, qty, budget=ZERO, reference_price=ZERO):
         hedge_trigger_ns = t.hedge_ready_ns if not spot else None
@@ -2078,17 +2161,48 @@ class MarketSnipeEngine:
             if not job.cancelled():
                 job.exception()  # Retrieve a late exception after authoritative WS completion.
         post.add_done_callback(post_finished)
-        terminal = asyncio.create_task(o.terminal_event.wait())
+        opening = spot and t.request.limit_follow
+        reported = o.terminal_event
+        if opening:
+            reported = o.accepted_event = asyncio.Event()
+            if o.state is not None:
+                reported.set()
+        reported = asyncio.create_task(reported.wait())
         try:
-            await asyncio.wait({post, terminal}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({post, reported}, return_when=asyncio.FIRST_COMPLETED)
             if post.done():
                 await post
-            # With only an OPEN acknowledgement, _confirm still queries the
-            # same ID and never counts acceptance as a completed capture.
-            return await self._confirm(t, o)
         finally:
-            terminal.cancel()
-            await asyncio.gather(terminal, return_exceptions=True)
+            reported.cancel()
+            await asyncio.gather(reported, return_exceptions=True)
+        if opening and o.state is not None:
+            # There is quota. Every moment until the rest is locked counts, so the
+            # fills are confirmed on the side and `_finish_opening` judges them.
+            self._quiet_until = time.monotonic() + 0.25
+            t.first_order, t.first_accepted = o, time.monotonic()
+            t.opening_job = asyncio.create_task(self._confirm(t, o), name="market-opening-" + cid)
+            return o.state
+        # With only an OPEN acknowledgement, _confirm still queries the
+        # same ID and never counts acceptance as a completed capture.
+        state = await self._confirm(t, o)
+        if opening:
+            t.first_order, t.first_accepted = o, time.monotonic()
+        return state
+
+    @staticmethod
+    def _require_full_fill(state):
+        if (
+            state.status != OrderStatus.FILLED
+            or state.filled_qty_base <= ZERO
+            or not state.avg_fill_price
+        ):
+            raise RuntimeError("现货市价单未完整成交；已成交部分继续对冲，不自动重下")
+
+    async def _finish_opening(self, t):
+        """The first market order was only known to be accepted. It must also fill completely."""
+        job, t.opening_job = t.opening_job, None
+        if job is not None:
+            self._require_full_fill(await job)
 
     async def _hedger(self, t):
         while not asyncio.current_task().cancelling():
@@ -2338,6 +2452,12 @@ class MarketSnipeEngine:
         """The part of the target that is neither filled nor held by a limit order."""
         return max(ZERO, t.request.target_notional_usdt - t.progress_notional)
 
+    def _next_budget(self, t):
+        remaining = self._unlocked(t)
+        if t.limit_mode:  # Split into orders later.
+            return min(remaining, t.next_batch)
+        return self._batch_limits(t).next_budget(remaining, t.next_batch)
+
     async def _wait_for_sales(self, t, reason="", seconds=1):
         """Keep the quota that rests. ``reason`` says why more cannot be locked now."""
         if t.control != "run" or t.hedge_failed:
@@ -2396,7 +2516,7 @@ class MarketSnipeEngine:
         # Startup, resume and periodic sampling can populate or replace the
         # frame *after* the producer chose a budget. Re-enter sizing before
         # depth, admission or intent creation, keeping the retry deadline.
-        if self._batch_limits(t).next_budget(self._unlocked(t), t.next_batch) != budget:
+        if self._next_budget(t) != budget:
             return None
         if t.retry_deadline_ns is not None:
             remaining_ms = max(0, (t.retry_deadline_ns - time.monotonic_ns()) // 1_000_000)
@@ -2410,7 +2530,7 @@ class MarketSnipeEngine:
                 self._require_entry_enabled(t)
                 try:
                     spot, perp = await self._books(t)
-                    missing = self._entry_book_gaps(t, budget, spot, perp)
+                    missing = not t.limit_mode and self._entry_book_gaps(t, budget, spot, perp)
                     if missing:
                         await self._books(t, depth=400, depth_symbols=missing)
                 except (GatewayError, ValueError):
@@ -2421,7 +2541,7 @@ class MarketSnipeEngine:
             t.retry_deadline_ns = None
             self._require_entry_enabled(t)
         if t.limit_mode:
-            return await self._admit_limit(t, budget, admission_started_ns)
+            return await self._admit_limits(t, budget, admission_started_ns)
         for _ in range(3):
             t.set_phase("读取双腿盘口并检查深度")
             spot, perp = await self._books(t)
@@ -2486,22 +2606,56 @@ class MarketSnipeEngine:
             return qty, spot.best_bid.price
         raise StaleMarketDataError("连续盘口变化超出本批已批准数量，尚未发送订单，按最新盘口重新核算")
 
-    async def _admit_limit(self, t, budget, admission_started_ns):
-        """Size a limit sale in coins at its own price. It needs no depth to be accepted."""
-        t.set_phase("按当前盘口计算限价和币数")
-        spot, perp = await self._books(t)
-        price = self.chaser.entry_price(t, spot, perp)
-        _, qty = base_qty_to_exchange_size(
-            budget / price, t.spot_meta, strict_min_check=False, ref_price=price)
-        _, hedge = base_qty_to_exchange_size(
-            qty, t.perp_meta, strict_min_check=False, ref_price=price)
-        if min(qty, hedge) <= ZERO or qty * price < max(
-            t.spot_meta.min_notional, t.perp_meta.min_notional
+    def _known_books(self, t):
+        """The newest books already here, for limit orders only. None if there are none."""
+        books = []
+        for symbol, kind in (
+            (t.spot_symbol, InstrumentType.MARGIN), (t.perp_symbol, InstrumentType.PERP)
         ):
+            known = [
+                t.gw.get_cached_orderbook(symbol, kind, max_age_ms=LIMIT_BOOK_AGE_MS),
+                t.deep_books.get((symbol, kind)),
+            ]
+            known = [b for b in known if b and 0 <= now_ms() - b.ts_ms <= LIMIT_BOOK_AGE_MS]
+            if not known:
+                return None
+            books.append(max(known, key=lambda b: b.ts_ms))
+        spot, perp = books
+        if not spot.best_bid or not perp.best_ask:
+            return None
+        t.ref_price = max(spot.best_bid.price, perp.best_ask.price)
+        return spot, perp
+
+    async def _admit_limits(self, t, budget, admission_started_ns):
+        """Size limit sales in coins at their own price. They need no depth to be accepted."""
+        t.set_phase("按当前盘口计算限价和币数")
+        spot, perp = self._known_books(t) or await self._books(t)
+        price = self.chaser.entry_price(t, spot, perp)
+        smallest = max(MIN_LOCK_USDT, t.spot_meta.min_notional, t.perp_meta.min_notional)
+        cap = self._batch_limits(t).cap
+        amounts = [min(budget, cap or budget)]
+        if t.misses < LADDER_MISSES:
+            amounts = ladder(budget, smallest, cap)
+        rungs, coins = [], sum(amounts) / price
+        for number, amount in enumerate(amounts, 1):
+            # The last order also takes the coins that rounding left over.
+            wanted = min(coins, (cap or budget) / price) if number == len(amounts) else amount / price
+            _, qty = base_qty_to_exchange_size(
+                wanted, t.spot_meta, strict_min_check=False, ref_price=price)
+            coins -= qty
+            _, hedge = base_qty_to_exchange_size(
+                qty, t.perp_meta, strict_min_check=False, ref_price=price)
+            if min(qty, hedge) > ZERO and qty * price >= max(
+                t.spot_meta.min_notional, t.perp_meta.min_notional
+            ):
+                rungs.append((qty, amount))
+        if not rungs:
             raise MinimumSizeRemainder("剩余目标低于双腿最小下单粒度，保留真实剩余金额")
         # Everything that rests could be bought at the same moment, before its hedge.
         held = abs(t.acc.confirmed_net_exposure_base) + sum((o.unfilled for o in t.resting), ZERO)
-        required = (held + qty) * max(price, t.ref_price)
+        if t.opening_notional:
+            held += t.first_order.unfilled
+        required = (held + sum(qty for qty, _ in rungs)) * max(price, t.ref_price)
         cap = t.request.max_unhedged_usdt
         if cap is not None and required > cap:
             room = (cap / max(price, t.ref_price) - held) * price
@@ -2513,19 +2667,22 @@ class MarketSnipeEngine:
         started_ns = time.monotonic_ns()
         try:
             async with asyncio.timeout(20):
-                await self.risk.authorize(t, budget, required, price, perp.best_ask.price)
+                await self.risk.authorize(
+                    t, sum(amount for _, amount in rungs), required, price, perp.best_ask.price,
+                    max(amount for _, amount in rungs),
+                )
         except TimeoutError as exc:
             if t.account_read_cancelled:
                 raise AccountSamplePending("V2 账户资料采集超时，本批尚未发送") from exc
             raise ValueError("V2 风控计算超时，本批尚未发送") from exc
         t.timings['risk_admit_ms'] = (time.monotonic_ns() - started_ns) // 1_000_000
         self._require_entry_enabled(t)
-        spot, perp = await self._books(t)
+        spot, perp = self._known_books(t) or await self._books(t)
         latest = self.chaser.entry_price(t, spot, perp)
         if latest > price * D("1.01"):
             raise StaleMarketDataError("准入期间价格上涨超过 1%，尚未发送订单，按最新盘口重新核算")
         t.timings['admission_ms'] = (time.monotonic_ns() - admission_started_ns) // 1_000_000
-        return qty, latest
+        return rungs, latest
 
     @staticmethod
     def _quote_rounding_tolerance(t):
@@ -2603,7 +2760,9 @@ class MarketSnipeEngine:
             t.data_retries = 0
             t.frame_retries = 0
             t.depth_retry_until_ns = 0
-            t.limit_mode, t.limit_held, t.limit_note, t.chase_price = False, False, "", None
+            t.limit_mode, t.limit_held, t.chase_price = False, False, None
+            t.limit_run = t.first_order = t.opening_job = None
+            t.misses = 0
             if t.request.limit_follow:
                 t.next_batch = INITIAL_BATCH
             acquire = getattr(self.risk, "acquire_task", None)
@@ -2615,11 +2774,15 @@ class MarketSnipeEngine:
             if t.request.limit_follow:
                 chaser = asyncio.create_task(self.chaser.run(t), name="market-chase-" + t.task_id)
             while t.control == "run":
+                if t.opening_job is not None and t.opening_job.done():
+                    await self._finish_opening(t)
                 if t.limit_held and not t.resting:
                     # Sold or taken back. Free the reservation, and judge the next
                     # entry by a new account sample with new rates.
                     t.limit_held, t.stepping_down, t.next_batch = False, False, INITIAL_BATCH
+                    await self._finish_opening(t)
                     await self._settle_and_release_before_wait(t)
+                    self.chaser.report(t)
                     discard = getattr(self.risk, "discard_sample", None)
                     if discard:
                         discard(t)
@@ -2630,7 +2793,7 @@ class MarketSnipeEngine:
                     continue
                 if remaining <= ZERO:
                     break
-                budget = self._batch_limits(t).next_budget(remaining, t.next_batch)
+                budget = self._next_budget(t)
                 tail_batch = budget == remaining
                 t.current_batch = budget
                 try:
@@ -2673,19 +2836,17 @@ class MarketSnipeEngine:
                     continue
                 if admission is None:
                     continue
-                qty, reference_price = admission
+                size, reference_price = admission
                 t.status, t.error = "running", ""
                 t.attempts += 1
                 previous_wire = t.last_wire_ns
                 started = now_ms()
                 try:
                     if t.limit_mode:
-                        result = await self._submit_limit(
-                            t, qty=qty, price=reference_price, budget=budget
-                        )
+                        await self._submit_limits(t, size, reference_price)
                     else:
                         result = await self._submit(
-                            t, spot=True, qty=qty, budget=budget, reference_price=reference_price
+                            t, spot=True, qty=size, budget=budget, reference_price=reference_price
                         )
                 except UnfavorableBasisWait as exc:
                     t.attempts = max(0, t.attempts - 1)
@@ -2739,6 +2900,11 @@ class MarketSnipeEngine:
                     if inventory_exhausted(exc):
                         t.last_inventory_wire_ns = t.last_wire_ns
                         t.last_spot_terminal_ns = None
+                        if t.limit_mode:
+                            # Taken in turn, the orders have found what there was. Look
+                            # again soon: quota is often released in several pieces.
+                            await self._wait_after_ladder(t, exc)
+                            continue
                         if budget > INITIAL_BATCH:
                             # The pool may still hold less than this batch. Try
                             # half at once, on the same frame and reservation.
@@ -2763,24 +2929,19 @@ class MarketSnipeEngine:
                     raise
                 t.last_capture_ms = now_ms() - started
                 if t.limit_mode:
-                    # Accepted: the quota is held. Take the whole rest next, or half of
-                    # this size if a larger one has just been refused.
-                    if result.status.is_terminal and result.status != OrderStatus.FILLED:
-                        await self._wait(t, 1000)
-                    t.stepping_down = t.stepping_down and budget > INITIAL_BATCH
-                    t.next_batch = max(INITIAL_BATCH, (
-                        (budget / 2).to_integral_value(rounding=ROUND_DOWN)
-                        if t.stepping_down else self._unlocked(t)
-                    ))
+                    # All accepted: the quota is held.
+                    t.next_batch = max(INITIAL_BATCH, self._unlocked(t))
                     self._queue("tasks", t, t.payload())
                     self._notify(t)
                     continue
-                if (
-                    result.status != OrderStatus.FILLED
-                    or result.filled_qty_base <= ZERO
-                    or not result.avg_fill_price
-                ):
-                    raise RuntimeError("现货市价单未完整成交；已成交部分继续对冲，不自动重下")
+                if t.request.limit_follow and t.first_order is not None:
+                    # There is quota. Hold the rest of it with limit orders at once.
+                    if t.opening_job is None:
+                        self._require_full_fill(result)
+                    t.limit_mode, t.stepping_down, t.misses = True, False, 0
+                    t.next_batch = max(INITIAL_BATCH, self._unlocked(t))
+                    continue
+                self._require_full_fill(result)
                 if t.progress_notional > t.request.target_notional_usdt + self._quote_rounding_tolerance(t):
                     raise RuntimeError("实际成交名义本金超出目标，停止新增订单并保留成交证据")
                 # Double the executed slice, consistent with restart recovery.
@@ -2792,13 +2953,10 @@ class MarketSnipeEngine:
                     if t.stepping_down
                     else budget * 2
                 )
-                if t.request.limit_follow:
-                    # There is quota. Hold the rest of it with limit orders at once.
-                    t.limit_mode = True
-                    t.next_batch = max(INITIAL_BATCH, self._unlocked(t))
                 self._queue("tasks", t, t.payload())
                 self._notify(t)
             await self.chaser.cancel(t)
+            await self._finish_opening(t)
             await self._audit.join()
             await self._drain(t)
             await self._audit.join()
@@ -2827,6 +2985,8 @@ class MarketSnipeEngine:
             if t.control != "stop":
                 t.control = "pause"
             await self.chaser.cancel(t)
+            with suppress(Exception):  # The task already stops, for the reason above.
+                await self._finish_opening(t)
             if t.status != "error":
                 t.status = (
                     "reconciling" if t.pending else ("stopped" if t.control == "stop" else "paused")
@@ -2838,10 +2998,11 @@ class MarketSnipeEngine:
             if t.status == "reconciling" and not t.pending and not t.hedge_failed:
                 t.status = "paused"
         finally:
-            jobs = [job for job in (hedger, chaser) if job]
+            jobs = [job for job in (hedger, chaser, t.opening_job) if job]
             for job in jobs:
                 job.cancel()
             await asyncio.gather(*jobs, return_exceptions=True)
+            self.chaser.report(t)
             await self._audit.join()
             try:
                 dust_ok = (

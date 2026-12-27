@@ -259,7 +259,7 @@ class MarketSnipeRisk:
         self._claimed_from.pop(t.task_id, None)
         self._blocked_since.pop(t.task_id, None)
 
-    def validate_entry(self, t, spot, perp):
+    def validate_entry(self, t, spot, perp, *, book_age_ms=1500):
         if self._sampling_owner not in (None, t.task_id):
             raise StaleMarketDataError("其他循环任务正在启动采样，等待采样完成后自动继续")
         cfg = self._cfg()
@@ -270,7 +270,7 @@ class MarketSnipeRisk:
         basis = (spot.best_bid.price - perp.best_ask.price) / spot.best_bid.price
         if basis < -cfg.basis_alert_adverse_pct / D("100"):
             raise AdmissionDenied("最新跨腿基差超过不利基差限制")
-        if any(not 0 <= now_ms() - b.ts_ms <= 1500 for b in (spot, perp)):
+        if any(not 0 <= now_ms() - b.ts_ms <= book_age_ms for b in (spot, perp)):
             raise StaleMarketDataError("下单前双腿盘口已过期，等待新鲜行情")
         cached = self._frames.get(t.task_id)
         if cached is None:
@@ -897,8 +897,9 @@ class MarketSnipeRisk:
         self, t, f, usd, baseline_spot, batch_usdt, net_basis, spot_price, *, allow_tier_fit: bool
     ):
         target = next(c for c in f.coins if c.symbol == t.ccy)
-        # The whole resting quantity can fill at any moment, before its hedges.
-        resting_usdt = getattr(t, "resting_notional", ZERO)
+        # The whole resting quantity can fill at any moment, before its hedges. So can
+        # the rest of a first market order that is accepted but not reported filled yet.
+        resting_usdt = getattr(t, "resting_notional", ZERO) + getattr(t, "opening_notional", ZERO)
         cumulative_burst_usdt = max(ZERO, t.spot_notional - baseline_spot) + resting_usdt + batch_usdt
         cumulative_burst_usd = cumulative_burst_usdt * usd
         unhedged_usd = abs(t.acc.confirmed_net_exposure_base) * spot_price * usd
@@ -1157,8 +1158,12 @@ class MarketSnipeRisk:
                 )
         return reason
 
-    async def authorize(self, t, batch_usdt, unhedged_usdt, spot_price, perp_price):
+    async def authorize(
+        self, t, batch_usdt, unhedged_usdt, spot_price, perp_price, largest_order_usdt=None
+    ):
+        """``batch_usdt`` may be split into several orders, the largest one as given."""
         del unhedged_usdt
+        order_usdt = largest_order_usdt or batch_usdt
         if self.ledger is None:
             raise AdmissionDenied("未接入 V2 风控账本，禁止市价循环抢币")
         cfg = self._cfg()
@@ -1178,7 +1183,7 @@ class MarketSnipeRisk:
         previous = self._frames.get(t.task_id)
         f, usd, baseline_spot = await self._frame(t)
         self._check_order_limit(
-            f, usd, batch_usdt, refreshed=previous is not self._frames.get(t.task_id)
+            f, usd, order_usdt, refreshed=previous is not self._frames.get(t.task_id)
         )
 
         admitted = await self._admit_with_frame(
@@ -1209,7 +1214,7 @@ class MarketSnipeRisk:
             # Keep the current leverage and size this batch to what it allows.
             logger.info("Market snipe {} keeps its leverage: {}", t.task_id, exc)
         f, usd, baseline_spot = await self._frame(t, force=True)
-        self._check_order_limit(f, usd, batch_usdt, refreshed=True)
+        self._check_order_limit(f, usd, order_usdt, refreshed=True)
         return await self._admit_with_frame(
             t,
             f,

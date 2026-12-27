@@ -75,22 +75,24 @@ class MarketSnipeStore:
         await asyncio.to_thread(self._put_many, encoded)
 
     async def save_intent(self, task_id, task_payload, order_payload, client_id):
-        encoded = [
-            json.dumps(p, default=str, ensure_ascii=False, separators=(",", ":"))
-            for p in (task_payload, order_payload)
-        ]
-        await asyncio.to_thread(self._save_intent, task_id, encoded, client_id)
+        await self.save_intents(task_id, task_payload, {client_id: order_payload})
 
-    def _save_intent(self, task_id, encoded, client_id):
+    async def save_intents(self, task_id, task_payload, orders):
+        """Orders of one request, by client id, in one commit."""
+        task, *encoded = [
+            json.dumps(p, default=str, ensure_ascii=False, separators=(",", ":"))
+            for p in (task_payload, *orders.values())
+        ]
+        rows = [(task_id, cid, payload) for cid, payload in zip(orders, encoded, strict=True)]
+        await asyncio.to_thread(self._save_intents, task_id, task, rows)
+
+    def _save_intents(self, task_id, task, rows):
         # Sequence and intent become durable with one commit, before the POST.
         with self._write_transaction() as db:
             db.execute(
-                "INSERT OR REPLACE INTO market_snipe_tasks VALUES (?,?)", (task_id, encoded[0])
+                "INSERT OR REPLACE INTO market_snipe_tasks VALUES (?,?)", (task_id, task)
             )
-            db.execute(
-                "INSERT OR REPLACE INTO market_snipe_orders VALUES (?,?,?)",
-                (task_id, client_id, encoded[1]),
-            )
+            db.executemany("INSERT OR REPLACE INTO market_snipe_orders VALUES (?,?,?)", rows)
 
     def _put(self, table, task_id, encoded, key):
         self._put_many([(table, task_id, encoded, key)])

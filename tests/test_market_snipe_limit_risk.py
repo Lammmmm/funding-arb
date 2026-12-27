@@ -66,12 +66,12 @@ async def test_reservation_covers_what_rests_until_everything_is_done(tmp_path, 
         return await read(*args, **kwargs)
 
     monkeypatch.setattr(MODULE + "read_frame", seen)
-    gw.pool = D(20)  # 5 sold at market, then 12.5 of the remaining 25 fit.
+    gw.pool = D(20)  # 5 sold at market, then most of the remaining 15 fit.
     try:
         await engine.control(t.task_id, "start")
         await until(lambda: t.resting and t.status == "waiting_inventory", 6)
         assert flat(gw) and reserved() >= t.spot_notional + t.resting_notional - 1
-        held = reserved()
+        covered = lambda: reserved() >= t.spot_notional + t.resting_notional - 1  # noqa: E731
         # Its account sample is renewed while the order rests, and knows it as its own.
         before = len(own_orders)
         await until(lambda: len(own_orders) > before + 1, 6)
@@ -83,7 +83,7 @@ async def test_reservation_covers_what_rests_until_everything_is_done(tmp_path, 
         await until(lambda: len(own_orders) > before + 1 and flat(gw), 6)
         attempts = t.attempts
         await until(lambda: t.attempts > attempts + 1, 6)
-        assert reserved() >= held - 1 and t.control == "run", t.error
+        assert covered() and t.control == "run", t.error
         # More quota, then everything is sold: nothing stays reserved.
         gw.pool = D(100)
         await until(lambda: t.status == "waiting_sale" and engine._unlocked(t) < 50, 6)

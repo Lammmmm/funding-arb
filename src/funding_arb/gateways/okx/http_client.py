@@ -141,6 +141,11 @@ class OkxHttpClient:
                 base_url=self.base_url,
                 timeout=self.timeout_sec,
                 transport=self._transport,
+                # A new connection costs up to 70 ms. After httpx's default of 5 s the
+                # orders of a burst had to open their own.
+                limits=httpx.Limits(
+                    max_connections=100, max_keepalive_connections=20, keepalive_expiry=30,
+                ),
             )
 
     async def close(self) -> None:
@@ -170,11 +175,13 @@ class OkxHttpClient:
         body: Any = None,
         auth: bool = True,
         before_send: Callable[[], None] | None = None,
+        item_results: bool = False,
     ) -> list[dict[str, Any]]:
         """Execute a POST request against OKX V5."""
         return await self.request(
             "POST", path, body=body, auth=auth,
             **({"before_send": before_send} if before_send else {}),
+            **({"item_results": True} if item_results else {}),
         )
 
     async def request(
@@ -187,12 +194,13 @@ class OkxHttpClient:
         auth: bool = False,
         before_send: Callable[[], None] | None = None,
         require_data_list: bool = False,
+        item_results: bool = False,
     ) -> list[dict[str, Any]]:
         """Retry only explicit timestamp rejections once, never ambiguous writes."""
         try:
             return await self._request_once(
                 method, path, params=params, body=body, auth=auth, before_send=before_send,
-                require_data_list=require_data_list,
+                require_data_list=require_data_list, item_results=item_results,
             )
         except _TimestampRejected as exc:
             if not auth or exc.code not in {"50102", "50112"} or not self._auto_sync_time:
@@ -202,7 +210,7 @@ class OkxHttpClient:
             await self.sync_time(force=True, observed_generation=self._time_sync_generation)
             return await self._request_once(
                 method, path, params=params, body=body, auth=auth, before_send=before_send,
-                require_data_list=require_data_list,
+                require_data_list=require_data_list, item_results=item_results,
             )
 
     async def sync_time(
@@ -256,8 +264,12 @@ class OkxHttpClient:
         auth: bool = False,
         before_send: Callable[[], None] | None = None,
         require_data_list: bool = False,
+        item_results: bool = False,
     ) -> list[dict[str, Any]]:
-        """Send an HTTP request, sign if `auth=True`, validate OKX response envelope, and return `data`."""
+        """Send an HTTP request, sign if `auth=True`, validate OKX response envelope, and return `data`.
+
+        With ``item_results`` the caller reads the ``sCode`` of every batch item itself.
+        """
         metrics = request_timings.get()
         if metrics is not None and method.upper() == 'GET':
             metrics['rest_requests'] = metrics.get('rest_requests', 0) + 1
@@ -383,6 +395,15 @@ class OkxHttpClient:
         top_code = str(payload.get("code", ""))
         top_msg = str(payload.get("msg", ""))
         data = payload.get("data")
+
+        if (item_results and top_code in {"1", "2"} and isinstance(data, list) and data
+                and all(isinstance(item, dict) and item.get("sCode") for item in data)):
+            # All or some items failed. Each of them carries its own result.
+            if self.rate_limiter is not None and any(
+                str(item["sCode"]) == OKX_ERR_RATE_LIMIT for item in data
+            ):
+                await self.rate_limiter.record_rate_limit(bucket, identity_key)
+            return data
 
         if top_code != "0":
             if top_code == OKX_ERR_RATE_LIMIT and self.rate_limiter is not None:
