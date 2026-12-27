@@ -71,6 +71,11 @@ from funding_arb.risk.capital import (
     analyze_account_capital,
     validate_capital_sizing_params,
 )
+from funding_arb.server.account_overview import (
+    _decimal,
+    _fetch_bills,
+    _parse_interest_coin_cost,
+)
 from funding_arb.server.reverse_capacity import OkxReverseCapacity
 from funding_arb.server.position_margin import tier_fields
 from funding_arb.server.scan_margin import OkxScanMargin, PlanLimits
@@ -147,6 +152,50 @@ _PCT_MULTIPLIER = Decimal("100")
 EXPOSURE_PUSH_USDT = Decimal("50")
 EXPOSURE_LARGE_USDT = Decimal("500")
 _BPS_MULTIPLIER = Decimal("10000")
+_FUNDING_BILL, _INTEREST_BILL = "8", "7"
+# 1000 rows: a full day of hourly interest on 40 coins.
+_INCOME_BILL_PAGES = 10
+# `/account/bills` only goes back this far.
+_RECENT_BILLS_MS = 7 * 86_400_000
+
+
+async def _income_bills(gw: Any, kind: str, since: int, until: int) -> list[dict[str, Any]]:
+    """Every bill of one kind in the window, or an error: a partial list is never returned."""
+    if until - since > _RECENT_BILLS_MS:
+        raise ValueError("统计区间超过近期账单接口的 7 天范围")
+    return await _fetch_bills(gw, kind, since, until, max_pages=_INCOME_BILL_PAGES)
+
+
+def _income_by_ccy(
+    rows: list[dict[str, Any]],
+    kind: str,
+    *,
+    prices: dict[str, Decimal],
+    managed_ccys: set[str] | None,
+) -> dict[str, Decimal | None]:
+    """USD total per coin. A coin with a bill that cannot be priced is None, not a smaller sum."""
+    totals: dict[str, Decimal | None] = {}
+    for row in rows:
+        bill_ccy = str(row.get("ccy") or "").upper()
+        inst_id = str(row.get("instId") or "")
+        coin = extract_base_ccy(inst_id) if kind == _FUNDING_BILL and inst_id else bill_ccy
+        if not coin:
+            raise ValueError("账单缺少币种")
+        if managed_ccys and coin not in managed_ccys:
+            continue
+        if kind == _FUNDING_BILL:
+            pnl = row.get("pnl")
+            amount = _decimal(row.get("balChg") if pnl in (None, "") else pnl)
+            bill_ccy = bill_ccy or "USDT"
+        else:
+            amount = _parse_interest_coin_cost(row)
+        price = Decimal("1") if bill_ccy in {"USDT", "USDC", "USD"} else prices.get(bill_ccy)
+        known = totals.get(coin, Decimal("0"))
+        if known is None or (amount and not price):
+            totals[coin] = None
+        else:
+            totals[coin] = known + amount * (price or Decimal("0"))
+    return totals
 
 
 def _market_open_records(history):
@@ -2617,114 +2666,51 @@ class VenuePortfolioService:
         spot_prices: dict[str, Decimal] | None = None,
     ) -> dict[str, Any]:
         """
-        Fetch real realized funding bills (`type="8"`), borrow interest bills (`type="7"` + `interest-accrued`),
-        local SQLite trading fees, and OPEN fill entry basis prices.
-        Explicitly returns `None` (never `0`) when a data source is missing or API query fails.
+        Fetch realized funding bills (`type="8"`), borrow interest bills (`type="7"`),
+        local SQLite trading fees, and OPEN fill entry basis prices since `since_ts_ms`
+        (default: the last 24 hours).
+        Explicitly returns `None` (never `0` or a partial sum) when a data source is missing,
+        the query fails, or the bills cannot be proven to cover the whole window.
         """
         eff_store = state_store or self.state_store
         eff_since = since_ts_ms if since_ts_ms is not None else max(0, now_ms() - 24 * 3600 * 1000)
         prices = dict(spot_prices or {})
 
-        funding_available = False
-        interest_available = False
         fees_available = False
-        funding_by_ccy: dict[str, Decimal | None] = {}
-        interest_by_ccy: dict[str, Decimal | None] = {}
+        funding_by_ccy: dict[str, Decimal | None] | None = None
+        interest_by_ccy: dict[str, Decimal | None] | None = None
         fees_by_ccy: dict[str, Decimal | None] = {}
         entry_basis_by_ccy: dict[str, tuple[Decimal, Decimal]] = {}
         notes: list[str] = []
 
         if self._has_credentials():
+            until = now_ms() + 1
+            # Read side by side: the risk patrol waits for this before it checks positions.
             async with self._gateway_lock:
                 gw = await self._get_gateway()
-                bills_fn = getattr(gw, "get_account_bills", None)
-                accrued_fn = getattr(gw, "get_interest_accrued", None)
-
-                if callable(bills_fn):
-                    try:
-                        f_rows = await bills_fn("8", limit=100)
-                        funding_available = True
-                        for r in f_rows or []:
-                            ts_val = int(r.get("ts") or 0)
-                            if ts_val and ts_val < eff_since:
-                                continue
-                            inst_id = str(r.get("instId") or "")
-                            ccy = (
-                                extract_base_ccy(inst_id)
-                                if inst_id
-                                else str(r.get("ccy") or "").upper()
-                            )
-                            if managed_ccys and ccy not in managed_ccys:
-                                continue
-                            raw_amt = r.get("pnl")
-                            if raw_amt in (None, ""):
-                                raw_amt = r.get("balChg")
-                            if raw_amt in (None, ""):
-                                continue
-                            amt = Decimal(str(raw_amt))
-                            bill_ccy = str(r.get("ccy") or "USDT").upper()
-                            if bill_ccy not in {"USDT", "USDC", "USD"}:
-                                px = prices.get(bill_ccy) or Decimal("0")
-                                amt = amt * px
-                            funding_by_ccy[ccy] = (funding_by_ccy.get(ccy) or Decimal("0")) + amt
-                    except Exception as exc:
-                        notes.append(f"资金费账单查询失败: {exc}")
-
-                    try:
-                        i_rows = await bills_fn("7", limit=100)
-                        interest_available = True
-                        for r in i_rows or []:
-                            ts_val = int(r.get("ts") or 0)
-                            if ts_val and ts_val < eff_since:
-                                continue
-                            ccy = str(r.get("ccy") or "").upper()
-                            if not ccy:
-                                continue
-                            if managed_ccys and ccy not in managed_ccys:
-                                continue
-                            raw_amt = r.get("balChg")
-                            if raw_amt in (None, ""):
-                                raw_amt = r.get("pnl")
-                            if raw_amt in (None, ""):
-                                continue
-                            amt_coin = abs(Decimal(str(raw_amt)))
-                            px = (
-                                Decimal("1")
-                                if ccy in {"USDT", "USDC", "USD"}
-                                else (prices.get(ccy) or Decimal("0"))
-                            )
-                            usd_cost = amt_coin * px
-                            interest_by_ccy[ccy] = (
-                                interest_by_ccy.get(ccy) or Decimal("0")
-                            ) + usd_cost
-                    except Exception as exc:
-                        notes.append(f"计息账单查询失败: {exc}")
-                else:
-                    notes.append("网关不支持账户账单接口")
-
-                if callable(accrued_fn):
-                    try:
-                        acc_rows = await accrued_fn(None, limit=50)
-                        interest_available = True
-                        for r in acc_rows or []:
-                            ccy = str(r.get("ccy") or "").upper()
-                            if not ccy or (managed_ccys and ccy not in managed_ccys):
-                                continue
-                            raw_i = r.get("interest")
-                            if raw_i in (None, ""):
-                                continue
-                            i_coin = abs(Decimal(str(raw_i)))
-                            px = (
-                                Decimal("1")
-                                if ccy in {"USDT", "USDC", "USD"}
-                                else (prices.get(ccy) or Decimal("0"))
-                            )
-                            interest_by_ccy[ccy] = max(
-                                interest_by_ccy.get(ccy) or Decimal("0"),
-                                i_coin * px,
-                            )
-                    except Exception as exc:
-                        notes.append(f"实时计息查询失败: {exc}")
+                results = await asyncio.gather(
+                    _income_bills(gw, _FUNDING_BILL, eff_since, until),
+                    _income_bills(gw, _INTEREST_BILL, eff_since, until),
+                    return_exceptions=True,
+                )
+            totals: list[dict[str, Decimal | None] | None] = []
+            for name, kind, found in zip(
+                ("资金费", "计息"), (_FUNDING_BILL, _INTEREST_BILL), results, strict=True
+            ):
+                try:
+                    if isinstance(found, BaseException):
+                        raise found
+                    by_ccy = _income_by_ccy(
+                        found, kind, prices=prices, managed_ccys=managed_ccys
+                    )
+                except Exception as exc:
+                    notes.append(f"{name}账单未完整获取：{exc}")
+                    totals.append(None)
+                    continue
+                if unpriced := sorted(c for c, value in by_ccy.items() if value is None):
+                    notes.append(f"{name}账单缺少折算价：{'、'.join(unpriced)}")
+                totals.append(by_ccy)
+            funding_by_ccy, interest_by_ccy = totals
 
         if eff_store is not None:
             try:
@@ -2770,38 +2756,32 @@ class VenuePortfolioService:
 
         if managed_ccys:
             for ccy in managed_ccys:
-                if funding_available:
+                if funding_by_ccy is not None:
                     funding_by_ccy.setdefault(ccy, Decimal("0"))
-                if interest_available:
+                if interest_by_ccy is not None:
                     interest_by_ccy.setdefault(ccy, Decimal("0"))
                 if fees_available:
                     fees_by_ccy.setdefault(ccy, Decimal("0"))
 
-        total_funding: Decimal | None = (
-            sum((v for v in funding_by_ccy.values() if v is not None), Decimal("0"))
-            if funding_available
-            else None
-        )
-        total_interest: Decimal | None = (
-            sum((v for v in interest_by_ccy.values() if v is not None), Decimal("0"))
-            if interest_available
-            else None
-        )
+        def _total(by_ccy: dict[str, Decimal | None] | None) -> Decimal | None:
+            values = list(by_ccy.values()) if by_ccy is not None else [None]
+            return None if None in values else sum(values, Decimal("0"))
+
         total_fees: Decimal | None = (
             sum((v for v in fees_by_ccy.values() if v is not None), Decimal("0"))
             if fees_available
             else None
         )
         return {
-            "funding_available": funding_available,
-            "interest_available": interest_available,
+            "funding_available": funding_by_ccy is not None,
+            "interest_available": interest_by_ccy is not None,
             "fees_available": fees_available,
-            "realized_funding_by_ccy": funding_by_ccy if funding_available else None,
-            "realized_interest_by_ccy": interest_by_ccy if interest_available else None,
+            "realized_funding_by_ccy": funding_by_ccy,
+            "realized_interest_by_ccy": interest_by_ccy,
             "realized_fees_by_ccy": fees_by_ccy if fees_available else None,
             "entry_basis_by_ccy": entry_basis_by_ccy,
-            "total_realized_funding_usd": total_funding,
-            "total_realized_interest_usd": total_interest,
+            "total_realized_funding_usd": _total(funding_by_ccy),
+            "total_realized_interest_usd": _total(interest_by_ccy),
             "total_trading_cost_usd": total_fees,
             "note": "；".join(notes),
         }
@@ -3614,6 +3594,10 @@ class VenuePortfolioService:
             row.update(fields)
             notes = [n for n in row["data_completeness_note"].split("；")
                      if n and n != "开仓基差未获取"]
+            if pnl_data["note"] and None in (
+                row["realized_funding_usd"], row["realized_borrow_interest_usd"],
+            ):
+                notes.append(pnl_data["note"])
             if fields["basis_pnl_scope"] != "full":
                 notes.append(fields["basis_pnl_note"])
             row["data_completeness_note"] = "；".join(notes)
