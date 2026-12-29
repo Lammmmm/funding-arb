@@ -14,14 +14,14 @@ import time
 from collections import deque
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
-from decimal import ROUND_DOWN, Decimal
+from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from datetime import datetime
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from loguru import logger
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from funding_arb.config.schema import HedgingConfig
 from funding_arb.core.enums import (
@@ -51,7 +51,7 @@ from funding_arb.core.exceptions import (
 )
 from funding_arb.core.precision import base_qty_to_exchange_size
 from funding_arb.core.release_window import FAST_RETRY_MS, retry_delay_ms
-from funding_arb.core.snipe_batches import INITIAL_BATCH, BatchLimits, ladder
+from funding_arb.core.snipe_batches import INITIAL_BATCH, MIN_LOCK_USDT, BatchLimits, ladder
 from funding_arb.core.types import FillEvent, OrderBookSnapshot, OrderRequest, OrderState, PendingMarketHedge, now_ms
 from funding_arb.execution.accumulator import ExposureAccumulator
 from funding_arb.execution.limit_chase import LimitChaser, chase_tag
@@ -71,11 +71,16 @@ ZERO = D("0")
 PROGRESS_ALERT_USDT = D("500")
 MAX_CONCURRENT_MARKET_TASKS = 20
 PREPARE_TIMEOUT_SEC = 30
-# With orders resting, a smaller unlocked rest waits until they have sold.
-MIN_LOCK_USDT = D("50")
 LOCK_RETRY_SEC = 30
 # After this many empty tries in a row, one small order per interval is enough to look.
 LADDER_MISSES = 5
+# With ``limit_follow`` the first market order may sell this far below the best bid. The
+# minimum basis decides before that.
+FIRST_SLIPPAGE_BPS = D("50")
+# Coins already sold must be bought back. A thin perpetual book is no reason to stop.
+HEDGE_SLIPPAGE_BPS = D("200")
+# How long new parameters wait for the answer to an order that was just sent.
+EDIT_WAIT_SEC = 3
 # A limit order is protected by its own price, which is corrected within moments. It does
 # not need a new book from the exchange, which takes 50 to 450 ms on a quiet market.
 LIMIT_BOOK_AGE_MS = 3000
@@ -131,13 +136,28 @@ class MarketSnipeRequest(BaseModel):
 
 
 class MarketSnipeUpdate(BaseModel):
+    """What the owner decides. Everything else is fixed."""
+
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     target_notional_usdt: Decimal = Field(gt=0, le=D("100000000"))
-    retry_interval_ms: int = Field(ge=100, le=60000)
-    max_slippage_bps: Decimal = Field(ge=1, le=200, multiple_of=1)
     min_acceptable_basis_bps: Decimal = Field(default=D("-5"), ge=D("-500"), le=D("500"))
     min_net_apr_pct: Decimal = Field(default=ZERO, ge=D("-1000"), le=D("1000"))
-    limit_follow: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_retired(cls, data):
+        """A page opened before the last release still sends them."""
+        retired = {"retry_interval_ms", "max_slippage_bps", "max_unhedged_usdt", "limit_follow"}
+        return {k: v for k, v in data.items() if k not in retired} if isinstance(data, dict) else data
+
+
+class MarketSnipeCreate(MarketSnipeUpdate):
+    task_id: str | None = Field(default=None, pattern=r"^ms[a-zA-Z0-9]{6,28}$")
+    ccy: str = Field(pattern=r"^[A-Z0-9]{1,24}$")
+
+    def request(self) -> MarketSnipeRequest:
+        """One market order to find quota, then limit orders for the rest."""
+        return MarketSnipeRequest(**self.model_dump(), limit_follow=True)
 
 
 def inventory_exhausted(exc: Exception) -> bool:
@@ -355,6 +375,7 @@ class MarketTask:
         self._limit_orders: dict[str, MarketOrder] = {}
         self.resting_added = asyncio.Event()
         self.chase_wake = asyncio.Event()
+        self.refit_leverage = False  # The target was raised after the leverage was matched.
         self.cancel_lock = asyncio.Lock()
         # A lower price is tried from `chase_tried` on. After sales at the present price, that
         # is above `chase_sold`, buyers get until `chase_hold` before the next one.
@@ -519,18 +540,24 @@ class MarketTask:
 
     @property
     def can_edit_parameters(self):
-        if (self.status not in {"draft", "paused"} or self.control != "pause"
-                or (self.runner is not None and not self.runner.done()) or self.keep_running
-                or self.pending or self.hedge_failed or self.acc.in_flight_hedge_qty_base
-                or self.unaudited):
-            return False
-        exposure = abs(self.acc.confirmed_net_exposure_base)
-        if exposure == ZERO:
-            return True
-        return self.perp_meta is not None and base_qty_to_exchange_size(
-            exposure, self.perp_meta, strict_min_check=False,
-            ref_price=self.ref_price if self.ref_price > ZERO else None,
-        )[1] <= ZERO
+        """New parameters only decide about later orders, so a running task may get them."""
+        return self.status not in {"completed", "stopped"} and self.control != "stop"
+
+    @property
+    def committed_notional(self):
+        """Filled, held by limit orders or just sent. The target cannot go below it."""
+        return self.progress_notional + sum((
+            max(ZERO, o.budget - self._applied(o)[1]) for o in self.in_flight
+            if o.request.side == OrderSide.SELL and not o.limit and o is not self.first_order
+        ), ZERO)
+
+    @property
+    def entry_slippage_bps(self):
+        return FIRST_SLIPPAGE_BPS if self.request.limit_follow else self.request.max_slippage_bps
+
+    @property
+    def hedge_slippage_bps(self):
+        return HEDGE_SLIPPAGE_BPS if self.request.limit_follow else self.request.max_slippage_bps
 
     def compute_locked_entry_basis(self):
         return _compute_locked_entry_basis(
@@ -641,7 +668,7 @@ class MarketTask:
             unhedged_limit_enabled=self.request.max_unhedged_usdt is not None,
             retry_interval_ms=self.request.retry_interval_ms,
             progress_alert_interval_usdt=str(PROGRESS_ALERT_USDT),
-            max_slippage_bps=str(self.request.max_slippage_bps),
+            max_slippage_bps=str(self.entry_slippage_bps),
             attempts=self.attempts,
             successes=self.successes,
             success_rate_pct=str(D(self.successes) * 100 / self.attempts) if self.attempts else "0",
@@ -1046,29 +1073,57 @@ class MarketSnipeEngine:
         return executable > ZERO
 
     async def update_parameters(self, task_id: str, update: MarketSnipeUpdate):
-        async with self._control_lock:
-            t = self.tasks[task_id]
-            lock = self._reconciliation_locks.get(task_id)
-            if lock is not None and lock.locked():
-                raise ValueError("正在核对原订单，请等待核对结束后修改")
-            if not t.can_edit_parameters:
-                raise ValueError("请先暂停任务并等待成交确认、对冲及对账完成；已结束任务不能修改")
-            # Drain older snapshots before persisting the new configuration.
-            await self._audit.join()
-            if not t.can_edit_parameters:
-                raise ValueError("任务状态已变化，请等待成交确认及对账完成后重试")
-            if update.target_notional_usdt < t.spot_notional:
-                raise ValueError(f"累计目标不能低于已成交金额 {t.spot_notional} USDT")
-            request = MarketSnipeRequest.model_validate({
-                **t.request.model_dump(), **update.model_dump(exclude_unset=True),
-            })
-            payload = t.payload()
-            payload["request"] = request.model_dump(mode="json")
-            # Failed writes leave the original in-memory request untouched.
-            await self.store.put("tasks", t.task_id, payload)
-            t.request = request
-            self._notify(t)
-            return t.snapshot()
+        """Takes effect at once. Nothing is paused, cancelled, started or sent by this."""
+        deadline = time.monotonic() + EDIT_WAIT_SEC
+        while True:
+            async with self._control_lock:
+                t = self.tasks[task_id]
+                if not t.can_edit_parameters:
+                    raise ValueError("任务已结束或正在停止，不能修改参数")
+                if update.target_notional_usdt >= t.committed_notional:
+                    return await self._apply_parameters(t, update)
+                sent = any(o.request.side == OrderSide.SELL for o in t.in_flight)
+                if not sent or time.monotonic() >= deadline:
+                    lowest = t.committed_notional.quantize(D("0.01"), rounding=ROUND_UP)
+                    held = t.resting_notional
+                    raise ValueError(
+                        f"累计目标不能低于 {lowest} USDT（已成交 {t.spot_notional:.2f}" + (
+                            f"，挂单已锁定 {held:.2f}；要放弃挂单，请先暂停任务）"
+                            if held > ZERO else "）")
+                    )
+            # Most orders are refused within moments, and then no longer count.
+            await asyncio.sleep(0.02)
+
+    async def _apply_parameters(self, t, update):
+        # Set before the first await: an order is either counted above, or approved for
+        # the new parameters, see `_admit_batch`.
+        old = t.request
+        t.request = new = MarketSnipeRequest.model_validate({
+            **old.model_dump(), **update.model_dump(exclude_unset=True),
+        })
+        try:
+            await self.store.set_request(t.task_id, new.model_dump(mode="json"))
+        except Exception:
+            # Orders sent meanwhile must still fit into the target.
+            t.request = old.model_copy(update={
+                "target_notional_usdt": max(old.target_notional_usdt, t.committed_notional)})
+            raise
+        # The queue may still hold a snapshot taken before the change.
+        self._queue("tasks", t, t.payload())
+        if new.target_notional_usdt > old.target_notional_usdt:
+            t.refit_leverage = True
+            if t.limit_mode and t.misses < LADDER_MISSES:
+                t.next_batch = max(INITIAL_BATCH, self._unlocked(t))
+        logger.info(
+            "Market snipe {} new parameters while {}: target {} -> {}, basis {} -> {}, net APR {} -> {}",
+            t.task_id, t.status, old.target_notional_usdt, new.target_notional_usdt,
+            old.min_acceptable_basis_bps, new.min_acceptable_basis_bps,
+            old.min_net_apr_pct, new.min_net_apr_pct,
+        )
+        t.changed.set()
+        t.chase_wake.set()
+        self._notify(t)
+        return t.snapshot()
 
     async def reconcile_task(self, task_id):
         """Settle an idle original intent; never resume or hedge.
@@ -1499,16 +1554,19 @@ class MarketSnipeEngine:
                 / o.reference_price
                 * D("10000")
             )
-            if adverse > t.request.max_slippage_bps:
-                slipped = (f"{'现货' if sold else '永续'}这笔均价滑点 {adverse:.1f} bps，"
-                           f"超过任务上限 {t.request.max_slippage_bps} bps")
-                if not t.request.limit_follow:
-                    reason = f"{slipped}，停止新增抢币并核对成交"
-                elif o.state.status.is_terminal and "slippage_bps" not in o.timings:
-                    # Everything after the first market order is sold at a fixed price that
-                    # is checked by itself. Stopping here would only give back the quota.
+            limit = t.entry_slippage_bps if sold else t.hedge_slippage_bps
+            slipped = (f"{'现货' if sold else '永续'}这笔均价滑点 {adverse:.1f} bps，"
+                       f"超过任务上限 {limit} bps")
+            if t.request.limit_follow:
+                # Everything after the first market order is sold at a fixed price that is
+                # checked by itself. Stopping here would only give back the quota.
+                if o.state.status.is_terminal and "slippage_bps" not in o.timings:
                     o.timings["slippage_bps"] = int(adverse)
-                    logger.warning("Market snipe {} goes on with limit orders: {}", t.task_id, slipped)
+                    if adverse > limit:
+                        logger.warning(
+                            "Market snipe {} goes on with limit orders: {}", t.task_id, slipped)
+            elif adverse > limit:
+                reason = f"{slipped}，停止新增抢币并核对成交"
         if reason:
             t.control, t.status, t.error = "pause", "error", reason
 
@@ -1831,10 +1889,10 @@ class MarketSnipeEngine:
         )
 
     def _entry_depth(self, t, budget, spot, perp):
-        base, avg = self.quote_sell_depth(spot.bids, budget, t.request.max_slippage_bps)
+        base, avg = self.quote_sell_depth(spot.bids, budget, t.entry_slippage_bps)
         hedge = base * (1 + t.entry_fee_rate) + abs(t.acc.confirmed_net_exposure_base)
         try:
-            perp_avg = self.check_depth(perp.asks, hedge, t.request.max_slippage_bps, True)
+            perp_avg = self.check_depth(perp.asks, hedge, t.entry_slippage_bps, True)
         except InsufficientDepth as exc:
             raise InsufficientDepth(
                 f"永续买入预计 {hedge} {t.ccy}：允许滑点内可见卖盘深度不足；不缩小批次"
@@ -1853,15 +1911,15 @@ class MarketSnipeEngine:
         """Identify legs needing depth without granting risk admission."""
         missing = set()
         try:
-            base, _ = self.quote_sell_depth(spot.bids, budget, t.request.max_slippage_bps)
+            base, _ = self.quote_sell_depth(spot.bids, budget, t.entry_slippage_bps)
         except InsufficientDepth:
             missing.add(t.spot_symbol)
             # Even without the deeper spot VWAP, an ample perp book can prove
             # it covers the worst permitted base quantity. Otherwise fetch it.
-            base = budget / (spot.best_bid.price * (1 - t.request.max_slippage_bps / D("10000")))
+            base = budget / (spot.best_bid.price * (1 - t.entry_slippage_bps / D("10000")))
         hedge = base * (1 + t.entry_fee_rate) + abs(t.acc.confirmed_net_exposure_base)
         try:
-            self.check_depth(perp.asks, hedge, t.request.max_slippage_bps, True)
+            self.check_depth(perp.asks, hedge, t.entry_slippage_bps, True)
         except InsufficientDepth:
             missing.add(t.perp_symbol)
         return missing
@@ -1876,13 +1934,13 @@ class MarketSnipeEngine:
             if not 0 <= now_ms() - book.ts_ms <= 1500 or not book.best_ask:
                 raise StaleMarketDataError('永续盘口过期或缺失，停止新增抢币并处理对冲')
             try:
-                average = self.check_depth(book.asks, hedge_qty, t.request.max_slippage_bps, True)
+                average = self.check_depth(book.asks, hedge_qty, t.hedge_slippage_bps, True)
             except InsufficientDepth:
                 book = self._cached_book(
                     t, t.perp_symbol, InstrumentType.PERP, book, prefer_depth=True,
                 ) or book
                 try:
-                    average = self.check_depth(book.asks, hedge_qty, t.request.max_slippage_bps, True)
+                    average = self.check_depth(book.asks, hedge_qty, t.hedge_slippage_bps, True)
                 except InsufficientDepth:
                     # Urgent hedges retain their own REST fallback and never
                     # wait on the entry producer's 250ms query coalescing.
@@ -1892,13 +1950,13 @@ class MarketSnipeEngine:
                     ) or book
                     if not 0 <= now_ms() - book.ts_ms <= 1500 or not book.best_ask:
                         raise StaleMarketDataError('永续深度盘口过期或缺失')
-                    average = self.check_depth(book.asks, hedge_qty, t.request.max_slippage_bps, True)
+                    average = self.check_depth(book.asks, hedge_qty, t.hedge_slippage_bps, True)
             t.deep_books[(t.perp_symbol, InstrumentType.PERP)] = book
             return None, book, average
         def validate(spot, perp):
             if budget is not None:
                 return self._entry_depth(t, budget, spot, perp)
-            return self.check_depth(perp.asks, hedge_qty, t.request.max_slippage_bps, True)
+            return self.check_depth(perp.asks, hedge_qty, t.hedge_slippage_bps, True)
 
         spot, perp = await self._books(t)
         try:
@@ -2133,7 +2191,7 @@ class MarketSnipeEngine:
             auto_borrow_repay=spot,
             tag="arbmaker" if spot else "arbtaker",
             market_quote_notional_usdt=budget if spot else None,
-            market_slippage_bps=t.request.max_slippage_bps if spot else None,
+            market_slippage_bps=t.entry_slippage_bps if spot else None,
         )
         o = MarketOrder(t.task_id, req, budget)
         o.reference_price = reference_price
@@ -2167,7 +2225,7 @@ class MarketSnipeEngine:
                             raise InsufficientDepth("发送前双腿盘口过期或缺失，未发送订单，等待新鲜行情")
                         worst_qty = (
                             budget
-                            / (sb.best_bid.price * (1 - t.request.max_slippage_bps / D("10000")))
+                            / (sb.best_bid.price * (1 - t.entry_slippage_bps / D("10000")))
                             * (1 + t.entry_fee_rate)
                         )
                         ref = max(sb.best_bid.price, pb.best_ask.price)
@@ -2572,8 +2630,9 @@ class MarketSnipeEngine:
         if changed:
             self._queue("tasks", t, t.payload())
             self._notify(t)
-        deadline = time.monotonic() + seconds
-        while t.control == "run" and t.resting and time.monotonic() < deadline:
+        deadline, request = time.monotonic() + seconds, t.request
+        while (t.control == "run" and t.resting and t.request is request
+               and time.monotonic() < deadline):
             await self._wait(t, 500)
 
     def _retry_delay_ms(self, t):
@@ -2589,6 +2648,19 @@ class MarketSnipeEngine:
         return BatchLimits(get_cap(t) if callable(get_cap) else None)
 
     async def _admit_batch(self, t, budget):
+        """Size and approve an entry. It counts only for the parameters it started with."""
+        request = t.request
+        try:
+            admission = await self._admit_entry(t, budget)
+        except (ValueError, GatewayError) as exc:
+            if t.request is request:
+                raise
+            raise StaleMarketDataError("参数已修改，按新参数重新核算") from exc
+        if admission is not None and t.request is not request:
+            raise StaleMarketDataError("参数已修改，按新参数重新核算")
+        return admission
+
+    async def _admit_entry(self, t, budget):
         admission_started_ns = time.monotonic_ns()
         t.account_read_cancelled = False
         t.book_changed.clear()
@@ -2655,10 +2727,10 @@ class MarketSnipeEngine:
             # The shared risk adapter admits the whole target only once.
             spot_avg = spot.best_bid.price
             try:
-                _, spot_avg = self.quote_sell_depth(spot.bids, budget, t.request.max_slippage_bps)
+                _, spot_avg = self.quote_sell_depth(spot.bids, budget, t.entry_slippage_bps)
             except InsufficientDepth:
                 pass
-            slip = 1 - t.request.max_slippage_bps / D("10000")
+            slip = 1 - t.entry_slippage_bps / D("10000")
             needed = budget / (spot.best_bid.price * slip) * (1 + t.entry_fee_rate)
             # Reserve one additional configured slippage interval for movement
             # during admission. This is a conservative risk/quantity buffer;
@@ -2834,7 +2906,7 @@ class MarketSnipeEngine:
         if remaining > ZERO:
             needed = (
                 remaining
-                / (spot.best_bid.price * (1 - t.request.max_slippage_bps / D("10000")))
+                / (spot.best_bid.price * (1 - t.entry_slippage_bps / D("10000")))
                 * (1 + t.entry_fee_rate)
             )
             minimum = max(t.spot_meta.min_notional, t.perp_meta.min_notional)
@@ -2862,6 +2934,7 @@ class MarketSnipeEngine:
         dust_candidate, tail_batch = False, False
         control_version = t.control_version
         final, failure = False, None  # Final: going on by itself would not help.
+        aim = None  # The target that was reached, but for a small rest.
         t.run_started = time.monotonic()
         try:
             t.patrol_history.clear()
@@ -3063,6 +3136,7 @@ class MarketSnipeEngine:
                 )
                 self._queue("tasks", t, t.payload())
                 self._notify(t)
+            aim = t.request.target_notional_usdt
             await self.chaser.cancel(t)
             await self._finish_opening(t)
             await self._audit.join()
@@ -3085,6 +3159,7 @@ class MarketSnipeEngine:
                 dust_candidate, final = self._unlocked(t) <= ZERO, True
         except Exception as exc:
             final, failure = needs_owner(exc) or isinstance(exc, MinimumSizeRemainder), exc
+            aim = t.request.target_notional_usdt if isinstance(exc, MinimumSizeRemainder) else None
             dust_candidate = (
                 isinstance(exc, MinimumSizeRemainder) and tail_batch and t.control == "run"
             )
@@ -3131,7 +3206,8 @@ class MarketSnipeEngine:
             if t.status == "completed":
                 t.keep_running, t.trouble_ts_ms = False, None
             elif t.keep_running and not self._closing:
-                if final or t.halted:
+                raised = aim is not None and t.request.target_notional_usdt > aim
+                if t.halted or final and not raised:
                     self.halt(t, reason)
                 else:
                     self.keeper.interrupted(t, failure)

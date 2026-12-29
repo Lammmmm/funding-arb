@@ -1,4 +1,4 @@
-"""Parameter edits never execute orders or bypass settlement and resume admission."""
+"""New parameters take effect at once. They never send, cancel, settle or resume anything."""
 
 import asyncio
 from decimal import Decimal as D
@@ -15,10 +15,8 @@ from funding_arb.server.app import create_app
 from test_market_snipe import finish_task, setup
 
 
-def parameters(target="2000", retry=2000, slip="40"):
-    return MarketSnipeUpdate(
-        target_notional_usdt=D(target), retry_interval_ms=retry, max_slippage_bps=D(slip),
-    )
+def parameters(target="2000", **more):
+    return MarketSnipeUpdate(target_notional_usdt=D(target), **more)
 
 
 async def rejected_task_after_restart(tmp_path):
@@ -41,19 +39,20 @@ async def rejected_task_after_restart(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_restarted_rejected_only_task_can_reconcile_then_edit_without_execution(tmp_path):
+async def test_editing_after_a_restart_settles_and_starts_nothing(tmp_path):
     engine, gw, t, risk = await rejected_task_after_restart(tmp_path)
     try:
-        assert t.status == "reconciling" and not t.can_edit_parameters
+        assert t.status == "reconciling"
         previous_orders = {key: o.payload() for key, o in t.orders.items()}
         request_count = len(gw.requests)
         finish = risk.finish
         risk.finish = AsyncMock(wraps=finish)
+        result = await engine.update_parameters(t.task_id, parameters("4500"))
+        assert result["target_notional_usdt"] == "4500" and result["status"] == "reconciling"
+        risk.finish.assert_not_awaited()
         result = await engine.reconcile_task(t.task_id)
-        assert result["status"] == "paused" and result["can_edit_parameters"]
+        assert result["status"] == "paused" and result["control"] == "pause"
         risk.finish.assert_awaited_once_with(t)
-        result = await engine.update_parameters(t.task_id, parameters("4500", retry=1000, slip="150"))
-        assert result["target_notional_usdt"] == "4500" and result["control"] == "pause"
         assert len(gw.requests) == request_count and t.runner is None
         assert {key: o.payload() for key, o in t.orders.items()} == previous_orders
         saved = (await engine.store.load())["tasks"][0]
@@ -65,21 +64,19 @@ async def test_restarted_rejected_only_task_can_reconcile_then_edit_without_exec
 @pytest.mark.asyncio
 async def test_restarted_rejected_only_task_keeps_block_when_account_check_fails(tmp_path):
     engine, _, t, risk = await rejected_task_after_restart(tmp_path)
-    original = t.request
     try:
         risk.finish = AsyncMock(side_effect=ValueError("账户仓位不一致"))
         with pytest.raises(ValueError, match="账户仓位不一致"):
             await engine.reconcile_task(t.task_id)
-        assert t.status == "reconciling" and not t.can_edit_parameters
-        with pytest.raises(ValueError):
-            await engine.update_parameters(t.task_id, parameters())
-        assert t.request is original
+        await engine.update_parameters(t.task_id, parameters())
+        assert t.status == "reconciling" and t.control == "pause" and t.runner is None
     finally:
         await engine.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_unknown_submission_is_never_cleared_by_rejected_only_recovery(tmp_path, monkeypatch):
+async def test_unknown_submission_is_never_cleared_and_counts_for_the_target(tmp_path, monkeypatch):
+    monkeypatch.setattr("funding_arb.execution.market_snipe.EDIT_WAIT_SEC", .05)
     engine, _, t, risk = await rejected_task_after_restart(tmp_path)
     try:
         order = next(iter(t.orders.values()))
@@ -88,7 +85,10 @@ async def test_unknown_submission_is_never_cleared_by_rejected_only_recovery(tmp
         monkeypatch.setattr("funding_arb.execution.market_snipe.verify_empty_entry", AsyncMock(return_value=None))
         result = await engine.reconcile_task(t.task_id)
         assert result["status"] == "reconciling" and result["has_unknown_orders"]
-        assert not result["can_edit_parameters"] and order.unknown and not order.rejected
+        with pytest.raises(ValueError, match="不能低于 500.00 USDT"):
+            await engine.update_parameters(t.task_id, parameters("499"))
+        await engine.update_parameters(t.task_id, parameters("500"))
+        assert t.status == "reconciling" and order.unknown and not order.rejected
         risk.finish.assert_not_awaited()
     finally:
         await engine.shutdown()
@@ -104,7 +104,6 @@ async def test_edit_draft_persists_without_starting_and_survives_restart(tmp_pat
         assert snap["can_edit_parameters"] is True
         assert snap["status"] == "draft" and snap["control"] == "pause"
         assert snap["target_notional_usdt"] == "2000.00000001"
-        assert snap["retry_interval_ms"] == 2000 and snap["max_slippage_bps"] == "40"
         assert not gw.requests and not risk.budgets and t.runner is None
         assert t.request.max_unhedged_usdt == D("100000")
         restored = MarketSnipeEngine(
@@ -123,38 +122,26 @@ async def test_edit_draft_persists_without_starting_and_survives_restart(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_edit_waits_for_pause_preserves_fills_and_resume_uses_remaining_target(tmp_path):
+async def test_a_running_task_goes_on_with_the_new_target(tmp_path):
     engine, gw, t, risk = await setup(tmp_path)
     gw.hold_spot.clear()
-    original = t.request
     try:
         await engine.control(t.task_id, "start")
         async with asyncio.timeout(2):
             while not gw.requests:
                 await asyncio.sleep(.005)
-        with pytest.raises(ValueError, match="先暂停"):
-            await engine.update_parameters(t.task_id, parameters())
-        assert t.request is original and t.control == "run"
-        await engine.control(t.task_id, "pause")
-        with pytest.raises(ValueError, match="先暂停"):
-            await engine.update_parameters(t.task_id, parameters())
+        runner = t.runner
+        # 500 are on their way: wait for the answer, then say why it cannot be less.
+        saving = asyncio.create_task(engine.update_parameters(t.task_id, parameters("499")))
+        await asyncio.sleep(.05)
+        assert not saving.done()
+        shown = await engine.update_parameters(t.task_id, parameters("750"))
+        assert shown["target_notional_usdt"] == "750" and shown["control"] == "run"
         gw.hold_spot.set()
-        await finish_task(engine, t)
-        assert t.snapshot()["can_edit_parameters"] is True
-        assert t.spot_notional == D("500")
-        before = t.snapshot()
-        order_ids = set(t.orders)
-        requests_before = len(gw.requests)
-        with pytest.raises(ValueError, match="不能低于已成交"):
-            await engine.update_parameters(t.task_id, parameters("499.999999999999"))
-        await engine.update_parameters(t.task_id, parameters("750", retry=100))
-        after = t.snapshot()
-        for field in ("spot_notional_usdt", "spot_filled_base", "perp_filled_base", "attempts", "successes", "fees_by_ccy"):
-            assert after[field] == before[field]
-        assert set(t.orders) == order_ids and len(gw.requests) == requests_before
-        assert t.status == "paused" and t.control == "pause"
-        await engine.control(t.task_id, "resume")
+        with pytest.raises(ValueError, match="累计目标不能低于"):
+            await saving
         assert (await finish_task(engine, t))["status"] == "completed"
+        assert t.runner is runner and not t.interruptions
         assert risk.budgets == [D("500"), D("250")]
         assert t.spot_notional == t.hedged_notional == D("750")
     finally:
@@ -163,14 +150,44 @@ async def test_edit_waits_for_pause_preserves_fills_and_resume_uses_remaining_ta
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["completed", "stopped", "reconciling", "error"])
-async def test_edit_rejects_ended_or_unsettled_states(tmp_path, status):
+async def test_a_paused_task_keeps_its_fills_and_stays_paused(tmp_path):
+    engine, gw, t, risk = await setup(tmp_path)
+    gw.hold_spot.clear()
+    try:
+        await engine.control(t.task_id, "start")
+        async with asyncio.timeout(2):
+            while not gw.requests:
+                await asyncio.sleep(.005)
+        await engine.control(t.task_id, "pause")
+        gw.hold_spot.set()
+        await finish_task(engine, t)
+        assert t.spot_notional == D("500")
+        before, order_ids, sent = t.snapshot(), set(t.orders), len(gw.requests)
+        with pytest.raises(ValueError, match="不能低于 500.00 USDT（已成交 500.00）$"):
+            await engine.update_parameters(t.task_id, parameters("499.999999999999"))
+        after = await engine.update_parameters(t.task_id, parameters("750"))
+        for field in ("spot_notional_usdt", "spot_filled_base", "perp_filled_base", "attempts",
+                      "successes", "fees_by_ccy", "status", "control"):
+            assert after[field] == before[field]
+        assert set(t.orders) == order_ids and len(gw.requests) == sent and t.status == "paused"
+        await engine.control(t.task_id, "resume")
+        assert (await finish_task(engine, t))["status"] == "completed"
+        assert risk.budgets == [D("500"), D("250")]
+    finally:
+        gw.hold_spot.set()
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status, control", [
+    ("completed", "run"), ("stopped", "stop"), ("stopping", "stop")])
+async def test_an_ended_task_keeps_its_parameters(tmp_path, status, control):
     engine, gw, t, _ = await setup(tmp_path)
     original = t.request
     try:
-        t.status = status
+        t.status, t.control = status, control
         assert t.snapshot()["can_edit_parameters"] is False
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="已结束或正在停止"):
             await engine.update_parameters(t.task_id, parameters())
         assert t.request is original and not gw.requests
     finally:
@@ -181,33 +198,44 @@ async def test_edit_rejects_ended_or_unsettled_states(tmp_path, status):
 async def test_failed_hedge_cannot_be_bypassed_by_edit(tmp_path):
     engine, gw, t, _ = await setup(tmp_path)
     gw.fail_hedge = True
-    original = t.request
     try:
         await engine.control(t.task_id, "start")
         await finish_task(engine, t)
-        assert t.hedge_failed and not t.snapshot()["can_edit_parameters"]
-        with pytest.raises(ValueError):
-            await engine.update_parameters(t.task_id, parameters())
-        assert t.request is original and engine.reconcile_blocked
+        assert t.hedge_failed and engine.reconcile_blocked
+        before, sent = (t.status, t.control, t.error), len(gw.requests)
+        await engine.update_parameters(t.task_id, parameters())
+        assert t.hedge_failed and engine.reconcile_blocked and t.runner.done()
+        assert (t.status, t.control, t.error) == before and len(gw.requests) == sent
     finally:
         await engine.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_edit_rejects_concurrent_reconciliation_and_failed_write_keeps_old_parameters(tmp_path, monkeypatch):
+async def test_a_failed_write_keeps_the_old_parameters(tmp_path, monkeypatch):
     engine, _, t, _ = await setup(tmp_path)
     original = t.request
     try:
-        lock = engine._reconciliation_locks.setdefault(t.task_id, asyncio.Lock())
-        async with lock:
-            with pytest.raises(ValueError, match="正在核对"):
-                await engine.update_parameters(t.task_id, parameters())
-        monkeypatch.setattr(engine.store, "put", AsyncMock(side_effect=OSError("disk full")))
+        monkeypatch.setattr(engine.store, "set_request", AsyncMock(side_effect=OSError("disk full")))
         with pytest.raises(OSError, match="disk full"):
-            await engine.update_parameters(t.task_id, parameters())
-        assert t.request is original
+            await engine.update_parameters(t.task_id, parameters(min_net_apr_pct=D(20)))
+        assert t.request == original
         stored = (await engine.store.load())["tasks"][0]
-        assert stored["request"]["target_notional_usdt"] == "3500"
+        assert stored["request"] == original.model_dump(mode="json")
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_only_the_parameters_are_written_over_a_newer_row(tmp_path):
+    engine, _, t, _ = await setup(tmp_path)
+    try:
+        newer = {**t.payload(), "sequence": 7}
+        await engine.store.put("tasks", t.task_id, newer)
+        await engine.store.set_request(t.task_id, {**newer["request"], "target_notional_usdt": "9"})
+        saved = (await engine.store.load())["tasks"][0]
+        assert saved == {**newer, "request": {**newer["request"], "target_notional_usdt": "9"}}
+        with pytest.raises(LookupError):
+            await engine.store.set_request("msunknown1", newer["request"])
     finally:
         await engine.shutdown()
 
@@ -219,7 +247,7 @@ async def test_edit_api_auth_validation_not_found_and_whitelisted_fields(tmp_pat
         credentials_provider=lambda: ExchangeCredentials("", "", "", simulated=False),
     )
     engine = app.state.runtimes[next(iter(app.state.runtimes))].market_snipe
-    body = dict(target_notional_usdt="3000", retry_interval_ms=1500, max_slippage_bps="50")
+    body = dict(target_notional_usdt="3000", min_acceptable_basis_bps="-25", min_net_apr_pct="20")
     path = "/api/v2/market-snipe/tasks/mstestedit123"
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -232,15 +260,26 @@ async def test_edit_api_auth_validation_not_found_and_whitelisted_fields(tmp_pat
             assert created.status_code == 201
             for override in [dict(target_notional_usdt="NaN"), dict(target_notional_usdt="0"),
                              dict(target_notional_usdt="Infinity"), dict(target_notional_usdt="100000001"),
-                             dict(retry_interval_ms=99), dict(retry_interval_ms=60001),
-                             dict(max_slippage_bps="0"), dict(max_slippage_bps="201"),
-                             dict(max_slippage_bps="1.5"), dict(ccy="BTC"), dict(task_id="msother123"),
-                             dict(max_unhedged_usdt="1")]:
+                             dict(min_acceptable_basis_bps="-501"), dict(min_net_apr_pct="NaN"),
+                             dict(ccy="BTC"), dict(task_id="msother123"),
+                             dict(auto_fit_leverage=False)]:
                 assert (await client.patch(path, json={**body, **override})).status_code == 422
             response = await client.patch(path, json=body)
             assert response.status_code == 200
             assert response.json()["target_notional_usdt"] == "3000"
             assert response.json()["ccy"] == "SOL" and response.json()["status"] == "draft"
-            assert engine.tasks["mstestedit123"].runner is None
+            task = engine.tasks["mstestedit123"]
+            assert task.runner is None and task.request.limit_follow
+            assert (task.entry_slippage_bps, task.hedge_slippage_bps) == (50, 200)
+            assert (task.request.min_acceptable_basis_bps, task.request.min_net_apr_pct) == (-25, 20)
+            # A page opened before the release still sends the fields that are gone.
+            old = dict(retry_interval_ms=5000, max_slippage_bps="20", limit_follow=False)
+            assert (await client.patch(path, json={**body, **old})).status_code == 200
+            assert task.request.limit_follow and task.request.retry_interval_ms == 1000
+            created = await client.post("/api/v2/market-snipe/tasks", json=dict(
+                ccy="ETH", target_notional_usdt="1000", max_unhedged_usdt=None, **old))
+            assert created.status_code == 201 and created.json()["limit_follow"]
+            assert (await client.post("/api/v2/market-snipe/tasks", json=dict(
+                ccy="BTC", target_notional_usdt="1000", auto_fit_leverage=False))).status_code == 422
     finally:
         await engine.shutdown()

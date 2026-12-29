@@ -143,9 +143,9 @@ def test_authenticated_public_plan_has_no_account_or_task_side_effects(tmp_path)
             assert client.get(url, params=dict(params, target_notional_usdt=invalid)).status_code == 422
         assert not calls
         plan = client.get(url, params=params).json()
-        assert expand(plan) == [500, 1000, 1200, 650, 650]
-        assert D(plan["order_cap_usdt"]) == 1200 and plan["tail_balanced"]
-        assert client.get(url, params=dict(params, target_notional_usdt="5000")).json()["batch_count"] == 5
+        assert expand(plan) == [500] * 7 + [250, 125, 62, 63]
+        assert D(plan["order_cap_usdt"]) == 1200 and plan["batch_count"] == 11
+        assert D(plan["residual_usdt"]) == 0 and plan["next_batch_usdt"] == "500"
         assert len(calls) == 4
         swap_cap = "88"
         refreshed = client.get(url, params=dict(params, refresh="true")).json()
@@ -155,3 +155,20 @@ def test_authenticated_public_plan_has_no_account_or_task_side_effects(tmp_path)
         assert client.get(url, params=params).status_code == 422
         assert ledger.snapshot() == before and not rt.market_snipe.tasks
         rt.portfolio._get_gateway.assert_not_called()
+
+
+@pytest.mark.parametrize("cap, minimum, target", [
+    (None, 0, 5000), (1200, 10, 20000), (88, 10, 5000), (300, 10, 100000000), (500, 10, 520),
+    (500, 10, 505), (500, 10, 7), (30, 10, 200),
+])
+def test_limit_plan_is_one_market_order_and_then_everything_else(cap, minimum, target):
+    limits = BatchLimits(D(cap) if cap else None, D(1), D(minimum))
+    plan = limits.plan_limits(D(target))
+    sizes = [(s["amount_usdt"], s["count"]) for s in plan["segments"]]
+    assert sum((a * n for a, n in sizes), D(0)) + plan["residual_usdt"] == target
+    assert 0 <= plan["residual_usdt"] < minimum or not minimum and not plan["residual_usdt"]
+    assert plan["batch_count"] == sum(n for _, n in sizes) and len(sizes) < 60
+    assert all(0 < a <= (cap or target) for a, _ in sizes)
+    assert not sizes or sizes[0][0] == min(500, cap or 500, target) == plan["next_batch_usdt"]
+    with pytest.raises(ValueError):
+        BatchLimits(D(0)).plan_limits(D(500))

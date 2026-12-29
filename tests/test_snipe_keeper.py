@@ -12,7 +12,11 @@ from funding_arb.core.exceptions import (
 )
 from funding_arb.core.types import AccountHealth, now_ms
 from funding_arb.execution import snipe_keeper
-from funding_arb.execution.market_snipe import MarketSnipeEngine, MarketSnipeRequest
+from funding_arb.execution.market_snipe import (
+    MarketSnipeEngine,
+    MarketSnipeRequest,
+    MarketSnipeUpdate,
+)
 from funding_arb.gateways.okx.order_evidence import verify_missing_entry
 from funding_arb.storage.market_snipe import MarketSnipeStore
 from test_market_snipe import FakeGateway, FakeRisk
@@ -380,18 +384,18 @@ async def test_missing_trade_details_do_not_stop_the_task(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_waiting_task_blocks_edits_and_other_closes_until_it_is_paused(tmp_path):
+async def test_a_waiting_task_can_be_edited_but_blocks_other_closes_until_it_is_paused(tmp_path):
     engine, _, risk, t = await start(tmp_path)
     risk.refusals = [ValueError("保证金不足")] * 99
     risk.adjusting_symbols = set()
     try:
         await until(lambda: t.interruptions > 1 and t.runner.done())
-        assert not t.can_edit_parameters
+        await engine.update_parameters(t.task_id, MarketSnipeUpdate(target_notional_usdt=D(700)))
+        assert t.keep_running and not t.halted and t.request.target_notional_usdt == 700
         with pytest.raises(ValueError, match="在途操作"):
             engine.ensure_close_allowed("SOL")
         await engine.control(t.task_id, "pause")
         await until(lambda: t.runner.done())
-        assert t.can_edit_parameters
         engine.ensure_close_allowed("SOL")
     finally:
         await engine.shutdown()

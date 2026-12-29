@@ -6806,7 +6806,7 @@
         const fees = Object.entries(t.fees_by_ccy || {}).map(([ccy, amount]) => `${amount} ${ccy}`).join(", ") || "0";
         return `<article class="market-snipe-card">
           <div class="panel-header"><div><strong>${value(t.ccy)}</strong> <span class="tag tag-info">${value(t.auto_resume ? "临时中断，核实后自动继续" : t.status === "completed" && t.completed_with_dust ? "已完成（微小尾差）" : labels[t.status] || t.status)}</span><span class="text-muted mono"> ${value(t.task_id)}</span></div>
-            <div class="row-actions"><button class="btn btn-secondary btn-sm" data-market-risk="${value(t.task_id)}">实际风控</button>${!done && typeof t.can_edit_parameters === "boolean" ? `<button class="btn btn-secondary btn-sm" data-market-edit="${value(t.task_id)}">修改参数</button>` : ""}${!done && idle ? `<button class="btn btn-primary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="${t.status === "draft" ? "start" : "resume"}">${t.status === "draft" ? "启动实盘" : "核对并继续"}</button>` : ""}
+            <div class="row-actions"><button class="btn btn-secondary btn-sm" data-market-risk="${value(t.task_id)}">实际风控</button>${!done && t.can_edit_parameters ? `<button class="btn btn-secondary btn-sm" data-market-edit="${value(t.task_id)}">修改参数</button>` : ""}${!done && idle ? `<button class="btn btn-primary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="${t.status === "draft" ? "start" : "resume"}">${t.status === "draft" ? "启动实盘" : "核对并继续"}</button>` : ""}
               ${!done && !idle ? `<button class="btn btn-secondary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="pause">暂停</button>` : ""}
               ${t.status === "reconciling" && idle ? `<button class="btn btn-secondary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="reconcile">只核对原订单</button>` : ""}
               ${!done ? `<button class="btn btn-secondary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="stop">停止</button>` : ""}</div></div>
@@ -6821,11 +6821,11 @@
             ${t.reconciled_interest_base && t.reconciled_interest_base !== "0" ? metric("收尾已核实的入账借币利息 (币)", t.reconciled_interest_base) : ""}
             ${rates.account_check_mode === "inflight_batch" ? metric("本批在途预占 (USDT，双腿终结即释放)", rates.inflight_reserved_usdt) : (rates.account_check_mode === "startup_only" ? metric("启动预占额度 (USDT)", rates.startup_reserved_usdt) : "")}
             ${metric("抢币次数 / 成功数 / 成功率", `${t.attempts} / ${t.successes} / ${t.success_rate_pct}%`)}
-            ${t.depth_wait_count ? metric("盘口等待次数 / 重试间隔 (ms)", `${t.depth_wait_count} / ${t.retry_interval_ms}`) : ""}
+            ${t.depth_wait_count ? metric("盘口等待次数", t.depth_wait_count) : ""}
             ${metric("最近抢币 / 对冲耗时 (ms)", `${t.last_capture_ms ?? "—"} / ${t.last_hedge_ms ?? "—"}`)}
             ${metric("现货 / 永续成交均价", `${t.spot_avg_price ?? "—"} / ${t.perp_avg_price ?? "—"}`)}
             ${t.resting_orders ? metric("限价挂单：已锁定 (币) / 最低挂价 / 约 USDT", `${t.resting_base} / ${t.resting_price ?? "—"} / ${t.resting_usdt}`) : ""}
-            ${t.limit_follow ? metric("下单方式", "首笔市价，后续限价") : ""}
+            ${t.limit_follow ? "" : metric("下单方式", "全部市价")}
             ${metric("最小准入基差 (bps)", t.min_acceptable_basis_bps ?? "-5")}
             ${t.basis_wait_count ? metric("基差等待次数", t.basis_wait_count) : ""}
             ${metric("累计交易手续费", fees)}
@@ -6852,7 +6852,7 @@
       .replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "").replace(/(\.\d{6})\d+$/, "$1…");
     const summary = document.createElement("strong");
     const cap = plan.order_cap_usdt;
-    summary.textContent = [plan.ccy, plan.target_usdt && `目标 ${display(plan.target_usdt)} U`, `单笔上限 ${display(cap)} U`, `预计 ${plan.batch_count} 批`,
+    summary.textContent = [plan.ccy, plan.target_usdt && `目标 ${display(plan.target_usdt)} U`, `单笔上限 ${display(cap)} U`, `共 ${plan.batch_count} 笔`,
       plan.tail_balanced && "尾批已均衡", plan.ts_ms && new Date(plan.ts_ms).toLocaleTimeString("zh-CN", {hour12: false})].filter(Boolean).join(" · ");
     summary.title = `双腿限额按共同下单步长向下取整后为 ${cap} USDT`;
     const steps = document.createElement("div");
@@ -6864,7 +6864,7 @@
       steps.append(item);
     }
     const note = document.createElement("div");
-    note.textContent = "按当前限额、连续足额成交估算。启动时重新核验，每批仍检查盘口与风控。";
+    note.textContent = "第一笔市价，其余同时挂限价单，平台剩多少就锁多少。按当前限额估算，启动时重新核验。";
     if (plan.tail_balanced) note.textContent += " 尾批低于 500 U 且不足前一批的四分之一，已按步长平衡最后两批。";
     out.replaceChildren(summary, steps, note);
     if (!/^0(?:\.0+)?(?:E[+-]?\d+)?$/i.test(plan.residual_usdt)) {
@@ -7012,11 +7012,8 @@
       const fields = new FormData(editForm);
       const parameters = {
         target_notional_usdt: String(fields.get("target_notional_usdt")).trim(),
-        retry_interval_ms: Number(fields.get("retry_interval_ms")),
-        max_slippage_bps: String(fields.get("max_slippage_bps")).trim(),
         min_acceptable_basis_bps: String(fields.get("min_acceptable_basis_bps") ?? "-5").trim(),
         min_net_apr_pct: String(fields.get("min_net_apr_pct") ?? "0").trim(),
-        limit_follow: fields.has("limit_follow"),
       };
       editError.hidden = true;
       const positive = compareTaskAmounts(parameters.target_notional_usdt, "0");
@@ -7031,40 +7028,11 @@
       const id = editDialog.dataset.taskId;
       const path = `/api/v2/market-snipe/tasks/${encodeURIComponent(id)}`;
       try {
-        let task = (await apiFetch("/api/v2/market-snipe/tasks")).find((item) => item.task_id === id);
-        if (!task) throw new Error("任务已不存在");
-        if (["completed", "stopped"].includes(task.status) || task.control === "stop") throw new Error("终止中或已结束任务不能修改");
-        if (compareTaskAmounts(parameters.target_notional_usdt, task.spot_notional_usdt || "0") === -1) {
-          throw new Error(`累计目标不能低于已成交金额 ${task.spot_notional_usdt} USDT`);
-        }
-        if (!task.can_edit_parameters) {
-          editStatus.textContent = "正在暂停任务，等待当前订单确认、对冲与对账完成…";
-          task = await apiFetch(`${path}/pause`, { method: "POST" });
-          const deadline = performance.now() + 30000;
-          let reconciled = false;
-          while (!task.can_edit_parameters) {
-            if (task.control === "stop") throw new Error("任务正在终止，参数未修改");
-            if (task.status === "reconciling" && !reconciled) {
-              editStatus.textContent = "正在只读核对原订单和账户仓位，核对通过后保存参数…";
-              task = await apiFetch(`${path}/reconcile`, { method: "POST" });
-              reconciled = true;
-              if (task.can_edit_parameters) break;
-            }
-            if (["completed", "stopped", "reconciling", "error"].includes(task.status)) {
-              throw new Error(`参数未修改：${task.failure_reason || "任务已结束或原订单／仓位尚未核实，请查看任务提示"}`);
-            }
-            if (performance.now() >= deadline) {
-              throw new Error("暂停确认尚未结束，参数未修改；请等待任务暂停后重新保存");
-            }
-            await new Promise((resolve) => setTimeout(resolve, 750));
-            task = (await apiFetch("/api/v2/market-snipe/tasks")).find((item) => item.task_id === id);
-            if (!task) throw new Error("任务已不存在");
-          }
-        }
         editStatus.textContent = "正在保存参数…";
-        await apiFetch(path, { method: "PATCH", body: JSON.stringify(parameters) });
+        const task = await apiFetch(path, { method: "PATCH", body: JSON.stringify(parameters) });
         editDialog.close();
-        showToast("参数已保存；任务未启动，点击启动或核对并继续后按新参数执行");
+        showToast(task.control === "run" || task.auto_resume
+          ? "参数已保存，直接生效" : "参数已保存；任务未在运行，启动后按新参数执行");
       } catch (err) {
         editError.textContent = err.message;
         editError.hidden = false;
@@ -7086,12 +7054,8 @@
         await apiFetch("/api/v2/market-snipe/tasks", {method:"POST", body:JSON.stringify({
           task_id:marketSnipeDraftId, ccy:String(fields.get("ccy")).trim().toUpperCase(),
           target_notional_usdt:String(fields.get("target_notional_usdt")).trim(),
-          retry_interval_ms:Number(fields.get("retry_interval_ms")),
-          max_slippage_bps:String(fields.get("max_slippage_bps")),
           min_acceptable_basis_bps:String(fields.get("min_acceptable_basis_bps") ?? "-5").trim(),
           min_net_apr_pct:String(fields.get("min_net_apr_pct") ?? "0").trim(),
-          limit_follow:fields.has("limit_follow"),
-          max_unhedged_usdt:null,
         })});
         marketSnipeDraftId = null;
         marketSnipeBasisConfirmed = false;
@@ -7107,16 +7071,14 @@
         if (!task || savingMarketSnipeEdit) return;
         editDialog.dataset.taskId = task.task_id;
         document.getElementById("market-snipe-edit-title").textContent = `修改 ${task.ccy} 循环任务参数`;
-        for (const name of ["target_notional_usdt", "retry_interval_ms", "max_slippage_bps"]) {
-          editForm.elements.namedItem(name).value = task[name];
-        }
+        editForm.elements.namedItem("target_notional_usdt").value = task.target_notional_usdt;
         const minBasisField = editForm.elements.namedItem("min_acceptable_basis_bps");
         if (minBasisField) {
           minBasisField.value = task.min_acceptable_basis_bps ?? "-5";
         }
         editForm.elements.namedItem("min_net_apr_pct").value = task.min_net_apr_pct ?? "0";
-        editForm.elements.namedItem("limit_follow").checked = task.limit_follow === true;
-        editStatus.textContent = `已成交 ${task.spot_notional_usdt || "0"} USDT；任务 ${task.task_id}`;
+        editStatus.textContent = `已成交 ${task.spot_notional_usdt || "0"} USDT${
+          task.resting_orders ? `，挂单锁定约 ${task.resting_usdt} USDT` : ""}；任务 ${task.task_id}`;
         editError.hidden = true;
         editDialog.showModal();
         return;

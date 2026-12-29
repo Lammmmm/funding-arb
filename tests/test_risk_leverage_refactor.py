@@ -699,6 +699,8 @@ async def test_five_concurrent_waiting_tasks_zero_reservation_and_exact_marginal
             self.perp_meta = None
             self.ref_price = D("100")
             self.entry_fee_rate = D("0")
+            self.entry_slippage_bps = D("20")
+            self.refit_leverage = False
             self.rates = {}
             self.acc = SimpleNamespace(
                 in_flight_hedge_qty_base=D("0"),
@@ -1507,7 +1509,7 @@ async def test_market_snipe_collect_frame_retries_once_on_mid_sample_fill(monkey
         pending={},
         hedge_failed=False,
         acc=ExposureAccumulator(base_ccy="BARD", taker_side=OrderSide.BUY, hedging_config=HedgingConfig()),
-        request=SimpleNamespace(max_slippage_bps=D("20")),
+        entry_slippage_bps=D("20"),
         gw=SimpleNamespace(get_funding_snapshot=AsyncMock(return_value=SimpleNamespace(funding_rate=D("-0.001"), interval_hours=D("2")))),
         rates={},
     )

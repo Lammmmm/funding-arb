@@ -7,6 +7,8 @@ from funding_arb.core.precision import truncate_to_step
 
 ZERO = Decimal("0")
 INITIAL_BATCH = Decimal("500")
+# With orders resting, a smaller unlocked rest waits until they have sold.
+MIN_LOCK_USDT = Decimal("50")
 # OKX takes 20 orders per request. Up to 14 full slices leave enough for the halves after them.
 LADDER_ORDERS, FULL_SLICES = 20, 14
 
@@ -81,5 +83,39 @@ class BatchLimits:
             segments=segments,
             batch_count=count,
             tail_balanced=balanced,
+            residual_usdt=remaining,
+        )
+
+    def plan_limits(self, remaining: Decimal) -> dict:
+        """Project one market order that finds quota, then limit orders for all the rest."""
+        if self.cap is not None and self.cap <= ZERO:
+            raise ValueError("交易所单笔交易限额无效，未发送订单")
+        segments = []
+
+        def add(amount, repeats=1):
+            nonlocal remaining
+            if segments and segments[-1]["amount_usdt"] == amount:
+                segments[-1]["count"] += repeats
+            else:
+                segments.append(dict(amount_usdt=amount, count=repeats))
+            remaining -= amount * repeats
+
+        floor = max(self.minimum, self.step)
+        first = min(remaining, INITIAL_BATCH, self.cap or remaining)
+        if first > ZERO and first >= floor:
+            add(first)
+        while segments and remaining > ZERO and remaining >= floor:
+            # Many full requests in a row, for a target far above the limit per order.
+            full = int(remaining // self.cap) - 2 * LADDER_ORDERS if self.cap else 0
+            if full > 0:
+                add(self.cap, full)
+            for amount in ladder(remaining, max(self.minimum, MIN_LOCK_USDT), self.cap):
+                add(amount)
+        return dict(
+            order_cap_usdt=self.cap,
+            next_batch_usdt=segments[0]["amount_usdt"] if segments else ZERO,
+            segments=segments,
+            batch_count=sum(s["count"] for s in segments),
+            tail_balanced=False,
             residual_usdt=remaining,
         )

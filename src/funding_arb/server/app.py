@@ -58,7 +58,7 @@ from funding_arb.execution.rebalance import execute_rebalance_market
 from funding_arb.execution.hedge_metrics import HedgeLatencyTracker, SnipeLatencyTracker
 from funding_arb.execution.snipe_engine import BorrowSnipeEngine
 from funding_arb.execution.spot_borrow import SpotBorrowQueue
-from funding_arb.execution.market_snipe import MarketSnipeEngine, MarketSnipeRequest, MarketSnipeUpdate
+from funding_arb.execution.market_snipe import MarketSnipeCreate, MarketSnipeEngine, MarketSnipeUpdate
 from funding_arb.gateways.base import BaseExchangeGateway
 from funding_arb.gateways.okx.gateway import OkxExchangeGateway
 from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
@@ -1230,7 +1230,7 @@ def create_app(
                         plan_cache.pop(next(iter(plan_cache)))
                     plan_cache[ccy] = (now_ms(), limits)
                 ts, limits = plan_cache[ccy]
-            plan = limits.plan(target_notional_usdt)
+            plan = limits.plan_limits(target_notional_usdt)
             preview_fields: dict[str, Any] = {}
             if gw is None:
                 with suppress(Exception):
@@ -1337,11 +1337,11 @@ def create_app(
 
 
     @app.post("/api/v2/market-snipe/tasks", status_code=201, dependencies=[Depends(require_auth)])
-    async def create_market_snipe(request: MarketSnipeRequest):
+    async def create_market_snipe(request: MarketSnipeCreate):
         engine = await require_market_snipe()
         try:
             async with reserve_asset(request.ccy):
-                return await engine.create(request)
+                return await engine.create(request.request())
         except ValueError as exc:
             raise HTTPException(409, detail=str(exc)) from exc
 

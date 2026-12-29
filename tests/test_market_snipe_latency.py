@@ -486,6 +486,8 @@ async def test_multi_coin_51008_retries_preserve_hot_frames_no_rest_storm(tmp_pa
             self.perp_meta = None
             self.ref_price = D('100')
             self.entry_fee_rate = D('0')
+            self.entry_slippage_bps = D('20')
+            self.refit_leverage = False
             self.rates = {}
             self.acc = SimpleNamespace(
                 in_flight_hedge_qty_base=D('0'),
@@ -670,6 +672,8 @@ async def test_release_unfilled_and_settled_inflight_resets_ui_reserved_usdt(tmp
         perp_meta=None,
         ref_price=D('100'),
         entry_fee_rate=D('0'),
+        entry_slippage_bps=D('20'),
+        refit_leverage=False,
         rates={},
         acc=SimpleNamespace(
             in_flight_hedge_qty_base=D('0'),

@@ -412,6 +412,13 @@ class MarketSnipeRisk:
                 raise OwnerDenied("全局已暂停开仓或处于仅减仓模式")
             raise PreparationBlocked("等待其他任务平仓或核对完成后自动继续")
         self._check_close(t)
+        if t.refit_leverage and not (
+            t.pending or t.acc.in_flight_hedge_qty_base or self.has_unsettled_burst_fills(t)
+        ):
+            # Match it to the raised target. Leverage does not change under open orders.
+            t.refit_leverage = False
+            self._fitted_tasks.discard(t.task_id)
+            self.discard_sample(t)
         # Fast path: task already completed initial leverage fitting and holds a warm frame.
         # Wait for a refresh only if idle past IDLE_REFRESH_MS, without open orders or
         # burst fills. Normally the background read has replaced the frame before that.
@@ -796,7 +803,7 @@ class MarketSnipeRisk:
                         t.gw,
                         t.ccy,
                         ArbDirection.NEGATIVE,
-                        t.request.max_slippage_bps,
+                        t.entry_slippage_bps,
                         market_snipe=True,
                         **({"renewal_orders": own} if own else {}),
                     ),
@@ -1237,7 +1244,7 @@ class MarketSnipeRisk:
         version = t.activity_version
         amount = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
         f, usd = await read_frame(
-            gateway, t.ccy, ArbDirection.NEGATIVE, t.request.max_slippage_bps, market_snipe=True
+            gateway, t.ccy, ArbDirection.NEGATIVE, t.entry_slippage_bps, market_snipe=True
         )
         c = next(c for c in f.coins if c.symbol == t.ccy)
         cfg = self._cfg()
@@ -1248,7 +1255,7 @@ class MarketSnipeRisk:
             gateway,
             self.ledger,
             Simulation(symbol=t.ccy, direction=ArbDirection.NEGATIVE, amount_usdt=amount),
-            t.request.max_slippage_bps,
+            t.entry_slippage_bps,
             preview_owner=t.task_id,
             frame_snapshot=(f, usd),
             market_snipe=True,
@@ -1298,7 +1305,9 @@ class MarketSnipeRisk:
         ):
             maximum = ZERO
 
-        plan = self._frame_limits(f, usd).plan(amount, t.next_batch)
+        limits = self._frame_limits(f, usd)
+        plan = (limits.plan_limits(amount) if t.request.limit_follow
+                else limits.plan(amount, t.next_batch))
         report.update(
             task_id=t.task_id,
             execution_mode="market_snipe",
@@ -1309,7 +1318,7 @@ class MarketSnipeRisk:
             target_usdt=t.request.target_notional_usdt,
             max_open_usdt=maximum,
             allowed=not reasons and ZERO < amount <= maximum,
-            max_slippage_bps=t.request.max_slippage_bps,
+            max_slippage_bps=t.entry_slippage_bps,
             policy=policy.model_dump(mode="json"),
             reservations=state["reservations"],
             auto_enabled=cfg.auto_live_execution_enabled,

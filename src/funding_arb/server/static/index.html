@@ -343,27 +343,24 @@
         <div class="empty-cell">暂无运行中或历史任务</div>
       </div>
     </section>
-<div class="workspace-section-heading" data-venue-only="okx"><h2>循环任务 · 创建与跟踪</h2><p>创建循环市价抢币任务，在下方任务列表查看状态、失败原因并进行维护。</p></div>
+<div class="workspace-section-heading" data-venue-only="okx"><h2>循环任务 · 创建与跟踪</h2><p>创建循环抢币任务，在下方任务列表查看状态、失败原因并进行维护。</p></div>
 
-<section class="panel loop-create-panel" data-venue-only="okx"><div class="workspace-section-heading"><h3>循环市价抢币套利 · 创建</h3></div>
-<p class="panel-desc">500 U 起步，完整成交后翻倍，单批不超过交易所限额和剩余目标。超出账户可借额度或保证金率底线时，自动缩到能容纳的金额。大批次遇到借币池库存不足时立刻减半再试，500 U 也不足才按间隔重试。盘口深度不足时保留批次等待。金额均为单边本金。</p>
+<section class="panel loop-create-panel" data-venue-only="okx"><div class="workspace-section-heading"><h3>循环抢币套利 · 创建</h3></div>
+<p class="panel-desc">第一笔用 500 U 市价单找库存，一成交就把剩余目标全部用限价单锁住，再慢慢卖出。没有库存时按 500 U 反复重试。超出账户可借额度或保证金率底线时，自动缩到能容纳的金额。金额均为单边本金。</p>
 <details class="panel-desc"><summary>执行、风控与通知说明</summary>
   <p>现货杠杆市价卖出自动借币，按实际成交币数立即永续市价做多。不同币种共享保证金预算，同币种互斥。新任务启动采样时，其余任务短暂等待开仓，已成交敞口继续对冲。启动及恢复时校验账户，必要时匹配杠杆并复核保证金。</p>
-  <p>每批检查盘口、滑点和交易限额。对冲失败即暂停新增抢币，未知订单须核对后解除拦截。暂停或停止会确认已受理订单并完成可执行对冲，保留已建仓位。尾差低于最小可执行量且对账通过时，保留真实尾差并标记完成。</p>
-  <p>过去的额度多在每小时 58、59 分放出，因此 57:58 到 59:30 自动加快到最快每 0.2 秒一次，多个任务同时运行时按任务数放慢。其余时间按任务设置的间隔。</p>
+  <p>第一笔市价单最多比买一低 50 bps 成交，是否下单由“最小准入基差”决定。对冲只要永续卖一以上 200 bps 内深度足够就执行，不再因为盘口稍薄而中断。对冲失败即暂停新增抢币，未知订单须核对后解除拦截。暂停或停止会确认已受理订单并完成可执行对冲，保留已建仓位。尾差低于最小可执行量且对账通过时，保留真实尾差并标记完成。</p>
+  <p>过去的额度多在每小时 58、59 分放出，因此 57:58 到 59:30 自动加快到最快每 0.2 秒一次，多个任务同时运行时按任务数放慢。其余时间约每秒一次。</p>
   <p>资金费减去借币利息后低于“最低净 APR”时先不借币，费率恢复后自动继续。默认 0，即不做亏损的单；已有任务也按 0 执行。</p>
-  <p>勾选“首笔成交后改用限价单”后，第一笔 500 U 仍用市价抢，平台一受理，就同时发出多笔限价单（每笔约 500 U，最后几笔依次减半），平台剩多少就锁多少。只有一笔挂在最前面，其余排在后面几档占住额度，前面剩不到一半再补上。最前面这笔的挂价规则和平时开平仓一样：排在卖一前一档，有人压价就跟，前面不到 25 U 的小单不跟。一直没人买，才在约一分钟内逐步让到买一。价格不会低于“最小准入基差”，只改价、不撤单，每成交一点就市价对冲一点。净 APR 低于门槛、保证金率低于开仓底线、连续 10 秒读不到盘口、暂停或停止任务时，自动撤回没成交的部分并退还额度。服务断线时，OKX 约 30 秒后自动撤单。</p>
-  <p>启停、进度和完成情况在本页查看，不再推送。费率和收益按最近一次账户采样估算。</p>
+  <p>第一笔 500 U 市价单被平台受理后，就同时发出多笔限价单（每笔约 500 U，最后几笔依次减半），平台剩多少就锁多少。所有限价单都挂在买一价，但不低于“最小准入基差”对应的价格，每成交一点就市价对冲一点。永续上涨时自动抬价；价格跌下去后，OKX 只在平台又有额度时才允许往下改，所以会一直尝试，期间挂单在原价有效。改价不撤单，因为撤掉的额度拿不回来。净 APR 低于门槛、保证金率低于开仓底线、连续 10 秒读不到盘口、暂停或停止任务时，自动撤回没成交的部分。服务断线时，OKX 约 30 秒后自动撤单。</p>
+  <p>参数随时可以修改，保存后直接生效，不暂停任务，也不撤单。累计目标不能低于已成交加上挂单已锁定的金额；调高“最低净 APR”到当前净 APR 以上，挂单会自动撤回。</p>
+  <p>抢到币、任务彻底停下需要处理时推送到手机，其余在本页查看。费率和收益按最近一次账户采样估算。</p>
 </details>
 <form id="market-snipe-form" class="inline-filter-bar">
         <label>币种<input name="ccy" placeholder="如 ZETA" maxlength="24" required /></label>
         <label>累计目标金额（USDT）<input name="target_notional_usdt" inputmode="decimal" required /></label>
-        <label>库存不足重试间隔（毫秒）<input name="retry_interval_ms" type="number" min="100" max="60000" value="1000" required /></label>
-        <label>最大预估滑点（bps）<input name="max_slippage_bps" type="number" min="1" max="200" value="20" required /></label>
         <label title="按方向性可执行基差 (现货卖价VWAP - 永续买价VWAP)/永续买价VWAP * 10000 校验，默认 -5 最多容忍微亏 5 bps">最小准入基差（bps）<input name="min_acceptable_basis_bps" type="number" step="0.5" min="-500" max="500" value="-5" required /></label>
         <label title="收到的资金费年化减去借币利息年化，未扣手续费。低于这个数就先不借币，恢复后自动继续">最低净 APR（%）<input name="min_net_apr_pct" type="number" step="any" min="-1000" max="1000" value="0" required /></label>
-        <label>未对冲敞口上限<input value="已禁用" disabled aria-label="本模块独立敞口上限已禁用" /></label>
-        <label class="filter-check" title="第一笔 500 U 市价抢，平台一受理就同时用多笔限价单锁住剩余额度，再慢慢降价卖出。成交更慢，滑点更小"><input name="limit_follow" type="checkbox" /><span>首笔成交后改用限价单</span></label>
         <div class="snipe-submit-row">
           <div id="market-snipe-basis-banner" class="entry-basis-banner hidden" aria-live="polite"></div>
           <button id="market-snipe-submit" class="btn btn-primary" type="submit">创建任务</button>
@@ -389,16 +386,13 @@
 <dialog id="market-snipe-edit-dialog" class="market-snipe-edit-dialog" aria-labelledby="market-snipe-edit-title">
   <form id="market-snipe-edit-form" class="task-form">
     <h2 id="market-snipe-edit-title">修改循环任务参数</h2>
-    <p class="panel-desc">保存前先暂停任务，等待当前订单确认和对冲完成。保存后保持暂停，点击“核对并继续”重新校验风控后执行；累计目标包含已成交金额。</p>
+    <p class="panel-desc">保存后直接生效，不暂停任务，也不撤单。累计目标包含已成交金额，不能低于已成交加上挂单已锁定的金额。最低净 APR 高于当前净 APR 时，挂单会自动撤回。</p>
     <label>累计目标金额（USDT）<input name="target_notional_usdt" inputmode="decimal" required /></label>
-    <label>库存不足重试间隔（毫秒）<input name="retry_interval_ms" type="number" min="100" max="60000" step="1" required /></label>
-    <label>最大预估滑点（bps）<input name="max_slippage_bps" type="number" min="1" max="200" step="1" required /></label>
     <label>最小准入基差（bps）<input name="min_acceptable_basis_bps" type="number" min="-500" max="500" step="0.5" value="-5" required /></label>
     <label>最低净 APR（%，资金费减借币利息）<input name="min_net_apr_pct" type="number" min="-1000" max="1000" step="any" value="0" required /></label>
-    <label style="display:flex;flex-direction:row;align-items:center;gap:8px"><input name="limit_follow" type="checkbox" style="width:auto" /><span>首笔成交后改用限价单（先锁住额度，再慢慢降价卖出）</span></label>
     <p id="market-snipe-edit-status" role="status" class="panel-desc"></p>
     <p id="market-snipe-edit-error" role="alert" class="text-neg" hidden></p>
-    <div class="row-actions"><button type="button" id="market-snipe-edit-cancel" class="btn btn-secondary">取消</button><button type="submit" class="btn btn-primary">暂停并保存参数</button></div>
+    <div class="row-actions"><button type="button" id="market-snipe-edit-cancel" class="btn btn-secondary">取消</button><button type="submit" class="btn btn-primary">保存参数</button></div>
   </form>
 </dialog>
 
@@ -1585,6 +1579,6 @@
       </div>
     </form>
   </dialog>
-  <script src="/static/app.js?v=snipe-keeper-1"></script>
+  <script src="/static/app.js?v=snipe-params-1"></script>
 </body>
 </html>

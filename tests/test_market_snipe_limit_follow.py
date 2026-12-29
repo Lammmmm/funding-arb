@@ -33,7 +33,6 @@ from funding_arb.execution.limit_chase import LimitChaser, chase_tag
 from funding_arb.execution.market_snipe import (
     MarketSnipeEngine,
     MarketSnipeRequest,
-    MarketSnipeUpdate,
 )
 from funding_arb.gateways.okx.gateway import OkxExchangeGateway
 from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter, classify_okx_endpoint_bucket
@@ -569,7 +568,7 @@ async def test_only_news_about_an_order_disturbs_an_account_sample(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_switch_is_off_by_default_and_survives_storage_and_editing(tmp_path):
+async def test_tasks_stored_before_the_switch_existed_keep_to_market_orders(tmp_path):
     gw = Exchange()
     engine, t = await start(tmp_path, gw, target="1500", limit_follow=False)
     await asyncio.wait_for(t.runner, 5)
@@ -578,18 +577,6 @@ async def test_switch_is_off_by_default_and_survives_storage_and_editing(tmp_pat
     stored = {k: v for k, v in t.request.model_dump(mode="json").items() if k != "limit_follow"}
     assert MarketSnipeRequest.model_validate(stored).limit_follow is False
     await engine.shutdown()
-
-    engine, t = await start(tmp_path / "b", Exchange(pool="0"), limit_follow=False)
-    try:
-        await engine.control(t.task_id, "pause")
-        await asyncio.wait_for(t.runner, 5)
-        edit = dict(target_notional_usdt=D(2000), retry_interval_ms=100, max_slippage_bps=D(20))
-        await engine.update_parameters(t.task_id, MarketSnipeUpdate(**edit, limit_follow=True))
-        assert t.request.limit_follow
-        await engine.update_parameters(t.task_id, MarketSnipeUpdate(**edit))
-        assert t.request.limit_follow  # An older page does not send the field.
-    finally:
-        await engine.shutdown()
 
 
 # Locking the rest
@@ -693,7 +680,7 @@ class ThinBook(Exchange):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sold_at, warned", [(BARD, 0), ((25, 35), 1)])
+@pytest.mark.parametrize("sold_at, warned", [(BARD, 0), ((45, 75), 1)])
 async def test_a_costly_first_market_order_does_not_stop_the_limit_orders(tmp_path, sold_at, warned):
     """BARD, 2026-12-29: the last coins of the first order cost 23.5 bps, so 4500 USDT of limit
     orders were dropped although they sell at a fixed price."""
@@ -710,7 +697,7 @@ async def test_a_costly_first_market_order_does_not_stop_the_limit_orders(tmp_pa
         await asyncio.wait_for(runner, 8)
         assert t.status == "completed" and flat(gw), t.snapshot()
         assert len(gw.batches) == 1 and not gw.cancels
-        assert sum("现货这笔均价滑点 30.0 bps" in line for line in lines) == warned
+        assert sum("现货这笔均价滑点 60.0 bps，超过任务上限 50 bps" in line for line in lines) == warned
         assert warned or not lines
     finally:
         logger.remove(sink)

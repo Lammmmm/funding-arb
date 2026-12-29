@@ -69,6 +69,19 @@ class MarketSnipeStore:
         encoded = json.dumps(payload, default=str, ensure_ascii=False, separators=(",", ":"))
         await asyncio.to_thread(self._put, table, task_id, encoded, key)
 
+    async def set_request(self, task_id: str, request: dict):
+        """Change the parameters alone. The rest of the row may be newer than any copy here."""
+        await asyncio.to_thread(self._set_request, task_id, json.dumps(request, ensure_ascii=False))
+
+    def _set_request(self, task_id, encoded):
+        with self._write_transaction() as db:
+            changed = db.execute(
+                "UPDATE market_snipe_tasks SET payload=json_set(payload,'$.request',json(?)) "
+                "WHERE task_id=?", (encoded, task_id),
+            ).rowcount
+            if changed != 1:
+                raise LookupError(f"market snipe task {task_id} is not stored")
+
     async def put_many(self, records):
         encoded = [(table, tid, json.dumps(payload, default=str, ensure_ascii=False, separators=(',', ':')), key)
                    for table, tid, payload, key in records]
