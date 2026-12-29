@@ -98,8 +98,8 @@ def build_snipe_message(task: Any, caught: Totals) -> tuple[str, str]:
     if resting := getattr(task, "resting", None):
         coins = sum((order.unfilled for order in resting), _ZERO)
         lines.append(
-            f"另有 {coins.normalize():,f} {task.ccy} 的额度已锁定（约 {coins * task.chase_price:,.0f}U），"
-            "限价单慢慢卖，卖完再报一次")
+            f"另有 {coins.normalize():,f} {task.ccy} 的额度已锁定（约 {task.resting_value:,.0f}U），"
+            "限价单挂着卖，卖完再报一次")
     lines.append(
         f"任务累计 {task.spot_notional:,.0f} / {task.request.target_notional_usdt:,.0f}U，"
         f"{_progress(task)}")

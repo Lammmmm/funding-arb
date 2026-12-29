@@ -336,13 +336,10 @@ class MarketTask:
         self.resting_added = asyncio.Event()
         self.chase_wake = asyncio.Event()
         self.cancel_lock = asyncio.Lock()
-        self.chase_price: Decimal | None = None
-        self.chase_moved_ms = 0
-        self.chase_top, self.chase_top_at = ZERO, 0.0  # The market price it gives way from.
-        self.chase_given = ZERO  # How far below that it sells by now, and since when.
-        self.chase_since = 0.0
+        # A lower price is tried from `chase_tried` on. After sales at the present price, that
+        # is above `chase_sold`, buyers get until `chase_hold` before the next one.
+        self.chase_tried = self.chase_hold = 0.0
         self.chase_sold = ZERO
-        self.chase_shown: deque[tuple[float, dict[Decimal, Decimal]]] = deque()
         self.chase_stop = ""
         self.protected_at = 0.0
 
@@ -451,6 +448,15 @@ class MarketTask:
     @property
     def resting(self):
         return [o for o in self.pending if o.resting]
+
+    @property
+    def resting_price(self):
+        """The lowest one. Orders locked later can stand below those that could not follow."""
+        return min((o.limit_price or o.request.price for o in self.resting), default=None)
+
+    @property
+    def resting_value(self):
+        return sum((o.unfilled * (o.limit_price or o.request.price) for o in self.resting), ZERO)
 
     @property
     def in_flight(self):
@@ -580,8 +586,8 @@ class MarketTask:
             limit_follow=self.request.limit_follow,
             resting_orders=len(resting),
             resting_base=_fmt_plain_decimal(resting_base),
-            resting_price=str(self.chase_price) if resting and self.chase_price else None,
-            resting_usdt=str((resting_base * (self.chase_price or ZERO)).quantize(D("0.01"))),
+            resting_price=str(self.resting_price) if resting else None,
+            resting_usdt=str(self.resting_value.quantize(D("0.01"))),
             limit_note=self.limit_note,
             next_retry_ts_ms=self.next_retry_ts_ms,
             timings=self.timings.copy(),
@@ -1439,6 +1445,10 @@ class MarketSnipeEngine:
         if o.state and o.state.status.is_terminal and not state.status.is_terminal:
             return
         first_terminal = not o.terminal_event.is_set()
+        # A new price, or the same answer again, does not disturb an account sample.
+        news = o.state is None or any(
+            getattr(o.state, name) != getattr(state, name)
+            for name in ("status", "filled_qty_base", "avg_fill_price", "fee_paid"))
         o.state = replace(state, inst_type=o.request.inst_type)
         o.unknown = False
         if o.accepted_event is not None:
@@ -1468,7 +1478,7 @@ class MarketSnipeEngine:
                 # The private stream can beat the HTTP acknowledgement. Block
                 # entries synchronously on that first explicit failure event.
                 self._fail_hedge(t, "永续市价单未完整成交，停止后续抢币")
-        t.activity_version += 1
+        t.activity_version += news
         self._wake_hedger(t)
         self._notify(t)
         if self._initialized and state.status.is_terminal:
@@ -1934,21 +1944,20 @@ class MarketSnipeEngine:
             raise GatewayError(str(exc), code="LOCAL_SUBMISSION_ABORT") from exc
 
     async def _submit_limits(self, t, rungs, price):
-        """Take quota with resting sales, all in one request, the first one at ``price``.
+        """Take quota with resting sales at ``price``, all in one request.
 
         Returns once the exchange has answered. Raises the refusal if there was any, also
         when some of the orders were accepted: the pool is empty then, or something else
         forbids more, and the caller treats both the same way as without a success.
         """
         orders = []
-        prices = self.chaser.lock_prices(t, price, len(rungs))
-        for (qty, budget), at in zip(rungs, prices, strict=True):
+        for qty, budget in rungs:
             o = MarketOrder(t.task_id, OrderRequest(
                 self._client_id(t, "s"), VenueId.OKX, t.spot_symbol, InstrumentType.MARGIN,
-                OrderSide.SELL, OrderType.LIMIT, qty, at, margin_mode=MarginMode.CROSS,
+                OrderSide.SELL, OrderType.LIMIT, qty, price, margin_mode=MarginMode.CROSS,
                 auto_borrow_repay=True, tag=chase_tag(t.task_id),
             ), budget)
-            o.limit_price = at
+            o.limit_price = price
             t.track_order(o)
             orders.append(o)
         await self._persist_intent(t, *orders)
@@ -2642,17 +2651,15 @@ class MarketSnipeEngine:
         if t.misses < LADDER_MISSES:
             amounts = ladder(budget, smallest, cap)
         rungs, left = [], sum(amounts)
-        for number, (amount, at) in enumerate(
-            zip(amounts, self.chaser.lock_prices(t, price, len(amounts)), strict=True), 1
-        ):
+        for number, amount in enumerate(amounts, 1):
             # The last order also takes what rounding left over.
             wanted = min(left, cap or budget) if number == len(amounts) else amount
             _, qty = base_qty_to_exchange_size(
-                wanted / at, t.spot_meta, strict_min_check=False, ref_price=at)
-            left -= qty * at
+                wanted / price, t.spot_meta, strict_min_check=False, ref_price=price)
+            left -= qty * price
             _, hedge = base_qty_to_exchange_size(
-                qty, t.perp_meta, strict_min_check=False, ref_price=at)
-            if min(qty, hedge) > ZERO and qty * at >= max(
+                qty, t.perp_meta, strict_min_check=False, ref_price=price)
+            if min(qty, hedge) > ZERO and qty * price >= max(
                 t.spot_meta.min_notional, t.perp_meta.min_notional
             ):
                 rungs.append((qty, amount))
@@ -2767,7 +2774,7 @@ class MarketSnipeEngine:
             t.data_retries = 0
             t.frame_retries = 0
             t.depth_retry_until_ns = 0
-            t.limit_mode, t.limit_held, t.chase_price = False, False, None
+            t.limit_mode, t.limit_held = False, False
             t.limit_run = t.first_order = t.opening_job = None
             t.misses = 0
             if t.request.limit_follow:

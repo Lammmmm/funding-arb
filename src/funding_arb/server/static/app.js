@@ -6822,7 +6822,7 @@
             ${t.depth_wait_count ? metric("盘口等待次数 / 重试间隔 (ms)", `${t.depth_wait_count} / ${t.retry_interval_ms}`) : ""}
             ${metric("最近抢币 / 对冲耗时 (ms)", `${t.last_capture_ms ?? "—"} / ${t.last_hedge_ms ?? "—"}`)}
             ${metric("现货 / 永续成交均价", `${t.spot_avg_price ?? "—"} / ${t.perp_avg_price ?? "—"}`)}
-            ${t.resting_orders ? metric("限价挂单：已锁定 (币) / 最前一档价 / 约 USDT", `${t.resting_base} / ${t.resting_price ?? "—"} / ${t.resting_usdt}`) : ""}
+            ${t.resting_orders ? metric("限价挂单：已锁定 (币) / 最低挂价 / 约 USDT", `${t.resting_base} / ${t.resting_price ?? "—"} / ${t.resting_usdt}`) : ""}
             ${t.limit_follow ? metric("下单方式", "首笔市价，后续限价") : ""}
             ${metric("最小准入基差 (bps)", t.min_acceptable_basis_bps ?? "-5")}
             ${t.basis_wait_count ? metric("基差等待次数", t.basis_wait_count) : ""}

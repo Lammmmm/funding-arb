@@ -1,6 +1,7 @@
 """Resting limit orders in the real risk module: account samples, reservations, other tasks."""
 
 import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -94,6 +95,49 @@ async def test_reservation_covers_what_rests_until_everything_is_done(tmp_path, 
         assert t.status == "completed" and flat(gw) and reserved() == 0, t.snapshot()
     finally:
         await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_more_quota_is_sought_while_the_price_cannot_follow_the_market(tmp_path, monkeypatch):
+    """On 2026-12-28 the refused price changes spoiled every account sample for half an hour."""
+    engine, gw, t = await real_risk(tmp_path, monkeypatch, min_acceptable_basis_bps=D(-500))
+    gw.pool, book, fallen = D(17), gw.get_cached_orderbook, D(0)
+    from funding_arb.risk import market_snipe
+    read = market_snipe.read_frame
+
+    async def slow(*args, **kwargs):
+        frame = await read(*args, **kwargs)
+        await asyncio.sleep(.15)  # Several refused prices fit into one reading.
+        return frame
+
+    monkeypatch.setattr(MODULE + "read_frame", slow)
+
+    def falling(symbol, kind, **kwargs):
+        now = book(symbol, kind, **kwargs)
+        return now if now is None or kind == InstrumentType.PERP else replace(now, bids=tuple(
+            replace(level, price=level.price - fallen) for level in now.bids))
+
+    gw.get_cached_orderbook = falling
+    try:
+        await engine.control(t.task_id, "start")
+        await until(lambda: t.resting and t.status == "waiting_inventory" and flat(gw), 6)
+        price, held = t.resting_price, len(t.resting)
+        gw.lent_out, fallen = True, D(1)
+        await until(lambda: len(gw.asked) > held * 5, 6)
+        attempts, tries, since = t.attempts, len(gw.asked), now_ms()
+        # Until a sample read entirely during that time was good enough to use.
+        await until(lambda: t.attempts > attempts + 5 and (
+            engine.risk._frames.get(t.task_id, (0,) * 4)[3] > since + 200), 6)
+        assert len(gw.asked) > tries and set(gw.asked) == {price - 1}
+        assert t.resting_price == price and len(t.resting) == held and not gw.cancels
+        # The next release: the new orders start at the bid, and the old ones join them.
+        gw.lent_out, gw.pool = False, D(100)
+        await until(lambda: {s.price for s in gw.live.values()} == {price - 1}, 6)
+        await until(lambda: t.status == "waiting_sale" and engine._unlocked(t) < 50, 6)
+        assert t.control == "run" and len(t.resting) > held, t.error
+    finally:
+        await engine.shutdown()
+        assert not gw.live
 
 
 @pytest.mark.asyncio

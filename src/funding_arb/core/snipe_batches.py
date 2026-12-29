@@ -16,7 +16,6 @@ def ladder(total: Decimal, smallest: Decimal, cap: Decimal | None = None) -> lis
 
     The exchange takes the orders in turn. Whatever the pool holds, those that fit add up
     to all of it but less than the smallest one, so no second try is needed to find out.
-    Slices, because only one of them is offered to buyers at a time (see ``limit_chase``).
     """
     size = max(INITIAL_BATCH, (total / FULL_SLICES).to_integral_value(rounding=ROUND_UP))
     cap = size if cap is None else min(cap, size)

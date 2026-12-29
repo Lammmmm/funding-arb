@@ -214,12 +214,11 @@ def test_message_text():
 @pytest.mark.asyncio
 async def test_slow_limit_sales_ring_twice_and_not_at_every_fill():
     task = new_task()
-    task.chase_price = D("0.01")
 
     class Selling:
         """The parts of a resting order the message reads."""
 
-        unfilled = D("400000.0")
+        unfilled, limit_price = D("400000.0"), D("0.01")
 
     resting = [Selling()]
     task.__class__ = type("Task", (type(task),), {"resting": property(lambda _t: list(resting))})
