@@ -7,6 +7,7 @@ import pytest
 
 from funding_arb.execution.market_snipe import MarketSnipeEngine, MarketSnipeRequest
 from funding_arb.monitor.alerts_v2 import ArbitrageAlertDispatcher
+from funding_arb.risk.market_snipe import OwnerDenied
 from test_market_snipe import FakeRisk, finish_task, setup
 
 
@@ -121,9 +122,15 @@ async def test_restart_recovers_unsent_notice_once_without_replaying_sent_histor
 
 
 @pytest.mark.asyncio
-async def test_repeated_real_start_and_automatic_pause_each_notify_within_cooldown(tmp_path):
+@pytest.mark.parametrize("refusal, stops", [
+    (OwnerDenied("额度已用满，未下单"), True),
+    (ValueError("保证金暂时不足，未下单"), False),  # Tried again later, so there is no pause to report.
+])
+async def test_repeated_real_start_and_automatic_pause_each_notify_within_cooldown(
+    tmp_path, refusal, stops
+):
     engine, gw, t, risk = await setup(tmp_path)
-    risk.authorize = AsyncMock(side_effect=ValueError("额度不足，未下单"))
+    risk.authorize = AsyncMock(side_effect=refusal)
     notifier = AsyncMock()
     engine.alert = ArbitrageAlertDispatcher(notifier).notify_event
     try:
@@ -133,7 +140,7 @@ async def test_repeated_real_start_and_automatic_pause_each_notify_within_cooldo
             await asyncio.wait_for(engine._progress_idle.wait(), 2)
         titles = [c.kwargs["title"] for c in notifier.send_alert.await_args_list]
         assert sum("启动请求已接受" in title for title in titles) == 2
-        assert sum("任务异常暂停" in title for title in titles) == 2
+        assert sum("任务异常暂停" in title for title in titles) == (2 if stops else 0)
         assert not gw.requests
     finally:
         await engine.shutdown()

@@ -144,13 +144,19 @@ async def test_step_down_keeps_the_sample_and_grows_again_from_500(tmp_path, mon
 
 
 @pytest.mark.asyncio
-async def test_batch_shrinks_to_the_margin_floor_and_never_passes_it(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reason, label, goes_on", [
+    ("mm_floor", "保证金率底线", True),  # Margin becomes free again, so it tries again later.
+    ("tier_cap", "账户可借币额度或仓位档位", False),  # The coin's own limit does not.
+])
+async def test_batch_shrinks_to_the_margin_floor_and_never_passes_it(
+    tmp_path, monkeypatch, reason, label, goes_on
+):
     engine, gw, task, _ = await sample_pipeline(tmp_path, monkeypatch, target="6000", thin=False)
     check, limit, admitted = Evaluator.fast_admit_burst, D("2300"), []
 
     def floor(self, cumulative_usd, *args, **kwargs):
         if cumulative_usd > limit:
-            return {"ok": False, "reason_code": "mm_floor"}
+            return dict(ok=False, reason_code=reason, tier_cap_usd=limit, published_tier_cap_usd=limit)
         return check(self, cumulative_usd, *args, **kwargs)
 
     report = Evaluator.report
@@ -170,7 +176,8 @@ async def test_batch_shrinks_to_the_margin_floor_and_never_passes_it(tmp_path, m
         await asyncio.wait_for(task.runner, 10)
         assert budgets(gw)[:2] == [500, 1000] and 700 <= budgets(gw)[2] <= 800
         assert max(admitted) <= limit and len(budgets(gw)) == 3
-        assert task.status == "paused" and "保证金率底线已用满" in task.error, task.error
+        assert task.status == "paused" and f"{label}已用满" in task.error, task.error
+        assert task.snapshot()["auto_resume"] is goes_on and task.halted is not goes_on
     finally:
         await engine.shutdown()
 

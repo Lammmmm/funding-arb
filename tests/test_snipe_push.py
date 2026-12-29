@@ -290,3 +290,68 @@ def test_only_the_live_server_starts_it_and_remembers_what_was_sent(tmp_path, mo
     with TestClient(app) as client:
         client.get("/")
     assert started == ([([], {"ms1": ["1", "2", "3", "4", "5"]})] if live else [])
+
+
+def stop_for_good(task, reason="账户可借币额度已用满"):
+    task.control, task.status, task.error = "pause", "paused", "对账未通过"
+    task.halted, task.keep_running, task.stop_reason = True, False, reason
+
+
+@pytest.mark.asyncio
+async def test_a_task_that_needs_the_owner_is_reported_once_with_its_reason():
+    task = new_task("BARD", "5000")
+    world = World(task, saved={})
+    await world.run(3600, {60: lambda: stop_for_good(task)})
+    assert world.titles == ["⚠️ BARD 抢币已停下，不会自动继续"]
+    assert "原因：账户可借币额度已用满" in world.phone.messages[0][1]
+    assert "已抢 0 / 5,000U" in world.phone.messages[0][1]
+
+
+@pytest.mark.asyncio
+async def test_a_short_interruption_stays_silent_and_a_long_one_is_reported_with_its_end():
+    task = new_task("BARD", "5000")
+    task.keep_running = True
+    world = World(task, saved={})
+
+    def fail():
+        task.trouble_ts_ms, task.control = world.now, "pause"
+        task.status, task.error = "reconciling", "正在核实"
+
+    def recover():
+        task.control, task.status, task.trouble_ts_ms = "run", "running", None
+
+    await world.run(900, {10: fail, 200: recover})
+    assert world.titles == []
+    await world.run(900, {10: fail, 290: lambda: None})
+    assert world.titles == ["⚠️ BARD 抢币中断超过 5 分钟"]
+    # Another start is no success yet. Only a task that keeps running has recovered.
+    task.trouble_ts_ms = world.now - 400 * SEC
+    world.phone.messages.clear()
+    await world.run(900, {
+        10: lambda: setattr(task, "control", "run"), 60: fail, 70: recover})
+    assert world.titles == ["⚠️ BARD 抢币中断超过 5 分钟", "✅ BARD 抢币已恢复"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["paused", "stopped", "completed"])
+async def test_no_recovery_message_after_the_owner_ended_it(end):
+    task = new_task("BARD", "5000")
+    task.control, task.status, task.keep_running = "pause", "reconciling", True
+    task.trouble_ts_ms = NOON - 400 * SEC
+    world = World(task, saved={})
+
+    def finish():
+        task.status, task.keep_running, task.trouble_ts_ms = end, False, None
+
+    await world.run(600, {30: finish})
+    assert world.titles == ["⚠️ BARD 抢币中断超过 5 分钟"]
+
+
+@pytest.mark.asyncio
+async def test_a_standstill_message_that_did_not_arrive_is_sent_again():
+    task = new_task("BARD", "5000")
+    stop_for_good(task)
+    world = World(task, saved={})
+    world.phone.ok = False
+    await world.run(200, {100: lambda: setattr(world.phone, "ok", True)})
+    assert world.titles == ["⚠️ BARD 抢币已停下，不会自动继续"]

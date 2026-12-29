@@ -20,6 +20,7 @@ from funding_arb.core.exceptions import (
     AccountSamplePending,
     BatchCapacityReduced,
     FundingRefreshPending,
+    NeedsOwner,
     NetworkTransientError,
     RateLimitError,
     ReconciliationPendingError,
@@ -88,6 +89,10 @@ class _BatchRefused(Exception):
 
 class LeverageFitDenied(AdmissionDenied):
     """No leverage carries the whole remaining target. Nothing was changed."""
+
+
+class OwnerDenied(NeedsOwner, AdmissionDenied):
+    """Refused for a reason that only the owner can change."""
 
 
 class PreparationBlocked(ReconciliationPendingError, AdmissionDenied):
@@ -247,7 +252,7 @@ class MarketSnipeRisk:
     def acquire_task(self, t):
         self._invalidated.discard(t.task_id)
         if self.ledger is None:
-            raise AdmissionDenied("未接入 V2 风控账本，禁止市价循环抢币")
+            raise OwnerDenied("未接入 V2 风控账本，禁止市价循环抢币")
         # Acquire before recovery or hedger startup, not merely before entries:
         # two recovering processes must not hedge the same persisted fills.
         self.ledger.lock_executor(t.task_id)
@@ -404,7 +409,7 @@ class MarketSnipeRisk:
         if self.blocked_provider and self.blocked_provider(t.task_id):
             cfg = self._cfg()
             if cfg.pause_new_tasks or cfg.reduce_only_mode:
-                raise AdmissionDenied("全局已暂停开仓或处于仅减仓模式")
+                raise OwnerDenied("全局已暂停开仓或处于仅减仓模式")
             raise PreparationBlocked("等待其他任务平仓或核对完成后自动继续")
         self._check_close(t)
         # Fast path: task already completed initial leverage fitting and holds a warm frame.
@@ -495,7 +500,7 @@ class MarketSnipeRisk:
         async with self._admission_lock:
             cfg = self._cfg()
             if t.control != "run" or cfg.pause_new_tasks or cfg.reduce_only_mode:
-                raise AdmissionDenied("已暂停开仓，未自动调整杠杆")
+                raise OwnerDenied("已暂停开仓，未自动调整杠杆")
             if self.blocked_provider and self.blocked_provider(t.task_id):
                 raise PreparationBlocked("等待其他任务平仓或核对完成，未自动调整杠杆")
             if self.close_provider:
@@ -518,7 +523,7 @@ class MarketSnipeRisk:
             def check_change():
                 live = self._cfg()
                 if t.control != "run" or live.pause_new_tasks or live.reduce_only_mode:
-                    raise AdmissionDenied("已暂停开仓，停止调整杠杆")
+                    raise OwnerDenied("已暂停开仓，停止调整杠杆")
                 if self.blocked_provider and self.blocked_provider(t.task_id):
                     raise PreparationBlocked("等待订单核对完成后重新评估杠杆")
                 if self.close_provider:
@@ -891,7 +896,8 @@ class MarketSnipeRisk:
                     f"{_CAPACITY_LABELS[refused.reason]}已用满，"
                     f"剩余 {remaining:.2f} USDT 暂时无法继续抢；{detail}"
                 )
-            raise AdmissionDenied(detail) from None
+            # The loan limit of this coin stays used up. Margin can become free again.
+            raise (OwnerDenied if refused.reason == "tier_cap" else AdmissionDenied)(detail) from None
 
     async def _admit_locked(
         self, t, f, usd, baseline_spot, batch_usdt, net_basis, spot_price, *, allow_tier_fit: bool
@@ -1165,10 +1171,10 @@ class MarketSnipeRisk:
         del unhedged_usdt
         order_usdt = largest_order_usdt or batch_usdt
         if self.ledger is None:
-            raise AdmissionDenied("未接入 V2 风控账本，禁止市价循环抢币")
+            raise OwnerDenied("未接入 V2 风控账本，禁止市价循环抢币")
         cfg = self._cfg()
         if cfg.pause_new_tasks or cfg.reduce_only_mode:
-            raise AdmissionDenied("全局已暂停开仓或处于仅减仓模式")
+            raise OwnerDenied("全局已暂停开仓或处于仅减仓模式")
         if self.blocked_provider and self.blocked_provider(t.task_id):
             raise ReconciliationPendingError("其他任务尚有订单或敞口待核对，等待核对通过后自动继续")
         self._check_close(t)
@@ -1348,6 +1354,27 @@ class MarketSnipeRisk:
         )
         return report
 
+    async def check_positions(self, t):
+        """The account must hold exactly what this task's own fills explain."""
+        actual_spot, actual_perp = await asyncio.gather(
+            t.gw.get_net_position_base(t.spot_symbol, InstrumentType.MARGIN),
+            t.gw.get_net_position_base(t.perp_symbol, InstrumentType.PERP),
+        )
+        expected_spot = t.baseline_spot + t.acc._maker_signed_base
+        expected_perp = t.baseline_perp + t.acc._taker_signed_base
+        tol = t.spot_meta.lot_size
+        if expected_spot - actual_spot > tol:
+            # Cross-account hourly interest is capitalized into cashBal/liab;
+            # balance.interest may already be zero. Accept only an exact match
+            # to official positive interest debits since the captured baseline.
+            since = t.baseline_ts_ms or t.created_ts_ms
+            interest = await cross_interest_since(t.gw, t.ccy, since, now_ms())
+            if interest and abs(expected_spot - actual_spot - interest) <= tol:
+                expected_spot -= interest
+                t.reconciled_interest_base = interest
+        if abs(actual_spot - expected_spot) > tol or abs(actual_perp - expected_perp) > tol:
+            raise AdmissionDenied("实盘仓位增量与成交账本不一致")
+
     async def finish(self, t):
         self._invalidated.discard(t.task_id)
         self._fresh.pop(t.task_id, None)
@@ -1371,24 +1398,7 @@ class MarketSnipeRisk:
             raise AdmissionDenied("对冲失败，等待人工处理或继续任务")
         if any(not o.rejected and not o.audited for o in t.orders.values()):
             raise AdmissionDenied("真实成交明细尚未完整落盘")
-        actual_spot, actual_perp = await asyncio.gather(
-            t.gw.get_net_position_base(t.spot_symbol, InstrumentType.MARGIN),
-            t.gw.get_net_position_base(t.perp_symbol, InstrumentType.PERP),
-        )
-        expected_spot = t.baseline_spot + t.acc._maker_signed_base
-        expected_perp = t.baseline_perp + t.acc._taker_signed_base
-        tol = t.spot_meta.lot_size
-        if expected_spot - actual_spot > tol:
-            # Cross-account hourly interest is capitalized into cashBal/liab;
-            # balance.interest may already be zero. Accept only an exact match
-            # to official positive interest debits since the captured baseline.
-            since = t.baseline_ts_ms or t.created_ts_ms
-            interest = await cross_interest_since(t.gw, t.ccy, since, now_ms())
-            if interest and abs(expected_spot - actual_spot - interest) <= tol:
-                expected_spot -= interest
-                t.reconciled_interest_base = interest
-        if abs(actual_spot - expected_spot) > tol or abs(actual_perp - expected_perp) > tol:
-            raise AdmissionDenied("实盘仓位增量与成交账本不一致")
+        await self.check_positions(t)
         residual = abs(t.acc.confirmed_net_exposure_base)
         _, executable = base_qty_to_exchange_size(
             residual,

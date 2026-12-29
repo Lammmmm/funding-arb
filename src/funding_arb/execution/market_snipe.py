@@ -42,6 +42,7 @@ from funding_arb.core.exceptions import (
     ExchangeRetryPending,
     FundingRefreshPending,
     GatewayError,
+    NeedsOwner,
     NetworkTransientError,
     RateLimitError,
     ReconciliationPendingError,
@@ -54,6 +55,7 @@ from funding_arb.core.snipe_batches import INITIAL_BATCH, BatchLimits, ladder
 from funding_arb.core.types import FillEvent, OrderBookSnapshot, OrderRequest, OrderState, PendingMarketHedge, now_ms
 from funding_arb.execution.accumulator import ExposureAccumulator
 from funding_arb.execution.limit_chase import LimitChaser, chase_tag
+from funding_arb.execution.snipe_keeper import TaskKeeper, needs_owner
 from funding_arb.gateways.okx.order_evidence import verify_empty_entry
 from funding_arb.gateways.okx.http_client import priority_reads, request_timings
 from funding_arb.storage.market_snipe import MarketSnipeStore
@@ -99,6 +101,14 @@ class MinimumSizeRemainder(ValueError):
 
 
 class UnfavorableBasisWait(ValueError):
+    pass
+
+
+class TargetExceeded(NeedsOwner, RuntimeError):
+    pass
+
+
+class UnsupportedAccount(NeedsOwner, ValueError):
     pass
 
 
@@ -193,6 +203,7 @@ class MarketOrder:
     timings: dict[str, int] = field(default_factory=dict)
     reconciliation: dict = field(default_factory=dict)
     limit_price: Decimal = ZERO  # Last price the exchange confirmed, while it rests.
+    lost: bool = False  # No answer in time. `snipe_keeper` finds out what became of it.
     _terminal_event: asyncio.Event | None = field(default=None, init=False, repr=False, compare=False)
     # Set at the first report of any kind, once someone waits for it.
     accepted_event: asyncio.Event | None = field(default=None, init=False, repr=False, compare=False)
@@ -259,6 +270,15 @@ class MarketTask:
         self.status = "draft"
         self.control = "pause"
         self.error = ""
+        # The owner started it and has not paused or stopped it. An interrupted task then
+        # goes on by itself, see `snipe_keeper`. `halted` means that it cannot.
+        self.keep_running = False
+        self.halted = False
+        self.stop_reason = ""  # Why it stopped for good, kept across restarts.
+        self.trouble_ts_ms: int | None = None  # Since when it does not run properly.
+        self.interruptions = 0
+        self.run_started = 0.0
+        self.resume_at = 0.0
         self.preparation_stage = ""
         self.stage_started_ts_ms = now_ms()
         self.created_ts_ms = now_ms()
@@ -500,7 +520,7 @@ class MarketTask:
     @property
     def can_edit_parameters(self):
         if (self.status not in {"draft", "paused"} or self.control != "pause"
-                or (self.runner is not None and not self.runner.done())
+                or (self.runner is not None and not self.runner.done()) or self.keep_running
                 or self.pending or self.hedge_failed or self.acc.in_flight_hedge_qty_base
                 or self.unaudited):
             return False
@@ -533,6 +553,8 @@ class MarketTask:
             task_id=self.task_id,
             status=self.status,
             control=self.control,
+            keep_running=self.keep_running,
+            stop_reason=self.stop_reason,
             error=self.error,
             next_batch=str(self.next_batch),
             current_batch=str(self.current_batch),
@@ -594,6 +616,9 @@ class MarketTask:
             wire_attempts_last_minute=sum(ns >= time.monotonic_ns() - 60_000_000_000
                                           for ns in self.wire_history),
             control=self.control,
+            auto_resume=self.keep_running and not self.halted
+            and self.status in {"paused", "reconciling", "error"},
+            stop_reason=self.stop_reason,
             can_edit_parameters=self.can_edit_parameters,
             target_notional_usdt=str(self.request.target_notional_usdt),
             current_batch_usdt=str(self.current_batch),
@@ -675,6 +700,7 @@ class MarketSnipeEngine:
         self._pending_posts: set[asyncio.Task] = set()
         self._reconciliation_locks: dict[str, asyncio.Lock] = {}
         self.chaser = LimitChaser(self)
+        self.keeper = TaskKeeper(self)
         self._quiet_until = 0.0  # Audit writes wait while quota is being locked.
 
     def patrol_hedges(self) -> dict[str, PendingMarketHedge]:
@@ -781,10 +807,13 @@ class MarketSnipeEngine:
             task.basis_wait_count = row.get("basis_wait_count", 0)
             task.last_basis_wait_ts_ms = row.get("last_basis_wait_ts_ms")
             task.control = "stop" if task.status in {"stopped", "completed"} else "pause"
+            task.stop_reason = row.get("stop_reason", "")
             if task.status not in {"draft", "stopped", "completed"}:
+                task.keep_running = bool(row.get("keep_running", False))
                 task.status, task.error = (
                     "reconciling",
-                    "重启后已暂停；继续前核对原订单，不重复提交",
+                    "服务已重启，核对原订单后自动继续，不重复提交" if task.keep_running
+                    else "重启后已暂停；继续前核对原订单，不重复提交",
                 )
             self.tasks[task.task_id] = task
         for row in rows["orders"]:
@@ -879,6 +908,7 @@ class MarketSnipeEngine:
         if await self.store.pending_control_alerts():
             self._progress_idle.clear()
             self._progress_wakeup.set()
+        self.keeper.start()
 
     async def create(self, req: MarketSnipeRequest):
         async with self._control_lock:
@@ -903,38 +933,18 @@ class MarketSnipeEngine:
         async with self._control_lock:
             t = self.tasks[task_id]
             if action in {"start", "resume"}:
-                if t.status in {"completed", "stopped"}:
-                    raise ValueError("已结束任务不能再次启动")
-                if t.runner and not t.runner.done():
-                    raise ValueError("上一轮仍在完成成交确认或对冲，请等待")
-                reconciliation_lock = self._reconciliation_locks.get(task_id)
-                if reconciliation_lock is not None and reconciliation_lock.locked():
-                    raise ValueError("正在只读核对原订单，请等待对账完成")
-                active = [other for other in self.tasks.values()
-                          if other.runner is not None and not other.runner.done()]
-                cfg_fn = getattr(self.risk, "_cfg", None)
-                risk_cfg = cfg_fn() if callable(cfg_fn) else None
-                max_concurrent = (
-                    getattr(risk_cfg, "max_active_open_tasks", None) or MAX_CONCURRENT_MARKET_TASKS
-                )
-                if len(active) >= max_concurrent:
-                    raise ValueError(
-                        f"最多同时运行 {max_concurrent} 个循环任务；"
-                        f"当前运行：{'、'.join(other.ccy for other in active)}"
-                    )
-                check_start = getattr(self.risk, "check_start", None)
-                if check_start:
-                    check_start(t)
-                t.control, t.hedge_failed = "run", False
-                t.status, t.error = "preparing", ""
-                t.completed_with_dust, t.completion_note = False, ""
-                t.set_phase("连接账户并核对原订单")
-                await self._queue_control_alert(t, action)
-                t.runner = asyncio.create_task(self._run(t), name="market-snipe-" + t.task_id)
+                await self._begin(t, action)
             elif action in {"pause", "stop"}:
+                interrupted, t.keep_running = t.keep_running, False
+                t.trouble_ts_ms = None
                 if t.status in {'completed', 'stopped'} or (
                     t.control == action and t.status in {'paused', 'pausing', 'stopping', 'reconciling'}
                 ):
+                    if interrupted:
+                        # It was only waiting to go on. Now it stays as it is.
+                        t.next_retry_ts_ms = None
+                        await self._queue_control_alert(t, action)
+                        self._notify(t)
                     return t.snapshot()
                 t.control_version += 1
                 t.control = action
@@ -963,6 +973,62 @@ class MarketSnipeEngine:
             else:
                 raise ValueError("不支持的任务操作")
             return t.snapshot()
+
+    async def _begin(self, t, action=None):
+        """Start or resume a task. Without ``action`` it goes on by itself."""
+        if t.status in {"completed", "stopped"}:
+            raise ValueError("已结束任务不能再次启动")
+        if t.runner and not t.runner.done():
+            raise ValueError("上一轮仍在完成成交确认或对冲，请等待")
+        reconciliation_lock = self._reconciliation_locks.get(t.task_id)
+        if reconciliation_lock is not None and reconciliation_lock.locked():
+            raise ValueError("正在只读核对原订单，请等待对账完成")
+        active = [other for other in self.tasks.values()
+                  if other.runner is not None and not other.runner.done()]
+        cfg_fn = getattr(self.risk, "_cfg", None)
+        risk_cfg = cfg_fn() if callable(cfg_fn) else None
+        max_concurrent = (
+            getattr(risk_cfg, "max_active_open_tasks", None) or MAX_CONCURRENT_MARKET_TASKS
+        )
+        if len(active) >= max_concurrent:
+            raise ValueError(
+                f"最多同时运行 {max_concurrent} 个循环任务；"
+                f"当前运行：{'、'.join(other.ccy for other in active)}"
+            )
+        check_start = getattr(self.risk, "check_start", None)
+        if check_start:
+            check_start(t)
+        before = t.control, t.status, t.error
+        t.control, t.hedge_failed = "run", False
+        t.status, t.error = "preparing", ""
+        t.keep_running, t.halted, t.stop_reason = True, False, ""
+        t.completed_with_dust, t.completion_note = False, ""
+        t.next_retry_ts_ms = None
+        t.set_phase("连接账户并核对原订单")
+        try:
+            if action:
+                t.trouble_ts_ms, t.interruptions = None, 0
+                await self._queue_control_alert(t, action)
+            else:
+                await self.store.put("tasks", t.task_id, t.payload())
+        except Exception:
+            t.control, t.status, t.error = before
+            raise
+        t.runner = asyncio.create_task(self._run(t), name="market-snipe-" + t.task_id)
+
+    async def resume_by_itself(self, t) -> bool:
+        """Go on after an interruption, unless the owner has decided otherwise meanwhile."""
+        async with self._control_lock:
+            if not self.keeper.waiting(t):
+                return False
+            await self._begin(t)
+            return True
+
+    def halt(self, t, reason=""):
+        """Stop for good. The reason stays on the page until the owner starts it again."""
+        t.keep_running, t.halted = False, True
+        t.stop_reason, t.next_retry_ts_ms = reason or t.error, None
+        self._queue("tasks", t, t.payload())
 
     @staticmethod
     def _has_executable_unhedged(t) -> bool:
@@ -1064,22 +1130,10 @@ class MarketSnipeEngine:
                     t.gw.get_instrument_meta(t.perp_symbol, InstrumentType.PERP),
                 )
                 if order is not None:
-                    previous = (order.reconciliation, order.unknown, order.rejected,
-                                order.error_code, order.error)
-                    order.reconciliation = proof
-                    order.unknown, order.rejected = False, True
-                    order.error_code = "VERIFIED_NO_EXECUTION"
-                    order.error = "只读对账已核实无成交、无挂单、无新增持仓；原请求保留，不重复提交"
-                    # Evidence must survive before releasing either risk reservation.
-                    try:
-                        await self.store.put("orders", t.task_id, order.payload(), order.request.client_order_id)
-                    except BaseException:
-                        (order.reconciliation, order.unknown, order.rejected,
-                         order.error_code, order.error) = previous
-                        raise
+                    await self.reject_unexecuted(t, order, proof)
                 await self.risk.finish(t)
                 t.status = "stopped" if t.control == "stop" else "paused"
-                t.error = "已核实历史请求未产生仓位，已解除对账拦截；任务保持暂停，继续需手动恢复"
+                t.error = "已核实历史请求未产生仓位，已解除对账拦截；" + self._after_check(t)
                 await self.store.put("tasks", t.task_id, t.payload())
                 self._notify(t)
                 return t.snapshot()
@@ -1087,6 +1141,28 @@ class MarketSnipeEngine:
                 ledger = getattr(self.risk, "ledger", None)
                 if ledger is not None:
                     ledger.unlock_executor(t.task_id)
+
+    async def reject_unexecuted(self, t, order, proof):
+        previous = (order.reconciliation, order.unknown, order.rejected,
+                    order.error_code, order.error)
+        order.reconciliation = proof
+        order.unknown, order.rejected = False, True
+        order.error_code = "VERIFIED_NO_EXECUTION"
+        order.error = "只读对账已核实无成交、无挂单、无新增持仓；原请求保留，不重复提交"
+        # Evidence must survive before releasing either risk reservation.
+        try:
+            await self.store.put("orders", t.task_id, order.payload(), order.request.client_order_id)
+        except BaseException:
+            (order.reconciliation, order.unknown, order.rejected,
+             order.error_code, order.error) = previous
+            raise
+
+    @staticmethod
+    def _after_check(t):
+        if t.keep_running:
+            return "即将自动继续"
+        reason = f"（暂停原因：{t.stop_reason}）" if t.stop_reason else ""
+        return f"任务保持暂停，继续需手动恢复{reason}"
 
     async def _reconcile_filled_task(self, t):
         """Recover delayed trade evidence, including after restart."""
@@ -1130,7 +1206,7 @@ class MarketSnipeEngine:
                 self._complete_with_dust(t)
             else:
                 t.status = "stopped" if t.control == "stop" else "paused"
-                t.error = "真实成交、对冲及仓位已核实；剩余目标保留，继续需手动恢复"
+                t.error = "真实成交、对冲及仓位已核实；剩余目标保留，" + self._after_check(t)
         except Exception as exc:
             t.status, t.error = "reconciling", f"订单或仓位对账未通过，保留预占：{exc}"
         finally:
@@ -1159,14 +1235,14 @@ class MarketSnipeEngine:
     def ensure_close_allowed(self, ccy):
         """A same-coin entry could have started while close preparation awaited I/O."""
         if any(t.ccy == ccy and (
-            t.control == "run" or (t.runner and not t.runner.done()) or t.pending
+            t.control == "run" or t.keep_running or (t.runner and not t.runner.done()) or t.pending
             or t.status == "reconciling" or t.hedge_failed
         ) for t in self.tasks.values() if t.status not in {"completed", "stopped", "draft"}):
             raise ValueError(f"{ccy} 抢币任务仍有在途操作，请等待核对完成")
         if ccy in self.risk.adjusting_symbols:
             raise ValueError(f"{ccy} 正在核实杠杆变更，请稍后重试")
 
-    async def stop_entries(self, *, action="pause", ccy=None, settle=False):
+    async def stop_entries(self, *, action="pause", ccy=None, settle=False, reason=""):
         selected = [
             t
             for t in self.tasks.values()
@@ -1174,6 +1250,9 @@ class MarketSnipeEngine:
         ]
         for t in selected:
             await self.control(t.task_id, action)
+            if reason:
+                t.error = t.stop_reason = reason
+                self._queue("tasks", t, t.payload())
         if settle:
             jobs = [t.runner for t in selected if t.runner and not t.runner.done()]
             if jobs:
@@ -1310,6 +1389,7 @@ class MarketSnipeEngine:
                 "error",
                 "成交审计队列已满，停止新增抢币，保留对冲",
             )
+            t.halted = True
             self._notify(t)
 
     async def _audit_order_fills(self, t, o):
@@ -1389,6 +1469,8 @@ class MarketSnipeEngine:
                     if t.control == "run":
                         t.control = "pause"
                     t.status, t.error = "error", f"审计落盘失败：{exc}"
+                    # Missing trade details are read again later. A failing disk is not.
+                    t.halted = t.halted or table != "fetch_fills"
                     self._notify(t)
             finally:
                 if table == "fetch_fills":
@@ -1425,7 +1507,7 @@ class MarketSnipeEngine:
 
     def _fail_hedge(self, t, reason):
         first = not t.hedge_failed
-        t.control, t.status, t.hedge_failed = "pause", "error", True
+        t.control, t.status, t.hedge_failed, t.halted = "pause", "error", True, True
         if first:
             t.error = f"永续对冲异常：{reason}"
         self._notify(t)
@@ -1575,9 +1657,9 @@ class MarketSnipeEngine:
         t.gw = await self.gateway_provider()
         profile = await t.gw.get_account_config(force_refresh=True)
         if profile.acct_lv != "3" or profile.pos_mode != "net_mode" or not profile.auto_loan:
-            raise ValueError("仅支持已开启自动借币的 OKX 跨币种全仓 net_mode；不会自动修改账户设置")
+            raise UnsupportedAccount("仅支持已开启自动借币的 OKX 跨币种全仓 net_mode；不会自动修改账户设置")
         if t.spot_symbol not in await t.gw.list_usdt_margin_markets():
-            raise ValueError("该币种不支持现货杠杆借币")
+            raise UnsupportedAccount("该币种不支持现货杠杆借币")
         t.spot_meta, t.perp_meta = await asyncio.gather(
             t.gw.get_instrument_meta(t.spot_symbol, InstrumentType.MARGIN),
             t.gw.get_instrument_meta(t.perp_symbol, InstrumentType.PERP),
@@ -1862,7 +1944,7 @@ class MarketSnipeEngine:
                             job.cancel()
                     await asyncio.gather(query, terminal, return_exceptions=True)
         if o.pending:
-            o.unknown = True
+            o.unknown = o.lost = True
             self._queue("orders", t, o.payload(), o.request.client_order_id)
             raise RuntimeError("订单结果未确认；冻结原订单 ID，禁止重复下单或对冲")
         # Real fill IDs refine cumulative snapshots, fees and restart dedup. This
@@ -2019,6 +2101,8 @@ class MarketSnipeEngine:
             missing = [o for o in missing if o.pending and o.state is None]
             if missing:
                 if time.monotonic_ns() > deadline:
+                    for o in missing:
+                        o.lost = True
                     raise RuntimeError("限价单结果未确认；冻结原订单 ID，禁止重复下单")
                 await asyncio.sleep(0.5)  # Hedges share the quota for order queries.
 
@@ -2712,6 +2796,7 @@ class MarketSnipeEngine:
     def _complete_with_dust(t):
         t.status, t.control, t.error = "completed", "stop", ""
         t.completed_with_dust = True
+        t.keep_running, t.trouble_ts_ms = False, None
         remaining = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
         t.completion_note = (
             f"已按最小交易粒度正常完成；真实剩余目标 {remaining} USDT，"
@@ -2769,6 +2854,8 @@ class MarketSnipeEngine:
         hedger = chaser = None
         dust_candidate, tail_batch = False, False
         control_version = t.control_version
+        final, failure = False, None  # Final: going on by itself would not help.
+        t.run_started = time.monotonic()
         try:
             t.patrol_history.clear()
             t.data_retries = 0
@@ -2957,7 +3044,7 @@ class MarketSnipeEngine:
                     continue
                 self._require_full_fill(result)
                 if t.progress_notional > t.request.target_notional_usdt + self._quote_rounding_tolerance(t):
-                    raise RuntimeError("实际成交名义本金超出目标，停止新增订单并保留成交证据")
+                    raise TargetExceeded("实际成交名义本金超出目标，停止新增订单并保留成交证据")
                 # Double the executed slice, consistent with restart recovery.
                 # After a larger size was refused, less than this slice is left:
                 # keep halving, and grow again only from the smallest size.
@@ -2978,7 +3065,7 @@ class MarketSnipeEngine:
             # Native fills can replace an earlier average-price watermark while
             # draining. Recheck the real amount before choosing a final status.
             if t.progress_notional > t.request.target_notional_usdt + self._quote_rounding_tolerance(t):
-                raise RuntimeError("实际成交名义本金超出目标，停止新增订单并保留成交证据")
+                raise TargetExceeded("实际成交名义本金超出目标，停止新增订单并保留成交证据")
             if t.control == "stop":
                 t.status = "stopped"
             elif t.control == "pause":
@@ -2988,8 +3075,9 @@ class MarketSnipeEngine:
                 t.status = "completed"
             else:
                 t.status, t.error = "paused", "目标已下满，但尾差未完全配对，未计入已完成金额"
-                dust_candidate = self._unlocked(t) <= ZERO
+                dust_candidate, final = self._unlocked(t) <= ZERO, True
         except Exception as exc:
+            final, failure = needs_owner(exc) or isinstance(exc, MinimumSizeRemainder), exc
             dust_candidate = (
                 isinstance(exc, MinimumSizeRemainder) and tail_batch and t.control == "run"
             )
@@ -3018,6 +3106,7 @@ class MarketSnipeEngine:
             await asyncio.gather(*jobs, return_exceptions=True)
             self.chaser.report(t)
             await self._audit.join()
+            reason = t.error  # The settlement below can fail as a consequence of it.
             try:
                 dust_ok = (
                     dust_candidate
@@ -3030,11 +3119,19 @@ class MarketSnipeEngine:
                     self._complete_with_dust(t)
             except Exception as exc:
                 t.status, t.error = "reconciling", f"订单或仓位对账未通过，保留预占：{exc}"
+                failure = None
             await self._audit.join()
+            if t.status == "completed":
+                t.keep_running, t.trouble_ts_ms = False, None
+            elif t.keep_running and not self._closing:
+                if final or t.halted:
+                    self.halt(t, reason)
+                else:
+                    self.keeper.interrupted(t, failure)
             await self.store.put("tasks", t.task_id, t.payload())
             self._notify(t)
             if (t.status == 'paused' and t.error and t.control_version == control_version
-                    and not self._closing):
+                    and not t.keep_running and not self._closing):
                 await self._queue_control_alert(t, 'auto_paused')
             if self.alert and t.status in {"completed", "error", "reconciling"}:
                 basis_line = (
@@ -3071,7 +3168,9 @@ class MarketSnipeEngine:
             _, qty = base_qty_to_exchange_size(
                 need, t.perp_meta, strict_min_check=False, ref_price=t.ref_price
             )
-            if qty <= ZERO and not t.in_flight:
+            # Nobody asks for a lost order here. The sooner this run ends, the sooner the
+            # keeper does, and a filled one gets its hedge.
+            if qty <= ZERO and all(o.lost for o in t.in_flight):
                 break
             t.changed.clear()
             with suppress(TimeoutError):
@@ -3079,6 +3178,7 @@ class MarketSnipeEngine:
 
     async def shutdown(self):
         self._closing = True
+        await self.keeper.stop()
         for t in self.tasks.values():
             if t.runner and not t.runner.done() and t.control == 'run':
                 t.control = "pause"

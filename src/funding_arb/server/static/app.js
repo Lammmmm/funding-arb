@@ -6731,6 +6731,7 @@
 
   function marketSnipeTaskCategory(task) {
     if (["completed", "stopped", "draft"].includes(task.status)) return task.status;
+    if (task.auto_resume) return "active";
     if (["preparing", "running", "waiting_inventory", "waiting_depth", "waiting_basis", "waiting_yield", "waiting_sale", "waiting_hedge", "waiting_reconcile", "waiting_funding",
       "waiting_account", "waiting_exchange", "pausing", "stopping"].includes(task.status)) return "active";
     return "attention";
@@ -6798,15 +6799,16 @@
       marketSnipeTasks = new Map(tasks.map((task) => [task.task_id, task]));
       const cards = tasks.map((t) => {
         const done = ["completed", "stopped"].includes(t.status);
-        const idle = ["draft", "paused", "error", "reconciling"].includes(t.status);
+        const idle = !t.auto_resume && ["draft", "paused", "error", "reconciling"].includes(t.status);
         const metric = (label, text) => `<div class="market-snipe-metric"><span>${label}</span><strong class="mono">${value(text)}</strong></div>`;
+        const reason = [t.stop_reason, t.failure_reason].filter((x, i, all) => x && !(i === 0 && (all[1] || "").includes(x))).join("；");
         const rates = t.rates || {};
         const fees = Object.entries(t.fees_by_ccy || {}).map(([ccy, amount]) => `${amount} ${ccy}`).join(", ") || "0";
         return `<article class="market-snipe-card">
-          <div class="panel-header"><div><strong>${value(t.ccy)}</strong> <span class="tag tag-info">${value(t.status === "completed" && t.completed_with_dust ? "已完成（微小尾差）" : labels[t.status] || t.status)}</span><span class="text-muted mono"> ${value(t.task_id)}</span></div>
+          <div class="panel-header"><div><strong>${value(t.ccy)}</strong> <span class="tag tag-info">${value(t.auto_resume ? "临时中断，核实后自动继续" : t.status === "completed" && t.completed_with_dust ? "已完成（微小尾差）" : labels[t.status] || t.status)}</span><span class="text-muted mono"> ${value(t.task_id)}</span></div>
             <div class="row-actions"><button class="btn btn-secondary btn-sm" data-market-risk="${value(t.task_id)}">实际风控</button>${!done && typeof t.can_edit_parameters === "boolean" ? `<button class="btn btn-secondary btn-sm" data-market-edit="${value(t.task_id)}">修改参数</button>` : ""}${!done && idle ? `<button class="btn btn-primary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="${t.status === "draft" ? "start" : "resume"}">${t.status === "draft" ? "启动实盘" : "核对并继续"}</button>` : ""}
               ${!done && !idle ? `<button class="btn btn-secondary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="pause">暂停</button>` : ""}
-              ${t.status === "reconciling" ? `<button class="btn btn-secondary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="reconcile">只核对原订单</button>` : ""}
+              ${t.status === "reconciling" && idle ? `<button class="btn btn-secondary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="reconcile">只核对原订单</button>` : ""}
               ${!done ? `<button class="btn btn-secondary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="stop">停止</button>` : ""}</div></div>
           ${renderLockedEntryBasisBadge(t)}
           <div class="market-snipe-grid">
@@ -6835,7 +6837,7 @@
           </div>
           ${t.completed_with_dust ? `<p class="text-muted">${value(t.completion_note)}</p>` : ""}
           ${t.limit_note ? `<p class="text-muted">${value(t.limit_note)}</p>` : ""}
-          <p class="market-snipe-reason" role="status">${value(t.failure_reason || (t.status === "preparing" ? `${t.preparation_stage || "正在准备账户与风控"}；本阶段耗时 ${t.stage_elapsed_ms ?? 0} ms，尚未下单` : "正常；仅双腿真实成交计入已完成金额"))}</p>
+          <p class="market-snipe-reason" role="status">${value(reason || (t.status === "preparing" ? `${t.preparation_stage || "正在准备账户与风控"}；本阶段耗时 ${t.stage_elapsed_ms ?? 0} ms，尚未下单` : "正常；仅双腿真实成交计入已完成金额"))}</p>
         </article>`;
       });
       renderMarketSnipeGroups(root, tasks, cards);

@@ -1,7 +1,9 @@
 """Read-only evidence for old, never-filled market entry intents.
 
-An order-not-found response alone is insufficient. Only an entirely empty
-execution window, no live orders, and an unchanged account baseline can settle one.
+An order-not-found response alone is insufficient. For a task without fills, only an
+entirely empty execution window, no live orders, and an unchanged account baseline can
+settle one. A task with other fills has no empty window: there the order must be missing
+from every list, and the caller compares the positions with those other fills.
 """
 
 import asyncio
@@ -102,4 +104,40 @@ async def verify_empty_entry(
         checked_ts_ms=now_ms(), flat_before_and_after=not existing,
         expected_spot=str(expected_spot), expected_perp=str(baseline_perp),
         empty_queries=[f"{kind}/{endpoint}" for endpoint, kind, _ in queries],
+    )
+
+
+async def verify_missing_entry(gateway, symbol: str, client_id: str, sent_ts_ms: int):
+    """Proof that the exchange knows no order with this ID, or None while that is unclear."""
+    checked = now_ms()
+    if not 60_000 <= checked - sent_ts_ms <= 2 * 86400_000:
+        return None
+
+    async def absent():
+        try:
+            await gateway.get_order(symbol, InstrumentType.MARGIN, client_order_id=client_id)
+        except OrderNotFoundError as exc:
+            return exc.code == "51603"
+        return False
+
+    async def listed(kind, endpoint):
+        params = {"instType": kind, "instId": symbol, "limit": "100"}
+        if endpoint != "orders-pending":
+            params.update(begin=str(sent_ts_ms - 2000), end=str(checked))
+        rows = await gateway.http.get(
+            "/api/v5/trade/" + endpoint, params=params, auth=True, require_data_list=True,
+        )
+        # A full page may hide the order on the next one.
+        return len(rows) >= 100 or any(row.get("clOrdId") == client_id for row in rows)
+
+    if not await absent():
+        return None
+    queries = [(kind, endpoint) for kind in ("SPOT", "MARGIN")
+               for endpoint in ("orders-pending", "orders-history", "fills-history")]
+    if any(await asyncio.gather(*(listed(*query) for query in queries))) or not await absent():
+        return None
+    return dict(
+        kind="verified_missing_entry", client_order_id=client_id, symbol=symbol,
+        window_begin_ms=sent_ts_ms - 2000, window_end_ms=checked, checked_ts_ms=now_ms(),
+        searched=[f"{kind}/{endpoint}" for kind, endpoint in queries],
     )

@@ -750,7 +750,8 @@ def create_app(
         async def _stop_coin(ccy, reason, _sup=v_supervisor, _holder=rt_holder):
             if _holder and _holder[0].market_snipe:
                 logger.warning("Position risk patrol requests entry pause: {} ({})", ccy, reason)
-                await _holder[0].market_snipe.stop_entries(ccy=ccy, settle=True)
+                await _holder[0].market_snipe.stop_entries(
+                    ccy=ccy, settle=True, reason=f"持仓风控要求暂停：{reason}")
             return await _sup.stop_open_tasks_for_ccy(ccy, reason=reason)
 
         v_pos_mgr.configure_runtime(

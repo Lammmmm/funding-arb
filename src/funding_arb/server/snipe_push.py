@@ -4,6 +4,9 @@ A release is taken by a burst of doubling orders within seconds, so the orders o
 are merged. Limit orders that follow a catch sell for minutes: they are announced with it and
 reported once more when all of them are done, not fill by fill. This only reads the engine's
 totals and never touches the order paths.
+
+A task that stopped for good is reported once, because only the owner can start it again. An
+interrupted task goes on by itself and is only reported after five minutes without success.
 """
 
 import asyncio
@@ -25,6 +28,7 @@ POLL_SEC, RETRY_SEC = 5, 60
 SETTLE_MS = 30_000
 # Smaller differences are price corrections of fills that were already reported.
 MIN_CAUGHT_USDT = Decimal("1")
+TROUBLE_MS = 300_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +64,7 @@ def _price(value: Decimal) -> str:
 def _progress(task: Any) -> str:
     if task.status == "completed":
         return "已抢满"
-    if task.control == "run":
+    if task.control == "run" or task.keep_running:
         return "继续抢"
     return "已停止" if task.control == "stop" else "⚠️ 已暂停，原因见面板"
 
@@ -106,6 +110,25 @@ def build_snipe_message(task: Any, caught: Totals) -> tuple[str, str]:
     return title, "\n".join(lines)
 
 
+def _standstill(task: Any, now: int) -> str:
+    """Why the owner should know that the task does not run: "stopped", "stuck" or ""."""
+    if task.halted:
+        return "stopped"
+    since = task.trouble_ts_ms
+    return "stuck" if since is not None and now - since >= TROUBLE_MS else ""
+
+
+def build_standstill_message(task: Any, kind: str) -> tuple[str, str]:
+    progress = f"已抢 {task.spot_notional:,.0f} / {task.request.target_notional_usdt:,.0f}U"
+    stopped = kind == "stopped"
+    reason = f"原因：{(stopped and task.stop_reason) or task.error or '见面板'}"
+    if stopped:
+        return (f"⚠️ {task.ccy} 抢币已停下，不会自动继续",
+                f"{reason}\n{progress}\n处理后在面板点「核对并继续」。")
+    return (f"⚠️ {task.ccy} 抢币中断超过 5 分钟",
+            f"{reason}\n{progress}\n系统还在自动重试，恢复后会告诉你。")
+
+
 async def run_snipe_push(
     *,
     push: PushCenter,
@@ -118,6 +141,26 @@ async def run_snipe_push(
     """Send each catch once. A restart neither repeats one nor loses one."""
     seen: dict[str, tuple[Totals, int]] = {}
     announced: set[str] = set()  # Tasks whose resting orders have been mentioned.
+    told: dict[str, str] = {}  # Tasks reported as not running.
+
+    async def report_standstill(task: Any, now: int, silent: bool) -> bool:
+        kind = _standstill(task, now)
+        before = told.get(task.task_id, "")
+        if kind == before:
+            return True
+        if kind:
+            message = build_standstill_message(task, kind)
+        elif task.control == "run" and task.trouble_ts_ms is None:
+            message = f"✅ {task.ccy} 抢币已恢复", "不用处理。"
+        elif task.keep_running:
+            return True  # Trying again just now.
+        else:
+            told.pop(task.task_id)  # The owner paused or stopped it, or it is complete.
+            return True
+        if not await push.report(*message, silent=silent):
+            return False
+        told[task.task_id] = kind
+        return True
 
     async def save(done: dict[str, Totals]) -> None:
         await save_reported({task_id: totals.dump() for task_id, totals in done.items()})
@@ -144,6 +187,10 @@ async def run_snipe_push(
         now, failed = clock(), False
         for task in list(tasks()):
             try:
+                silent = _at(now).hour < QUIET_UNTIL_HOUR
+                if not await report_standstill(task, now, silent):
+                    failed = True
+                    break
                 totals = Totals.of(task)
                 known = seen.get(task.task_id)
                 if known is None or known[0] != totals:
@@ -157,7 +204,6 @@ async def run_snipe_push(
                 if resting and task.task_id in announced:
                     continue
                 title, text = build_snipe_message(task, caught)
-                silent = _at(now).hour < QUIET_UNTIL_HOUR
                 if not await push.report(title, text, silent=silent):
                     failed = True
                     break

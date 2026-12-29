@@ -113,6 +113,10 @@ class RiskAdmissionError(PreTradeCheckError):
     """Margin ratio, borrow APR, or risk admission constraints rejected task entry."""
 
 
+class NeedsOwner(Exception):
+    """Waiting does not help: only the owner can change this. A task stops for good."""
+
+
 class StaleMarketDataError(ValueError):
     """Known pre-send market-data wait; never evidence that an order was submitted."""
 
