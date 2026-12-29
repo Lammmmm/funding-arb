@@ -1478,7 +1478,8 @@ class MarketSnipeEngine:
                 for _ in batch:
                     self._audit.task_done()
 
-    def _execution_guard(self, t, o, price):
+    def _execution_guard(self, t, o, price, average=None):
+        """Look at what was just filled at ``price``. ``average`` is that of the whole order."""
         if not self._initialized:
             return
         # Checks stop new entries; the independent hedger continues to reduce
@@ -1490,18 +1491,24 @@ class MarketSnipeEngine:
             > t.request.max_unhedged_usdt
         ):
             reason = "实际未对冲敞口超过任务上限，停止新增抢币并继续对冲"
-        if o.reference_price and price:
+        # The order as a whole counts. Its last few coins may well cost more than the limit.
+        if o.reference_price and average:
+            sold = o.request.side == OrderSide.SELL
             adverse = (
-                (
-                    (o.reference_price - price)
-                    if o.request.side == OrderSide.SELL
-                    else (price - o.reference_price)
-                )
+                (o.reference_price - average if sold else average - o.reference_price)
                 / o.reference_price
                 * D("10000")
             )
             if adverse > t.request.max_slippage_bps:
-                reason = "实际成交滑点超过任务上限，停止新增抢币并核对成交"
+                slipped = (f"{'现货' if sold else '永续'}这笔均价滑点 {adverse:.1f} bps，"
+                           f"超过任务上限 {t.request.max_slippage_bps} bps")
+                if not t.request.limit_follow:
+                    reason = f"{slipped}，停止新增抢币并核对成交"
+                elif o.state.status.is_terminal and "slippage_bps" not in o.timings:
+                    # Everything after the first market order is sold at a fixed price that
+                    # is checked by itself. Stopping here would only give back the quota.
+                    o.timings["slippage_bps"] = int(adverse)
+                    logger.warning("Market snipe {} goes on with limit orders: {}", t.task_id, slipped)
         if reason:
             t.control, t.status, t.error = "pause", "error", reason
 
@@ -1551,7 +1558,7 @@ class MarketSnipeEngine:
         t.acc.apply_order_snapshot(o.state, leg_type=leg, leg_role=role)
         self._remember_leg_change(t, previous)
         self._schedule_progress_alert(t)
-        self._execution_guard(t, o, state.avg_fill_price)
+        self._execution_guard(t, o, state.avg_fill_price, state.avg_fill_price)
         if role == LegRole.TAKER and state.status.is_terminal:
             t.acc.release_in_flight_hedge(o.request.client_order_id)
             if self._initialized and (

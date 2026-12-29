@@ -12,6 +12,8 @@ from test_market_snipe import D, FakeGateway, FakeRisk
 
 from funding_arb.core.enums import (
     InstrumentType,
+    LegRole,
+    LegType,
     OrderSide,
     OrderStatus,
     OrderType,
@@ -25,7 +27,7 @@ from funding_arb.core.exceptions import (
     UnfavorableYieldWait,
 )
 from funding_arb.core.snipe_batches import ladder
-from funding_arb.core.types import OrderBookSnapshot, OrderState, PriceLevel, now_ms
+from funding_arb.core.types import FillEvent, OrderBookSnapshot, OrderState, PriceLevel, now_ms
 from funding_arb.execution import limit_chase
 from funding_arb.execution.limit_chase import LimitChaser, chase_tag
 from funding_arb.execution.market_snipe import (
@@ -648,6 +650,112 @@ async def test_the_rest_is_locked_before_the_first_order_is_reported_filled(tmp_
         assert t.status == "completed" and flat(gw), t.snapshot()
     finally:
         release.set()
+        await engine.shutdown()
+
+
+# How far below the best bid the parts of the 500 USDT of BARD were sold on 2026-12-29: 13 bps
+# on average, and the last ones beyond the limit of 20 bps.
+BARD = (0, 2, 7, 9, 11, 13, 16, 18, 20, 22, "23.5")
+
+
+class ThinBook(Exchange):
+    """Market orders eat several price levels: a report for every fill, then the average."""
+
+    def __init__(self, sell=(0,), buy=(0,), **options):
+        super().__init__(**options)
+        self.steps = {OrderSide.SELL: sell, OrderSide.BUY: buy}
+
+    async def fill(self, state, qty, price):
+        if state.order_type != OrderType.MARKET:
+            return await super().fill(state, qty, price)
+        await self._fill(state, state, qty, True)
+
+    async def _fill(self, req, state, qty, terminal):
+        if state.order_type != OrderType.MARKET:
+            return await super()._fill(req, state, qty, terminal)
+        sell, steps, paid, left = req.side == OrderSide.SELL, self.steps[req.side], D(0), qty
+        self.spot, self.perp = (self.spot - qty, self.perp) if sell else (self.spot, self.perp + qty)
+        for n, bps in enumerate(steps, 1):
+            price = self.bid * (1 - D(bps) / 10000) if sell else self.perp_ask * (1 + D(bps) / 10000)
+            part = left if n == len(steps) else (qty / len(steps)).quantize(D(".1"), ROUND_DOWN)
+            left, paid = left - part, paid + part * price
+            if part:
+                report = FillEvent(
+                    f"{state.exchange_order_id}-{n}", req.client_order_id, state.exchange_order_id,
+                    VenueId.OKX, req.symbol, req.inst_type, LegType.SPOT if sell else LegType.PERP,
+                    LegRole.MAKER if sell else LegRole.TAKER, req.side, price, part, D(0), "USDT",
+                    False)
+                self.fills[req.client_order_id].append(report)
+                await self.event_bus.publish(report)
+        state.filled_qty_base, state.avg_fill_price = qty, paid / qty
+        state.status = OrderStatus.FILLED
+        await self.event_bus.publish(replace(state))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sold_at, warned", [(BARD, 0), ((25, 35), 1)])
+async def test_a_costly_first_market_order_does_not_stop_the_limit_orders(tmp_path, sold_at, warned):
+    """BARD, 2026-12-29: the last coins of the first order cost 23.5 bps, so 4500 USDT of limit
+    orders were dropped although they sell at a fixed price."""
+    gw, lines = ThinBook(sell=sold_at, buyers=False), []
+    sink = logger.add(lambda m: lines.append(m.record["message"]), level="WARNING")
+    engine, t = await start(tmp_path, gw)
+    runner = t.runner
+    try:
+        await until(lambda: gw.batches and gw.perp)
+        assert gw.batches == [[D(q) for q in (["5.0"] * 5 + ["2.5", "1.2", "0.6", "0.7"])]]
+        assert {s.price for s in gw.live.values()} == {gw.bid}  # Not what the market order got.
+        assert t.control == "run" and t.runner is runner and not t.interruptions
+        await gw.buy(100)
+        await asyncio.wait_for(runner, 8)
+        assert t.status == "completed" and flat(gw), t.snapshot()
+        assert len(gw.batches) == 1 and not gw.cancels
+        assert sum("现货这笔均价滑点 30.0 bps" in line for line in lines) == warned
+        assert warned or not lines
+    finally:
+        logger.remove(sink)
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bought_at", [(0, 0, 0, 30), (30,)])
+async def test_a_costly_hedge_does_not_give_back_the_quota(tmp_path, bought_at):
+    gw = ThinBook(buyers=False)
+    engine, t = await start(tmp_path, gw)
+    try:
+        await until(lambda: len(gw.live) == 9 and gw.perp and flat(gw))
+        gw.steps[OrderSide.BUY] = bought_at
+        await gw.buy(3)
+        await until(lambda: gw.perp >= D("7.9"))
+        await asyncio.sleep(.1)
+        assert t.control == "run" and not gw.cancels and not t.interruptions
+        assert sum(s.remaining_qty_base for s in gw.live.values()) == 27
+        await gw.buy(100)
+        await asyncio.wait_for(t.runner, 8)
+        assert t.status == "completed" and flat(gw), t.snapshot()
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", list(OrderSide))
+@pytest.mark.parametrize("steps, stops", [(BARD, False), ((25, 35), True)])
+async def test_a_task_with_market_orders_only_stops_for_the_average(tmp_path, side, steps, stops):
+    gw = ThinBook()
+    gw.steps[side] = steps
+    engine, t = await start(tmp_path, gw, limit_follow=False)
+    try:
+        await asyncio.wait_for(t.runner, 8)
+        await until(lambda: flat(gw))
+        if not stops:
+            assert t.status == "completed" and not t.interruptions, t.snapshot()
+            return
+        # Interrupted, not given up: it goes on after a pause for the settlement.
+        assert t.control == "pause" and t.keep_running and not t.halted
+        leg = "现货" if side == OrderSide.SELL else "永续"
+        assert t.error == f"{leg}这笔均价滑点 30.0 bps，超过任务上限 20 bps，停止新增抢币并核对成交"
+        assert t.spot_notional < 3500
+    finally:
         await engine.shutdown()
 
 
