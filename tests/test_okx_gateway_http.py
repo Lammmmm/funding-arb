@@ -1016,3 +1016,52 @@ async def test_missing_swap_hedge_requires_independent_evidence(block):
         assert absent is (not block)
     finally:
         await gw.close()
+
+
+def _funding_row(inst_id: str, **changes: str) -> dict[str, str]:
+    return {
+        "instId": inst_id, "fundingRate": "0.0001", "nextFundingRate": "",
+        "fundingTime": "1700014400000", "nextFundingTime": "1700028800000",
+        "prevFundingTime": "1700000000000", "ts": "1700005000000", **changes,
+    }
+
+
+# OKX, 2026-12-30: a just listed contract is in the table before it has any rate.
+_UNRATED = {"fundingRate": "", "ts": ""}
+
+
+@pytest.mark.parametrize("blank", [_UNRATED, {"fundingTime": ""}])
+def test_one_contract_without_a_funding_rate_does_not_hide_the_others(blank: dict[str, str]) -> None:
+    singles: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v5/public/funding-rate"
+        inst_id = request.url.params["instId"]
+        if inst_id == "ANY":
+            rows = [
+                _funding_row("BTC-USDT-SWAP"),
+                _funding_row("NG-USD_UM_XPERP-320102", **blank),
+                _funding_row("NEW-USDT-SWAP", **blank),
+                _funding_row("ETH-USDT-SWAP", fundingRate="-0.0002"),
+            ]
+        else:
+            singles.append(inst_id)
+            rows = [_funding_row(inst_id, **blank)]
+        return httpx.Response(200, json={"code": "0", "data": rows})
+
+    async def _run() -> None:
+        gw = _make_gateway(handler)
+        await gw.connect()
+        found = await gw.get_all_funding_snapshots(
+            symbols=["BTC-USDT-SWAP", "NEW-USDT-SWAP", "ETH-USDT-SWAP"]
+        )
+        # Unknown stays missing. It must never be read as a rate of zero.
+        assert {s: f.funding_rate for s, f in found.items()} == {
+            "BTC-USDT-SWAP": Decimal("0.0001"), "ETH-USDT-SWAP": Decimal("-0.0002"),
+        }
+        assert singles == ["NEW-USDT-SWAP"]
+        with pytest.raises(GatewayError, match="NEW-USDT-SWAP"):
+            await gw.get_funding_snapshot("NEW-USDT-SWAP")
+        await gw.close()
+
+    asyncio.run(_run())

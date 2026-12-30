@@ -1690,7 +1690,8 @@ class OkxExchangeGateway(BaseExchangeGateway):
             for item in data:
                 inst_id = str(item.get("instId") or "")
                 if inst_id:
-                    snapshots[inst_id] = parse_okx_funding_snapshot(item)
+                    with suppress(GatewayError):  # One contract without a rate must not hide the rest.
+                        snapshots[inst_id] = parse_okx_funding_snapshot(item)
 
         if symbols:
             missing = [sym for sym in symbols if sym not in snapshots]

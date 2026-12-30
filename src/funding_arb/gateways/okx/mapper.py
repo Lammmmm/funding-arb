@@ -519,7 +519,10 @@ def parse_okx_swap_position(
 
 def parse_okx_funding_snapshot(raw: dict[str, Any]) -> FundingSnapshot:
     """Parse OKX `GET /api/v5/public/funding-rate` response using exact Decimal math."""
-    funding_rate = Decimal(str(raw["fundingRate"]))
+    funding_rate = _opt_dec(raw.get("fundingRate"))
+    if funding_rate is None or raw.get("fundingTime") in (None, ""):
+        # A just listed contract has none yet. Unknown is not zero.
+        raise GatewayError(f"OKX has no funding rate for {raw.get('instId')} yet")
     raw_pred = raw.get("nextFundingRate")
     predicted_rate = Decimal(str(raw_pred)) if raw_pred not in (None, "") else None
 
