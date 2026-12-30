@@ -79,6 +79,31 @@ def _in_flight(t):
     return t.in_flight if _resting(t) else t.pending
 
 
+def _follows(t):
+    """It takes quota with limit orders, and its hedged fills count as ordinary positions.
+
+    A sample may be renewed between them. The reservation covers all of them until
+    `settle_sales` or `release_inflight`, because samples of other tasks may lack some.
+    """
+    return getattr(t, "limit_mode", False) or bool(_resting(t))
+
+
+def _filled(t):
+    return t.acc.gross_maker_filled_base, t.acc.gross_taker_filled_base
+
+
+def _exposed(t):
+    """Whether something sold still lacks a hedge that is large enough to be ordered."""
+    residual = abs(t.acc.confirmed_net_exposure_base)
+    if t.perp_meta is None or residual <= ZERO:
+        return False
+    _, executable = base_qty_to_exchange_size(
+        residual, t.perp_meta, strict_min_check=False,
+        ref_price=t.ref_price if t.ref_price > ZERO else None,
+    )
+    return executable > ZERO
+
+
 class _BatchRefused(Exception):
     """No smaller batch fits either. ``explain`` builds the slow full report."""
 
@@ -162,6 +187,8 @@ class MarketSnipeRisk:
         # Limit follow-up: the filled amount when the current reservation began, and
         # since when another part of the system has been waiting for a reconciliation.
         self._claimed_from: dict[str, Decimal] = {}
+        # What was sold and hedged when the current sample was read.
+        self._sampled_fills: dict[str, tuple[Decimal, Decimal]] = {}
         self._blocked_since: dict[str, float] = {}
 
     def _cfg(self):
@@ -365,8 +392,8 @@ class MarketSnipeRisk:
         if entry is None:
             return False
         _, _, baseline, _, _ = self._unpack_frame(entry)
-        if getattr(t, "limit_mode", False):
-            # Samples renewed while its orders rest already contain earlier fills,
+        if _follows(t):
+            # Samples renewed since its first fill already contain earlier fills,
             # but the samples of other tasks may not.
             baseline = min(baseline, self._claimed_from.get(t.task_id, baseline))
         return t.spot_notional > baseline
@@ -374,7 +401,7 @@ class MarketSnipeRisk:
     @staticmethod
     def _is_bursting(t, baseline) -> bool:
         """Orders are following each other right now, so do not stop to renew the sample."""
-        if _resting(t):
+        if _follows(t):
             return bool(_in_flight(t) or t.acc.in_flight_hedge_qty_base)
         return t.spot_notional > baseline or bool(t.pending or t.acc.in_flight_hedge_qty_base)
 
@@ -436,7 +463,10 @@ class MarketSnipeRisk:
                 target = next(c for c in f.coins if c.symbol == t.ccy)
                 t.entry_fee_rate = max(ZERO, target.fee)
             elif not in_burst:
-                self._read_ahead_if_due(t, collected, f.ts_ms)
+                # Sold and hedged: only a new sample can free the reservation.
+                sold = (_follows(t) and not _resting(t) and not _exposed(t)
+                        and self._sampled_fills.get(t.task_id) != _filled(t))
+                self._read_ahead_if_due(t, collected, f.ts_ms, at_once=sold)
             return
 
         # Collect the relatively slow account/tier data and the official fee
@@ -586,10 +616,10 @@ class MarketSnipeRisk:
         if self._adjusting_leverage:
             return None
         for task in self._tasks.values():
-            # Hedged fills of a resting order are ordinary positions. A new fill
+            # Hedged fills of limit orders are ordinary positions. A new fill
             # during the read changes the versions compared below.
             if (_in_flight(task) or task.acc.in_flight_hedge_qty_base or task.hedge_failed
-                    or not _resting(task) and self.has_unsettled_burst_fills(task)):
+                    or not _follows(task) and self.has_unsettled_burst_fills(task)):
                 return None
         return self._account_versions()
 
@@ -612,11 +642,11 @@ class MarketSnipeRisk:
         self._frames.pop(t.task_id, None)
         self._fresh.pop(t.task_id, None)
 
-    def _read_ahead_if_due(self, t, collected, data_ts):
+    def _read_ahead_if_due(self, t, collected, data_ts, at_once=False):
         now = now_ms()
         aging = (now - data_ts >= BACKGROUND_DATA_AGE_MS
                  and now - collected >= BACKGROUND_MIN_SPACING_MS)
-        if (now - collected < BACKGROUND_REFRESH_MS and not aging
+        if (now - collected < BACKGROUND_REFRESH_MS and not aging and not at_once
                 and not sample_before_peak(now, collected)):
             return
         if (self._sample_lock.locked() or now < self._read_ahead_not_before.get(t.task_id, 0)
@@ -836,6 +866,7 @@ class MarketSnipeRisk:
     def _store_sample(self, t, entry, funding):
         self._invalidated.discard(t.task_id)
         self._frames[t.task_id] = entry
+        self._sampled_fills[t.task_id] = _filled(t)
         t.rates.update(
             funding_rate_pct=str(funding.funding_rate * 100),
             funding_interval_hours=str(funding.interval_hours),
@@ -857,17 +888,8 @@ class MarketSnipeRisk:
         """Release settled in-flight batch reservation while preserving coin & executor locks."""
         if t.pending or t.acc.in_flight_hedge_qty_base or t.hedge_failed:
             return
-        if t.perp_meta is not None:
-            residual = abs(t.acc.confirmed_net_exposure_base)
-            if residual > ZERO:
-                _, executable = base_qty_to_exchange_size(
-                    residual,
-                    t.perp_meta,
-                    strict_min_check=False,
-                    ref_price=t.ref_price if t.ref_price > ZERO else None,
-                )
-                if executable > ZERO:
-                    return
+        if _exposed(t):
+            return
         async with self._admission_lock:
             if positions_changed:
                 self._invalidate_frames(t.task_id)
@@ -883,11 +905,45 @@ class MarketSnipeRisk:
             self._claimed_from.pop(t.task_id, None)
             t.rates["inflight_reserved_usdt"] = "0"
 
+    async def settle_sales(self, t) -> bool:
+        """Free the reservation of sold and hedged orders without a pause for a new sample.
+
+        `release_inflight` makes every sample invalid, also this task's own, because any of
+        them may lack the positions. Here the own sample was read after the last hedge, so
+        it contains them all, and it stays. The ledger gets the time of its balance: other
+        samples count again only if they are newer. False: not possible yet, go on as before.
+        """
+        entry = self._frames.get(t.task_id)
+        if entry is None or t.pending or t.acc.in_flight_hedge_qty_base or t.hedge_failed:
+            return False
+        if not self.has_unsettled_burst_fills(t):
+            return True
+        f, usd, baseline, collected, revision = self._unpack_frame(entry)
+        if not f.balance_ts or _exposed(t) or self._sampled_fills.get(t.task_id) != _filled(t):
+            return False
+        async with self._admission_lock:
+            if (self._frames.get(t.task_id) is not entry
+                    or self._ledger_watermark()[0] != revision or self._predates_release(entry)):
+                return False  # Something else was settled since. The next sample decides.
+            self._invalidate_frames(t.task_id)
+            await asyncio.to_thread(
+                self.ledger.release, t.task_id, f.balance_ts, positions_changed=True)
+            settled = self._ledger_watermark()[0]
+            if settled == revision + 1:
+                self._frames[t.task_id] = f, usd, baseline, collected, settled
+            if self.reservations is not None:
+                await self.reservations.set_inflight_notional(t.task_id, t.ccy, ZERO)
+            self._claimed_from.pop(t.task_id, None)
+            t.rates["inflight_reserved_usdt"] = "0"
+        return True
+
     async def _admit_with_frame(self, t, *args, **kwargs):
         try:
             return await self._admit_locked(t, *args, **kwargs)
         except _BatchRefused as refused:
-            holders = "、".join(o.ccy for o in self._tasks.values() if o is not t and _resting(o))
+            holders = "、".join(
+                o.ccy for o in self._tasks.values() if o is not t and (
+                    _resting(o) or _follows(o) and self.has_unsettled_burst_fills(o)))
             if holders:
                 # Its reservation covers unfilled orders and shrinks once they are done.
                 raise ReconciliationPendingError(
@@ -1059,7 +1115,7 @@ class MarketSnipeRisk:
 
             claim_usd = cumulative_burst_usd
             claimed_from = self._claimed_from.setdefault(t.task_id, baseline_spot)
-            if getattr(t, "limit_mode", False) and baseline_spot > claimed_from:
+            if _follows(t) and baseline_spot > claimed_from:
                 # This task's sample was renewed and contains its earlier fills. Samples
                 # of other tasks may not, so keep reserving them until the release.
                 claim_usd += (baseline_spot - claimed_from) * usd

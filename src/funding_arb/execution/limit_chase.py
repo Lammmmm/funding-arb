@@ -106,6 +106,7 @@ class LimitChaser:
         t.chase_sold = t.acc.gross_maker_filled_base - sum(
             (o.state.filled_qty_base for o in orders), ZERO)
         t.chase_hold, t.chase_tried = time.monotonic() + AFTER_LOCK_SEC, 0.0
+        t.caught_at, t.misses, t.pool_empty = time.monotonic(), 0, False
         if t.limit_run is None:
             t.limit_run = LimitRun(int(orders[0].request.client_order_id[21:], 16))
         t.limit_run.orders += orders

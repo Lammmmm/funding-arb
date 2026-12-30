@@ -290,7 +290,9 @@ class OkxHttpClient:
         identity_key = build_identity_key(auth=auth, api_key=self.credentials.api_key, uid=uid)
         limiter_started_ns = time.monotonic_ns()
         if self.rate_limiter is not None:
-            if bucket == "trade_write" and getattr(before_send, "market_entry", False) is True:
+            if bucket == "batch_place" and isinstance(body, list):
+                await self.rate_limiter.acquire(bucket, identity_key, cost=len(body))
+            elif bucket == "trade_write" and getattr(before_send, "market_entry", False) is True:
                 await self.rate_limiter.acquire(bucket, identity_key, market_entry=True)
             elif priority_reads.get():
                 await self.rate_limiter.acquire(bucket, identity_key, priority=True)

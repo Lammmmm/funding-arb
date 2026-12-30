@@ -705,6 +705,8 @@ async def test_five_concurrent_waiting_tasks_zero_reservation_and_exact_marginal
             self.acc = SimpleNamespace(
                 in_flight_hedge_qty_base=D("0"),
                 confirmed_net_exposure_base=D("0"),
+                gross_maker_filled_base=D("0"),
+                gross_taker_filled_base=D("0"),
             )
             self.gw = SimpleNamespace(
                 list_usdt_margin_markets=AsyncMock(return_value={"BTC-USDT", "ETH-USDT", "SOL-USDT", "XRP-USDT", "DOGE-USDT"}),

@@ -172,3 +172,14 @@ async def test_a_rate_limit_on_batches_never_holds_back_single_orders():
     cooling = {bucket for bucket, _ in gw.rate_limiter._cooldown_until}
     assert cooling == {buckets[1]}
     await gw.http.close()
+
+
+@pytest.mark.asyncio
+async def test_every_order_of_a_batch_uses_a_slot():
+    gw, _ = gateway(lambda path, body: (200, {"code": "0", "msg": "", "data": [
+        item(o["clOrdId"]) for o in body]}))
+    await gw.place_orders([sale(n) for n in range(7)])
+    await gw.place_orders([sale(7)])
+    used = {bucket: len(window) for (bucket, _), window in gw.rate_limiter._windows.items()}
+    assert used["batch_place"] == 8
+    await gw.http.close()

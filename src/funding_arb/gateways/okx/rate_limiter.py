@@ -21,6 +21,9 @@ class RateLimitRule:
     priority_extra: int = 0
 
 
+# A little below the 300 of OKX, whose window does not start when ours does.
+BATCH_ORDERS_PER_2_SEC = 280
+
 OKX_RATE_LIMIT_RULES: dict[str, RateLimitRule] = {
     "max_loan": RateLimitRule(max_requests=20, window_sec=2.0, is_write=False),
     "spot_manual_borrow_repay": RateLimitRule(max_requests=1, window_sec=3.0, is_write=True),
@@ -83,9 +86,10 @@ OKX_RATE_LIMIT_RULES: dict[str, RateLimitRule] = {
         max_requests=20, window_sec=2.0, is_write=False, priority_extra=8,
     ),
     "trade_write": RateLimitRule(max_requests=60, window_sec=2.0, is_write=True),
-    # 300 orders per 2 s, counted apart from single orders, so that taking quota and moving
-    # its price never use up the slots of a hedge. One request carries up to 20 orders.
-    "batch_place": RateLimitRule(max_requests=15, window_sec=2.0, is_write=True),
+    # OKX counts the orders of these requests: 300 per 2 s and instrument, apart from single
+    # orders, so that taking quota and moving its price never use up the slots of a hedge.
+    "batch_place": RateLimitRule(max_requests=BATCH_ORDERS_PER_2_SEC, window_sec=2.0, is_write=True),
+    # Counted by request: a task changes its price a few times per second at most.
     "batch_amend": RateLimitRule(max_requests=30, window_sec=2.0, is_write=True),
     # 1/s per UID and tag. Apart from the orders, or a refusal here would hold back hedges.
     "cancel_all_after": RateLimitRule(max_requests=1, window_sec=1.1, is_write=True),
@@ -217,9 +221,10 @@ class OkxRateLimiter:
         apply_jitter: bool = True,
         market_entry: bool = False,
         priority: bool = False,
+        cost: int = 1,
     ) -> float:
         """
-        Wait until a slot in `(bucket, identity_key)` is available and return total waited seconds.
+        Wait until `cost` slots in `(bucket, identity_key)` are free and return total waited seconds.
         """
         key = (bucket, identity_key)
         rule = self._rule_for(bucket)
@@ -230,6 +235,7 @@ class OkxRateLimiter:
             limit = max(1, limit - max(1, limit // 10))
         if priority:
             limit += rule.priority_extra
+        cost = min(cost, limit)
         waited = 0.0
 
         while True:
@@ -244,12 +250,12 @@ class OkxRateLimiter:
                     cutoff = now - rule.window_sec
                     while q and q[0] <= cutoff:
                         q.popleft()
-                    if len(q) < limit:
-                        q.append(now)
+                    if len(q) + cost <= limit:
+                        q.extend([now] * cost)
                         self._total_requests += 1
                         return waited
-                    oldest = q[0]
-                    sleep_for = max(0.01, (oldest + rule.window_sec) - now)
+                    last = q[len(q) + cost - limit - 1]  # The last one that has to expire.
+                    sleep_for = max(0.01, (last + rule.window_sec) - now)
                 self._total_throttled += 1
 
             if apply_jitter and self._jitter_ratio > 0.0:

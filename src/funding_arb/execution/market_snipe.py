@@ -58,6 +58,7 @@ from funding_arb.execution.limit_chase import LimitChaser, chase_tag
 from funding_arb.execution.snipe_keeper import TaskKeeper, needs_owner
 from funding_arb.gateways.okx.order_evidence import verify_empty_entry
 from funding_arb.gateways.okx.http_client import priority_reads, request_timings
+from funding_arb.gateways.okx.rate_limiter import BATCH_ORDERS_PER_2_SEC
 from funding_arb.storage.market_snipe import MarketSnipeStore
 from funding_arb.strategy.entry_basis import (
     compute_locked_entry_basis as _compute_locked_entry_basis,
@@ -74,6 +75,12 @@ PREPARE_TIMEOUT_SEC = 30
 LOCK_RETRY_SEC = 30
 # After this many empty tries in a row, one small order per interval is enough to look.
 LADDER_MISSES = 5
+# Others give quota back in several pieces. For this long after the last accepted order the
+# refused rest is sent again as soon as OKX has answered, and such tries do not count above.
+REFILL_SEC, REFILL_RETRY_MS = 1.0, 80
+# For this long requests also go on under the present account sample, while the one that
+# contains the sales is read in the background. Reading it takes about a second.
+SETTLE_SEC = 5
 # With ``limit_follow`` the first market order may sell this far below the best bid. The
 # minimum basis decides before that.
 FIRST_SLIPPAGE_BPS = D("50")
@@ -368,7 +375,10 @@ class MarketTask:
         self.first_order: MarketOrder | None = None
         self.first_accepted = 0.0
         self.opening_job: asyncio.Task | None = None
-        self.misses = 0  # Requests in a row that found the pool empty.
+        self.caught_at = 0.0  # When the last order that borrows was accepted.
+        self.pool_empty = False
+        self.misses = 0  # Requests in a row that found the pool empty, see REFILL_SEC.
+        self.ladder_size = 0  # Orders in the last request.
         self.limit_held = False
         self.limit_note = ""  # How the last limit orders went, for the page and the log.
         self.limit_run: Any = None
@@ -1704,19 +1714,57 @@ class MarketSnipeEngine:
         """No more quota for now. What is already held keeps selling meanwhile."""
         t.next_batch = INITIAL_BATCH if t.misses >= LADDER_MISSES else max(
             INITIAL_BATCH, self._unlocked(t))
-        if not t.resting:
+        if not t.resting and not self._just_caught(t):
             await self._settle_and_release_before_wait(t)
         if t.control != "run" or t.hedge_failed:
             return
         t.status, t.error = "waiting_inventory", str(exc)
         delay_ms = self._retry_delay_ms(t)
-        if t.misses < LADDER_MISSES:
+        if time.monotonic() - t.caught_at < REFILL_SEC:
+            # Evenly spaced within OKX's limit, instead of a stop once it is used up.
+            delay_ms = min(delay_ms, max(
+                REFILL_RETRY_MS, t.ladder_size * 2000 // BATCH_ORDERS_PER_2_SEC))
+        elif t.misses < LADDER_MISSES:
             delay_ms = min(delay_ms, FAST_RETRY_MS)
         sent_ns = t.last_wire_ns or time.monotonic_ns()
         t.retry_deadline_ns = sent_ns + delay_ms * 1_000_000
         t.next_retry_ts_ms = now_ms() + max(0, (t.retry_deadline_ns - time.monotonic_ns()) // 1_000_000)
         self._queue("tasks", t, t.payload())
         self._notify(t)
+
+    def _just_caught(self, t):
+        """Whether quota was taken moments ago and the pool may well be filled up again."""
+        return (t.limit_mode and time.monotonic() - t.caught_at < SETTLE_SEC
+                and hasattr(self.risk, "settle_sales"))
+
+    async def _settle_sales(self, t) -> bool:
+        """Nothing rests any more. Free the reservation of what was sold.
+
+        Returns True if that took a pause, so that the caller starts over with a new
+        account sample. Right after a catch there is none: see `SETTLE_SEC`.
+        """
+        run = t.limit_run
+        if self._just_caught(t) and all(
+                o.state.status == OrderStatus.FILLED for o in (run.orders if run else ())):
+            if await self.risk.settle_sales(t) and t.limit_held:
+                t.limit_held = False
+                self.chaser.report(t)
+            return False
+        if not t.limit_held:
+            return False
+        # Long sold, or taken back. Judge the next entry by a new sample with new rates.
+        await self._judge_anew(t)
+        t.limit_held, t.stepping_down, t.next_batch = False, False, INITIAL_BATCH
+        self.chaser.report(t)
+        return True
+
+    async def _judge_anew(self, t):
+        """Wait for all hedges, free the reservation and drop the account sample."""
+        await self._finish_opening(t)
+        await self._settle_and_release_before_wait(t)
+        discard = getattr(self.risk, "discard_sample", None)
+        if discard:
+            discard(t)
 
     async def _prepare(self, t):
         t.gw = await self.gateway_provider()
@@ -2107,6 +2155,7 @@ class MarketSnipeEngine:
             o.limit_price = price
             t.track_order(o)
             orders.append(o)
+        t.ladder_size = len(orders)
         await self._persist_intent(t, *orders)
         started_ns = time.monotonic_ns()
 
@@ -2138,11 +2187,11 @@ class MarketSnipeEngine:
             self._queue("orders", t, o.payload(), o.request.client_order_id)
         held = [o for o in orders if o.state is not None]
         if held:
-            t.misses = 0
             self.chaser.accepted(t, held, price, refused=len(refusals))
         elif any(inventory_exhausted(refusal) for refusal in refusals):
-            t.misses += 1
-            if t.misses == 1:
+            t.misses += time.monotonic() - t.caught_at >= REFILL_SEC
+            if not t.pool_empty:
+                t.pool_empty = True
                 logger.info("Market snipe {} found the pool empty, no room for any order of {} U",
                             t.task_id, "/".join(f"{o.budget:.0f}" for o in orders))
         await self._recover_limits(
@@ -2957,16 +3006,7 @@ class MarketSnipeEngine:
             while t.control == "run":
                 if t.opening_job is not None and t.opening_job.done():
                     await self._finish_opening(t)
-                if t.limit_held and not t.resting:
-                    # Sold or taken back. Free the reservation, and judge the next
-                    # entry by a new account sample with new rates.
-                    t.limit_held, t.stepping_down, t.next_batch = False, False, INITIAL_BATCH
-                    await self._finish_opening(t)
-                    await self._settle_and_release_before_wait(t)
-                    self.chaser.report(t)
-                    discard = getattr(self.risk, "discard_sample", None)
-                    if discard:
-                        discard(t)
+                if t.limit_mode and not t.resting and await self._settle_sales(t):
                     continue
                 remaining = self._unlocked(t)
                 if t.resting and remaining < MIN_LOCK_USDT:
@@ -3010,6 +3050,11 @@ class MarketSnipeEngine:
                     continue
                 except ValueError as exc:
                     if not t.resting:
+                        if self._just_caught(t):
+                            # Refused under the sample from before the catch. A new one decides.
+                            t.caught_at = 0.0
+                            await self._judge_anew(t)
+                            continue
                         raise
                     # No room for more, or too small a rest. That is no reason to
                     # give back the quota already held.
@@ -3120,6 +3165,7 @@ class MarketSnipeEngine:
                     if t.opening_job is None:
                         self._require_full_fill(result)
                     t.limit_mode, t.stepping_down, t.misses = True, False, 0
+                    t.caught_at, t.pool_empty = time.monotonic(), False
                     t.next_batch = max(INITIAL_BATCH, self._unlocked(t))
                     continue
                 self._require_full_fill(result)

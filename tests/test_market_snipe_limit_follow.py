@@ -769,7 +769,8 @@ async def test_first_order_that_does_not_fill_completely_gives_everything_back(t
 
 
 @pytest.mark.asyncio
-async def test_an_empty_pool_is_tried_with_all_sizes_a_few_times_then_with_one(tmp_path):
+async def test_an_empty_pool_is_tried_with_all_sizes_a_few_times_then_with_one(tmp_path, monkeypatch):
+    monkeypatch.setattr("funding_arb.execution.market_snipe.REFILL_SEC", 0)  # See the refill tests.
     gw = Exchange(pool="5", buyers=False)
     engine, t = await start(tmp_path, gw)
     try:

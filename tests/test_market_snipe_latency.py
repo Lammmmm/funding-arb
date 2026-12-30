@@ -492,6 +492,8 @@ async def test_multi_coin_51008_retries_preserve_hot_frames_no_rest_storm(tmp_pa
             self.acc = SimpleNamespace(
                 in_flight_hedge_qty_base=D('0'),
                 confirmed_net_exposure_base=D('0'),
+                gross_maker_filled_base=D('0'),
+                gross_taker_filled_base=D('0'),
             )
             self.gw = SimpleNamespace(
                 get_funding_snapshot=AsyncMock(
@@ -678,6 +680,8 @@ async def test_release_unfilled_and_settled_inflight_resets_ui_reserved_usdt(tmp
         acc=SimpleNamespace(
             in_flight_hedge_qty_base=D('0'),
             confirmed_net_exposure_base=D('0'),
+            gross_maker_filled_base=D('0'),
+            gross_taker_filled_base=D('0'),
         ),
         gw=SimpleNamespace(
             get_funding_snapshot=AsyncMock(
