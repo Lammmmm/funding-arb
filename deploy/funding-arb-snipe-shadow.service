@@ -1,0 +1,18 @@
+[Unit]
+Description=FUNDING-ARB record-only comparison of market-snipe entry gates
+After=network-online.target funding-arb.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/funding-arb
+ExecStart=/root/funding-arb/.venv/bin/python -B -m funding_arb.server.snipe_shadow
+TimeoutStartSec=900
+UMask=0077
+Nice=15
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/root/funding-arb/data/snipe-shadow
+InaccessiblePaths=-/root/funding-arb/.env
+PrivateTmp=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

@@ -1,0 +1,9 @@
+[Unit]
+Description=Hourly record-only market-snipe gate comparison
+
+[Timer]
+OnCalendar=*-*-* *:20:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
