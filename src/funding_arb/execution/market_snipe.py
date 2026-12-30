@@ -391,6 +391,7 @@ class MarketTask:
         # is above `chase_sold`, buyers get until `chase_hold` before the next one.
         self.chase_tried = self.chase_hold = 0.0
         self.chase_sold = ZERO
+        self.gliding = True  # Until the pool runs short, see `limit_chase.GLIDE_SEC`.
         self.chase_stop = ""
         self.protected_at = 0.0
 
@@ -2186,6 +2187,8 @@ class MarketSnipeEngine:
                     refusals.append(result)
             self._queue("orders", t, o.payload(), o.request.client_order_id)
         held = [o for o in orders if o.state is not None]
+        if refusals:
+            t.gliding = False
         if held:
             self.chaser.accepted(t, held, price, refused=len(refusals))
         elif any(inventory_exhausted(refusal) for refusal in refusals):
@@ -2992,7 +2995,7 @@ class MarketSnipeEngine:
             t.depth_retry_until_ns = 0
             t.limit_mode, t.limit_held = False, False
             t.limit_run = t.first_order = t.opening_job = None
-            t.misses = 0
+            t.misses, t.gliding = 0, True
             if t.request.limit_follow:
                 t.next_batch = INITIAL_BATCH
             acquire = getattr(self.risk, "acquire_task", None)

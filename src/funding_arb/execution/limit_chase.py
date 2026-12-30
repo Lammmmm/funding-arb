@@ -9,6 +9,11 @@ as all of these orders together, which others often borrow within seconds. A sma
 smaller orders, or cancelling and placing again do not get around that (tried on 2026-12-29).
 So everything starts at the best bid, and when the market falls the lower price is tried
 again and again, to catch the moment the pool is filled up. Trying costs nothing.
+
+The task's own first market order uses up the best bids as well, and those often come back or
+someone buys in between (ZRX on 2026-12-30: 0.35% given away by following at once). So the
+orders start at the bid from before that sale and come down to the present one step by step,
+within a second, as long as the pool has shown no shortage.
 """
 
 import asyncio
@@ -43,6 +48,9 @@ LOWER_EVERY_SEC = 0.4  # Between two tries. The pool is often empty again after 
 # The own sales use up the best bid. Lower again at once and they would push the market down
 # step by step, so buyers get some time first: little after the lock, while there is room.
 AFTER_LOCK_SEC, AFTER_SALE_SEC = 0.7, 10
+# The way down after the first market order, counted from its acceptance. Sales on the way
+# show that someone buys at this price, so the next step waits a little.
+GLIDE_SEC, GLIDE_STEPS, GLIDE_PAUSE_SEC = 1.0, 10, 0.2
 NO_QUOTA = "51502"  # The reply to a lower price when the pool holds too little.
 RATES_EVERY_SEC, POLL_EVERY_SEC = 20, 3
 BOOK_GAP_SEC, BELOW_FLOOR_SEC, CANCEL_SEC = 10, 3, 10
@@ -97,15 +105,31 @@ class LimitChaser:
         return lowest
 
     def entry_price(self, t, spot, perp):
-        """The best bid, unless the minimum basis needs more."""
-        return max(spot.best_bid.price, self.lowest_price(t, spot, perp))
+        """The best bid, unless the minimum basis needs more or the own sale just lowered it."""
+        return max(self._wanted(t, spot.best_bid.price), self.lowest_price(t, spot, perp))
+
+    @staticmethod
+    def _glide_step(t):
+        """Steps taken since the first market order, or None when the best bid is the price."""
+        if not t.gliding or t.first_order is None:
+            return None
+        step = int((time.monotonic() - t.first_accepted) / GLIDE_SEC * GLIDE_STEPS)
+        return step if step < GLIDE_STEPS else None
+
+    def _wanted(self, t, bid):
+        step = self._glide_step(t)
+        if step is None or (start := t.first_order.reference_price) <= bid:
+            return bid
+        return round_price_to_tick(
+            start - (start - bid) * step / GLIDE_STEPS, t.spot_meta.tick_size, OrderSide.SELL)
 
     def accepted(self, t, orders, price, refused=0):
         """The exchange holds the quota of these orders from now on."""
         # There was room a moment ago. Follow the bid once more before it is gone.
         t.chase_sold = t.acc.gross_maker_filled_base - sum(
             (o.state.filled_qty_base for o in orders), ZERO)
-        t.chase_hold, t.chase_tried = time.monotonic() + AFTER_LOCK_SEC, 0.0
+        pause = AFTER_LOCK_SEC if self._glide_step(t) is None else GLIDE_PAUSE_SEC
+        t.chase_hold, t.chase_tried = time.monotonic() + pause, 0.0
         t.caught_at, t.misses, t.pool_empty = time.monotonic(), 0, False
         if t.limit_run is None:
             t.limit_run = LimitRun(int(orders[0].request.client_order_id[21:], 16))
@@ -192,7 +216,7 @@ class LimitChaser:
             # The approval was sized at the lock price.
             if floor > min(o.request.price for o in orders) * MAX_RISE:
                 return await self.cancel(t, "底线价比锁定时高出 5%，按最新价格重新核算")
-            price = max(spot.best_bid.price, floor)
+            price = max(self._wanted(t, spot.best_bid.price), floor)
             if (low := [o for o in orders if o.limit_price < floor]) and (
                     now - raised >= REACTION_SEC):
                 raised = now
@@ -207,19 +231,26 @@ class LimitChaser:
                     return await self.cancel(t, "基差变差后没能及时抬价")
             else:
                 below_since = None
+            pause = REACTION_SEC
+            if self._glide_step(t) is not None:  # Until the next step is due.
+                step = GLIDE_SEC / GLIDE_STEPS
+                pause = min(pause, step - (time.monotonic() - t.first_accepted) % step)
             with suppress(TimeoutError):
-                await asyncio.wait_for(t.chase_wake.wait(), REACTION_SEC)
+                await asyncio.wait_for(t.chase_wake.wait(), pause)
             await asyncio.sleep(0.02)
 
-    @staticmethod
-    def _may_lower(t, now):
+    def _may_lower(self, t, now):
+        every = LOWER_EVERY_SEC
+        if self._glide_step(t) is not None:  # A little less, or a late step would skip the next.
+            every = GLIDE_SEC / GLIDE_STEPS * 0.7
         sold = t.acc.gross_maker_filled_base > t.chase_sold
-        return now - t.chase_tried >= LOWER_EVERY_SEC and (not sold or now >= t.chase_hold)
+        return now - t.chase_tried >= every and (not sold or now >= t.chase_hold)
 
     async def _amend(self, t, orders, price):
         """Move the price only: this keeps the quota, cancelling would give it back."""
         before, sold = min(o.limit_price for o in orders), t.acc.gross_maker_filled_base
         lower = price < max(o.limit_price for o in orders)
+        gliding = self._glide_step(t) is not None
         results = await t.gw.amend_orders([AmendOrderRequest(
             VenueId.OKX, o.request.symbol, o.request.inst_type,
             client_order_id=o.request.client_order_id, new_price=price, side=OrderSide.SELL,
@@ -237,15 +268,18 @@ class LimitChaser:
         run, now = t.limit_run or LimitRun(0), time.monotonic()
         if moved:
             run.moves += 1
-            t.chase_sold, t.chase_hold = sold, now + AFTER_SALE_SEC
+            t.chase_sold = sold
+            t.chase_hold = now + (GLIDE_PAUSE_SEC if gliding else AFTER_SALE_SEC)
             if now - run.logged >= PRICE_LOG_EVERY_SEC:
-                run.logged = now
+                if not gliding:  # Every step on the way down is logged, the last one too.
+                    run.logged = now
                 logger.info(
                     "Market snipe {} price {} -> {} for {} of {} orders, {} {} left",
                     t.task_id, before, price, moved, len(orders),
                     sum(o.unfilled for o in t.resting), t.ccy)
             self.engine._notify(t)
         if refused:
+            t.gliding = False  # Room for a lower price is rare from now on. Use it in full.
             run.refused += lower
             if now - run.refused_logged >= REFUSED_LOG_EVERY_SEC:
                 run.refused_logged = now

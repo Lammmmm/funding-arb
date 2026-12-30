@@ -22,7 +22,11 @@ from funding_arb.core.exceptions import (
 )
 from funding_arb.core.types import AmendOrderRequest, InstrumentMeta, OrderRequest
 from funding_arb.gateways.okx.gateway import OkxExchangeGateway
-from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter, classify_okx_endpoint_bucket
+from funding_arb.gateways.okx.rate_limiter import (
+    OKX_RATE_LIMIT_RULES,
+    OkxRateLimiter,
+    classify_okx_endpoint_bucket,
+)
 
 POOL = "Order failed. platform's loan quota is insufficient."
 META = InstrumentMeta(
@@ -140,6 +144,31 @@ async def test_price_changes_go_out_together_over_the_private_stream():
     gw.ws._private_ws = SimpleNamespace(send=silent)
     lost = await gw.amend_orders([move(0), move(1)])
     assert all(r.outcome_unknown for r in lost) and not sent  # Never sent a second time.
+    await gw.http.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_every_price_change_uses_a_slot(stream):
+    """OKX counts orders here too. Ten steps of 20 orders in a second must not get it refused."""
+    gw, _ = gateway(lambda path, body: (200, {"code": "0", "data": [
+        item(o["clOrdId"]) for o in body]}), META if stream else replace(META, inst_id_code=None))
+    used = []
+
+    async def acquire(bucket, *args, cost=1, **options):
+        used.append((bucket, cost))
+        return 0
+
+    async def amend(rows):
+        return [item(r["clOrdId"]) for r in rows]
+
+    gw.rate_limiter = gw.http.rate_limiter = SimpleNamespace(
+        acquire=acquire, record_success=AsyncMock(), record_rate_limit=AsyncMock())
+    gw.ws._private_authed, gw.ws._private_ws, gw.ws.amend_orders = stream, object(), amend
+    await gw.amend_orders([move(n) for n in range(23)])
+    assert [u for u in used if u[0] == "batch_amend"] == [("batch_amend", 20), ("batch_amend", 3)]
+    rule = OKX_RATE_LIMIT_RULES["batch_amend"]
+    assert 200 <= rule.max_requests <= 300 and rule.window_sec == 2
     await gw.http.close()
 
 

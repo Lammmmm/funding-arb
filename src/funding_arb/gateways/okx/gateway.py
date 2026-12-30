@@ -1988,7 +1988,8 @@ class OkxExchangeGateway(BaseExchangeGateway):
             identity = build_identity_key(
                 auth=True, api_key=self.credentials.api_key, uid=self.http._uid)
             if self.rate_limiter is not None:
-                await self.rate_limiter.acquire("batch_amend", identity, apply_jitter=False)
+                await self.rate_limiter.acquire(
+                    "batch_amend", identity, apply_jitter=False, cost=len(reqs))
             try:
                 data = await self.ws.amend_orders([
                     {**{k: v for k, v in p.items() if k != "instId"}, "instIdCode": meta.inst_id_code}

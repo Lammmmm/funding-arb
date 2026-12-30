@@ -89,8 +89,10 @@ OKX_RATE_LIMIT_RULES: dict[str, RateLimitRule] = {
     # OKX counts the orders of these requests: 300 per 2 s and instrument, apart from single
     # orders, so that taking quota and moving its price never use up the slots of a hedge.
     "batch_place": RateLimitRule(max_requests=BATCH_ORDERS_PER_2_SEC, window_sec=2.0, is_write=True),
-    # Counted by request: a task changes its price a few times per second at most.
-    "batch_amend": RateLimitRule(max_requests=30, window_sec=2.0, is_write=True),
+    # Price changes are counted by order as well, 300 per 2 s, apart from new orders.
+    "batch_amend": RateLimitRule(
+        max_requests=BATCH_ORDERS_PER_2_SEC, window_sec=2.0, is_write=True,
+    ),
     # 1/s per UID and tag. Apart from the orders, or a refusal here would hold back hedges.
     "cancel_all_after": RateLimitRule(max_requests=1, window_sec=1.1, is_write=True),
     "account_write": RateLimitRule(max_requests=5, window_sec=2.0, is_write=True),

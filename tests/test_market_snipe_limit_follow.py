@@ -244,7 +244,8 @@ def fast(request, monkeypatch):
     for name, value in dict(REACTION_SEC=.02, LOWER_EVERY_SEC=.04, AFTER_LOCK_SEC=.1,
                             AFTER_SALE_SEC=.3, POLL_EVERY_SEC=.1, RATES_EVERY_SEC=.1,
                             KEEP_ALIVE_EVERY_SEC=.05, UNPROTECTED_SEC=.6, BOOK_GAP_SEC=.4,
-                            BELOW_FLOOR_SEC=.3, CANCEL_SEC=1).items():
+                            BELOW_FLOOR_SEC=.3, CANCEL_SEC=1,
+                            GLIDE_SEC=1e-6).items():  # See test_market_snipe_glide.py.
         monkeypatch.setattr(limit_chase, name, value)
 
 
@@ -285,7 +286,7 @@ class Pricing:
     def __init__(self, tick="0.00001", basis="-5"):
         self.chaser = LimitChaser(SimpleNamespace(risk=SimpleNamespace()))
         self.t = SimpleNamespace(
-            spot_meta=SimpleNamespace(tick_size=D(tick), symbol="MOVE-USDT"),
+            gliding=False, spot_meta=SimpleNamespace(tick_size=D(tick), symbol="MOVE-USDT"),
             request=SimpleNamespace(min_acceptable_basis_bps=D(basis)))
 
     @staticmethod
