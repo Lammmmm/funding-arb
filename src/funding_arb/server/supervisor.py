@@ -1971,12 +1971,18 @@ class TaskSupervisor:
         opened_spot, opened_perp = acc.net_leg_positions()
         return opened_spot + closed_spot, opened_perp + closed_perp
 
-    def has_active_close_task(self, spot_symbol: str, perp_symbol: str) -> bool:
+    def running_close(
+        self, spot_symbol: str, perp_symbol: str,
+    ) -> tuple[str, Decimal | None] | None:
+        """The close at work on this pair and the premium it waits for, if any."""
         sym_key = _symbol_pair_key(spot_symbol, perp_symbol)
-        return any(
-            m.symbol_key == sym_key and m.config.task.action == ArbAction.CLOSE
-            for m in self._active_tasks.values()
-        )
+        for m in self._active_tasks.values():
+            if m.symbol_key == sym_key and m.config.task.action == ArbAction.CLOSE:
+                return m.task_id, m.config.quoting.close_premium_pct
+        return None
+
+    def has_active_close_task(self, spot_symbol: str, perp_symbol: str) -> bool:
+        return self.running_close(spot_symbol, perp_symbol) is not None
 
     async def get_live_close_capacity(
         self, spot_symbol: str, perp_symbol: str, direction: ArbDirection,

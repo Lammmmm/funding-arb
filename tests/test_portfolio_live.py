@@ -20,6 +20,7 @@ from funding_arb.core.types import (
 from funding_arb.gateways.okx.mapper import parse_okx_balance_details
 from funding_arb.gateways.okx.ws_manager import OkxWsManager
 from funding_arb.server.app import _DashboardWsHub, create_app
+from funding_arb.server.auto_close import AutoCloser
 from funding_arb.server.closed_positions import build_rounds, open_carry
 from funding_arb.server.portfolio import OkxPortfolioService, PortfolioInputs
 from funding_arb.server.portfolio_live import PortfolioLive
@@ -285,6 +286,19 @@ async def test_unbooked_trade_keeps_the_last_earnings_and_asks_for_bills(rig):
     rig.overview.seen["position", "BARD"] = rig.now
     [pair] = rig.live.view().pairs
     assert pair.carry.pending and pair.carry.net_usdt is not None and nudged
+
+
+@pytest.mark.asyncio
+async def test_reverse_positions_carry_their_automatic_close(rig):
+    ledger = SimpleNamespace(synced_ts=READ, nudge=lambda: None, open_positions={
+        "BARD": open_carry(build_rounds("BARD", open_ledger().rows)[-1], VALUES)})
+    unused = dict.fromkeys(("supervisor", "store", "premium_watcher", "market", "portfolio", "push"))
+    rig.live.ledger, rig.live.auto_close = ledger, AutoCloser(ledger=ledger, **unused)
+    await rig.live.refresh()
+    assert rig.live.view().pairs[0].auto_close is None  # switches not read yet: show nothing
+    rig.live.auto_close._switches = {}
+    shown = rig.live.view().pairs[0].auto_close
+    assert (shown.status, shown.limit_pct) == ("off", "0.35") and shown.lost_pct is not None
 
 
 @pytest.mark.asyncio

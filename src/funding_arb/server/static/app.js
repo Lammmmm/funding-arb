@@ -3527,6 +3527,37 @@
     [...now.childNodes].forEach((child, i) => patchNode(child, children[i]));
   }
 
+  // The server judges by percentages of the position; amounts are easier to read.
+  function autoCloseUsd(p, pct) {
+    return pct == null ? "--" : fmtUsdFixed(Number(pct) * Number(p.arb_notional_usdt) / 100, 1);
+  }
+
+  function renderAutoClose(p) {
+    const auto = p.auto_close;
+    if (!auto) return "";
+    const on = auto.status !== "off";
+    const [lost, limit] = [autoCloseUsd(p, auto.lost_pct), autoCloseUsd(p, auto.limit_pct)];
+    const over = Number(auto.lost_pct) >= Number(auto.limit_pct);
+    let tone = over ? "text-warn" : on ? "" : "text-muted";
+    let text = auto.lost_pct == null ? "亏损暂时算不出" : `已亏 ${lost} / ${limit} U`;
+    let tip = auto.lost_pct == null ? "账单还没同步好，或早期账单缺失"
+      : `资金费减利息比最高点少了 ${lost} U（仓位的 ${auto.lost_pct}%）。打开后亏满 ${auto.limit_pct}%（约 ${limit} U）就全部平掉，每次资金费结算后约 5 分钟查一次`;
+    if (auto.status === "stuck") {
+      [tone, text, tip] = ["text-neg", "没平完，请处理", auto.note];
+    } else if (auto.status === "closing" && auto.note) {
+      [tone, text, tip] = ["text-neg", "平仓没做成，重试中", auto.note];
+    } else if (auto.wait_until_ts_ms) {
+      [tone, text, tip] = ["text-warn", `等溢价回升，最晚 ${portfolioTime(auto.wait_until_ts_ms).slice(11, 16)}`,
+        "已亏满上限。溢价正处在 24 小时最低的四分之一，先按 24 小时中位溢价挂单，到点改成普通限价平仓"];
+    } else if (auto.status === "closing") {
+      [tone, text, tip] = ["text-warn", "已亏满，正在平仓", "平仓方式和「限价平仓」一样，不会转成市价"];
+    }
+    return `<div class="pf-auto">
+              <button type="button" class="btn-auto-close" role="switch" aria-checked="${on}">自动平仓</button>
+              <span class="${tone}" title="${escapeHtml(tip)}">${escapeHtml(text)}</span>
+            </div>`;
+  }
+
   function renderPortfolioRow(p, assets) {
     const open = portfolioOpenAll !== portfolioToggled.has(portfolioRowKey(p));
     const dirTag =
@@ -3609,6 +3640,7 @@
               ${reduceOrCleanup}
             </div>
             <div class="premium-close-slot"></div>
+            ${renderAutoClose(p)}
           </div>
         </td>
       </tr>
@@ -3762,6 +3794,32 @@
     };
   }
 
+  function toggleAutoClose(pair) {
+    const { base_ccy: ccy, auto_close: auto } = pair;
+    const enabled = auto.status === "off";
+    if (enabled) {
+      const over = Number(auto.lost_pct) >= Number(auto.limit_pct);
+      const next = portfolioTime(pair.next_funding_ts_ms).slice(11, 16);
+      const now = auto.lost_pct == null ? "" : `\n现在已亏 ${autoCloseUsd(pair, auto.lost_pct)} U` + (over
+        ? `，已经超过上限。下次结算${next ? `（${next}）` : ""}后约 5 分钟再查，如果还是超过，就会开始平仓。` : "。");
+      const ok = window.confirm(
+        `打开 ${ccy} 的自动平仓？\n\n` +
+        `资金费减利息，从最高点算起累计亏满仓位的 ${auto.limit_pct}%（现在约 ${autoCloseUsd(pair, auto.limit_pct)} U），就把整个仓位平掉。每次资金费结算后约 5 分钟查一次。${now}\n\n` +
+        "平仓方式和「限价平仓」一样，不会转成市价。溢价处在 24 小时最低的四分之一时，先按 24 小时中位溢价挂单，最多等 4 小时。" +
+        (premiumTask(pair) || premiumWatch(pair) ? "\n触发时会取代现在的溢价平仓。" : "")
+      );
+      if (!ok) return;
+    } else if (auto.status === "closing" && !window.confirm(
+      `${ccy} 正在自动平仓。关闭后会停止平仓并撤掉挂单，已经平掉的部分不会恢复。确定关闭？`)) return;
+    return async () => {
+      await apiFetch("/api/portfolio/auto-close", {
+        method: "PUT", body: JSON.stringify({ ccy, enabled }),
+      });
+      showToast(`${ccy} 自动平仓已${enabled ? "打开" : "关闭"}`);
+      await Promise.all([loadTasks(), loadPortfolio(true)]);
+    };
+  }
+
   async function rebalancePair(pair, mode) {
     const { spot_symbol: spotSymbol, perp_symbol: perpSymbol, direction } = pair;
     const modeLabel = mode === "add" ? "加仓拉平" : "减仓拉平";
@@ -3856,6 +3914,9 @@
       } else if (btn.matches(".btn-portfolio-market-close")) {
         const send = await closePairAtMarket(pair);
         if (send) await run("市价全平", send);
+      } else if (btn.matches(".btn-auto-close")) {
+        const send = toggleAutoClose(pair);
+        if (send) await run("自动平仓设置", send);
       } else if (btn.matches(".btn-portfolio-rebalance")) {
         const mode = btn.dataset.mode;
         await run(mode === "add" ? "加仓拉平" : "减仓拉平", () => rebalancePair(pair, mode));

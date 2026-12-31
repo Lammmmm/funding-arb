@@ -461,6 +461,33 @@ body {
   background: rgba(56, 189, 248, 0.12);
 }
 
+.pf-auto { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 11.5px; }
+.pf-auto > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.btn-auto-close {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 0;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  cursor: pointer;
+}
+.btn-auto-close::before {
+  content: "";
+  width: 26px;
+  height: 14px;
+  border-radius: 7px;
+  background: radial-gradient(circle at 7px 7px, var(--text-muted) 4.5px, transparent 5px) rgba(148, 163, 184, 0.22);
+}
+.btn-auto-close[aria-checked="true"] { color: var(--text); }
+.btn-auto-close[aria-checked="true"]::before {
+  background: radial-gradient(circle at 19px 7px, #fff 4.5px, transparent 5px) var(--accent-strong);
+}
+.btn-auto-close:disabled { opacity: .5; cursor: wait; }
+
 .premium-close-slot { grid-area: 1 / 2 / 3 / 3; display: grid; }
 .premium-close-slot > .btn {
   background: none;
@@ -524,6 +551,7 @@ body {
   .portfolio-actions { grid-template-columns: minmax(0, 1fr); max-width: 420px; }
   .pf-act-exit .btn { height: 34px; }
   .pf-act-tools .btn, .premium-close-slot > .btn, .portfolio-actions .pc-state .btn { height: 30px; }
+  .btn-auto-close { min-height: 30px; }
 }
 #premium-close { color: var(--text); background: none; border: none; padding: 0; border-radius: 12px; }
 #premium-close::backdrop { background: rgba(2, 7, 16, .76); }

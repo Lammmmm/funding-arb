@@ -784,8 +784,26 @@ class PairCarryResponse(BaseModel):
     pending: bool = False
 
 
+class AutoCloseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ccy: str = Field(pattern=r"^[A-Z0-9]{1,24}$")
+    enabled: bool
+
+
+class AutoCloseResponse(BaseModel):
+    """The automatic close of one coin, and how close it is to acting."""
+
+    status: Literal["off", "armed", "closing", "stuck"]
+    lost_pct: str | None = None  # None: the bills cannot tell
+    limit_pct: str
+    wait_until_ts_ms: int | None = None  # waiting for a better premium until then
+    note: str = ""
+
+
 class PortfolioPairResponse(MarginTierFields):
     carry: PairCarryResponse | None = None
+    auto_close: AutoCloseResponse | None = None
     maintenance_pct: str | None = None
     loan_mm_pct: str | None = None
     swap_mm_pct: str | None = None

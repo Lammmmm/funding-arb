@@ -31,6 +31,7 @@ OVERLAP_MS, DEEP_OVERLAP_MS = 5 * 60_000, 2 * 3_600_000
 DEEP_EVERY_MS = 30 * 60_000
 MAX_PAGES = 2000
 BILLS_FRESH_MS = 5 * 60_000
+HOUR_MS = 3_600_000
 
 TRANSFER, TRADE, LIQUIDATION, INTEREST, FUNDING, ADL = "1", "2", "5", "7", "8", "9"
 AUTO_EARN = "381"
@@ -207,6 +208,66 @@ def build_rounds(coin: str, rows: list[dict[str, Any]]) -> list[Round]:
 
 
 @dataclass(frozen=True, slots=True)
+class CarryLoss:
+    """How far funding less interest has fallen from its best point, in percent of the position.
+
+    Every bill counts as a share of the position it was charged on, so adding or reducing
+    does not move the figure. The best point starts at zero when the position is opened and
+    is taken by the hour, because funding is booked before the interest of the same hour.
+    """
+
+    since_ts: int  # when the perpetual leg was last opened from nothing
+    pct: Decimal
+    settled_ts: int | None  # last settlement with both its funding and its interest booked
+    settled_pct: Decimal  # the same figure as of that settlement
+    borrow_apr_pct: Decimal | None
+
+
+def carry_loss(position: Round, contract_values: dict[str, Decimal]) -> CarryLoss | None:
+    """None when a contract value is unknown: a wrong size must not look like a loss."""
+    total = best = settled = contracts = _ZERO
+    since, settled_ts, apr = position.opened_ts, None, None
+    held = owed = position.coin_start
+    hour = funded = charged = 0
+    for bill in position.bills:
+        now = bill.ts // HOUR_MS * HOUR_MS
+        if now != hour:
+            hour, owed = now, held  # interest is charged on what was owed on the hour
+            best = max(best, total)  # funding still without its interest is no best point
+        if not bill.is_cash:
+            held = _dec(bill.raw.get("bal"))
+        if bill.contracts:
+            if not contracts:
+                total = best = settled = _ZERO
+                since, settled_ts = bill.ts, None
+            contracts += bill.contracts
+        kind = bill.raw["type"]
+        if kind == FUNDING:
+            value = contract_values.get(str(bill.raw.get("instId") or ""))
+            if value is None:
+                return None
+            size = abs(_dec(bill.raw.get("sz"))) * value * bill.price
+            if not size:
+                continue
+            total += bill.usdt / size * 100
+            funded = now
+        elif kind == INTEREST:
+            # Dust means the loan was taken after the hour; then only the balance now is known.
+            base = next((abs(x) for x in (owed, held) if abs(x) * bill.price >= DUST_USDT), None)
+            if base is None:
+                continue
+            rate = abs(bill.amount) / base * 100
+            total -= rate
+            charged, apr = now, rate * 8760
+        else:
+            continue
+        # Interest of the same hour follows the funding by about a minute and a half.
+        if funded == now and charged != now - HOUR_MS:
+            settled_ts, settled = now, max(best, total) - total
+    return CarryLoss(since, max(best, total) - total, settled_ts, settled, apr)
+
+
+@dataclass(frozen=True, slots=True)
 class OpenCarry:
     """What a position still open has booked so far; only the price is missing.
 
@@ -224,6 +285,7 @@ class OpenCarry:
     contracts: Decimal
     perp_base: Decimal | None
     avg_price: Decimal
+    loss: CarryLoss | None = None
 
     def value(self, price: Decimal) -> dict[str, Decimal] | None:
         if self.perp_base is None or price <= _ZERO:
@@ -266,7 +328,7 @@ def open_carry(position: Round, contract_values: dict[str, Decimal]) -> OpenCarr
         interest_base=interest, fees=fees, cash=cash,
         held_base=position.coin_end - position.coin_start - moved, contracts=contracts,
         perp_base=_ZERO if not contracts else contracts * value if value is not None else None,
-        avg_price=average,
+        avg_price=average, loss=carry_loss(position, contract_values),
     )
 
 

@@ -71,12 +71,14 @@ class PortfolioLive:
         read: Callable[[bool], Awaitable[PortfolioSummaryResponse]],
         *,
         ledger: Any = None,
+        auto_close: Any = None,
         watched: Callable[[], bool] = lambda: True,
         clock: Callable[[], int] = now_ms,
     ) -> None:
         self.portfolio = portfolio
         self.overview = overview
         self.ledger = ledger
+        self.auto_close = auto_close
         self._read = read
         self._watched = watched
         self._clock = clock
@@ -311,6 +313,7 @@ class PortfolioLive:
             elif before is not None:
                 pair.combined_apr_pct = before.combined_apr_pct
             pair.carry = self._carry(pair)
+            pair.auto_close = self.auto_close.state(pair) if self.auto_close is not None else None
         for name in _SUMMARY_FIELDS:
             setattr(summary, name, getattr(base, name))
         return summary

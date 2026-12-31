@@ -97,6 +97,7 @@ from funding_arb.server.portfolio import OkxPortfolioService, VenuePortfolioServ
 from funding_arb.server.portfolio_live import STALE_MS, PortfolioLive
 from funding_arb.server.premium_watch import PremiumCloseWatcher
 from funding_arb.server.risk_monitor import AccountRiskMonitor
+from funding_arb.server.auto_close import AutoCloser
 from funding_arb.server.closed_positions import ClosedPositionService
 from funding_arb.server.daily_brief import build_daily_brief, run_daily_brief
 from funding_arb.server.funding_push import run_funding_push
@@ -106,6 +107,7 @@ from funding_arb.server.reporting import collect_daily_report
 from funding_arb.server.scan_margin import PlanLimits
 from funding_arb.server.schemas import (
     AccountCapitalMonitorResponse,
+    AutoCloseRequest,
     CleanupRequest,
     CloseDraftResponse,
     EmergencyCloseAllRequest,
@@ -907,6 +909,19 @@ def create_app(
         )
         okx_runtime.portfolio.ledger = closed_positions
 
+    auto_closer: AutoCloser | None = None
+    if closed_positions is not None:
+        auto_closer = AutoCloser(
+            supervisor=okx_runtime.supervisor,
+            store=okx_runtime.store,
+            ledger=closed_positions,
+            premium_watcher=okx_runtime.premium_watcher,
+            market=okx_runtime.portfolio._get_market_gateway,
+            portfolio=lambda: okx_runtime.live.fresh_view() if okx_runtime.live else None,
+            push=effective_notifier,
+            blocked=lambda: okx_runtime.emergency_closing,
+        )
+
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
         monitors = []
@@ -941,7 +956,8 @@ def create_app(
                 rt.overview_stream.start()
                 rt.live = PortfolioLive(
                     rt.portfolio, rt.overview_stream, partial(read_dashboard, rt),
-                    ledger=closed_positions, watched=lambda hub=rt.ws_hub: hub.watched,
+                    ledger=closed_positions, auto_close=auto_closer,
+                    watched=lambda hub=rt.ws_hub: hub.watched,
                 )
                 rt.ws_hub.set_portfolio_provider(rt.live.frame)
                 monitors.append(asyncio.create_task(rt.live.run(), name="portfolio-live"))
@@ -973,6 +989,7 @@ def create_app(
             ), name="daily-brief"))
         if closed_positions is not None and okx_runtime.portfolio._has_credentials():
             monitors.append(asyncio.create_task(closed_positions.run(), name="closed-positions"))
+            monitors.append(asyncio.create_task(auto_closer.run(), name="auto-close"))
             if effective_notifier.configured:
                 async def _last_funding() -> int | None:
                     saved = await okx_runtime.store.load_global_risk_config(
@@ -2500,6 +2517,16 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ConfigValidationError, PreTradeCheckError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/portfolio/auto-close", dependencies=[Depends(require_auth)])
+    async def set_auto_close(payload: AutoCloseRequest) -> dict[str, Any]:
+        if auto_closer is None:
+            raise HTTPException(status_code=404, detail="自动平仓仅支持 OKX 实盘账户")
+        try:
+            await auto_closer.switch(payload.ccy, payload.enabled)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return payload.model_dump()
 
     cleanup_previews: dict[str, tuple[str, float, CleanupPlan]] = {}
 
