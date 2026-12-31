@@ -83,7 +83,7 @@ from funding_arb.gateways.okx.mapper import (
     parse_okx_ticker,
     parse_okx_trade_fee_rates,
 )
-from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter, build_identity_key
+from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
 from funding_arb.gateways.okx.ws_manager import OkxWsManager
 
 
@@ -1937,9 +1937,7 @@ class OkxExchangeGateway(BaseExchangeGateway):
         if self.ws.is_private_connected and meta.inst_id_code is not None:
             ws_payload = {k: v for k, v in payload.items() if k != "instId"}
             ws_payload["instIdCode"] = meta.inst_id_code
-            identity = build_identity_key(
-                auth=True, api_key=self.credentials.api_key, uid=self.http._uid,
-            )
+            identity = self.http.quota_identity("trade_write", req.symbol)
             if self.rate_limiter is not None:
                 await self.rate_limiter.acquire("trade_write", identity, apply_jitter=False)
             try:
@@ -1986,8 +1984,7 @@ class OkxExchangeGateway(BaseExchangeGateway):
         ]
         data = None
         if self.ws.is_private_connected and meta.inst_id_code is not None:
-            identity = build_identity_key(
-                auth=True, api_key=self.credentials.api_key, uid=self.http._uid)
+            identity = self.http.quota_identity("batch_amend")
             if self.rate_limiter is not None:
                 await self.rate_limiter.acquire(
                     "batch_amend", identity, apply_jitter=False, cost=len(reqs))

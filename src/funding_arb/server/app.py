@@ -909,6 +909,12 @@ def create_app(
         )
         okx_runtime.portfolio.ledger = closed_positions
 
+    def _borrowing(coin: str) -> bool:
+        """Whether a loop task of this coin is at work, or will go on by itself."""
+        engine = okx_runtime.market_snipe
+        return engine is not None and any(
+            t.ccy == coin and t.keep_running for t in engine.tasks.values())
+
     auto_closer: AutoCloser | None = None
     if closed_positions is not None:
         auto_closer = AutoCloser(
@@ -920,6 +926,7 @@ def create_app(
             portfolio=lambda: okx_runtime.live.fresh_view() if okx_runtime.live else None,
             push=effective_notifier,
             blocked=lambda: okx_runtime.emergency_closing,
+            borrowing=_borrowing,
         )
 
     @asynccontextmanager

@@ -7,6 +7,9 @@ dashboard's 限价平仓 button: passive limit orders that never turn into marke
 
 The premium decides how the orders are placed, never whether to close. In the lowest
 quarter of the last day they first wait for the day's median, WAIT_MS at the longest.
+
+While a loop task is still borrowing the coin nothing is judged or started: a close would
+stop the task and undo what it has just opened. A close by hand still takes precedence.
 """
 
 import asyncio
@@ -78,6 +81,7 @@ class AutoCloser:
         portfolio: Callable[[], Any | None],
         push: Any,
         blocked: Callable[[], bool] = lambda: False,
+        borrowing: Callable[[str], bool] = lambda coin: False,
         clock: Callable[[], int] = now_ms,
     ) -> None:
         self._supervisor = supervisor
@@ -88,6 +92,7 @@ class AutoCloser:
         self._portfolio = portfolio
         self._push = push
         self._blocked = blocked
+        self._borrowing = borrowing
         self._clock = clock
         self._switches: dict[str, Switch] | None = None
         self._locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -134,6 +139,8 @@ class AutoCloser:
             lost_pct=quantize_str(loss.pct, 2) if loss else None,
             limit_pct=str(LIMIT_PCT),
             wait_until_ts_ms=current.wait_until_ts if current and self._waiting(current) else None,
+            borrowing=(current is not None and self._borrowing(coin)
+                       and self._supervisor.running_close(*_symbols(coin)) is None),
             note=current.note if current else "",
         )
 
@@ -229,6 +236,7 @@ class AutoCloser:
             or loss.settled_ts is None
             or loss.settled_ts <= s.checked_ts
             or self._clock() < loss.settled_ts + CHECK_DELAY_MS
+            or self._borrowing(coin)  # Not checked yet: it is judged once the task has stopped.
         ):
             return False
         s.checked_ts = loss.settled_ts
@@ -281,7 +289,8 @@ class AutoCloser:
             if await self._gone(coin, s):
                 await self._off(coin, "仓位已平")
                 return
-            await self._start(coin, s)
+            if not self._borrowing(coin):
+                await self._start(coin, s)
             return
         task_id, premium = running
         if s.task_id is None:

@@ -19,6 +19,7 @@ from contextlib import suppress
 from dataclasses import replace
 from decimal import ROUND_CEILING, Decimal
 import json
+import time
 from typing import Any
 import uuid
 
@@ -109,6 +110,9 @@ from funding_arb.strategy.quoter import (
     compute_effective_basis_bps,
     premium_book_ready,
 )
+
+# A hedge normally takes some milliseconds. After this long, entries of other coins wait.
+HEDGE_LATE_SEC = 2.0
 
 
 def classify_startup_error(exc: Exception) -> tuple[str, str]:
@@ -278,10 +282,14 @@ class ArbitrageExecutionEngine:
         self._unknown_verify_attempts = 0
         self._next_risk_recovery_ts_ms = 0
         self._last_periodic_check_ts_ms = 0
+        self._account_read_job: asyncio.Task[tuple[Any, Any, Any, int]] | None = None
         self._last_stale_check_ts_ms = 0
         self._paused_for_unknown_orders = False
         self._paused_for_ws_disconnect = False
         self._ws_reconnected_needs_reconcile = False
+        self._restoring = False  # Its orders from before a restart are not looked up yet.
+        # What was unhedged at the last look of another coin's entry, and since when.
+        self._unhedged_seen: tuple[tuple[bool, Decimal], float] | None = None
         self.hedge_tracker = hedge_tracker or HedgeLatencyTracker(timeout_ms=hedge_timeout_ms)
         self.hedge_timeout_ms = hedge_timeout_ms
         self._pre_order_risk_gate = pre_order_risk_gate
@@ -517,7 +525,7 @@ class ArbitrageExecutionEngine:
             task_record is not None
             and task_record.state not in {TaskState.IDLE, TaskState.PRE_CHECKING}
         )
-        has_history = has_baseline or traded_before
+        self._restoring = has_history = has_baseline or traded_before
 
         await self._transition_to(TaskState.PRE_CHECKING, "start_pre_check")
         pre_trade_block_reason: str | None = None
@@ -623,6 +631,7 @@ class ArbitrageExecutionEngine:
                 await self.gateway.subscribe_market_data(instruments)
                 await self.gateway.subscribe_private_streams(instruments)
                 await self._reconcile_on_resume()
+                self._restoring = False
 
                 remaining_base = self._remaining_maker_base_qty(ref_price)
                 target_reached = self._is_maker_target_reached()
@@ -796,9 +805,11 @@ class ArbitrageExecutionEngine:
             await self._run_shielded(self._shutdown_gracefully_core(reason="cancelled"))
             raise
         finally:
-            confirmation_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await confirmation_task
+            for helper in (confirmation_task, self._account_read_job):
+                if helper is not None:
+                    helper.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await helper
             for cancel_job in (self._hard_cap_cancel_job, self._admission_cancel_job):
                 if cancel_job is not None:
                     with suppress(Exception):
@@ -1448,40 +1459,49 @@ class ArbitrageExecutionEngine:
         return total
 
     def blocks_concurrent_entry(self) -> bool:
-        """Only a stable passive close may share the account with new entries."""
-        if (
-            self.fsm.state not in (TaskState.RUNNING, TaskState.PAUSED_BASIS)
-            or self._force_market_mode or self._stopping or self._ws_reconnected_needs_reconcile
-            or self._hedge_lock.locked() or self._maker_cancel_pending
-            or self.accumulator.in_flight_order_ids()
-            or self._taker_meta is None
-        ):
-            return True
-        maker = self._active_maker_order
-        if maker and maker.status not in (OrderStatus.OPEN, OrderStatus.PARTIALLY_FILLED):
-            return True
-        if maker and maker.client_order_id not in self._owned_orders:
-            return True
-        for cid, rec in self._owned_orders.items():
-            if rec.submission_unknown:
-                return True
-            if rec.order.status.is_terminal:
-                continue
-            if (not maker or cid != maker.client_order_id or rec.purpose != OrderPurpose.MAKER
-                    or rec.order.status not in (OrderStatus.OPEN, OrderStatus.PARTIALLY_FILLED)):
-                return True
+        """Whether entries of other coins must wait for this close.
+
+        Quotes, fills, hedges and the final sweep are ordinary: they only reduce what the
+        account owes and holds. An entry waits while it is unclear what this close has done,
+        while too much is unhedged, and while a hedge is late.
+        """
+        late = self._hedge_is_late()  # Asked every time, because it counts from the first look.
+        return (
+            late
+            or self.fsm.state == TaskState.PAUSED_RISK
+            or self._restoring or self._ws_reconnected_needs_reconcile
+            or self._has_unknown_orders()
+            or self._is_hard_exposure_cap_touched(self._get_ref_price())  # Or it is unwinding.
+        )
+
+    def _hedge_is_late(self) -> bool:
+        """Whether an amount due for a hedge has not become smaller for HEDGE_LATE_SEC."""
         ref = self._get_ref_price()
-        if self._is_hard_exposure_cap_touched(ref):
-            return True
-        delta = abs(self.accumulator.confirmed_net_exposure_base)
-        if not delta:
+        unhedged = abs(self.accumulator.confirmed_net_exposure_base)
+        # Less than one contract can never be hedged.
+        if not unhedged or self._taker_meta is None or not base_qty_to_exchange_size(
+            unhedged, self._taker_meta, strict_min_check=False, ref_price=ref,
+        )[1]:
+            self._unhedged_seen = None
             return False
-        if not ref or ref <= 0:
-            return True
-        # A residual smaller than one executable hedge must not deadlock entry.
-        return bool(base_qty_to_exchange_size(
-            delta, self._taker_meta, strict_min_check=False, ref_price=ref,
-        )[1])
+        # A small amount may wait for more fills, as long as the hedge settings allow.
+        due = (
+            not ref or unhedged * ref >= self.config.hedging.hedge_threshold_usdt
+            or self._force_market_mode
+            or self.fsm.state not in (TaskState.RUNNING, TaskState.HEDGING, TaskState.PAUSED_BASIS)
+        )
+        stage, now = (due, self.accumulator.gross_taker_filled_base), time.monotonic()
+        if self._unhedged_seen is None or self._unhedged_seen[0] != stage:
+            self._unhedged_seen = stage, now
+        allowed = HEDGE_LATE_SEC + (0 if due else self.config.hedging.max_unhedged_sec)
+        return now - self._unhedged_seen[1] > allowed
+
+    def resting_maker_usdt(self) -> Decimal:
+        """Value of the open part of the passive order."""
+        maker = self._active_maker_order
+        if maker is None or maker.status.is_terminal or not maker.price:
+            return Decimal("0")
+        return maker.remaining_qty_base * maker.price
 
     def _has_unknown_orders(self) -> bool:
         return bool(self._unknown_order_cids()) or self.accumulator.has_unknown_in_flight()
@@ -3945,29 +3965,65 @@ class ArbitrageExecutionEngine:
             )
 
     async def _run_periodic_checks_if_due(self) -> bool:
-        """Periodically reconcile positions via REST and check unified account margin ratio."""
+        """Periodically reconcile positions via REST and check unified account margin ratio.
+
+        Both are read in the background, because a hedge must not wait for a slow reply. They
+        are judged here, between two steps, when no order is on its way that a query may miss.
+        """
         now_ts = self._clock_ms()
         interval_ms = int(self.config.system.reconcile_interval_sec * 1000)
-        if now_ts - self._last_periodic_check_ts_ms < interval_ms:
+        job = self._account_read_job
+        if job is None:
+            if now_ts - self._last_periodic_check_ts_ms >= interval_ms:
+                self._last_periodic_check_ts_ms = now_ts
+                self._account_read_job = asyncio.create_task(
+                    self._read_account(), name=f"account-read-{self.config.task.task_id}")
+                self._account_read_job.add_done_callback(lambda _: self._wake_event.set())
             return False
-        self._last_periodic_check_ts_ms = now_ts
+        if not job.done():
+            return False
+        self._account_read_job = None
+        totals, positions, health, read_ts = job.result()
+        if now_ts - read_ts > max(interval_ms, 2000):
+            return False  # From before a pause, for example. The next one is due by now.
 
         try:
-            await self.reconciler.reconcile_once(now_ts_ms=now_ts)
+            if isinstance(positions, BaseException):
+                raise positions
+            if totals is not None and totals == self._fill_totals():
+                await self.reconciler.reconcile_once(now_ts_ms=now_ts, positions=positions)
         except Exception as exc:
             logger.warning(f"Periodic reconcile_once error for {self.config.task.task_id}: {exc}")
 
-        try:
-            health = await self.gateway.get_account_health()
-        except GatewayError as exc:
-            await self._handle_api_error(exc)
+        if isinstance(health, GatewayError):
+            await self._handle_api_error(health)
             return True
+        if isinstance(health, BaseException):
+            raise health
 
         self.risk_guard.record_api_success()
         verdict = self.risk_guard.check_account_health(health)
         if not verdict.passed and verdict.should_halt:
             await self._handle_emergency(verdict.reason)
         return True
+
+    def _fill_totals(self) -> tuple[Decimal, Decimal, Decimal]:
+        acc = self.accumulator
+        return (acc.gross_maker_filled_base, acc.gross_taker_filled_base,
+                acc.confirmed_net_exposure_base)
+
+    async def _read_account(self) -> tuple[Any, Any, Any, int]:
+        """Positions with the fills recorded before, account health, and when they were read.
+
+        Each may be the error instead. While a hedge is under way, positions prove nothing.
+        """
+        totals = None if self.accumulator.in_flight_hedge_qty_base > 0 else self._fill_totals()
+        positions, health = await asyncio.gather(
+            self.reconciler.read_positions() if totals is not None else asyncio.sleep(0),
+            self.gateway.get_account_health(),
+            return_exceptions=True,
+        )
+        return totals, positions, health, self._clock_ms()
 
     async def _handle_emergency(self, reason: str, *, holds_quote_lock: bool = False) -> None:
         if self._emergency_triggered or self.fsm.is_terminal:

@@ -85,6 +85,8 @@ OKX_RATE_LIMIT_RULES: dict[str, RateLimitRule] = {
     "orderbook_read": RateLimitRule(
         max_requests=20, window_sec=2.0, is_write=False, priority_extra=8,
     ),
+    # 60/2s per UID and instrument, each for new orders, cancels and price changes. All
+    # three share one window per instrument here (`OkxHttpClient.quota_identity`).
     "trade_write": RateLimitRule(max_requests=60, window_sec=2.0, is_write=True),
     # OKX counts the orders of these requests: 300 per 2 s and instrument, apart from single
     # orders, so that taking quota and moving its price never use up the slots of a hedge.
@@ -203,6 +205,7 @@ class OkxRateLimiter:
         self._windows: dict[tuple[str, str], deque[float]] = {}
         self._cooldown_until: dict[tuple[str, str], float] = {}
         self._rate_limit_strikes: dict[tuple[str, str], int] = {}
+        self._uid_by_key: dict[str, str] = {}
         self._total_requests: int = 0
         self._total_throttled: int = 0
         self._total_rate_limit_hits: int = 0
@@ -211,6 +214,13 @@ class OkxRateLimiter:
         cleaned = tuple(max(0.5, float(x)) for x in ladder_sec)
         if cleaned:
             self._backoff_ladder = cleaned
+
+    def learn_uid(self, api_key: str, uid: str) -> None:
+        """OKX counts every connection of an account together, but not each asks for the UID."""
+        self._uid_by_key[build_identity_key(auth=True, api_key=api_key)] = uid
+
+    def uid_of(self, api_key: str) -> str:
+        return self._uid_by_key.get(build_identity_key(auth=True, api_key=api_key), "")
 
     def _rule_for(self, bucket: str) -> RateLimitRule:
         return self._rules.get(bucket, self._rules["public_market"])

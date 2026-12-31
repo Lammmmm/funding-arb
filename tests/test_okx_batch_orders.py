@@ -152,23 +152,29 @@ async def test_price_changes_go_out_together_over_the_private_stream():
 async def test_every_price_change_uses_a_slot(stream):
     """OKX counts orders here too. Ten steps of 20 orders in a second must not get it refused."""
     gw, _ = gateway(lambda path, body: (200, {"code": "0", "data": [
-        item(o["clOrdId"]) for o in body]}), META if stream else replace(META, inst_id_code=None))
-    used = []
+        item(o["clOrdId"]) for o in (body if isinstance(body, list) else [body])]}),
+        META if stream else replace(META, inst_id_code=None))
+    used, single = [], []
 
-    async def acquire(bucket, *args, cost=1, **options):
+    async def acquire(bucket, identity, *, cost=1, **options):
         used.append((bucket, cost))
+        single.append((bucket, identity.partition("|")[2]))
         return 0
 
     async def amend(rows):
         return [item(r["clOrdId"]) for r in rows]
 
     gw.rate_limiter = gw.http.rate_limiter = SimpleNamespace(
-        acquire=acquire, record_success=AsyncMock(), record_rate_limit=AsyncMock())
+        acquire=acquire, record_success=AsyncMock(), record_rate_limit=AsyncMock(),
+        uid_of=lambda api_key: "")
     gw.ws._private_authed, gw.ws._private_ws, gw.ws.amend_orders = stream, object(), amend
     await gw.amend_orders([move(n) for n in range(23)])
     assert [u for u in used if u[0] == "batch_amend"] == [("batch_amend", 20), ("batch_amend", 3)]
     rule = OKX_RATE_LIMIT_RULES["batch_amend"]
     assert 200 <= rule.max_requests <= 300 and rule.window_sec == 2
+    gw.ws.amend_order = lambda row: amend([row])
+    await gw.amend_order(move(0))  # One by one they count for their coin.
+    assert single[-1] == ("trade_write", "MOVE-USDT")
     await gw.http.close()
 
 

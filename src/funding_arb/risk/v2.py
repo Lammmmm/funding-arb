@@ -195,12 +195,11 @@ class Coin:
 
 @dataclass(frozen=True)
 class CloseActivity:
-    """In-process close lifecycle and execution evidence at account sampling."""
+    """What new entries have to know about the closes that are running."""
 
-    generation: int = 0
     symbols: frozenset[str] = frozenset()
-    progress: tuple = ()
-    blocked: bool = False
+    blocked: bool = False  # unclear what one of them has done, or its hedge is late
+    resting_usdt: Decimal = ZERO  # value of their open orders
 
 
 @dataclass(frozen=True)
@@ -233,7 +232,6 @@ class Frame:
     renewal_imr_credit_usd: Decimal = ZERO
     # Market entry cache metadata, independent of the financial projection.
     funding_valid_until_ms: int | None = field(default=None, compare=False)
-    close_activity: CloseActivity = field(default=CloseActivity(), compare=False)
 
 
 def with_inflight_reservations(

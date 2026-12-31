@@ -798,6 +798,7 @@ class AutoCloseResponse(BaseModel):
     lost_pct: str | None = None  # None: the bills cannot tell
     limit_pct: str
     wait_until_ts_ms: int | None = None  # waiting for a better premium until then
+    borrowing: bool = False  # not judged until the loop task of this coin has stopped
     note: str = ""
 
 

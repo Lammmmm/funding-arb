@@ -83,6 +83,62 @@ async def test_a_rejected_catalog_does_not_block_prices_or_funding():
 
 
 @pytest.mark.asyncio
+async def test_every_connection_of_an_account_uses_the_same_quota():
+    """2026-12-31 19:09: a close had its own count beside the borrow tasks, and OKX refused both."""
+    limiter = OkxRateLimiter(jitter_ratio=0)
+    shared, close = client(limiter), client(limiter)
+    path = "/api/v5/account/balance"
+    try:
+        await close.get(path, auth=True)  # Nobody has asked for the account yet.
+        shared.set_uid("42")
+        for http in (shared, close):
+            await http.get(path, auth=True)
+        assert [len(limiter._windows["account_read", k]) for k in ("uid:42", close.quota_identity("")
+                )] == [2, 2]
+        await limiter.record_rate_limit("account_read", shared.quota_identity("account_read"))
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05):
+                await close.get(path, auth=True)
+        other = OkxHttpClient(ExchangeCredentials("other", "s", "p", simulated=False), rate_limiter=limiter)
+        assert other.quota_identity("account_read").startswith("key:")
+        assert close.quota_identity("public_market", auth=False) == "ip"
+    finally:
+        await shared.close()
+        await close.close()
+
+
+@pytest.mark.asyncio
+async def test_orders_of_one_coin_do_not_use_up_the_slots_of_another():
+    """OKX allows 60 per two seconds for every instrument."""
+    limiter = OkxRateLimiter(jitter_ratio=0)
+    http = client(limiter)
+    http.set_uid("42")
+
+    async def send(path, body):
+        async with asyncio.timeout(0.05):
+            await http.post("/api/v5/trade/" + path, body=body)
+
+    try:
+        await http.post("/api/v5/trade/order", body={"instId": "SOL-USDT"})
+        for _ in range(29):
+            await send("amend-order", {"instId": "SOL-USDT"})
+            await send("cancel-batch-orders", [{"instId": "SOL-USDT"}, {"instId": "SOL-USDT"}])
+        await send("cancel-order", {"instId": "SOL-USDT"})
+        with pytest.raises(TimeoutError):
+            await send("order", {"instId": "SOL-USDT"})
+        await send("order", {"instId": "SOL-USDT-SWAP"})
+        # Neither does a refusal.
+        await limiter.record_rate_limit("trade_write", http.quota_identity("trade_write", "SOL-USDT-SWAP"))
+        with pytest.raises(TimeoutError):
+            await send("order", {"instId": "SOL-USDT-SWAP"})
+        await send("order", {"instId": "BTC-USDT-SWAP"})
+        # Batches count by order, for the whole account.
+        assert http.quota_identity("batch_place", "SOL-USDT") == "uid:42"
+    finally:
+        await http.close()
+
+
+@pytest.mark.asyncio
 async def test_background_books_leave_room_for_the_entry_runner():
     limiter = OkxRateLimiter(jitter_ratio=0)
     http = client(limiter)

@@ -133,6 +133,16 @@ class OkxHttpClient:
         """Attach resolved OKX account UID so rate limiting scopes accurately."""
         self._uid = uid.strip()
         self._main_uid = main_uid.strip()
+        if self._uid and self.rate_limiter is not None:
+            self.rate_limiter.learn_uid(self.credentials.api_key, self._uid)
+
+    def quota_identity(self, bucket: str, inst_id: str = "", *, auth: bool = True) -> str:
+        """Whose quota a request uses up. That of single orders counts by instrument, too."""
+        uid = (self._main_uid or self._uid) if bucket == "spot_manual_borrow_repay" else self._uid
+        if not uid and self.rate_limiter is not None:
+            uid = self.rate_limiter.uid_of(self.credentials.api_key)
+        identity = build_identity_key(auth=auth, api_key=self.credentials.api_key, uid=uid)
+        return f"{identity}|{inst_id}" if bucket == "trade_write" and inst_id else identity
 
     async def connect(self) -> None:
         """Initialize the underlying `httpx.AsyncClient` if not already open."""
@@ -286,8 +296,9 @@ class OkxHttpClient:
 
         body_str = json.dumps(body, separators=(",", ":")) if body is not None else ""
         bucket = classify_okx_endpoint_bucket(method, path)
-        uid = (self._main_uid or self._uid) if bucket == "spot_manual_borrow_repay" else self._uid
-        identity_key = build_identity_key(auth=auth, api_key=self.credentials.api_key, uid=uid)
+        order = body[0] if isinstance(body, list) and body else body
+        identity_key = self.quota_identity(
+            bucket, str(order.get("instId") or "") if isinstance(order, dict) else "", auth=auth)
         limiter_started_ns = time.monotonic_ns()
         if self.rate_limiter is not None:
             if bucket in {"batch_place", "batch_amend"} and isinstance(body, list):

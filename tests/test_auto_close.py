@@ -213,7 +213,7 @@ class Rig:
     def __init__(self, client, gateway):
         self.client, self.gateway = client, gateway
         self.sup, self.watcher = client.app.state.supervisor, client.app.state.premium_watcher
-        self.now, self.mono, self.blocked = ON_HOUR - HOUR, 0.0, False
+        self.now, self.mono, self.blocked, self.borrowed = ON_HOUR - HOUR, 0.0, False, set()
         self.market, self.phone = Market(), Phone()
         self.ledger = SimpleNamespace(
             synced_ts=self.now, open_positions={"STRK": carry("0.10", settled=ON_HOUR - 4 * HOUR)})
@@ -221,7 +221,8 @@ class Rig:
             supervisor=self.sup, store=self.sup.state_store, ledger=self.ledger,
             premium_watcher=self.watcher, market=self._market, portfolio=lambda: None,
             push=PushCenter(self.phone, clock=lambda: self.mono),
-            blocked=lambda: self.blocked, clock=lambda: self.now)
+            blocked=lambda: self.blocked, borrowing=lambda coin: coin in self.borrowed,
+            clock=lambda: self.now)
         client.portal.call(self.closer._load)
 
     async def _market(self):
@@ -558,6 +559,60 @@ def test_emergency_close_has_priority(rig):
     rig.blocked = False
     rig.step()
     assert rig.running is not None
+
+
+def test_a_coin_that_is_still_being_borrowed_is_judged_afterwards(rig):
+    pair = SimpleNamespace(base_ccy="STRK", direction="negative")
+    rig.borrowed = {"ME"}
+    assert not rig.on().closer.state(pair).borrowing
+    rig.borrowed.add("STRK")
+    rig.settle()
+    rig.step(HOUR)
+    assert rig.running is None and rig.switch.status == "armed" and rig.closer.state(pair).borrowing
+    rig.borrowed.clear()
+    rig.step()
+    assert rig.running is not None and not rig.phone.messages
+    rig.borrowed.add("STRK")  # It goes on by itself later. The close is not held up any more.
+    rig.step(MIN)
+    assert rig.running is not None and not rig.closer.state(pair).borrowing
+
+
+def test_a_close_waiting_for_another_attempt_does_not_stop_a_new_borrow_task(rig, monkeypatch):
+    started = failed(rig, monkeypatch)
+    rig.on().settle()
+    rig.step(MIN)  # broke off: goes on in five minutes
+    rig.borrowed.add("STRK")
+    for _ in range(40):
+        rig.step(MIN)
+    assert len(started) == 1 and rig.switch.status == "closing" and not rig.phone.messages
+    rig.borrowed.clear()
+    rig.step()
+    assert len(started) == 2
+
+
+def test_which_borrow_tasks_count(tmp_path, monkeypatch):
+    """Paused by hand it no longer matters. Interrupted, it goes on by itself."""
+    from funding_arb.execution.market_snipe import MarketSnipeRequest, MarketTask
+    closers = []
+    monkeypatch.setattr("funding_arb.server.app.AutoCloser",
+                        lambda **options: closers.append(options) or SimpleNamespace())
+    app = create_app(
+        venues=[VenueId.OKX], server_envs={VenueId.OKX: Environment.LIVE}, dashboard_token="tok",
+        credentials_provider=lambda: ExchangeCredentials("", "", "", simulated=False),
+        db_path=tmp_path / "live.sqlite")
+    task = MarketTask(MarketSnipeRequest(ccy="STRK", target_notional_usdt=D(500)))
+    app.state.runtimes[VenueId.OKX].market_snipe.tasks[task.task_id] = task
+    borrowing = closers[0]["borrowing"]
+    seen = {}
+    for control, status, goes_on in (
+        ("run", "waiting_inventory", True), ("pause", "paused", True), ("pause", "paused", False),
+        ("pause", "draft", False), ("run", "completed", False), ("stop", "stopped", False),
+    ):
+        task.control, task.status, task.keep_running = control, status, goes_on
+        seen[status, goes_on] = borrowing("STRK")
+    assert [k for k, v in seen.items() if v] == [("waiting_inventory", True), ("paused", True)]
+    task.control = "run"
+    assert not borrowing("ME")
 
 
 # --- trouble ------------------------------------------------------------------------------

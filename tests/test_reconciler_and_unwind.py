@@ -3,6 +3,8 @@
 import asyncio
 from decimal import Decimal
 
+import pytest
+
 from funding_arb.config.loader import ExchangeCredentials
 from funding_arb.config.schema import (
     AppConfig,
@@ -32,6 +34,7 @@ from funding_arb.core.types import (
     AccountHealth,
     AmendOrderRequest,
     BorrowRateSnapshot,
+    FillEvent,
     FundingSnapshot,
     InstrumentMeta,
     LegSpec,
@@ -632,3 +635,137 @@ def test_reconciler_recovers_missed_fill_via_event_bus_and_syncs_notional_and_he
 
     asyncio.run(_run())
 
+
+@pytest.fixture
+def running_close(okx_btc_spot_meta: InstrumentMeta, okx_btc_perp_meta: InstrumentMeta):
+    """An engine that checks the account every 0.6 s of its own clock, and a list of alerts."""
+    gw, notifier, clock = ReconcileMockGateway(okx_btc_spot_meta, okx_btc_perp_meta), RecordingNotifier(), [10**6]
+    gw.spot_pos, gw.perp_pos = Decimal("-1"), Decimal("1")
+    cfg = AppConfig(
+        system=SystemConfig(reconcile_interval_sec=0.6),
+        exchange=ExchangeConfig(venue=VenueId.OKX, margin_mode=MarginMode.CROSS, leverage=3),
+        task=TaskTargetConfig(
+            task_id="slow-reply", symbol_base="BTC", spot_symbol="BTC-USDT",
+            perp_symbol="BTC-USDT-SWAP", direction=ArbDirection.NEGATIVE, action=ArbAction.CLOSE,
+            target_base_qty=Decimal("0.5"), maker_leg=LegType.SPOT,
+        ),
+        quoting=QuotingConfig(single_slice_usdt=Decimal("900"), min_acceptable_basis_bps=Decimal("-50")),
+        hedging=HedgingConfig(hedge_threshold_usdt=Decimal("500"), taker_order_type=TakerOrderMode.MARKET),
+        risk=RiskConfig(hard_max_unhedged_usdt=Decimal("2500"), min_margin_ratio=Decimal("1.50")),
+    )
+    eng = ArbitrageExecutionEngine(
+        cfg, gw, gw.event_bus, notifier=notifier, tick_interval_sec=0.02, clock_ms=lambda: clock[0]
+    )
+    return eng, gw, notifier, clock
+
+
+def test_a_hedge_does_not_wait_for_a_slow_account_reading(running_close) -> None:
+    """The main loop used to wait for the reply, and a fill stayed unhedged for up to 0.9 s."""
+    eng, gw, notifier, clock = running_close
+    queries, get_order = [], gw.get_order
+
+    async def until(condition) -> None:
+        async with asyncio.timeout(1):
+            while not condition():
+                await asyncio.sleep(0.005)
+
+    async def counted(*args, **kwargs) -> OrderState:
+        queries.append(kwargs)
+        return await get_order(*args, **kwargs)
+
+    async def _run() -> None:
+        task = asyncio.create_task(eng.start())
+        await until(lambda: any(r.tag == "arbmaker" for r in gw.placed))
+        maker = next(r for r in gw.placed if r.tag == "arbmaker")
+        reply, asked, health = asyncio.Event(), [], gw.get_account_health
+
+        def slow(name, read):
+            async def reading(*args):
+                asked.append(name)
+                value = await read(*args)  # As of now, although it arrives later.
+                await reply.wait()
+                return value
+            return reading
+
+        gw.get_order = counted  # type: ignore[method-assign]
+        gw.get_account_health = slow("health", health)  # type: ignore[method-assign]
+        gw.get_net_position_base = slow("position", gw.get_net_position_base)  # type: ignore[method-assign]
+        clock[0] += 700
+        await until(lambda: asked)
+
+        await gw.event_bus.publish(FillEvent(
+            "f1", maker.client_order_id, gw.orders[maker.client_order_id].exchange_order_id,
+            VenueId.OKX, maker.symbol, maker.inst_type, LegType.SPOT, LegRole.MAKER, maker.side,
+            Decimal("60000"), Decimal("0.01"), Decimal("0"), "USDT", is_maker=True))
+        await until(lambda: any(r.tag == "arbtaker" for r in gw.placed))
+        assert not reply.is_set()
+
+        # The positions were read before the fill. Comparing them would report a drift.
+        queries.clear()
+        reply.set()
+        await until(lambda: eng._account_read_job is None)
+        await asyncio.sleep(0.05)
+        assert not queries and not [a for a in notifier.alerts if "Drift" in a[0]]
+
+        # A reading that still hangs at the end is given up.
+        reply.clear()
+        asked.clear()
+        clock[0] += 700
+        await until(lambda: "health" in asked)
+        gw.get_net_position_base = type(gw).get_net_position_base.__get__(gw)  # type: ignore[method-assign]
+        gw.get_account_health = health  # type: ignore[method-assign]
+        await eng.stop_gracefully("test_done")
+        await asyncio.wait_for(task, 2)
+        assert not [t for t in asyncio.all_tasks() if t.get_name().startswith("account-read")]
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("age_ms, judged", [(1900, True), (2100, False)])
+def test_an_account_reading_from_before_a_pause_is_not_judged(running_close, age_ms, judged) -> None:
+    eng, gw, _, clock = running_close
+
+    async def _run() -> None:
+        gw.margin_ratio = Decimal("1.20")  # Low enough for an emergency.
+        reading = asyncio.get_running_loop().create_future()
+        reading.set_result((None, None, await gw.get_account_health(), clock[0]))
+        eng._account_read_job, eng._last_periodic_check_ts_ms = reading, clock[0]
+        clock[0] += age_ms
+        assert await eng._run_periodic_checks_if_due() is judged
+        assert eng._emergency_triggered is judged and eng._account_read_job is None
+
+    asyncio.run(_run())
+
+
+def test_positions_are_compared_only_with_the_fills_they_include(running_close) -> None:
+    """Otherwise every fill during a reading would look like a position nobody knows about."""
+    eng, gw, _, clock = running_close
+    compared, acc = [], eng.accumulator
+
+    async def reconcile_once(**kwargs) -> None:
+        compared.append(kwargs["positions"])
+
+    async def check(during=lambda: None) -> int:
+        """How many comparisons one reading leads to."""
+        compared.clear()
+        clock[0] += 700
+        assert not await eng._run_periodic_checks_if_due()
+        await asyncio.sleep(0)  # The reading has begun.
+        during()
+        await asyncio.wait([eng._account_read_job])
+        assert await eng._run_periodic_checks_if_due()
+        return len(compared)
+
+    def fill() -> None:
+        acc._maker_signed_base += Decimal("0.01")
+        acc._gross_maker_filled_base += Decimal("0.01")
+
+    async def _run() -> None:
+        eng.reconciler.reconcile_once = reconcile_once  # type: ignore[method-assign]
+        assert await check() == 1 and compared == [(Decimal("-1"), Decimal("1"))]
+        assert await check(fill) == 0
+        assert await check() == 1
+        acc.lock_in_flight_hedge("hedge", Decimal("0.01"))
+        assert await check() == 0
+
+    asyncio.run(_run())

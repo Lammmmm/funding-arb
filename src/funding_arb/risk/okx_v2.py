@@ -257,8 +257,12 @@ async def _reuse_maker_reservation(gw, frame, usd, symbol, direction, renewal_or
 
 
 async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, market_snipe=False,
-                     renewal_orders=()):
-    """Read the account and target limits in USD using the USDT/USD index."""
+                     renewal_orders=(), being_closed=frozenset()):
+    """Read the account and target limits in USD using the USDT/USD index.
+
+    Debt and position of the other coins in ``being_closed`` may shrink during the read, and
+    USDT pays for it. Margins and equity come from one reply at the end in any case.
+    """
 
     cache = _rule_cache(gw)
     rule_ttl_ms = MARKET_SNIPE_RULE_TTL_MS if market_snipe else RULE_TTL_MS
@@ -677,7 +681,9 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
     coins = [coins_by_sym[s] for s in sorted(coins_by_sym)]
     if len(coins) != len(symbols):
         raise ValueError(f"币种并发采样数量不一致 ({len(coins)} != {len(symbols)})")
-    # Holdings must have remained stable across the tier/book collection window.
+    # Holdings must have remained stable across the tier/book collection window, apart
+    # from what the running closes change.
+    moving = {*being_closed, "USDT"} - {symbol} if being_closed else set()
     end_balance, end_positions, end_orders = await asyncio.gather(
         one("account/balance"), get("account/positions"), get("trade/orders-pending")
     )
@@ -689,8 +695,8 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         sig = {}
         for r in row["details"]:
             cb = opt_dec(r, "cashBal", signed=True)
-            lb = debt(r) if r.get("liab") not in (None, "") else ZERO
-            if cb != ZERO or lb != ZERO:
+            lb = abs(opt_dec(r, "liab", signed=True))
+            if r["ccy"] not in moving and (cb != ZERO or lb != ZERO):
                 sig[r["ccy"]] = (cb, lb)
         return sig
 
@@ -698,7 +704,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         sig = []
         for r in rows:
             p = number(r, "pos", signed=True)
-            if p != ZERO:
+            if p != ZERO and r["instId"].split("-")[0] not in moving:
                 sig.append((r["instId"], r.get("posSide"), p, r.get("mgnMode")))
         return sorted(sig)
 
@@ -712,13 +718,16 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
     stamp = min(end_u_time, coin_stamp) if coin_stamp is not None else end_u_time
     e, im, mm = number(balance, "adjEq"), number(balance, "imr"), number(balance, "mmr")
     ratio = number(balance, "mgnRatio") if balance.get("mgnRatio") else None
+    end_details = {r["ccy"]: r for r in balance["details"]}
+    if opt_dec(end_details["USDT"], "liab", signed=True):
+        raise ValueError("平仓期间出现尚未建模的 USDT 债务")
     if (
         e <= 0
-        or (not ratio and (im or mm or active or any(c.debt for c in coins)))
+        or (not ratio and (im or mm or any(number(r, "pos", signed=True) for r in end_positions)
+                           or any(opt_dec(r, "liab", signed=True) for r in balance["details"])))
         or (mm and (not ratio or e / ratio < mm * D(".999")))
     ):
         raise ValueError("账户有效保证金、官方 MM 与维持保证金字段冲突")
-    end_details = {r["ccy"]: r for r in balance["details"]}
     pending_order_symbols = tuple(
         sorted(
             {

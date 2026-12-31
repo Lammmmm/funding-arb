@@ -3581,6 +3581,9 @@
       : `资金费减利息比最高点少了 ${lost} U（仓位的 ${auto.lost_pct}%）。打开后亏满 ${auto.limit_pct}%（约 ${limit} U）就全部平掉，每次资金费结算后约 5 分钟查一次`;
     if (auto.status === "stuck") {
       [tone, text, tip] = ["text-neg", "没平完，请处理", auto.note];
+    } else if (auto.borrowing) {
+      if (over || auto.status === "closing") text = "已亏满，等抢币停了再看";
+      tip = `正在抢这个币，自动平仓先不动它，等抢币停了再判断。${tip}`;
     } else if (auto.status === "closing" && auto.note) {
       [tone, text, tip] = ["text-neg", "平仓没做成，重试中", auto.note];
     } else if (auto.wait_until_ts_ms) {
@@ -3842,7 +3845,7 @@
         ? `，已经超过上限。下次结算${next ? `（${next}）` : ""}后约 5 分钟再查，如果还是超过，就会开始平仓。` : "。");
       const ok = window.confirm(
         `打开 ${ccy} 的自动平仓？\n\n` +
-        `资金费减利息，从最高点算起累计亏满仓位的 ${auto.limit_pct}%（现在约 ${autoCloseUsd(pair, auto.limit_pct)} U），就把整个仓位平掉。每次资金费结算后约 5 分钟查一次。${now}\n\n` +
+        `资金费减利息，从最高点算起累计亏满仓位的 ${auto.limit_pct}%（现在约 ${autoCloseUsd(pair, auto.limit_pct)} U），就把整个仓位平掉。每次资金费结算后约 5 分钟查一次，正在抢这个币时先不查。${now}\n\n` +
         "平仓方式和「限价平仓」一样，不会转成市价。溢价处在 24 小时最低的四分之一时，先按 24 小时中位溢价挂单，最多等 4 小时。" +
         (premiumTask(pair) || premiumWatch(pair) ? "\n触发时会取代现在的溢价平仓。" : "")
       );

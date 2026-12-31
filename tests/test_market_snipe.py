@@ -966,6 +966,9 @@ async def test_rate_limited_entry_is_aborted_before_http_after_hedge_failure(tmp
     acquired, released = asyncio.Event(), asyncio.Event()
 
     class WaitingLimiter:
+        def uid_of(self, api_key):
+            return ""
+
         async def acquire(self, *args, **kwargs):
             acquired.set()
             await released.wait()
@@ -2389,6 +2392,9 @@ async def test_depth_loss_after_http_limiter_is_known_unsent(tmp_path, monkeypat
     acquired, release = asyncio.Event(), asyncio.Event()
 
     class Limiter:
+        def uid_of(self, api_key):
+            return ""
+
         async def acquire(self, *args, **kwargs):
             acquired.set()
             await release.wait()

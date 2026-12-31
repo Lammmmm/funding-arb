@@ -141,16 +141,18 @@ class PositionReconciler:
         """
         if self.spot_leg is None or self.perp_leg is None:
             raise ValueError("spot_leg and perp_leg must be set before capture_baseline()")
-        cur_spot = await self.gateway.get_net_position_base(
-            self.spot_leg.symbol, self.spot_leg.inst_type
-        )
-        cur_perp = await self.gateway.get_net_position_base(
-            self.perp_leg.symbol, self.perp_leg.inst_type
-        )
+        cur_spot, cur_perp = await self.read_positions()
         self._baseline_spot_base = cur_spot - recovered_spot_delta
         self._baseline_perp_base = cur_perp - recovered_perp_delta
         self._baseline_captured = True
         return self._baseline_spot_base, self._baseline_perp_base
+
+    async def read_positions(self) -> tuple[Decimal, Decimal]:
+        """Net position of the Spot/Margin and the Perp leg on the exchange."""
+        return (
+            await self.gateway.get_net_position_base(self.spot_leg.symbol, self.spot_leg.inst_type),
+            await self.gateway.get_net_position_base(self.perp_leg.symbol, self.perp_leg.inst_type),
+        )
 
     def track_order(
         self,
@@ -420,8 +422,12 @@ class PositionReconciler:
         now_ts_ms: int | None = None,
         verify_in_flight: bool = False,
         query_orders: bool = True,
+        positions: tuple[Decimal, Decimal] | None = None,
     ) -> ReconcileReport:
-        """Compare REST net position delta against `accumulator.confirmed_net_exposure_base` and repair missed fills."""
+        """Compare REST net position delta against `accumulator.confirmed_net_exposure_base` and repair missed fills.
+
+        ``positions`` may come from an earlier `read_positions`, if no fill was recorded since.
+        """
         if self.spot_leg is None or self.perp_leg is None:
             raise ValueError("spot_leg and perp_leg must be configured for reconciliation")
 
@@ -449,13 +455,9 @@ class PositionReconciler:
 
         if not self._baseline_captured:
             await self.capture_baseline()
+            positions = None
 
-        spot_pos = await self.gateway.get_net_position_base(
-            self.spot_leg.symbol, self.spot_leg.inst_type
-        )
-        perp_pos = await self.gateway.get_net_position_base(
-            self.perp_leg.symbol, self.perp_leg.inst_type
-        )
+        spot_pos, perp_pos = positions or await self.read_positions()
         exchange_net_delta = (spot_pos - self._baseline_spot_base) + (
             perp_pos - self._baseline_perp_base
         )
@@ -510,12 +512,7 @@ class PositionReconciler:
             recovered_fills, updated_orders, snapshot_repairs = [], [], 0
         repaired = len(recovered_fills) + snapshot_repairs
         if repaired > 0:
-            spot_pos = await self.gateway.get_net_position_base(
-                self.spot_leg.symbol, self.spot_leg.inst_type
-            )
-            perp_pos = await self.gateway.get_net_position_base(
-                self.perp_leg.symbol, self.perp_leg.inst_type
-            )
+            spot_pos, perp_pos = await self.read_positions()
             exchange_net_delta = (spot_pos - self._baseline_spot_base) + (
                 perp_pos - self._baseline_perp_base
             )

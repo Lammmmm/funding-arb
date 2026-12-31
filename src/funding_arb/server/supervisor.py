@@ -475,7 +475,6 @@ class TaskSupervisor:
         self._external_open_sources = None
         self._external_stop_open = None
         self._external_close_guard = None
-        self._close_generation = 0
         self._cleanup_guard = None
 
     def configure_cleanup_guard(self, guard):
@@ -488,20 +487,15 @@ class TaskSupervisor:
         self._external_close_guard = close_guard
 
     def market_close_activity(self) -> CloseActivity:
-        symbols, progress = set(), []
-        blocked = False
+        symbols, blocked, resting = set(), False, Decimal("0")
         for m in self._active_tasks.values():
             if m.config.task.action != ArbAction.CLOSE or m.done:
                 continue
             symbols.add(m.config.task.symbol_base.upper())
-            engine = m.engine
-            blocked = blocked or m.stop_requested or engine.blocks_concurrent_entry()
-            acc = engine.accumulator
-            maker = engine._active_maker_order
-            progress.append((m.task_id, acc.gross_maker_filled_base, acc.gross_taker_filled_base,
-                             acc.confirmed_net_exposure_base,
-                             (maker.client_order_id, maker.qty_base, maker.price) if maker else None))
-        return CloseActivity(self._close_generation, frozenset(symbols), tuple(progress), blocked)
+            # Every close is asked: the lateness of its hedges counts from the first look.
+            blocked |= m.engine.blocks_concurrent_entry()
+            resting += m.engine.resting_maker_usdt()
+        return CloseActivity(frozenset(symbols), blocked, resting)
 
     def active_execution_allowances(self) -> dict[str, ActiveExecutionAllowance]:
         """Expose hard-max exposure allowances for healthy active Maker+Taker tasks."""
@@ -1489,8 +1483,6 @@ class TaskSupervisor:
         )
         if preloaded_fills:
             managed.recent_fills = list(preloaded_fills[-50:])
-        if cfg.task.action == ArbAction.CLOSE:
-            self._close_generation += 1
         self._active_tasks[cfg.task.task_id] = managed
         self._symbol_locks[sym_key] = cfg.task.task_id
         managed.runner = asyncio.create_task(
