@@ -2580,7 +2580,7 @@
       const task = premiumTask(p);
       const watch = task ? null : premiumWatch(p);
       const key = JSON.stringify([
-        task?.task_id, task?.state, task?.close_premium_pct, task?.progress_pct,
+        task?.task_id, task?.state, task?.close_premium_pct,
         watch?.watch_id, watch?.status, watch?.close_premium_pct,
         watch?.current_premium_pct, watch?.reason, watch?.last_error,
         Number(p.recommended_close_qty_base) > 0,
@@ -2626,13 +2626,9 @@
         return;
       }
       const waiting = task.state === "PAUSED_BASIS";
-      const label = waiting ? "等待溢价" : task.state === "PAUSED_RISK" ? "风控暂停" :
-        task.state === "RUNNING" ? "平仓中" : task.state === "HEDGING" ? "对冲中" :
-        task.state === "TAIL_SWEEPING" ? "收尾中" : "准备中";
       slot.innerHTML = `<div class="pc-state">
         <span class="${waiting ? "text-warn" : ""}" title="${escapeHtml(task.quote_basis_reason || "")}">
-          ${label} ${premiumOperator(p)} ${escapeHtml(task.close_premium_pct)}%
-          <small>挂单成交 ${escapeHtml(task.progress_pct)}%</small>
+          ${closeStateLabel(task)} ${premiumOperator(p)} ${escapeHtml(task.close_premium_pct)}%
         </span>
         <button type="button" class="btn btn-secondary pc-edit">修改</button>
         <button type="button" class="btn btn-ghost pc-cancel">取消</button>
@@ -2650,6 +2646,47 @@
           showToast("已停止溢价平仓，请核对剩余持仓");
         } catch (err) { showToast(err.message, "error"); }
       };
+    });
+  }
+
+  function closeStateLabel(task) {
+    if (!task.is_active) return "收尾核对中";
+    if (task.state === "PAUSED_BASIS" && task.close_premium_pct == null) return "暂停挂单";
+    return {
+      RUNNING: task.force_market_mode ? "市价平仓中" : "平仓中", HEDGING: "对冲中",
+      PAUSED_BASIS: "等待溢价", PAUSED_RISK: "风控暂停", TAIL_SWEEPING: "收尾中",
+      EMERGENCY_UNWIND: "紧急平仓",
+    }[task.state] || "准备中";
+  }
+
+  // How far the close of a pair has got, however it was started, up to the final account check.
+  function closeProgressHtml(p) {
+    const task = state.tasks.find((t) => t.action === "close" &&
+      (t.is_active || (t.state === "COMPLETED" && t.close_verification?.status === "pending")) &&
+      t.spot_symbol === p.spot_symbol && t.perp_symbol === p.perp_symbol && t.direction === p.direction);
+    if (!task) return '<div class="pf-closing hidden"></div>';
+    const lastFill = task.recent_fills?.at(-1);
+    const [first, hedge] = task.maker_leg === "perp" ? ["合约", "现货"] : ["现货", "合约"];
+    const tip = [
+      `${first}成交 ${task.gross_maker_filled_base} / ${task.target_base_qty ?? "--"} ${p.base_ccy}`,
+      `${hedge}成交 ${task.gross_taker_filled_base} ${p.base_ccy}，未对冲 ${task.unhedged_net_usdt ?? "--"} U`,
+      task.active_maker_order_price != null && `当前挂单价 ${task.active_maker_order_price}`,
+      lastFill && `最近成交 ${portfolioTime(lastFill.ts_ms).slice(11)}`,
+      task.quote_basis_allowed === false && task.quote_basis_reason,
+      task.last_error,
+    ].filter(Boolean).join("\n");
+    return `<div class="pf-closing" title="${escapeHtml(tip)}">
+              <span class="${task.state.startsWith("PAUSED") ? "text-warn" : ""}">${closeStateLabel(task)}</span>
+              <span>已平 <strong>${escapeHtml(task.progress_pct)}%</strong>（${fmtUsdFixed(task.maker_filled_notional_usdt, 0)} U）· 剩 ${fmtUsdFixed(task.remaining_notional_usdt, 0)} U</span>
+              <div class="progress-track"><div class="progress-fill" style="width: ${Math.min(100, Number(task.progress_pct) || 0)}%"></div></div>
+            </div>`;
+  }
+
+  function renderCloseProgress() {
+    document.querySelectorAll("#portfolio-tbody .pf-closing").forEach((slot) => {
+      const next = document.createElement("template");
+      next.innerHTML = closeProgressHtml(slot.closest(".pf-row").pair);
+      patchNode(slot, next.content.firstElementChild);
     });
   }
 
@@ -3640,6 +3677,7 @@
               ${reduceOrCleanup}
             </div>
             <div class="premium-close-slot"></div>
+            ${closeProgressHtml(p)}
             ${renderAutoClose(p)}
           </div>
         </td>
@@ -5604,6 +5642,7 @@
   function renderTasks(tasks) {
     state.tasks = tasks || [];
     renderPremiumCloses();
+    renderCloseProgress();
     const activeCount = state.tasks.filter((t) => t.is_active).length;
     document.getElementById("kpi-active-tasks").textContent = String(activeCount);
 
