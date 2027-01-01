@@ -6875,7 +6875,7 @@
   function marketSnipeTaskCategory(task) {
     if (["completed", "stopped", "draft"].includes(task.status)) return task.status;
     if (task.auto_resume) return "active";
-    if (["preparing", "running", "waiting_inventory", "waiting_depth", "waiting_basis", "waiting_yield", "waiting_sale", "waiting_hedge", "waiting_reconcile", "waiting_funding",
+    if (["preparing", "running", "waiting_inventory", "waiting_depth", "waiting_basis", "waiting_yield", "waiting_grade", "waiting_sale", "waiting_hedge", "waiting_reconcile", "waiting_funding",
       "waiting_account", "waiting_exchange", "pausing", "stopping"].includes(task.status)) return "active";
     return "attention";
   }
@@ -6934,7 +6934,7 @@
     loadingMarketSnipe = true;
     const labels = {draft:"待启动", preparing:"准备与对账", running:"正在抢币", waiting_inventory:"库存不足，循环重试", waiting_depth:"盘口不足或快速变化，自动继续",
       waiting_account:"等待账户资料，重新核验后自动继续", waiting_exchange:"交易所接口繁忙，稍后自动继续",
-      waiting_sale:"额度已锁定，限价单慢慢卖出", waiting_basis:"等待有利基差", waiting_yield:"净收益低于门槛，暂不借币，恢复后自动继续", waiting_funding:"等待资金费率更新，核验后自动继续", waiting_reconcile:"等待其他任务平仓或核对，完成后自动继续", waiting_hedge:"等待永续对冲释放敞口", paused:"已暂停", pausing:"暂停中，完成当前对冲", stopping:"停止中，完成当前对冲",
+      waiting_sale:"额度已锁定，限价单慢慢卖出", waiting_basis:"等待有利基差", waiting_yield:"净收益低于门槛，暂不借币，恢复后自动继续", waiting_grade:"评级不到 A，暂不借币，恢复后自动继续", waiting_funding:"等待资金费率更新，核验后自动继续", waiting_reconcile:"等待其他任务平仓或核对，完成后自动继续", waiting_hedge:"等待永续对冲释放敞口", paused:"已暂停", pausing:"暂停中，完成当前对冲", stopping:"停止中，完成当前对冲",
       stopped:"已停止，保留仓位", completed:"目标已完成", error:"异常暂停", reconciling:"需核对订单或仓位"};
     const value = (x) => escapeHtml(x == null ? "—" : String(x));
     try {
@@ -6977,6 +6977,7 @@
             ${metric(`启动资金费率 % / ${rates.funding_interval_hours ?? "—"} 小时`, rates.funding_rate_pct)}
             ${metric("启动借币小时利率 % / APR %", `${rates.borrow_hourly_pct ?? "—"} / ${rates.borrow_apr_pct ?? "—"}`)}
             ${metric("预估净 APR %（未扣手续费）/ 最低要求", `${rates.net_apr_pct == null ? "—" : Number(rates.net_apr_pct).toFixed(1)} / ${t.min_net_apr_pct ?? "0"}`)}
+            ${rates.entry_grade ? metric("抢币评级 / 估算每 1 万 U 盈亏", `${rates.entry_grade} / ${rates.entry_grade_profit_bps}`) : ""}
             ${metric("已配对仓位预计日净收益 (USDT)", rates.estimated_daily_net_usdt)}
           </div>
           ${t.completed_with_dust ? `<p class="text-muted">${value(t.completion_note)}</p>` : ""}
@@ -7156,7 +7157,7 @@
       const fields = new FormData(editForm);
       const parameters = {
         target_notional_usdt: String(fields.get("target_notional_usdt")).trim(),
-        min_acceptable_basis_bps: String(fields.get("min_acceptable_basis_bps") ?? "10").trim(),
+        min_acceptable_basis_bps: String(fields.get("min_acceptable_basis_bps") ?? "20").trim(),
         min_net_apr_pct: String(fields.get("min_net_apr_pct") ?? "0").trim(),
       };
       editError.hidden = true;
@@ -7198,7 +7199,7 @@
         await apiFetch("/api/v2/market-snipe/tasks", {method:"POST", body:JSON.stringify({
           task_id:marketSnipeDraftId, ccy:String(fields.get("ccy")).trim().toUpperCase(),
           target_notional_usdt:String(fields.get("target_notional_usdt")).trim(),
-          min_acceptable_basis_bps:String(fields.get("min_acceptable_basis_bps") ?? "10").trim(),
+          min_acceptable_basis_bps:String(fields.get("min_acceptable_basis_bps") ?? "20").trim(),
           min_net_apr_pct:String(fields.get("min_net_apr_pct") ?? "0").trim(),
         })});
         marketSnipeDraftId = null;

@@ -19,6 +19,7 @@ from funding_arb.core.exceptions import (
     AccountSamplePending,
     BatchCapacityReduced,
     FundingRefreshPending,
+    LowGradeWait,
     NeedsOwner,
     NetworkTransientError,
     PositionsUnclear,
@@ -34,6 +35,7 @@ from funding_arb.core.types import now_ms
 from funding_arb.gateways.okx.http_client import request_timings
 from funding_arb.gateways.okx.interest import cross_interest_since
 from funding_arb.risk.admission import Simulation, assess
+from funding_arb.risk.entry_grade import REFUSED_GRADES, PastMarket, grade_catch
 from funding_arb.risk.ledger import AdmissionDenied, ReleasedFrame, sample_predates_release
 from funding_arb.risk.leverage_engine import (
     apply_portfolio_leverage_plan,
@@ -61,7 +63,8 @@ BACKGROUND_RETRY_MS = 1000
 CAPACITY_USE = D("0.99")
 BLOCKED_GRACE_SEC = 10
 MIN_REDUCED_BATCH = D("100")
-# The lowest value a task accepts as its minimum net rate. It switches that check off.
+# The lowest value a task accepts as its minimum net rate. It switches off that check and the
+# grade: the owner wants the coin whatever it pays.
 NO_YIELD_FLOOR = D("-1000")
 _CAPACITY_LABELS = {
     "tier_cap": "账户可借币额度或仓位档位",
@@ -171,6 +174,7 @@ class MarketSnipeRisk:
         self.close_provider = close_provider
         self.adjusting_symbols: set[str] = set()
         self.usual_borrow = UsualBorrow()
+        self.past_market = PastMarket()
         self.pending_targets_provider = pending_targets_provider
         self._frames = {}
         self._invalidated: set[str] = set()
@@ -448,7 +452,9 @@ class MarketSnipeRisk:
             t.entry_fee_rate = max(ZERO, next(c for c in f.coins if c.symbol == t.ccy).fee)
 
     async def prepare(self, t):
-        self.usual_borrow.get(t.gw, t.ccy)  # Read next to the first account sample.
+        # Read next to the first account sample.
+        self.usual_borrow.get(t.gw, t.ccy)
+        self.past_market.get(t.gw, t.perp_symbol)
         # A pending close or reconciliation also blocks startup leverage fitting.
         # Keep hedges running and retry from a fresh admission after it clears.
         if self.blocked_provider and self.blocked_provider(t.task_id):
@@ -491,7 +497,8 @@ class MarketSnipeRisk:
         # before capturing the books used for this batch's admission.
         t.set_phase("读取 V2 账户、借币利率和官方仓位规则")
         f, usd, _ = await self._frame(t)
-        await self.usual_borrow.ready(t.gw, t.ccy)
+        await asyncio.gather(self.usual_borrow.ready(t.gw, t.ccy),
+                             self.past_market.ready(t.gw, t.perp_symbol))
         if t.task_id not in self._fitted_tasks:
             if getattr(t.request, "auto_fit_leverage", True):
                 f = await self._fit_leverage(t, f, usd)
@@ -1007,6 +1014,35 @@ class MarketSnipeRisk:
                 f"（资金费 {funding:.1f}%），暂不借币，恢复后自动继续"
             )
 
+    def _check_grade(self, t, target, net_basis):
+        """Wait while the scan page would grade this catch B or C. Runs after `_check_yield`.
+
+        Quota that limit orders already hold stays: they keep the minimum basis, and
+        `LimitChaser` takes them back once the net rate is too low.
+        """
+        if t.request.min_net_apr_pct <= NO_YIELD_FLOOR:
+            t.rates.pop("entry_grade", None)
+            return
+        past = self.past_market.get(t.gw, t.perp_symbol)
+        if past is None:
+            raise LowGradeWait("还没读到过去 3 天的资金费和成交量，不能评级，暂不借币，读到后自动继续")
+        funding, borrow = -target.funding_apr, target.borrow_apr
+        premium = getattr(t, "premium_bps", None)
+        fees = target.leg_fees or (target.fee, target.fee)
+        rated = grade_catch(
+            funding, borrow, -net_basis if premium is None else premium, past,
+            self.usual_borrow.get(t.gw, t.ccy), (fees[0] * 10000, fees[1] * 10000),
+        )
+        t.rates["entry_grade"] = rated and rated.grade
+        if rated is None:
+            raise LowGradeWait("评级要用的数据不全（借币利率或过去 24 小时资金费），暂不借币，补齐后自动继续")
+        t.rates["entry_grade_profit_bps"] = f"{rated.profit_bps:.0f}"
+        if rated.grade in REFUSED_GRADES:
+            raise LowGradeWait(
+                f"当前评级 {rated.grade}（估算每 1 万 U 做完一笔 {rated.profit_bps:+.0f} U），"
+                f"B、C 级不抢，回到 A 级自动继续。{'；'.join(rated.notes[2:])}"
+            )
+
     async def _admit_locked(
         self, t, f, usd, baseline_spot, batch_usdt, net_basis, spot_price, *, allow_tier_fit: bool
     ):
@@ -1031,6 +1067,7 @@ class MarketSnipeRisk:
             snapshot_ts_ms=f.ts_ms,
         )
         self._check_yield(t, -target.funding_apr, target.borrow_apr)
+        self._check_grade(t, target, net_basis)
 
         async with self._admission_lock:
             closes = self._check_close(t)

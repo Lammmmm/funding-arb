@@ -122,7 +122,7 @@ async def test_a_loan_that_is_cheap_only_for_the_moment_is_not_taken(tmp_path, m
         rates = task.snapshot()["rates"]
         assert D(rates["net_apr_pct"]) > 800 and D(rates["usual_borrow_apr_pct"]) == 1825
 
-        usual["rate"] = D(100)
+        usual["rate"] = D("0.05")  # About as cheap as now, or the grade would hold it back.
         await asyncio.wait_for(task.runner, 10)
         assert task.status == "completed" and gw.spot + gw.perp == 0
     finally:
@@ -140,7 +140,7 @@ async def test_an_unknown_past_day_holds_the_task_back_unless_the_check_is_off(t
     async def history(ccy):
         if broken:
             raise RuntimeError("down")
-        return [D(100)] * 25
+        return [D("0.05")] * 25
 
     gw.get_borrow_rate_history = history
     try:

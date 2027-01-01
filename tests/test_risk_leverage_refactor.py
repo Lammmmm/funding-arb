@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from test_market_snipe import busy_ticker, past_funding
 
 from funding_arb.config.schema import AppConfig, ExchangeConfig, RiskConfig, TaskTargetConfig
 from funding_arb.core.enums import (
@@ -711,6 +712,8 @@ async def test_five_concurrent_waiting_tasks_zero_reservation_and_exact_marginal
             self.gw = SimpleNamespace(
                 list_usdt_margin_markets=AsyncMock(return_value={"BTC-USDT", "ETH-USDT", "SOL-USDT", "XRP-USDT", "DOGE-USDT"}),
                 get_borrow_rate_history=AsyncMock(return_value=[]),
+                get_funding_rate_history=past_funding,
+                get_ticker=busy_ticker,
                 get_funding_snapshot=AsyncMock(
                     return_value=SimpleNamespace(funding_rate=D("-0.001"), interval_hours=D("8"))
                 ),

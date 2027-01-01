@@ -10,7 +10,7 @@ from funding_arb.core.exceptions import NetworkTransientError
 from funding_arb.gateways.okx.rate_limiter import (
     OkxRateLimiter, RateLimitRule, classify_okx_endpoint_bucket,
 )
-from test_market_snipe import finish_task, setup
+from test_market_snipe import busy_ticker, finish_task, past_funding, setup
 
 
 @pytest.mark.asyncio
@@ -497,6 +497,8 @@ async def test_multi_coin_51008_retries_preserve_hot_frames_no_rest_storm(tmp_pa
             )
             self.gw = SimpleNamespace(
                 get_borrow_rate_history=AsyncMock(return_value=[]),
+                get_funding_rate_history=past_funding,
+                get_ticker=busy_ticker,
                 get_funding_snapshot=AsyncMock(
                     return_value=SimpleNamespace(funding_rate=D('-0.001'), interval_hours=D('2'))
                 )
@@ -686,6 +688,8 @@ async def test_release_unfilled_and_settled_inflight_resets_ui_reserved_usdt(tmp
         ),
         gw=SimpleNamespace(
             get_borrow_rate_history=AsyncMock(return_value=[]),
+            get_funding_rate_history=past_funding,
+            get_ticker=busy_ticker,
             get_funding_snapshot=AsyncMock(
                 return_value=SimpleNamespace(funding_rate=D('-0.001'), interval_hours=D('2'))
             )

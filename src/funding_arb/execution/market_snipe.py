@@ -42,6 +42,7 @@ from funding_arb.core.exceptions import (
     ExchangeRetryPending,
     FundingRefreshPending,
     GatewayError,
+    LowGradeWait,
     NeedsOwner,
     NetworkTransientError,
     PositionsUnclear,
@@ -103,6 +104,11 @@ HEDGE_RECHECK_SEC = 5
 HANDS_ON_WAIT_SEC = 15
 # How long new parameters wait for the answer to an order that was just sent.
 EDIT_WAIT_SEC = 3
+# How often a task that waits for a better grade says so in the log.
+GRADE_LOG_EVERY_SEC = 600
+# An own sale pushes the best bid down for a while. In 51 cases it was back within 10 seconds
+# 72% of the time. Until then the gap before the sale counts for the grade.
+OWN_SALE_SEC = 10
 # A limit order is protected by its own price, which is corrected within moments. It does
 # not need a new book from the exchange, which takes 50 to 450 ms on a quiet market.
 LIMIT_BOOK_AGE_MS = 3000
@@ -146,8 +152,9 @@ class UnsupportedAccount(NeedsOwner, ValueError):
     pass
 
 
-# For new tasks. Thin gaps close on the way in: ENJ was sold 2.3 bps below its hedge on 2027-01-01.
-DEFAULT_MIN_BASIS_BPS = D("10")
+# For new tasks. Of the catches graded A or better up to 2027-01-01, what was sent at a gap of
+# 20 bps or more made 112 USDT on 25,900, and what was sent below it lost 114 on 29,900.
+DEFAULT_MIN_BASIS_BPS = D("20")
 
 
 class MarketSnipeRequest(BaseModel):
@@ -409,6 +416,10 @@ class MarketTask:
         self.depth_reason = ""
         self.basis_wait_count = 0
         self.last_basis_wait_ts_ms: int | None = None
+        # The perpetual over spot, each between its bid and ask. For the grade only.
+        self.premium_bps: Decimal | None = None
+        self.premium_at = self.sold_at = float("-inf")
+        self.grade_logged = float("-inf")
         self.next_retry_ts_ms: int | None = None
         self.book_changed = asyncio.Event()
         self.last_wire_ns: int | None = None
@@ -1858,6 +1869,8 @@ class MarketSnipeEngine:
         previous = (t.acc._maker_signed_base, t.acc._taker_signed_base)
         is_new = t.acc.record_fill(fill)
         if is_new:
+            if role == LegRole.MAKER:
+                t.sold_at = time.monotonic()
             self._remember_leg_change(t, previous)
             if self._initialized:
                 o.timings.setdefault('first_fill_seen_ts_ms', now_ms())
@@ -2625,6 +2638,7 @@ class MarketSnipeEngine:
             # fills are confirmed on the side and `_finish_opening` judges them.
             self._quiet_until = time.monotonic() + 0.25
             t.first_order, t.first_accepted = o, time.monotonic()
+            t.sold_at = t.first_accepted
             t.opening_job = asyncio.create_task(self._confirm(t, o), name="market-opening-" + cid)
             return o.state
         # With only an OPEN acknowledgement, _confirm still queries the
@@ -2632,6 +2646,7 @@ class MarketSnipeEngine:
         state = await self._confirm(t, o)
         if opening:
             t.first_order, t.first_accepted = o, time.monotonic()
+            t.sold_at = t.first_accepted
         return state
 
     @staticmethod
@@ -2895,7 +2910,11 @@ class MarketSnipeEngine:
                 await self._release_inflight_if_settled(t, positions_changed=False)
         else:
             await self._release_inflight_if_settled(t, positions_changed=had_burst_fills)
-        status = "waiting_yield" if isinstance(exc, UnfavorableYieldWait) else "waiting_basis"
+        status = ("waiting_yield" if isinstance(exc, UnfavorableYieldWait)
+                  else "waiting_grade" if isinstance(exc, LowGradeWait) else "waiting_basis")
+        if status == "waiting_grade" and time.monotonic() - t.grade_logged >= GRADE_LOG_EVERY_SEC:
+            t.grade_logged = time.monotonic()
+            logger.info("Market snipe {} does not borrow: {}", t.task_id, exc)
         changed = t.status != status or t.error != str(exc)
         t.status, t.error = status, str(exc)
         if status == "waiting_basis":
@@ -3123,6 +3142,7 @@ class MarketSnipeEngine:
                 return None
             try:
                 risk_started_ns = time.monotonic_ns()
+                self._note_premium(t, spot, perp)
                 async with asyncio.timeout(20):
                     await self.risk.authorize(t, budget, required, spot_avg, perp.best_ask.price)
                 t.timings['risk_admit_ms'] = (time.monotonic_ns() - risk_started_ns) // 1_000_000
@@ -3146,6 +3166,15 @@ class MarketSnipeEngine:
             t.timings['admission_ms'] = (time.monotonic_ns() - admission_started_ns) // 1_000_000
             return qty, spot.best_bid.price
         raise StaleMarketDataError("连续盘口变化超出本批已批准数量，尚未发送订单，按最新盘口重新核算")
+
+    @staticmethod
+    def _note_premium(t, spot, perp):
+        """The gap the grade is based on. An own sale does not change it at once."""
+        now = time.monotonic()
+        if t.sold_at >= t.premium_at and now - t.premium_at < OWN_SALE_SEC:
+            return
+        if (sold := spot.mid_price) and (bought := perp.mid_price):
+            t.premium_bps, t.premium_at = (bought / sold - 1) * 10000, now
 
     def _known_books(self, t):
         """The newest books already here, for limit orders only. None if there are none."""
@@ -3207,6 +3236,7 @@ class MarketSnipeEngine:
         t.set_phase("检查 V2 风控准入")
         started_ns = time.monotonic_ns()
         try:
+            self._note_premium(t, spot, perp)
             async with asyncio.timeout(20):
                 await self.risk.authorize(
                     t, sum(amount for _, amount in rungs), required, price, perp.best_ask.price,
@@ -3367,7 +3397,7 @@ class MarketSnipeEngine:
                 except ReconciliationPendingError as exc:
                     await self._wait_reconciliation(t, exc)
                     continue
-                except (UnfavorableBasisWait, UnfavorableYieldWait) as exc:
+                except (UnfavorableBasisWait, UnfavorableYieldWait, LowGradeWait) as exc:
                     if isinstance(exc, UnfavorableYieldWait):
                         t.chase_stop = str(exc)  # Quota at a loss is not worth holding.
                     await self._wait_basis(t, exc)

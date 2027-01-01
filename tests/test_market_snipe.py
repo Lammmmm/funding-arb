@@ -23,10 +23,13 @@ from funding_arb.core.events import AsyncEventBus
 from funding_arb.core.exceptions import GatewayError, NetworkTransientError, OrderNotFoundError
 from funding_arb.core.types import (
     FillEvent,
+    FundingHistoryPoint,
     InstrumentMeta,
     OrderBookSnapshot,
     OrderState,
     PriceLevel,
+    TickerPriceSnapshot,
+    now_ms,
 )
 from funding_arb.execution.market_snipe import (
     MarketSnipeEngine,
@@ -38,7 +41,21 @@ from funding_arb.server.app import create_app
 from funding_arb.storage.market_snipe import MarketSnipeStore
 
 
+async def past_funding(symbol, *, since_ts_ms, limit_per_page=100, max_pages=1):
+    """Shorts have paid about 330% a year for more than three days: enough for grade A."""
+    now = now_ms()
+    return [FundingHistoryPoint(symbol, D("-0.003"), D("-0.003"), now - hours * 3_600_000)
+            for hours in range(81, 0, -8)]
+
+
+async def busy_ticker(symbol, inst_type=None):
+    return TickerPriceSnapshot(symbol, D(100), D(100), D(100), D(100_000_000))
+
+
 class FakeGateway:
+    get_funding_rate_history = staticmethod(past_funding)
+    get_ticker = staticmethod(busy_ticker)
+
     def __init__(self):
         self.event_bus = AsyncEventBus()
         self.requests = []
@@ -632,7 +649,9 @@ async def test_dynamic_admission_reuses_v2_without_mutating_500_cap(tmp_path, mo
         order_size_cap_usd=D(1000000),
     )
     risk._frames[t.task_id] = (f, D(1), D(0))
-    await risk.usual_borrow.ready(gw, t.ccy)  # `prepare` does this for a running task.
+    # `prepare` does this for a running task.
+    await risk.usual_borrow.ready(gw, t.ccy)
+    await risk.past_market.ready(gw, t.perp_symbol)
     approved = await risk.authorize(t, D(1000), D(1100), D(100), D(100))
     assert cfg.single_exec_max_usdt == 500
     assert await reservations.reserved_for_task(t.task_id) == 1000
@@ -1568,6 +1587,7 @@ async def test_two_coin_market_reservations_share_margin_not_symbol_order_caps(t
         for t in [first, second]:
             risk._frames[t.task_id] = (f, D(1), D(0))
             await risk.usual_borrow.ready(gw, t.ccy)
+            await risk.past_market.ready(gw, t.perp_symbol)
             await risk.authorize(t, D(500), D(520), D(100), D(100))
         # Per-batch dynamic in-flight reservations hold only the active batch (500 + 500 = 1000),
         # while coin exclusivity prevents duplicate tasks on the same coin.

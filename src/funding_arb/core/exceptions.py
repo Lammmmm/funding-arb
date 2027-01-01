@@ -151,6 +151,10 @@ class UnfavorableYieldWait(FundingArbError):
     """Borrowing now would cost more than the funding pays. Nothing was reserved or sent."""
 
 
+class LowGradeWait(FundingArbError):
+    """Comparable entries mostly lost money. Nothing was reserved or sent."""
+
+
 class ExchangeRetryPending(GatewayError):
     """A temporary API failure with proof that no entry order was accepted."""
 

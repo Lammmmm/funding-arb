@@ -261,7 +261,7 @@ async def test_edit_api_auth_validation_not_found_and_whitelisted_fields(tmp_pat
                 task_id="mstestedit123", ccy="SOL", target_notional_usdt="1000",
             ))
             assert created.status_code == 201
-            assert created.json()["min_acceptable_basis_bps"] == "10"
+            assert created.json()["min_acceptable_basis_bps"] == "20"
             for override in [dict(target_notional_usdt="NaN"), dict(target_notional_usdt="0"),
                              dict(target_notional_usdt="Infinity"), dict(target_notional_usdt="100000001"),
                              dict(min_acceptable_basis_bps="-501"), dict(min_net_apr_pct="NaN"),

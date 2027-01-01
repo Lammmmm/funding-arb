@@ -528,7 +528,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
                 return max(max(ZERO, -number(g, "taker", signed=True)) for g in groups)
             return max(ZERO, -number(row, "takerU" if row.get("takerU") else "taker", signed=True))
 
-        fee = max(taker_fee(sf), taker_fee(pf))
+        leg_fees = taker_fee(sf), taker_fee(pf)
         raw_funding = await one("public/funding-rate", instId=swap)
         if (
             not raw_funding.get("ts")
@@ -592,12 +592,13 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
             swap_tiers,
             number(lever, "lever"),
             number(loan_lever, "lever"),
-            fee,
+            max(leg_fees),
             abs(number(wallet, "interest", signed=True)) if need_borrow and wallet else ZERO,
             apr,
             funding.annualized_apr_pct,
             number(markets[base], "lever") if base in markets else number(loan_lever, "lever"),
             inst_perp_max_lever,
+            leg_fees,
         )
         coins_by_sym[base] = coin
         if base != symbol:

@@ -157,6 +157,7 @@ class Coin:
     funding_apr: Decimal = ZERO
     market_borrow_lever: Decimal | None = None
     inst_perp_max_lever: Decimal | None = None
+    leg_fees: tuple[Decimal, Decimal] | None = None  # taker rates of spot and perp
 
     @property
     def effective_perp_max_lever(self) -> Decimal:
