@@ -22,9 +22,9 @@ from funding_arb.core.enums import (
 )
 from funding_arb.core.events import AsyncEventBus
 from funding_arb.core.exceptions import (
-    BatchCapacityReduced,
     GatewayError,
     LeverageSetupError,
+    MarginRoomWait,
 )
 from funding_arb.core.types import AccountHealth, SpotBalanceSnapshot, now_ms
 from funding_arb.gateways.base import ExchangeCredentials
@@ -763,15 +763,15 @@ async def test_five_concurrent_waiting_tasks_zero_reservation_and_exact_marginal
     await risk.authorize(tasks[1], D("1000"), D("0"), D("100"), D("100"))
 
     # SOL batch pushes MMR to 320 -> projected MM ~ 4.68 < 5.0 -> precisely blocked by MM floor
-    with pytest.raises(BatchCapacityReduced, match="保证金率底线：本批") as reduced:
-        await risk.authorize(tasks[2], D("1000"), D("0"), D("100"), D("100"))
+    # The room is 476. That is too little to open, whatever the size that is asked for.
+    for size in ("1000", "500", "400"):
+        with pytest.raises(MarginRoomWait, match="只放得下约 47[56] U，不到 1000 U 不发"):
+            await risk.authorize(tasks[2], D(size), D("0"), D("100"), D("100"))
     assert not ledger.has_owner("t-3")
-    # The room is 475: the smaller size passes the same floor, and then nothing is left.
-    assert D("465") <= reduced.value.budget <= D("475")
-    await risk.authorize(tasks[2], reduced.value.budget, D("0"), D("100"), D("100"))
-    with pytest.raises(AdmissionDenied, match="保证金率底线已用满"):
-        await risk.authorize(tasks[3], D("1000"), D("0"), D("100"), D("100"))
-    assert not ledger.has_owner("t-4")
+    # A task that wants no more than what fits is not cut by the floor, so it may have it.
+    tasks[3].request.target_notional_usdt = D("400")
+    await risk.authorize(tasks[3], D("400"), D("0"), D("100"), D("100"))
+    assert ledger.has_owner("t-4")
 
 
 # ---------------------------------------------------------------------------

@@ -26,6 +26,7 @@ from funding_arb.core.release_window import HOUR_MS, WINDOW_END_MS, WINDOW_START
 from funding_arb.core.types import now_ms
 from funding_arb.execution.market_snipe import MAX_CONCURRENT_MARKET_TASKS, MarketSnipeCreate
 from funding_arb.risk.entry_grade import REFUSED_GRADES
+from funding_arb.risk.market_snipe import MIN_ENTRY_USDT
 from funding_arb.server.schemas import (
     AutoSnipeCoin,
     AutoSnipeResponse,
@@ -345,6 +346,10 @@ class AutoSniper:
         target = (CAP_USDT - held).to_integral_value(ROUND_DOWN)
         if target < MIN_TARGET_USDT:
             raise _Skip(f"已有 {held:,.0f} U，单币上限 {CAP_USDT:,.0f} U")
+        # Without free quota the room is what margin and tiers carry. The task would only wait.
+        room, least = Decimal(row.room_usdt or 0), min(MIN_ENTRY_USDT, target)
+        if row.rank_state == "snipe" and room < least:
+            raise _Skip(f"按档位和 MM 500% 底线只放得下约 {room:,.0f} U，不到 {least:,.0f} U 不抢")
         limit = config.max_active_open_tasks or MAX_CONCURRENT_MARKET_TASKS
         if sum(_runs(t) for t in tasks) >= limit:
             raise _Skip(f"同时最多 {limit} 个任务，已经满了")

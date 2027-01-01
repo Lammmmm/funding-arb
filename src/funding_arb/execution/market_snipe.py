@@ -43,6 +43,7 @@ from funding_arb.core.exceptions import (
     FundingRefreshPending,
     GatewayError,
     LowGradeWait,
+    MarginRoomWait,
     NeedsOwner,
     NetworkTransientError,
     PositionsUnclear,
@@ -106,6 +107,7 @@ HANDS_ON_WAIT_SEC = 15
 EDIT_WAIT_SEC = 3
 # How often a task that waits for a better grade says so in the log.
 GRADE_LOG_EVERY_SEC = 600
+MARGIN_RETRY_MS = 5000  # MM moves slowly, and every try reads the account
 # An own sale pushes the best bid down for a while. In 51 cases it was back within 10 seconds
 # 72% of the time. Until then the gap before the sale counts for the grade.
 OWN_SALE_SEC = 10
@@ -2911,8 +2913,10 @@ class MarketSnipeEngine:
         else:
             await self._release_inflight_if_settled(t, positions_changed=had_burst_fills)
         status = ("waiting_yield" if isinstance(exc, UnfavorableYieldWait)
-                  else "waiting_grade" if isinstance(exc, LowGradeWait) else "waiting_basis")
-        if status == "waiting_grade" and time.monotonic() - t.grade_logged >= GRADE_LOG_EVERY_SEC:
+                  else "waiting_grade" if isinstance(exc, LowGradeWait)
+                  else "waiting_margin" if isinstance(exc, MarginRoomWait) else "waiting_basis")
+        if (status in {"waiting_grade", "waiting_margin"}
+                and time.monotonic() - t.grade_logged >= GRADE_LOG_EVERY_SEC):
             t.grade_logged = time.monotonic()
             logger.info("Market snipe {} does not borrow: {}", t.task_id, exc)
         changed = t.status != status or t.error != str(exc)
@@ -2921,6 +2925,8 @@ class MarketSnipeEngine:
             t.basis_wait_count += 1
             t.last_basis_wait_ts_ms = now_ms()
         delay_ms = self._retry_delay_ms(t)
+        if status == "waiting_margin":
+            delay_ms = max(delay_ms, MARGIN_RETRY_MS)
         t.next_retry_ts_ms = now_ms() + delay_ms
         self._notify(t)
         if changed:
@@ -3414,6 +3420,11 @@ class MarketSnipeEngine:
                             # Refused under the sample from before the catch. A new one decides.
                             t.caught_at = 0.0
                             await self._judge_anew(t)
+                            continue
+                        if isinstance(exc, MarginRoomWait):
+                            # Others judge their room by what this task no longer needs.
+                            await self._judge_anew(t)
+                            await self._wait_basis(t, exc)
                             continue
                         raise
                     # No room for more, or too small a rest. That is no reason to

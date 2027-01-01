@@ -155,6 +155,10 @@ class LowGradeWait(FundingArbError):
     """Comparable entries mostly lost money. Nothing was reserved or sent."""
 
 
+class MarginRoomWait(ValueError):
+    """Too little fits above the margin floor to be worth an order. Nothing was reserved or sent."""
+
+
 class ExchangeRetryPending(GatewayError):
     """A temporary API failure with proof that no entry order was accepted."""
 

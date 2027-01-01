@@ -27,9 +27,9 @@ HOUR = 3_600_000
 DAY = 24 * HOUR
 
 
-def row(coin, catch="A", rating=None, direction="negative", state="snipe", note=""):
+def row(coin, catch="A", rating=None, direction="negative", state="snipe", note="", room="8000"):
     return SimpleNamespace(base_ccy=coin, catch_rating=catch, rating=rating or catch,
-                           direction=direction, rank_state=state, margin_note=note)
+                           direction=direction, rank_state=state, margin_note=note, room_usdt=room)
 
 
 def pair(coin, usdt, direction="negative"):
@@ -170,6 +170,21 @@ async def test_what_is_held_counts_towards_the_cap(rig):
     assert rig.running() == {"SOL": 3765, "NOT": 5000}
     assert await rig.why("ENJ") == "已有 4,600 U，单币上限 5,000 U"
     assert await rig.why("CFX") == "已有正套持仓"
+
+
+@pytest.mark.parametrize("held, room, state, why", [
+    (0, "900", "snipe", "按档位和 MM 500% 底线只放得下约 900 U，不到 1,000 U 不抢"),
+    (4400, "500", "snipe", "按档位和 MM 500% 底线只放得下约 500 U，不到 600 U 不抢"),
+    (0, "1100", "snipe", None),  # the engine cuts the orders to what fits
+    (4400, "700", "snipe", None),
+    (0, "300", "open", None),  # here the room can be the quota that is free right now
+])
+async def test_a_coin_without_room_above_the_floor_is_left_out(rig, held, room, state, why):
+    rig.pairs = [pair("ENJ", str(held))] if held else []
+    await rig.on(row("ENJ", room=room, state=state))
+    assert bool(rig.engine.tasks) is (why is None)
+    if why:
+        assert await rig.why("ENJ") == why
 
 
 async def test_a_coin_that_passes_only_because_quota_is_there_is_named_but_not_started(rig):

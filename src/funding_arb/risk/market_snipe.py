@@ -20,6 +20,7 @@ from funding_arb.core.exceptions import (
     BatchCapacityReduced,
     FundingRefreshPending,
     LowGradeWait,
+    MarginRoomWait,
     NeedsOwner,
     NetworkTransientError,
     PositionsUnclear,
@@ -43,7 +44,7 @@ from funding_arb.risk.leverage_engine import (
 )
 from funding_arb.risk.okx_v2 import public_snipe_limits, read_frame
 from funding_arb.risk.usual_borrow import UsualBorrow
-from funding_arb.risk.v2 import CloseActivity, Evaluator
+from funding_arb.risk.v2 import CloseActivity, Evaluator, with_inflight_reservations
 
 D = Decimal
 ZERO = D("0")
@@ -63,6 +64,8 @@ BACKGROUND_RETRY_MS = 1000
 CAPACITY_USE = D("0.99")
 BLOCKED_GRACE_SEC = 10
 MIN_REDUCED_BATCH = D("100")
+# What must fit above the margin floor, by the tiers of this coin. Less is not opened at all.
+MIN_ENTRY_USDT = D("1000")
 # The lowest value a task accepts as its minimum net rate. It switches off that check and the
 # grade: the owner wants the coin whatever it pays.
 NO_YIELD_FLOOR = D("-1000")
@@ -73,6 +76,12 @@ _CAPACITY_LABELS = {
     "available": "可用保证金",
     "single_batch_liquidation": "单批冲击保护",
 }
+
+
+def _margin_room(ccy, policy, room, least):
+    floor = f"{policy.post_open * 100:.0f}%"
+    return (f"按 {ccy} 现在的仓位和档位，到 MM {floor} 只放得下约 {room:.0f} U，"
+            f"不到 {least:.0f} U 不发，MM 回升后自动继续")
 
 
 def _resting(t):
@@ -113,9 +122,10 @@ def _exposed(t):
 class _BatchRefused(Exception):
     """No smaller batch fits either. ``explain`` builds the slow full report."""
 
-    def __init__(self, reason, explain, describe):
+    def __init__(self, reason, explain, describe, margin_room=""):
         super().__init__(reason)
         self.reason, self.explain, self.describe = reason, explain, describe
+        self.margin_room = margin_room  # the whole explanation if only the floor is in the way
 
 
 class LeverageFitDenied(AdmissionDenied):
@@ -515,8 +525,7 @@ class MarketSnipeRisk:
         amount_usdt = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
         c = next(c for c in frame.coins if c.symbol == t.ccy)
         ref_px = max(c.px, (spot_price * usd) if spot_price and spot_price > ZERO else ZERO)
-        remaining_base = (amount_usdt * usd / ref_px) if ref_px > ZERO else ZERO
-        if remaining_base <= ZERO:
+        if amount_usdt <= ZERO or ref_px <= ZERO:
             return frame
 
         policy = self.ledger.snapshot()["policy"]
@@ -535,6 +544,25 @@ class MarketSnipeRisk:
             other_mmr += max(ZERO, leg_p.maintenance - base_p.maintenance)
             other_fees += max(ZERO, leg_p.fees)
 
+        # If the margin floor does not carry the whole target, fit what it does carry.
+        # The batches are cut to the same room.
+        least = self._least_entry(t)
+        after_others = Evaluator(with_inflight_reservations(
+            frame, imr_usd=other_imr, mmr_usd=other_mmr, cash_usd=other_cash,
+            fees_usd=other_fees), t.ccy, ArbDirection.NEGATIVE, policy)
+
+        def above_floor(size):
+            try:
+                mm = after_others.project(size * usd).mm
+            except ValueError:  # beyond the published tiers: the plan says so
+                return True
+            return mm is None or mm >= policy.post_open
+
+        if not above_floor(amount_usdt):
+            room, _ = self._largest(above_floor, ZERO, amount_usdt)
+            if room < least:
+                raise MarginRoomWait(_margin_room(t.ccy, policy, room, least))
+            amount_usdt = max(least, room * CAPACITY_USE)
         # The same binary searches as the full report: off the loop, so starting one
         # task or fitting its leverage never freezes another task or a hedge.
         plan = await asyncio.to_thread(
@@ -543,7 +571,7 @@ class MarketSnipeRisk:
             policy=policy,
             target_symbol=t.ccy,
             target_direction=ArbDirection.NEGATIVE,
-            planned_remaining_base=remaining_base,
+            planned_remaining_base=amount_usdt * usd / ref_px,
             planned_remaining_usd=amount_usdt * usd,
             pending_target_base_by_ccy=pending_map,
             pending_order_symbols=closes.symbols,
@@ -976,6 +1004,8 @@ class MarketSnipeRisk:
                 raise ReconciliationPendingError(
                     f"账户剩余额度正被 {holders} 的限价挂单占用，成交或撤单后自动继续"
                 ) from None
+            if refused.margin_room:
+                raise MarginRoomWait(refused.margin_room) from None
             # Binary searches and stress tests take about 0.5 s with eight held
             # coins. They only word the refusal, so they run off the event loop
             # and outside the lock: hedges and other tasks carry on meanwhile.
@@ -1114,7 +1144,16 @@ class MarketSnipeRisk:
                     other_inflight_fees_usd=other_fees,
                 )
 
-            fast = admit(batch_usdt)
+            def refuse_for_margin(least):
+                room, _ = self._largest(lambda size: admit(size)["ok"], ZERO, least)
+                raise _BatchRefused(
+                    "mm_floor", None, None, _margin_room(t.ccy, policy, room, least))
+
+            fast, least = admit(batch_usdt), self._least_entry(t)
+            if (fast["ok"] and batch_usdt < least
+                    and admit(least).get("reason_code") == "mm_floor"):
+                # Only a first small order would fit, and nothing worth holding after it.
+                refuse_for_margin(least)
 
             if not fast["ok"]:
                 cum_base_est = cumulative_burst_usd / target.px if target.px > ZERO else ZERO
@@ -1158,10 +1197,11 @@ class MarketSnipeRisk:
 
                 if fast["reason_code"] != "policy_slow_path":
                     # The fast check is the whole decision here; no report is needed to size down.
-                    raise _BatchRefused(
-                        self._reduce_batch(batch_usdt, cumulative_burst_usdt - batch_usdt, admit),
-                        explain, describe,
-                    )
+                    reason = self._reduce_batch(
+                        batch_usdt, cumulative_burst_usdt - batch_usdt, admit, least)
+                    if reason in {"mm_floor", "mm_below_floor"}:
+                        refuse_for_margin(least)
+                    raise _BatchRefused(reason, explain, describe)
                 # Optional limits exist only in the report, which may still admit the
                 # batch. Nothing may be awaited between the ledger read and the claim.
                 report = explain()
@@ -1273,26 +1313,46 @@ class MarketSnipeRisk:
                 f"本批 {budget} USDT 超过交易所单笔交易限额 {limit / usd} USDT，未发送订单"
             )
 
+    def _least_entry(self, t):
+        """What the margin floor must leave room for. Each call stands for one more position.
+
+        A first small order counts together with what follows it, so a task that has caught
+        less than MIN_ENTRY_USDT only needs the rest of it.
+        """
+        caught = getattr(t, "progress_notional", t.spot_notional)
+        least = MIN_ENTRY_USDT - caught if caught < MIN_ENTRY_USDT else MIN_ENTRY_USDT
+        return min(least, self._open_target(t))
+
     @staticmethod
-    def _reduce_batch(batch_usdt, filled_usdt, admit):
+    def _largest(fits, admitted, denied):
+        """To 1 USDT: the largest size that passes, and the smallest that does not."""
+        while denied - admitted > 1:
+            middle = (admitted + denied) / 2
+            if fits(middle):
+                admitted = middle
+            else:
+                denied = middle
+        return admitted, denied
+
+    @classmethod
+    def _reduce_batch(cls, batch_usdt, filled_usdt, admit, least):
         """Size the batch to the room left under exactly the same admission check.
 
-        Returns, with the reason, only when no useful smaller batch passes.
+        Returns, with the reason, only when no useful smaller batch passes. Under the
+        margin floor useful means ``least``.
         """
         smallest = min(MIN_REDUCED_BATCH, batch_usdt)
         reason = admit(smallest).get("reason_code")
         if reason is None and batch_usdt > smallest:
-            admitted, denied = smallest, batch_usdt
-            while denied - admitted > 1:
-                middle = (admitted + denied) / 2
-                if admit(middle)["ok"]:
-                    admitted = middle
-                else:
-                    denied = middle
-            reason = admit(batch_usdt).get("reason_code")
+            admitted, denied = cls._largest(
+                lambda size: admit(size)["ok"], smallest, batch_usdt)
+            # What stops the next larger size. The whole batch may fail for another reason.
+            reason = admit(denied).get("reason_code")
             budget = ((filled_usdt + admitted) * CAPACITY_USE - filled_usdt).to_integral_value(
                 rounding=ROUND_DOWN
             )
+            if reason == "mm_floor":
+                budget = max(budget, least) if admitted >= least else ZERO
             if budget >= smallest:
                 raise BatchCapacityReduced(
                     f"{_CAPACITY_LABELS.get(reason, reason)}：本批累计 {filled_usdt + batch_usdt:.2f} USDT "

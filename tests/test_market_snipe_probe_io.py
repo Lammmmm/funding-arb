@@ -115,7 +115,7 @@ def sample_gateway(symbols=("SOL", "BTC", "ETH", "APE", "BABY", "WLFI"), *, dela
                 if base != "SOL"
             ]
         elif path == "public/position-tiers":
-            rows = [
+            rows = state["tiers"](params) if "tiers" in state else [
                 dict(tier="1", minSz="0", maxSz="1000000", mmr="0.02", imr="0.1", maxLever="10")
             ]
         elif path == "public/discount-rate-interest-free-quota":
@@ -147,6 +147,7 @@ def sample_gateway(symbols=("SOL", "BTC", "ETH", "APE", "BABY", "WLFI"), *, dela
                         imr="0",
                         mmr="0",
                     )
+                    row.update(state["account"]() if "account" in state else {})
                     row["details"][0].update(eq="100000", cashBal="100000", availBal="100000")
                     for s in symbols:
                         cash = (

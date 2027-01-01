@@ -380,9 +380,11 @@ async def test_real_risk_burst_stops_precisely_at_mm_500_floor(tmp_path, monkeyp
 
     try:
         await engine.control(t.task_id, 'start')
-        snap = await finish_task(engine, t)
-        assert snap['status'] == 'paused', snap
-        assert 'MM' in (snap.get('failure_reason') or snap.get('error') or ''), snap
+        async with asyncio.timeout(6):
+            while t.status != 'waiting_margin':
+                await asyncio.sleep(0.005)
+        # About 32 U more would fit. That is not worth an order, so it waits for a higher MM.
+        assert '到 MM 500% 只放得下约 32 U' in t.error and t.control == 'run', t.error
         assert read_calls == 1
         assert [r.market_quote_notional_usdt for r in gw.requests if r.side == OrderSide.SELL] == [
             D('500'),

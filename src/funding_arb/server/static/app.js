@@ -6877,7 +6877,7 @@
   function marketSnipeTaskCategory(task) {
     if (["completed", "stopped", "draft"].includes(task.status)) return task.status;
     if (task.auto_resume) return "active";
-    if (["preparing", "running", "waiting_inventory", "waiting_depth", "waiting_basis", "waiting_yield", "waiting_grade", "waiting_sale", "waiting_hedge", "waiting_reconcile", "waiting_funding",
+    if (["preparing", "running", "waiting_inventory", "waiting_depth", "waiting_basis", "waiting_yield", "waiting_grade", "waiting_margin", "waiting_sale", "waiting_hedge", "waiting_reconcile", "waiting_funding",
       "waiting_account", "waiting_exchange", "pausing", "stopping"].includes(task.status)) return "active";
     return "attention";
   }
@@ -6930,7 +6930,7 @@
 
   const MARKET_SNIPE_STATUS = {draft:"待启动", preparing:"准备与对账", running:"正在抢币", waiting_inventory:"库存不足，循环重试", waiting_depth:"盘口不足或快速变化，自动继续",
     waiting_account:"等待账户资料，重新核验后自动继续", waiting_exchange:"交易所接口繁忙，稍后自动继续",
-    waiting_sale:"额度已锁定，限价单慢慢卖出", waiting_basis:"等待有利基差", waiting_yield:"净收益低于门槛，暂不借币，恢复后自动继续", waiting_grade:"评级不到 A，暂不借币，恢复后自动继续", waiting_funding:"等待资金费率更新，核验后自动继续", waiting_reconcile:"等待其他任务平仓或核对，完成后自动继续", waiting_hedge:"等待永续对冲释放敞口", paused:"已暂停", pausing:"暂停中，完成当前对冲", stopping:"停止中，完成当前对冲",
+    waiting_sale:"额度已锁定，限价单慢慢卖出", waiting_basis:"等待有利基差", waiting_yield:"净收益低于门槛，暂不借币，恢复后自动继续", waiting_grade:"评级不到 A，暂不借币，恢复后自动继续", waiting_margin:"离 MM 底线太近，放不下 1000 U，回升后自动继续", waiting_funding:"等待资金费率更新，核验后自动继续", waiting_reconcile:"等待其他任务平仓或核对，完成后自动继续", waiting_hedge:"等待永续对冲释放敞口", paused:"已暂停", pausing:"暂停中，完成当前对冲", stopping:"停止中，完成当前对冲",
     stopped:"已停止，保留仓位", completed:"目标已完成", error:"异常暂停", reconciling:"需核对订单或仓位"};
 
   async function loadMarketSnipeTasks() {
