@@ -1802,6 +1802,12 @@ class OkxExchangeGateway(BaseExchangeGateway):
 
         Empty for a coin that OKX keeps no record of.
         """
+        return [rate for _, rate in await self.get_borrow_rate_points(ccy, hours=hours)]
+
+    async def get_borrow_rate_points(
+        self, ccy: str, *, hours: int = 25
+    ) -> list[tuple[int, Decimal]]:
+        """The same rates with the start of the hour each one applied to."""
         try:
             rows = await self.http.get(
                 "/api/v5/finance/savings/lending-rate-history",
@@ -1812,11 +1818,11 @@ class OkxExchangeGateway(BaseExchangeGateway):
             if exc.code == "58003":  # Savings doesn't support this crypto.
                 return []
             raise
-        rates = []
+        points = []
         for row in rows or []:
-            with suppress(InvalidOperation, TypeError):
-                rates.append(Decimal(str(row.get("rate"))) * 100)
-        return rates
+            with suppress(InvalidOperation, TypeError, ValueError):
+                points.append((int(row.get("ts") or 0), Decimal(str(row.get("rate"))) * 100))
+        return points
 
     async def get_account_trade_fee_rates(self) -> AccountFeeRates:
         """Query authenticated SPOT and USDT-SWAP trading fee tiers from OKX."""

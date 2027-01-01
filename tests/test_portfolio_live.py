@@ -302,6 +302,16 @@ async def test_reverse_positions_carry_their_automatic_close(rig):
 
 
 @pytest.mark.asyncio
+async def test_positions_carry_their_grade(rig):
+    def fill(pair):
+        pair.rating, pair.rating_low_since_ts_ms = "C", T0
+    rig.live.ratings = SimpleNamespace(fill=fill)
+    await rig.live.refresh()
+    assert rig.live.view().pairs[0].rating == "C"
+    assert rig.live.frame()["pairs"][0]["rating_low_since_ts_ms"] == T0
+
+
+@pytest.mark.asyncio
 async def test_new_bills_update_open_earnings_and_serve_details(tmp_path):
     led = open_ledger()
     svc = service(tmp_path, Gateway(led.rows))

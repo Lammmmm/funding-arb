@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Funding-Arb · OKX 低敞口套利控制台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=scan-rating-1" />
+  <link rel="stylesheet" href="/static/styles.css?v=hold-rating-1" />
 </head>
 <body>
   <header class="topbar">
@@ -465,6 +465,7 @@
           <thead>
             <tr>
               <th title="开仓时间为当前合约仓位的创建时间（北京时间）">标的 / 开仓时间</th>
+              <th class="num pf-margin"><button type="button" class="pf-sort" data-pf-sort="rating_profit_bps" title="继续拿划不划算，从低到高：C、B、A、S、SS、SSS。和「机会筛选」同一套规则，但你已经借到币，不按「额度要抢」压级，所以可能比那边高。C 下面是已经持续多久，连续 12 小时以上才值得考虑平。悬停评级看依据，点击切换降序和升序">评级</button></th>
               <th class="num"><button type="button" class="pf-sort" data-pf-sort="arb_notional_usdt" title="按两腿中较大的名义金额排序，点击切换降序和升序">仓位 (USDT)</button></th>
               <th class="num pf-margin"><button type="button" class="pf-sort" data-pf-sort="combined_apr_pct" title="当前已配对单边名义金额 × 净年化 ÷ 账户有效权益，按同一币种折算，未扣交易手续费">综合年化</button></th>
               <th class="num"><button type="button" class="pf-sort" data-pf-sort="net_apr_pct" title="按净年化收益率排序，点击切换降序和升序">净年化 / 费率</button></th>
@@ -481,7 +482,7 @@
             </tr>
           </thead>
           <tbody id="portfolio-tbody">
-            <tr><td id="portfolio-empty-cell" colspan="8" class="empty-cell">正在加载账户持仓...</td></tr>
+            <tr><td id="portfolio-empty-cell" colspan="9" class="empty-cell">正在加载账户持仓...</td></tr>
           </tbody>
         </table>
       </div>
@@ -1580,6 +1581,6 @@
       </div>
     </form>
   </dialog>
-  <script src="/static/app.js?v=scan-rating-1"></script>
+  <script src="/static/app.js?v=hold-rating-1"></script>
 </body>
 </html>

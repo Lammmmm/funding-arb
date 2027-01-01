@@ -1236,7 +1236,7 @@
   }
 
   function portfolioColumns(venue = state.venue) {
-    return venue === "okx" ? 8 : 6;
+    return venue === "okx" ? 9 : 6;
   }
 
   function portfolioBasis(p) {
@@ -2952,6 +2952,30 @@
     return (x < y ? -1 : x > y ? 1 : 0) * (portfolioDescending ? -1 : 1);
   }
 
+  // Whether to keep a position. A grade of C counts only once it has lasted.
+  const ratingLowHours = 12;
+
+  function renderPositionRating(p) {
+    if (state.venue !== "okx") return "";
+    const notes = [...(p.rating_notes || [])];
+    if (!p.rating) {
+      const why = p.direction === "positive" ? "正套继续拿划不划算还没有回测过，不评级" : "数据不够，暂不评级。刚开仓的约 10 秒后显示";
+      return `<td class="num pf-margin" data-label="评级" title="${why}"><div class="pf-main text-muted">--</div></td>`;
+    }
+    let low = "";
+    if (p.rating === "C") {
+      const since = p.rating_low_since_ts_ms;
+      const hours = since == null ? 0 : Math.floor((Date.now() - since) / 3600000);
+      const text = hours < 1 ? "刚变 C" : hours >= 24 ? "24 小时+" : `已 ${hours} 小时`;
+      low = `<div class="pf-sub ${hours >= ratingLowHours ? "text-warn" : ""}">${text}</div>`;
+      notes.splice(1, 0, since == null ? "按已结算的费率，上一个整点还不是 C"
+        : `按已结算的费率，${hours >= 24 ? "至少" : ""}从 ${portfolioTime(since).slice(5, 16)} 起每个整点都是 C`);
+    }
+    return `<td class="num pf-margin" data-label="评级" title="${escapeHtml(notes.join("\n"))}">
+      <div class="pf-main"><span class="grade grade-${escapeHtml(p.rating.toLowerCase())}">${escapeHtml(p.rating)}</span></div>
+      ${low}</td>`;
+  }
+
   function renderPositionReturn(p) {
     if (state.venue !== "okx") return "";
     const annual = p.paired_annual_income_usdt;
@@ -3637,6 +3661,7 @@
           </button>
           ${renderPositionTime(p)}
         </td>
+        ${renderPositionRating(p)}
         <td class="num" data-label="仓位" title="${escapeHtml(`现货 ${p.spot_notional_usdt ?? "--"} U · 合约 ${p.perp_notional_usdt ?? "--"} U · 净偏差 ${p.net_delta_base} ${p.base_ccy}`)}">
           <div class="pf-main"><strong>${escapeHtml(p.arb_notional_usdt ?? "--")}</strong></div>
           <div class="pf-sub ${deltaCls}">偏差 ${escapeHtml(p.net_delta_usdt)} U</div>

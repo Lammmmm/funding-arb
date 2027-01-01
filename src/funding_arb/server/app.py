@@ -94,6 +94,7 @@ from funding_arb.strategy.entry_basis import (
     serialize_entry_basis_preview,
 )
 from funding_arb.server.portfolio import OkxPortfolioService, VenuePortfolioService, _STABLECOINS
+from funding_arb.server.hold_rating import HoldRatings
 from funding_arb.server.portfolio_live import STALE_MS, PortfolioLive
 from funding_arb.server.premium_watch import PremiumCloseWatcher
 from funding_arb.server.risk_monitor import AccountRiskMonitor
@@ -967,13 +968,16 @@ def create_app(
                 and rt.portfolio._has_credentials()
             ):
                 rt.overview_stream.start()
+                ratings = HoldRatings(rt.portfolio)
                 rt.live = PortfolioLive(
                     rt.portfolio, rt.overview_stream, partial(read_dashboard, rt),
-                    ledger=closed_positions, auto_close=auto_closer,
+                    ledger=closed_positions, auto_close=auto_closer, ratings=ratings,
                     watched=lambda hub=rt.ws_hub: hub.watched,
                 )
                 rt.ws_hub.set_portfolio_provider(rt.live.frame)
                 monitors.append(asyncio.create_task(rt.live.run(), name="portfolio-live"))
+                monitors.append(asyncio.create_task(
+                    ratings.run(rt.live.fresh_view), name="hold-rating"))
             if rt.venue == VenueId.OKX and not rt.simulated and rt.portfolio._has_credentials():
                 monitors.append(asyncio.create_task(AccountRiskMonitor(rt).run()))
         brief_hour = int(os.getenv("DAILY_BRIEF_HOUR", "").strip() or "9")

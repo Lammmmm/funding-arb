@@ -1076,11 +1076,14 @@ async def test_borrow_rate_history_is_newest_first_and_has_its_own_quota():
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/api/v5/finance/savings/lending-rate-history"
         assert dict(request.url.params) == {"ccy": "ENJ", "limit": "25"}
-        rows = [{"ccy": "ENJ", "rate": r, "ts": "1"} for r in ("2.568", "0.64", "", "1.905")]
+        rows = [{"ccy": "ENJ", "rate": r, "ts": str(9 - i)}
+                for i, r in enumerate(("2.568", "0.64", "", "1.905"))]
         return httpx.Response(200, json={"code": "0", "msg": "", "data": rows})
 
     gateway = _make_gateway(handler)
     assert await gateway.get_borrow_rate_history("enj") == [Decimal(r) for r in ("256.8", "64", "190.5")]
+    assert await gateway.get_borrow_rate_points("enj") == [
+        (9, Decimal("256.8")), (8, Decimal("64")), (6, Decimal("190.5"))]
     # A rejection here must not hold up prices, funding or orders.
     bucket = classify_okx_endpoint_bucket("GET", "/api/v5/finance/savings/lending-rate-history")
     rule = OKX_RATE_LIMIT_RULES[bucket]

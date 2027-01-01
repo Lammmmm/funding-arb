@@ -72,6 +72,7 @@ class PortfolioLive:
         *,
         ledger: Any = None,
         auto_close: Any = None,
+        ratings: Any = None,
         watched: Callable[[], bool] = lambda: True,
         clock: Callable[[], int] = now_ms,
     ) -> None:
@@ -79,6 +80,7 @@ class PortfolioLive:
         self.overview = overview
         self.ledger = ledger
         self.auto_close = auto_close
+        self.ratings = ratings
         self._read = read
         self._watched = watched
         self._clock = clock
@@ -314,6 +316,8 @@ class PortfolioLive:
                 pair.combined_apr_pct = before.combined_apr_pct
             pair.carry = self._carry(pair)
             pair.auto_close = self.auto_close.state(pair) if self.auto_close is not None else None
+            if self.ratings is not None:
+                self.ratings.fill(pair)
         for name in _SUMMARY_FIELDS:
             setattr(summary, name, getattr(base, name))
         return summary
