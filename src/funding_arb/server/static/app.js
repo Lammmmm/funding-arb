@@ -78,7 +78,7 @@
   };
 
   const SCAN_YIELD_HEADING_OKX = "每 1 万 U 每天净赚 ↓ / 净 APR";
-  const SCAN_METHOD_OKX = "按当前费率每天净赚降序：资金费取最近一期与过去 24 小时实际中较低的一个，减去借币利息。费率通常几天内回落，历史上当时就借得到的币，做一笔平均只赚到约 1.3 天的当前费率。手续费只付一次，不计入排名，见「回本」天数。默认费率的正套排在最后，已持仓的币始终显示。";
+  const SCAN_METHOD_OKX = "按当前费率每天净赚降序：资金费取最近一期与过去 24 小时实际中较低的一个，减去借币利息。费率通常几天内回落，历史上当时就借得到的币，做一笔平均只赚到约 1.3 天的当前费率。手续费只付一次，不计入排名，见「回本」天数。「评级」看的是扣完手续费后历史上同类开仓能不能赚，所以可能和排名不一致。默认费率的正套排在最后，已持仓的币始终显示。";
   const CAPITAL_STORAGE_KEY = "funding_arb_capital_params_v1";
   const CAPITAL_PRESETS = {
     conservative: {
@@ -405,6 +405,7 @@
         : "按净 APR 降序。";
       document.getElementById("scan-yield-heading").textContent = v === "okx" ? SCAN_YIELD_HEADING_OKX : "净 APR";
       document.getElementById("scan-margin-heading").textContent = v === "okx" ? "梯度与建议" : "历史溢价";
+      document.getElementById("scan-table").classList.toggle("scan-no-rating", v !== "okx");
     }
     syncCollateralFilter();
     document.getElementById("portfolio-table").classList.toggle("pf-no-margin", v !== "okx");
@@ -4191,6 +4192,19 @@
     </td>`;
   }
 
+  // How good an entry looks now, from what comparable coins went on to earn.
+  function renderScanRating(row) {
+    const notes = (row.rating_notes || []).join("\n");
+    if (!row.rating) {
+      return `<td data-label="评级" class="num scan-rating" title="${escapeHtml(notes || "数据不够，暂不评级")}"><span class="text-muted">--</span></td>`;
+    }
+    const expected = Math.round(Number(row.rating_profit_bps));
+    return `<td data-label="评级" class="num scan-rating" title="${escapeHtml(notes)}">
+      <div class="scan-line"><span class="grade grade-${escapeHtml(row.rating.toLowerCase())}">${escapeHtml(row.rating)}</span></div>
+      <div class="scan-line scan-secondary ${expected > 0 ? "text-pos" : "text-neg"}">${expected > 0 ? "+" : ""}${expected} U</div>
+    </td>`;
+  }
+
   function renderScanRows(rows) {
     const tbody = document.getElementById("scan-tbody");
     renderScanPlan(rows);
@@ -4202,7 +4216,7 @@
         : "借币利率未核实，暂按净 APR 排序。";
     }
     if (!rows || rows.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="9" class="empty-cell">未找到符合筛选条件的套利机会；可切换“全部”查看未核实状态</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="10" class="empty-cell">未找到符合筛选条件的套利机会；可切换“全部”查看未核实状态</td></tr>';
       return;
     }
     tbody.innerHTML = rows
@@ -4224,6 +4238,7 @@
                 <div class="scan-line"><span class="scan-rank">${escapeHtml(r.rank)}</span> <strong class="mono">${escapeHtml(r.perp_symbol)}</strong></div>
                 <div class="scan-line scan-secondary">${dirTag}${renderScanState(r)}${r.direction === "positive" && state.venue === "okx" ? ` <span class="scan-label">抵押</span> ${renderSpotCollateralCell(r)}` : ""}</div>
               </td>
+              ${renderScanRating(r)}
               ${renderScanYield(r, netCls)}
               <td data-label="借币" class="num">
                 <div class="scan-line">${renderBorrowSupportCell(r)}</div>
@@ -4367,7 +4382,7 @@
     if (button) button.disabled = true;
     scheduleScannerRefresh();
     if (!automatic) {
-      tbody.innerHTML = `<tr><td colspan="9" class="empty-cell">正在扫描 ${escapeHtml(venueLabel())} 全市场资金费率与借币额度，首次加载保证金档位需要更多时间…</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="10" class="empty-cell">正在扫描 ${escapeHtml(venueLabel())} 全市场资金费率与借币额度，首次加载保证金档位需要更多时间…</td></tr>`;
     }
     try {
       const rows = await apiFetch(withVenue(`/api/scan?${query}`, reqVenue));
@@ -4381,7 +4396,7 @@
       if (reqVenue === state.venue && reqSeq === state.venueSwitchSeq) {
         state.scanner.errorByVenue[reqVenue] = true;
         if (!automatic) {
-          tbody.innerHTML = `<tr><td colspan="9" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
+          tbody.innerHTML = `<tr><td colspan="10" class="empty-cell text-neg">${escapeHtml(err.message)}</td></tr>`;
         }
       }
     } finally {
@@ -5916,7 +5931,7 @@
       renderScanRows(cachedScan);
     } else {
       document.getElementById("scan-tbody").innerHTML =
-        `<tr><td id="scan-empty-cell" colspan="9" class="empty-cell">点击「扫描机会」获取 ${escapeHtml(venueLabel())} 全市场排行</td></tr>`;
+        `<tr><td id="scan-empty-cell" colspan="10" class="empty-cell">点击「扫描机会」获取 ${escapeHtml(venueLabel())} 全市场排行</td></tr>`;
     }
 
     state.capital.lastData = null;

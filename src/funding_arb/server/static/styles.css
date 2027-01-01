@@ -2096,6 +2096,24 @@ a:focus-visible, button:focus-visible, summary:focus-visible, [tabindex="-1"]:fo
 #scan-table .btn-xs { padding: 0 5px; min-height: 16px; line-height: 16px; font-size: 11px; }
 #scan-table .btn-open-detail { padding: 3px 7px; }
 #scan-table .empty-cell { height: auto; white-space: normal; }
+#scan-table .grade {
+  display: inline-block;
+  min-width: 32px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  cursor: help;
+}
+#scan-table .grade-c { background: rgba(148, 163, 184, 0.12); color: var(--text-muted); }
+#scan-table .grade-b { background: rgba(148, 163, 184, 0.22); color: var(--text); }
+#scan-table .grade-a { background: rgba(56, 189, 248, 0.15); color: #7dd3fc; }
+#scan-table .grade-s { background: var(--green-bg); color: #34d399; }
+#scan-table .grade-ss { background: rgba(168, 85, 247, 0.22); color: #c084fc; }
+#scan-table .grade-sss { background: #fbbf24; color: #1a1204; }
+#scan-table.scan-no-rating .scan-rating, #scan-table.scan-no-rating #scan-rating-heading { display: none; }
 
 @media (max-width: 1279px) {
   #scan-form { flex-wrap: wrap; }

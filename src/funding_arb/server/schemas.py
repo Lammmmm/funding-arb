@@ -725,6 +725,11 @@ class ScanOpportunityResponse(MarginTierFields):
     plan_mm_pct: str | None = None
     plan_profit_usdt: str | None = None
     plan_note: str = ""
+    # How comparable new entries turned out, per 10,000 of single-leg notional after costs.
+    # None when the 24h funding record, the borrow rate or a price is missing.
+    rating: Literal["C", "B", "A", "S", "SS", "SSS"] | None = None
+    rating_profit_bps: str | None = None
+    rating_notes: list[str] = Field(default_factory=list)
     rank: int
     perp_symbol: str
     spot_symbol: str

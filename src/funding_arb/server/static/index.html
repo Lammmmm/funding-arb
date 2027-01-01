@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Funding-Arb · OKX 低敞口套利控制台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=close-progress-1" />
+  <link rel="stylesheet" href="/static/styles.css?v=scan-rating-1" />
 </head>
 <body>
   <header class="topbar">
@@ -144,6 +144,7 @@
           <thead>
             <tr>
               <th scope="col">标的</th>
+              <th scope="col" class="num" id="scan-rating-heading" title="现在开仓划不划算，从低到高：C、B、A、S、SS、SSS。第二行是每 1 万 U 做完一笔、扣掉全部成本后的估算。悬停评级看依据">评级</th>
               <th scope="col" class="num" id="scan-yield-heading" title="点击行带入下单，悬停查看资金费、借币和成本拆分">每 1 万 U 每天净赚 ↓ / 净 APR</th>
               <th scope="col" class="num" title="账户当前可借额度，不等同于平台纯库存；支持借币但可借为 0、不支持与未核实分别展示">借币</th>
               <th scope="col" class="num">当期费率</th>
@@ -155,7 +156,7 @@
             </tr>
           </thead>
           <tbody id="scan-tbody">
-            <tr><td id="scan-empty-cell" colspan="9" class="empty-cell">点击「扫描机会」获取全市场排行</td></tr>
+            <tr><td id="scan-empty-cell" colspan="10" class="empty-cell">点击「扫描机会」获取全市场排行</td></tr>
           </tbody>
         </table>
       </div>
@@ -1579,6 +1580,6 @@
       </div>
     </form>
   </dialog>
-  <script src="/static/app.js?v=hedge-retry-1"></script>
+  <script src="/static/app.js?v=scan-rating-1"></script>
 </body>
 </html>

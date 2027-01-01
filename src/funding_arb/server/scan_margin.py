@@ -28,6 +28,7 @@ from funding_arb.strategy.funding_analysis import DEFAULT_OKX_FEE_RATES
 from funding_arb.strategy.scan_ranking import (
     ExpectedReturn, TradeOutlook, expected_return, trade_outlook,
 )
+from funding_arb.strategy.scan_rating import ScanRating, rate_entry, settled_funding
 from funding_arb.strategy.scanner import MarketOpportunity
 
 D = Decimal
@@ -61,6 +62,7 @@ class ScanRow:
     outlook: TradeOutlook | None = None
     addition: Addition | None = None
     plan_note: str = ""  # why the plan adds nothing here
+    rating: ScanRating | None = None
 
     @property
     def sort_key(self):
@@ -72,8 +74,8 @@ class ScanRow:
                 margin, -self.item.score.net_apr_pct, self.item.symbol)
 
 
-def _expected(item, rates, spot=None, swap=None, day_funding=None):
-    """``day_funding`` is what longs paid over the past 24 hours, annualised."""
+def _expected(item, rates, spot=None, swap=None, settled=None):
+    day_funding = settled.day_apr_pct if settled else None
     reverse = item.score.recommended_direction == ArbDirection.NEGATIVE
     if reverse and not item.borrow_rate_confirmed:
         return None
@@ -91,6 +93,16 @@ def _premium_bps(premium):
     if not premium or not premium.spot_price or not premium.perp_price:
         return None
     return (premium.perp_price / premium.spot_price - 1) * 10000
+
+
+def _rating(item, expected, settled):
+    premium, quota = item.premium, item.borrow_available_base
+    price = premium.spot_price if premium else None
+    return rate_entry(
+        expected, settled, reverse=item.score.recommended_direction == ArbDirection.NEGATIVE,
+        latest_net_apr_pct=item.score.net_apr_pct, premium_bps=_premium_bps(premium),
+        quota_ready=bool(price and quota is not None and quota * price >= MIN_READY_BORROW_USDT),
+    )
 
 
 def _plan_note(row, health, policy, limits, plan):
@@ -200,28 +212,25 @@ class OkxScanMargin:
             return {k: v[1] for k, v in self.rules.items()}
 
     async def _day_funding(self, market, items):
-        """Annualised funding longs paid over the past 24 hours, by symbol.
+        """What longs paid over the past 24 hours and how long the sign has held, by symbol.
 
         Only coins whose latest rate looks worth it are read: the 24h figure can lower a
         coin's place but never raise it. A failed read is left out, not guessed.
         """
         now = time.monotonic()
         self.day_funding = {k: v for k, v in self.day_funding.items() if now - v[0] < 600}
-        # Count back from the newest settlement, not from now. Between a settlement and its
-        # publication a plain 24h window holds two 8-hour periods instead of three.
-        day_ms = 24 * 3600 * 1000
-        since = now_ms() - day_ms - 9 * 3600 * 1000
+        # Three days, plus one 8-hour period that may be published late. Hourly contracts
+        # settle 81 times in that window, which still fits one page.
+        since = now_ms() - (72 + 9) * 3600 * 1000
         sem = asyncio.Semaphore(3)
 
         async def load(symbol):
             try:
                 async with sem:
                     points = await _read(market.get_funding_rate_history, symbol,
-                                         since_ts_ms=since, limit_per_page=34, max_pages=1)
+                                         since_ts_ms=since, limit_per_page=100, max_pages=1)
                 if points:
-                    start = max(p.funding_ts_ms for p in points) - day_ms
-                    settled = sum((p.realized_rate for p in points if p.funding_ts_ms > start), ZERO)
-                    self.day_funding[symbol] = (now, settled * 365 * 100)
+                    self.day_funding[symbol] = (now, settled_funding(points, now_ms()))
             except Exception as exc:
                 logger.warning("扫描 24 小时资金费读取失败 {}: {}", symbol, type(exc).__name__)
 
@@ -257,11 +266,13 @@ class OkxScanMargin:
         except Exception as exc:
             logger.warning("扫描保证金测算不可用: {}", type(exc).__name__)
             # Return does not depend on the account, except for its fee tier.
-            return sorted(
-                (ScanRow(r, ScanEstimate(note="账户或档位未核实，手续费按普通用户费率估算"),
-                         _expected(r, DEFAULT_OKX_FEE_RATES, day_funding=day.get(r.symbol)), "unknown") for r in items),
-                key=lambda row: row.sort_key,
-            )
+            rows = []
+            for item in items:
+                settled = day.get(item.symbol)
+                expected = _expected(item, DEFAULT_OKX_FEE_RATES, settled=settled)
+                rows.append(ScanRow(item, ScanEstimate(note="账户或档位未核实，手续费按普通用户费率估算"),
+                                    expected, "unknown", rating=_rating(item, expected, settled)))
+            return sorted(rows, key=lambda row: row.sort_key)
 
         def estimate(item):
             """Return the size estimate, row state, remaining room, tier status and coin."""
@@ -338,7 +349,8 @@ class OkxScanMargin:
                 result, state, room = ScanEstimate(note="缺少有效交易规则或档位"), "blocked", None
                 tier = inputs = None
             spot, swap, _ = rules.get(("swap", item.base_ccy), (None, None, None))
-            expected = _expected(item, rates, spot, swap, day.get(item.symbol))
+            settled = day.get(item.symbol)
+            expected = _expected(item, rates, spot, swap, settled)
             unit = held = ZERO
             if inputs:
                 coin = inputs[0]
@@ -348,7 +360,8 @@ class OkxScanMargin:
                 expected, reverse=item.score.recommended_direction == ArbDirection.NEGATIVE,
                 premium_bps=_premium_bps(item.premium),
             ) if expected else None
-            rows.append(ScanRow(item, result, expected, state, room, tier, unit, held, outlook))
+            rows.append(ScanRow(item, result, expected, state, room, tier, unit, held, outlook,
+                                rating=_rating(item, expected, settled)))
             if state == "open" and expected:
                 candidates.append(Candidate(
                     *inputs, profit=outlook.profit_bps / 10000,

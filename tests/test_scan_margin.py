@@ -142,6 +142,12 @@ async def test_return_decides_the_first_page_and_quota_only_sets_the_state(monke
         assert D(r.breakeven_days) > 0 and r.round_trip_cost_bps == "5.0" and r.rate_note is None
     assert gateway.get_funding_rate_history.await_count == 4  # cached across both scans
     assert rows[0].premium_pct == "0.0000"
+    # A coin whose quota is empty or unverified is graded as a catch, at a narrower gap.
+    assert D(by["EXPENSIVE"].rating_profit_bps) - D(by["EMPTY"].rating_profit_bps) == 15
+    assert by["EMPTY"].rating_profit_bps == by["MISSING"].rating_profit_bps
+    assert by["EXPENSIVE"].rating == by["CHEAP"].rating == "A"
+    assert D(by["EXPENSIVE"].rating_profit_bps) > D(by["CHEAP"].rating_profit_bps)
+    assert "回测" in by["EXPENSIVE"].rating_notes[0]
 
     # Only EXPENSIVE covers its fees after the usual fade. A 1,000 USD account earns too
     # little from it to justify the margin, which the page says instead of a wrong reason.
@@ -202,6 +208,7 @@ async def test_return_decides_the_first_page_and_quota_only_sets_the_state(monke
     assert rows[-1].base_ccy == "EXPENSIVE" and by["EXPENSIVE"].rate_note == "spike"
     assert D(by["EXPENSIVE"].daily_net_bps) < 0 and by["EXPENSIVE"].breakeven_days is None
     assert by["CHEAP"].rate_note == "latest_only" and by["CHEAP"].day_funding_apr_pct is None
+    assert by["CHEAP"].rating is None and "还不够付借币" in by["EXPENSIVE"].rating_notes[-1]
 
 
 def market(rates, volume, *, since_newest_ms=0):
@@ -280,6 +287,8 @@ async def test_positive_trades_use_the_past_day_and_resting_rates_go_last():
     assert [c for _, c in order] == ["REAL", "WEAK", "JUMP", "REST"]
     assert D(by["REAL"].day_funding_apr_pct) == D("43.8") and by["REAL"].rate_note is None
     assert by["JUMP"].rate_note == "spike" and by["REST"].rate_note == "default"
+    # Coins that cannot be worth opening are graded without reading their 24h record.
+    assert by["REAL"].rating == "B" and by["JUMP"].rating == by["REST"].rating == by["WEAK"].rating == "C"
     read = {c.args[0] for c in gw.get_funding_rate_history.await_args_list}
     assert read == {"REAL-USDT-SWAP", "JUMP-USDT-SWAP"}  # resting rates are not worth a request
 
