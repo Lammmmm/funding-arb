@@ -642,6 +642,8 @@ class OkxExchangeGateway(BaseExchangeGateway):
         actual = await confirmed()
         if actual != leverage:
             raise LeverageSetupError(f"杠杆调整未确认：期望 {leverage}x，实际 {actual}x")
+        logger.info("OKX leverage set: {} {} {}x -> {}x",
+                    base_ccy.upper(), norm_leg, current, actual)
         return actual
 
     async def reduce_cross_leverage(
@@ -808,6 +810,7 @@ class OkxExchangeGateway(BaseExchangeGateway):
                 raise LeverageSetupError(
                     f"{perp_u}: 永续杠杆设置后未确认 (期望 {safe_perp}x, 实际 {confirmed_perp}x)"
                 )
+            logger.info("OKX leverage set: {} perp {}x -> {}x", ccy_u, cur_perp, confirmed_perp)
         else:
             assert cur_perp is not None
             confirmed_perp = cur_perp
@@ -911,6 +914,8 @@ class OkxExchangeGateway(BaseExchangeGateway):
                 raise LeverageSetupError(
                     f"{ccy_u}: 借币杠杆设置后未确认 (期望 {safe_margin}x, 实际 {confirmed_margin}x)"
                 )
+            logger.info("OKX leverage set: {} borrow {}x -> {}x",
+                        ccy_u, cur_margin, confirmed_margin)
         else:
             assert cur_margin is not None
             confirmed_margin = cur_margin

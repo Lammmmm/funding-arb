@@ -496,6 +496,14 @@ async def apply_portfolio_leverage_plan(
                 dict(symbol=leg_plan.symbol, leg=leg_plan.leg, reason=leg_plan.reason)
             )
 
+    todo = [*(plan.step_up_actions if allow_increase else ()),
+            *(plan.step_down_actions if allow_decrease else ())]
+    if todo:
+        # The gateway logs each change once it is confirmed.
+        logger.info("Leverage plan for {}: {}", plan.target_symbol or "the holdings", ", ".join(
+            f"{a.symbol} {a.leg} {a.current_leverage}x -> {a.optimal_leverage}x "
+            f"({a.imr_delta_usd:+.2f} USD margin)" for a in todo))
+
     if allow_increase and callable(setter):
         for act in plan.step_up_actions:
             if before_change:

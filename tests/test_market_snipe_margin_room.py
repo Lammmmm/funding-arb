@@ -94,13 +94,8 @@ async def test_a_small_task_of_the_owner_is_not_cut_and_still_sent(tmp_path, mon
         await engine.shutdown()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("room, lever", [(3000, "5"), (900, "10")])
-async def test_leverage_is_matched_to_what_fits_not_to_the_whole_target(
-    tmp_path, monkeypatch, room, lever
-):
-    """Before, a target above the room was refused as a whole when it needed less leverage."""
-    engine, gw, task, state = await rig(tmp_path, monkeypatch, room, target="8000", rate="0.1024")
+def fit_leverage(task, gw, state, last):
+    """10x for the first 10 SOL of a position, 5x up to ``last`` SOL. Returns what is set."""
     task.request = task.request.model_copy(update={"auto_fit_leverage": True})
     levers = []
 
@@ -108,7 +103,7 @@ async def test_leverage_is_matched_to_what_fits_not_to_the_whole_target(
         unit = 10 if params["instType"] == "SWAP" else 1  # contracts of 0.1 SOL
         return [
             dict(tier="1", minSz="0", maxSz=str(10 * unit), mmr="0.05", imr="0.1", maxLever="10"),
-            dict(tier="2", minSz=str(10 * unit), maxSz=str(1000 * unit), mmr="0.05", imr="0.2",
+            dict(tier="2", minSz=str(10 * unit), maxSz=str(last * unit), mmr="0.05", imr="0.2",
                  maxLever="5"),
         ]
 
@@ -118,11 +113,43 @@ async def test_leverage_is_matched_to_what_fits_not_to_the_whole_target(
         return leverage
 
     state["tiers"], gw.set_cross_leverage = tiers, set_cross_leverage
+    return levers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("room, lever", [(3000, "5"), (900, "10")])
+async def test_leverage_is_matched_to_what_fits_not_to_the_whole_target(
+    tmp_path, monkeypatch, room, lever
+):
+    """Before, a target above the room was refused as a whole when it needed less leverage."""
+    engine, gw, task, state = await rig(tmp_path, monkeypatch, room, target="8000", rate="0.1024")
+    levers = fit_leverage(task, gw, state, 1000)
     try:
         await run_until(engine, task, "waiting_margin", "paused", "completed")
         assert task.status == "waiting_margin", task.error
         assert state["lever"] == lever and bool(levers) is (lever == "5")
         total = sum(budgets(gw))
         assert D("0.96") * room <= total <= room if lever == "5" else total == 0, budgets(gw)
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["2950", "3050", "8000"])
+async def test_a_target_beyond_the_last_tier_gets_what_the_tiers_hold(
+    tmp_path, monkeypatch, target
+):
+    """Before, 3000 U of room in the tiers and a target of 8000 U meant no start at all."""
+    engine, gw, task, state = await rig(tmp_path, monkeypatch, 15000, target=target, rate="0.1024")
+    fit_leverage(task, gw, state, 30)
+    try:
+        await engine.control(task.task_id, "start")
+        await asyncio.wait_for(task.runner, 10)
+        assert state["lever"] == "5" and 2900 <= sum(budgets(gw)) <= 3000, task.error
+        if target == "2950":
+            assert task.status == "completed", task.error
+        else:  # The tiers stay full: say so and stop, instead of trying again for ever.
+            assert task.status == "paused" and not task.keep_running, task.error
+            assert "已用满" in task.error and "最高档位" in task.error, task.error
     finally:
         await engine.shutdown()

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
+from loguru import logger
 from test_risk_v2 import frame
 
 from funding_arb.config.loader import ExchangeCredentials
@@ -313,6 +314,8 @@ def test_ensure_open_cross_leverage_tier_clamping_and_noop():
         )
         posted = []
         state = {"perp": "5", "margin": "5"}
+        lines = []
+        sink = logger.add(lambda m: lines.append(m.record["message"]), level="INFO")
 
         async def fake_post(path, body=None, auth=False):
             posted.append((path, body))
@@ -382,10 +385,18 @@ def test_ensure_open_cross_leverage_tier_clamping_and_noop():
             return []
 
         gw.http.get = fake_get_t2
-        res2 = await gw.ensure_open_cross_leverage(
-            base_ccy="WLFI", perp_symbol="WLFI-USDT-SWAP", target_perp_leverage=10, target_margin_leverage=10
-        )
-        assert res2 == {"perp": 10, "margin": 9}
+        for _ in range(2):  # The second time nothing is left to change.
+            res2 = await gw.ensure_open_cross_leverage(
+                base_ccy="WLFI", perp_symbol="WLFI-USDT-SWAP", target_perp_leverage=10, target_margin_leverage=10
+            )
+            assert res2 == {"perp": 10, "margin": 9}
+        logger.remove(sink)
+        assert lines == [
+            "OKX leverage set: ALGO perp 5x -> 10x",
+            "OKX leverage set: ALGO borrow 5x -> 10x",
+            "OKX leverage set: WLFI perp 3x -> 10x",
+            "OKX leverage set: WLFI borrow 8x -> 9x",
+        ]
         assert len(posted) == 2
         assert posted[0][1] == {"instId": "WLFI-USDT-SWAP", "lever": "10", "mgnMode": "cross"}
         assert posted[1][1] == {"ccy": "WLFI", "lever": "9", "mgnMode": "cross"}

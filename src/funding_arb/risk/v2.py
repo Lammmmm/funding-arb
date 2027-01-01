@@ -134,7 +134,7 @@ def tier_at(tiers: tuple[Tier, ...], qty: Decimal) -> Tier:
     for tier in tiers:
         if qty <= tier.end:
             return tier
-    raise ValueError("position exceeds published tiers")
+    raise ValueError("仓位超过交易所公布的最高档位")
 
 
 @dataclass(frozen=True)

@@ -525,6 +525,9 @@ class MarketSnipeRisk:
         amount_usdt = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
         c = next(c for c in frame.coins if c.symbol == t.ccy)
         ref_px = max(c.px, (spot_price * usd) if spot_price and spot_price > ZERO else ZERO)
+        # Nothing beyond the last published tier can be caught, so fit what the tiers still hold.
+        in_tiers = min(c.perp_tiers[-1].end - abs(c.perp), c.margin_tiers[-1].end - c.debt)
+        amount_usdt = min(amount_usdt, in_tiers * c.px / usd * CAPACITY_USE)
         if amount_usdt <= ZERO or ref_px <= ZERO:
             return frame
 
@@ -552,10 +555,7 @@ class MarketSnipeRisk:
             fees_usd=other_fees), t.ccy, ArbDirection.NEGATIVE, policy)
 
         def above_floor(size):
-            try:
-                mm = after_others.project(size * usd).mm
-            except ValueError:  # beyond the published tiers: the plan says so
-                return True
+            mm = after_others.project(size * usd).mm
             return mm is None or mm >= policy.post_open
 
         if not above_floor(amount_usdt):
@@ -1009,7 +1009,10 @@ class MarketSnipeRisk:
             # Binary searches and stress tests take about 0.5 s with eight held
             # coins. They only word the refusal, so they run off the event loop
             # and outside the lock: hedges and other tasks carry on meanwhile.
-            detail = refused.describe(await asyncio.to_thread(refused.explain))
+            try:
+                detail = refused.describe(await asyncio.to_thread(refused.explain))
+            except ValueError as exc:  # No report for a size beyond the last published tier.
+                detail = str(exc)
             if refused.reason in _CAPACITY_LABELS:
                 remaining = self._open_target(t)
                 detail = (

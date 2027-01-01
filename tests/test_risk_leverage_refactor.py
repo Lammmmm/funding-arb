@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from loguru import logger
 from test_market_snipe import busy_ticker, past_funding
 
 from funding_arb.config.schema import AppConfig, ExchangeConfig, RiskConfig, TaskTargetConfig
@@ -499,12 +500,22 @@ async def test_apply_plan_step_ups_before_step_downs_and_partial_raise_tolerance
                 raise GatewayError("exchange temporarily rejected auxiliary raise")
             return leverage
 
-    res = await apply_portfolio_leverage_plan(
-        MockBiGateway(),
-        plan,
-        allow_increase=True,
-        allow_decrease=True,
-        require_target_step_down=True,
+    lines = []
+    sink = logger.add(lambda m: lines.append(m.record["message"]), level="INFO")
+    try:
+        res = await apply_portfolio_leverage_plan(
+            MockBiGateway(),
+            plan,
+            allow_increase=True,
+            allow_decrease=True,
+            require_target_step_down=True,
+        )
+    finally:
+        logger.remove(sink)
+    # What it is for and what each step does to the margin, before anything is written.
+    assert lines[0] == (
+        "Leverage plan for SOL: BTC perp 3x -> 20x (-28.33 USD margin), "
+        "ETH perp 3x -> 20x (-28.33 USD margin), SOL perp 20x -> 5x (+0.00 USD margin)"
     )
     raise_indices = [i for i, c in enumerate(calls) if c[0] in ("BTC", "ETH")]
     down_indices = [i for i, c in enumerate(calls) if c[0] == "SOL" and c[1] == "perp"]
@@ -545,15 +556,18 @@ async def test_okx_set_cross_leverage_readback_confirmation():
         http_transport=httpx.MockTransport(handler),
     )
     await gw.connect()
+    lines = []
+    sink = logger.add(lambda m: lines.append(m.record["message"]), level="INFO")
     try:
-        new_perp = await gw.set_cross_leverage(
-            base_ccy="SOL",
-            perp_symbol="SOL-USDT-SWAP",
-            leg="perp",
-            leverage=D("15"),
-            expected_current=D("5"),
-        )
-        assert new_perp == D("15") and state["perp"] == "15"
+        for _ in range(2):  # The second time it is already there, which is no change.
+            new_perp = await gw.set_cross_leverage(
+                base_ccy="SOL",
+                perp_symbol="SOL-USDT-SWAP",
+                leg="perp",
+                leverage=D("15"),
+                expected_current=D("5"),
+            )
+            assert new_perp == D("15") and state["perp"] == "15"
 
         state["unconfirmed"] = True
         with pytest.raises(LeverageSetupError, match="未确认"):
@@ -564,7 +578,9 @@ async def test_okx_set_cross_leverage_readback_confirmation():
                 leverage=D("8"),
                 expected_current=D("5"),
             )
+        assert [x for x in lines if "leverage" in x] == ["OKX leverage set: SOL perp 5x -> 15x"]
     finally:
+        logger.remove(sink)
         await gw.close()
 
 
