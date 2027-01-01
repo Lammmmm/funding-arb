@@ -730,6 +730,7 @@ class ScanOpportunityResponse(MarginTierFields):
     rating: Literal["C", "B", "A", "S", "SS", "SSS"] | None = None
     rating_profit_bps: str | None = None
     rating_notes: list[str] = Field(default_factory=list)
+    catch_rating: str | None = None  # for the coin sniper, which has to wait for quota
     rank: int
     perp_symbol: str
     spot_symbol: str
@@ -787,6 +788,37 @@ class PairCarryResponse(BaseModel):
     synced_ts_ms: int | None = None
     complete: bool = True
     pending: bool = False
+
+
+class AutoSnipeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+
+
+class AutoSnipeCoin(BaseModel):
+    """A coin the automatic sniper has a task for, or one it left out and why."""
+
+    ccy: str
+    grade: str | None = None
+    task_status: str | None = None
+    caught_usdt: str | None = None
+    target_usdt: str | None = None
+    note: str = ""
+
+
+class AutoSnipeResponse(BaseModel):
+    enabled: bool
+    mm_pct: str | None = None
+    stop_mm_pct: str
+    coin_cap_usdt: str
+    scanned_ts_ms: int | None = None
+    scanned: int = 0
+    stopping: list[str] = Field(default_factory=list)
+    running: list[str] = Field(default_factory=list)  # all loop tasks, also those started by hand
+    coins: list[AutoSnipeCoin] = Field(default_factory=list)
+    note: str = ""
+    error: str = ""
 
 
 class AutoCloseRequest(BaseModel):

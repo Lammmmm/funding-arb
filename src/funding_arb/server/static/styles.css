@@ -2066,7 +2066,7 @@ a:focus-visible, button:focus-visible, summary:focus-visible, [tabindex="-1"]:fo
 #scan-public .panel-header { margin-bottom: 8px; flex-wrap: wrap; }
 #scan-public .scan-refresh-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; }
 #scan-public .scan-refresh-controls label { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; cursor: pointer; }
-#scan-auto-refresh { width: 14px; height: 14px; margin: 0; accent-color: var(--accent); }
+#scan-auto-refresh, #scan-auto-snipe { width: 14px; height: 14px; margin: 0; accent-color: var(--accent); }
 #scan-public .panel-desc { margin: 3px 0 0; line-height: 18px; font-size: 12px; }
 #scan-form { display: flex; flex-wrap: nowrap; gap: 10px; margin-bottom: 8px; }
 #scan-form label { flex: 1 1 0; min-width: 0; gap: 3px; white-space: nowrap; }

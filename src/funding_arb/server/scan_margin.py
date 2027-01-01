@@ -64,6 +64,7 @@ class ScanRow:
     addition: Addition | None = None
     plan_note: str = ""  # why the plan adds nothing here
     rating: ScanRating | None = None
+    catch: ScanRating | None = None  # the same for the sniper, which has to wait for quota
 
     @property
     def sort_key(self):
@@ -104,16 +105,19 @@ def _premium_bps(premium):
     return (premium.perp_price / premium.spot_price - 1) * 10000
 
 
-def _rating(item, expected, settled, usual_borrow):
+def _ratings(item, expected, settled, usual_borrow):
+    """The grade with the quota there is now, and as if it still had to be caught."""
     premium, quota = item.premium, item.borrow_available_base
     price = premium.spot_price if premium else None
-    return rate_entry(
+    ready = bool(price and quota is not None and quota * price >= MIN_READY_BORROW_USDT)
+    rating, catch = (rate_entry(
         expected, settled, reverse=item.score.recommended_direction == ArbDirection.NEGATIVE,
         latest_net_apr_pct=item.score.net_apr_pct, premium_bps=_premium_bps(premium),
-        quota_ready=bool(price and quota is not None and quota * price >= MIN_READY_BORROW_USDT),
+        quota_ready=quota_ready,
         volume_usdt=item.volume_24h_usdt, borrow_apr_pct=item.score.borrow_cost_apr_pct,
         usual_borrow_apr_pct=usual_borrow,
-    )
+    ) for quota_ready in (ready, False))
+    return {"rating": rating, "catch": catch}
 
 
 def _plan_note(row, health, policy, limits, plan):
@@ -300,7 +304,7 @@ class OkxScanMargin:
                 expected = _expected(item, DEFAULT_OKX_FEE_RATES, settled=settled)
                 rows.append(ScanRow(item, ScanEstimate(note="账户或档位未核实，手续费按普通用户费率估算"),
                                     expected, "unknown",
-                                    rating=_rating(item, expected, settled, usual.get(item.base_ccy))))
+                                    **_ratings(item, expected, settled, usual.get(item.base_ccy))))
             return sorted(rows, key=lambda row: row.sort_key)
 
         def estimate(item):
@@ -390,7 +394,7 @@ class OkxScanMargin:
                 premium_bps=_premium_bps(item.premium),
             ) if expected else None
             rows.append(ScanRow(item, result, expected, state, room, tier, unit, held, outlook,
-                                rating=_rating(item, expected, settled, usual.get(item.base_ccy))))
+                                **_ratings(item, expected, settled, usual.get(item.base_ccy))))
             if state == "open" and expected:
                 candidates.append(Candidate(
                     *inputs, profit=outlook.profit_bps / 10000,

@@ -99,6 +99,7 @@ from funding_arb.server.portfolio_live import STALE_MS, PortfolioLive
 from funding_arb.server.premium_watch import PremiumCloseWatcher
 from funding_arb.server.risk_monitor import AccountRiskMonitor
 from funding_arb.server.auto_close import AutoCloser
+from funding_arb.server.auto_snipe import AutoSniper, Scan
 from funding_arb.server.closed_positions import ClosedPositionService
 from funding_arb.server.daily_brief import build_daily_brief, run_daily_brief
 from funding_arb.server.funding_push import run_funding_push
@@ -109,6 +110,8 @@ from funding_arb.server.scan_margin import PlanLimits
 from funding_arb.server.schemas import (
     AccountCapitalMonitorResponse,
     AutoCloseRequest,
+    AutoSnipeRequest,
+    AutoSnipeResponse,
     CleanupRequest,
     CloseDraftResponse,
     EmergencyCloseAllRequest,
@@ -147,6 +150,7 @@ from funding_arb.server.supervisor import (
     TaskSupervisor,
 )
 from funding_arb.strategy.rebalance import plan_dual_leg_rebalance
+from funding_arb.strategy.scan_rating import THIN_VOLUME_USDT
 from funding_arb.storage.spot_borrow import SpotBorrowStore
 from funding_arb.storage.state_store import SqliteStateStore
 from funding_arb.strategy.borrow_stats import compute_borrow_stats
@@ -936,6 +940,46 @@ def create_app(
             borrowing=_borrowing,
         )
 
+    def _being_closed(coin: str) -> bool:
+        pair = f"{coin}-USDT", f"{coin}-USDT-SWAP"
+        watcher = okx_runtime.premium_watcher
+        return okx_runtime.supervisor.running_close(*pair) is not None or (
+            watcher is not None
+            and watcher.find_active_watch(*pair, ArbDirection.NEGATIVE) is not None)
+
+    async def _scan_to_snipe() -> Scan:
+        """Every reverse coin that can be graded A, and the closes of the recent tasks."""
+        tasks = await okx_runtime.supervisor.list_tasks()
+
+        async def context():
+            return (await capital_execution_context(okx_runtime, tasks))[1]
+
+        closed: dict[str, int] = {}
+        for task in tasks:
+            if task.action == ArbAction.CLOSE.value and (
+                    Decimal(task.gross_maker_filled_base) or Decimal(task.gross_taker_filled_base)):
+                coin = task.symbol_base.upper()
+                closed[coin] = max(closed.get(coin, 0), task.updated_ts_ms)
+        rows = await okx_runtime.portfolio.scan_opportunities(
+            margin_context=context, top=100, min_volume=THIN_VOLUME_USDT,
+            direction=ArbDirection.NEGATIVE.value, check_borrow_availability=True,
+            borrow_filter="supported",
+        )
+        return Scan(rows, closed)
+
+    auto_sniper: AutoSniper | None = None
+    if closed_positions is not None and okx_runtime.market_snipe is not None:
+        auto_sniper = AutoSniper(
+            engine=lambda: okx_runtime.market_snipe,
+            scan=_scan_to_snipe,
+            live=lambda: okx_runtime.live,
+            store=okx_runtime.store,
+            reserve=lambda coin: reserve_asset(coin),
+            risk_config=lambda: okx_runtime.snipe_engine.risk_config,
+            closing=_being_closed,
+            blocked=lambda: okx_runtime.emergency_closing,
+        )
+
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
         monitors = []
@@ -1007,6 +1051,8 @@ def create_app(
         if closed_positions is not None and okx_runtime.portfolio._has_credentials():
             monitors.append(asyncio.create_task(closed_positions.run(), name="closed-positions"))
             monitors.append(asyncio.create_task(auto_closer.run(), name="auto-close"))
+            if auto_sniper is not None:
+                monitors.append(asyncio.create_task(auto_sniper.run(), name="auto-snipe"))
             if effective_notifier.configured:
                 async def _last_funding() -> int | None:
                     saved = await okx_runtime.store.load_global_risk_config(
@@ -1379,6 +1425,24 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(409, detail=str(exc)) from exc
 
+
+    def require_auto_sniper() -> AutoSniper:
+        if auto_sniper is None:
+            raise HTTPException(404, detail="自动循环抢币仅支持 OKX 实盘账户")
+        return auto_sniper
+
+    @app.get("/api/v2/market-snipe/auto", dependencies=[Depends(require_auth)])
+    async def get_auto_snipe() -> AutoSnipeResponse:
+        return await require_auto_sniper().view()
+
+    @app.put("/api/v2/market-snipe/auto", dependencies=[Depends(require_auth)])
+    async def set_auto_snipe(payload: AutoSnipeRequest) -> AutoSnipeResponse:
+        sniper = require_auto_sniper()
+        try:
+            await sniper.switch(payload.enabled)
+        except ValueError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
+        return await sniper.view()
 
     @app.patch("/api/v2/market-snipe/tasks/{task_id}", dependencies=[Depends(require_auth)])
     async def update_market_snipe(task_id: str, request: MarketSnipeUpdate):

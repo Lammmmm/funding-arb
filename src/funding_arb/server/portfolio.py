@@ -1640,11 +1640,11 @@ class VenuePortfolioService:
             # A plan is only readable with every coin it adds to on the page.
             if idx > top and (row is None or (row.item.symbol not in held and not row.addition)):
                 continue
-            estimate = expected = step = outlook = rating = None
+            estimate = expected = step = outlook = rating = catch = None
             tiers = {}
             if row is not None:
                 item, estimate, expected, step = row.item, row.estimate, row.expected, row.addition
-                outlook, rating = row.outlook, row.rating
+                outlook, rating, catch = row.outlook, row.rating, row.catch
                 if row.tier:
                     tiers = tier_fields(
                         row.tier, row.unit_usdt,
@@ -1689,6 +1689,7 @@ class VenuePortfolioService:
                     rating=rating.grade if rating else None,
                     rating_profit_bps=quantize_str(rating.profit_bps, 1) if rating else None,
                     rating_notes=list(rating.notes) if rating else [],
+                    catch_rating=catch.grade if catch else None,
                     **tiers,
                     perp_symbol=item.symbol,
                     spot_symbol=format_spot_symbol(self.venue, item.base_ccy),

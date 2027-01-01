@@ -125,6 +125,7 @@
     window.scrollTo({ top: restore ? (workspaceScroll.get(activeWorkspace) || 0) : 0, behavior: "instant" });
     if (focus) page.querySelector("h1").focus({ preventScroll: true });
     scheduleScannerRefresh();
+    loadAutoSnipe();
     refreshPositionEarnings();
     loadClosedPositions();
     loadPnlCalendar();
@@ -6220,6 +6221,7 @@
       runScanner();
     });
     document.getElementById("scan-auto-refresh").addEventListener("change", scheduleScannerRefresh);
+    document.getElementById("scan-auto-snipe").addEventListener("change", (e) => toggleAutoSnipe(e.target));
     document.getElementById("scan-direction").addEventListener("change", syncCollateralFilter);
     syncCollateralFilter();
     document.getElementById("scan-borrow-filter").addEventListener("change", syncBorrowFilter);
@@ -6926,16 +6928,17 @@
     }
   }
 
+  const MARKET_SNIPE_STATUS = {draft:"待启动", preparing:"准备与对账", running:"正在抢币", waiting_inventory:"库存不足，循环重试", waiting_depth:"盘口不足或快速变化，自动继续",
+    waiting_account:"等待账户资料，重新核验后自动继续", waiting_exchange:"交易所接口繁忙，稍后自动继续",
+    waiting_sale:"额度已锁定，限价单慢慢卖出", waiting_basis:"等待有利基差", waiting_yield:"净收益低于门槛，暂不借币，恢复后自动继续", waiting_grade:"评级不到 A，暂不借币，恢复后自动继续", waiting_funding:"等待资金费率更新，核验后自动继续", waiting_reconcile:"等待其他任务平仓或核对，完成后自动继续", waiting_hedge:"等待永续对冲释放敞口", paused:"已暂停", pausing:"暂停中，完成当前对冲", stopping:"停止中，完成当前对冲",
+    stopped:"已停止，保留仓位", completed:"目标已完成", error:"异常暂停", reconciling:"需核对订单或仓位"};
+
   async function loadMarketSnipeTasks() {
     const panel = document.getElementById("market-snipe-panel");
     const root = document.getElementById("market-snipe-rows");
     panel?.classList.toggle("hidden", state.venue !== "okx");
     if (!root || state.venue !== "okx" || loadingMarketSnipe) return;
     loadingMarketSnipe = true;
-    const labels = {draft:"待启动", preparing:"准备与对账", running:"正在抢币", waiting_inventory:"库存不足，循环重试", waiting_depth:"盘口不足或快速变化，自动继续",
-      waiting_account:"等待账户资料，重新核验后自动继续", waiting_exchange:"交易所接口繁忙，稍后自动继续",
-      waiting_sale:"额度已锁定，限价单慢慢卖出", waiting_basis:"等待有利基差", waiting_yield:"净收益低于门槛，暂不借币，恢复后自动继续", waiting_grade:"评级不到 A，暂不借币，恢复后自动继续", waiting_funding:"等待资金费率更新，核验后自动继续", waiting_reconcile:"等待其他任务平仓或核对，完成后自动继续", waiting_hedge:"等待永续对冲释放敞口", paused:"已暂停", pausing:"暂停中，完成当前对冲", stopping:"停止中，完成当前对冲",
-      stopped:"已停止，保留仓位", completed:"目标已完成", error:"异常暂停", reconciling:"需核对订单或仓位"};
     const value = (x) => escapeHtml(x == null ? "—" : String(x));
     try {
       const tasks = await apiFetch("/api/v2/market-snipe/tasks");
@@ -6948,7 +6951,7 @@
         const rates = t.rates || {};
         const fees = Object.entries(t.fees_by_ccy || {}).map(([ccy, amount]) => `${amount} ${ccy}`).join(", ") || "0";
         return `<article class="market-snipe-card">
-          <div class="panel-header"><div><strong>${value(t.ccy)}</strong> <span class="tag tag-info">${value(t.auto_resume ? "临时中断，核实后自动继续" : t.status === "completed" && t.completed_with_dust ? "已完成（微小尾差）" : labels[t.status] || t.status)}</span><span class="text-muted mono"> ${value(t.task_id)}</span></div>
+          <div class="panel-header"><div><strong>${value(t.ccy)}</strong> <span class="tag tag-info">${value(t.auto_resume ? "临时中断，核实后自动继续" : t.status === "completed" && t.completed_with_dust ? "已完成（微小尾差）" : MARKET_SNIPE_STATUS[t.status] || t.status)}</span><span class="text-muted mono"> ${value(t.task_id)}</span></div>
             <div class="row-actions"><button class="btn btn-secondary btn-sm" data-market-risk="${value(t.task_id)}">实际风控</button>${!done && t.can_edit_parameters ? `<button class="btn btn-secondary btn-sm" data-market-edit="${value(t.task_id)}">修改参数</button>` : ""}${!done && idle ? `<button class="btn btn-primary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="${t.status === "draft" ? "start" : "resume"}">${t.status === "draft" ? "启动实盘" : "核对并继续"}</button>` : ""}
               ${!done && !idle ? `<button class="btn btn-secondary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="pause">暂停</button>` : ""}
               ${t.status === "reconciling" && idle ? `<button class="btn btn-secondary btn-sm" data-market-id="${value(t.task_id)}" data-market-action="reconcile">只核对原订单</button>` : ""}
@@ -6989,6 +6992,85 @@
     } catch (err) {
       root.innerHTML = `<p class="empty-cell">${value(err.message)}</p>`;
     } finally { loadingMarketSnipe = false; }
+  }
+
+  // The switch and its state live on the server: it goes on with this page closed.
+  let autoSnipe = null;
+  let autoSnipeBusy = false;
+  let autoSnipeSeq = 0; // drops an answer that was asked for before the switch was moved
+
+  function renderAutoSnipe(data) {
+    autoSnipe = data;
+    const input = document.getElementById("scan-auto-snipe");
+    input.checked = data.enabled;
+    input.disabled = false;
+    const box = document.getElementById("auto-snipe");
+    const units = (v) => Number(v).toLocaleString("en-US");
+    const lines = [];
+    if (data.enabled) {
+      const mm = data.mm_pct == null ? "读不到账户 MM" : `账户 MM ${data.mm_pct}%`;
+      lines.push(`<strong>自动循环抢币</strong> 开着。${mm}，到 ${data.stop_mm_pct}% 停掉所有抢币任务；每个币最多 ${units(data.coin_cap_usdt)} U。`);
+      if (data.error) lines.push(`<span class="text-neg">${escapeHtml(data.error)}</span>`);
+      const passed = data.coins.length > 0;
+      lines.push(data.scanned_ts_ms == null ? "正在做第一次筛选…"
+        : `${new Date(data.scanned_ts_ms).toLocaleTimeString("zh-CN", { hour12: false })} 筛选了 ${data.scanned} 个反套币${passed ? "：" : "，没有评级到 A 的，先不抢。"}`);
+      for (const coin of data.coins) {
+        const name = `<strong>${escapeHtml(coin.ccy)}</strong>`;
+        lines.push(coin.task_status
+          ? `${name} <span class="text-pos">${escapeHtml(MARKET_SNIPE_STATUS[coin.task_status] || coin.task_status)}</span>，已抢 ${units(coin.caught_usdt)} / ${units(coin.target_usdt)} U${coin.note ? ` <span class="scan-label">${escapeHtml(coin.note)}</span>` : ""}`
+          : `${name} ${escapeHtml(coin.grade)} 级，没抢 <span class="scan-label">${escapeHtml(coin.note)}</span>`);
+      }
+    } else if (data.note) {
+      lines.push(`<strong>自动循环抢币</strong> ${escapeHtml(data.note)}。`);
+    }
+    if (data.stopping.length) {
+      lines.push(`正在停止：${escapeHtml(data.stopping.join("、"))}，先补完对冲。`);
+    }
+    box.classList.toggle("hidden", !lines.length);
+    box.innerHTML = lines.map((line) => `<div>${line}</div>`).join("");
+  }
+
+  async function loadAutoSnipe() {
+    if (state.venue !== "okx" || autoSnipeBusy || document.hidden || activeWorkspace !== "opportunities") return;
+    autoSnipeBusy = true;
+    const seq = autoSnipeSeq;
+    try {
+      const data = await apiFetch("/api/v2/market-snipe/auto");
+      if (seq === autoSnipeSeq) renderAutoSnipe(data);
+    } catch {
+      document.getElementById("scan-auto-snipe").disabled = true;
+    } finally {
+      autoSnipeBusy = false;
+    }
+  }
+
+  async function toggleAutoSnipe(input) {
+    const enabled = input.checked;
+    input.checked = !enabled; // until the server has confirmed it
+    const own = (autoSnipe?.coins || []).filter((c) => c.task_status).map((c) => c.ccy);
+    if (enabled && !window.confirm(
+      "打开自动循环抢币？\n\n" +
+      "每分钟筛选一次反套，评级到 A 以上的币自动开循环抢币任务，几个币通过就同时抢。这会用真实资金下单。\n\n" +
+      `· 每个币连同已有持仓最多 ${autoSnipe?.coin_cap_usdt ?? 5000} U，差价低于 20 bps 不下单\n` +
+      `· 账户 MM 到 ${autoSnipe?.stop_mm_pct ?? 500}% 就停掉所有抢币任务，包括你手动开的，同时关掉这个开关\n` +
+      "· 24 小时内平过仓的币、任务被你手动停过的币，都不抢\n" +
+      "· 关掉网页也会继续，服务重启后接着跑")) return;
+    if (!enabled && own.length && !window.confirm(
+      `关掉自动循环抢币？\n\n它开的抢币任务（${own.join("、")}）会一起停止。已经抢到的仓位保留，你手动开的任务不受影响。`)) return;
+    input.disabled = true;
+    autoSnipeSeq += 1;
+    try {
+      renderAutoSnipe(await apiFetch("/api/v2/market-snipe/auto", {
+        method: "PUT", body: JSON.stringify({ enabled }),
+      }));
+      showToast(`自动循环抢币已${enabled ? "打开" : "关闭"}`);
+      loadMarketSnipeTasks();
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      autoSnipeSeq += 1;
+      input.disabled = false;
+    }
   }
 
   function renderMarketPlan(out, plan) {
@@ -7253,6 +7335,7 @@
     document.getElementById("market-snipe-refresh")?.addEventListener("click", loadMarketSnipeTasks);
     loadMarketSnipeTasks();
     setInterval(() => { if (!document.hidden) loadMarketSnipeTasks(); }, 1000);
+    setInterval(loadAutoSnipe, 3000);
   }
 
   function bindV2Events() {

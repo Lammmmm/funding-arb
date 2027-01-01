@@ -205,6 +205,13 @@ class PortfolioLive:
             return None
         return self._clock() - max(inputs.ts_ms, self.overview.seen_ms("account"))
 
+    def health(self) -> Any | None:
+        """The account's margin figures, or None when they are too old to act on."""
+        age = self.age_ms
+        if age is None or age > STALE_MS:
+            return None
+        return self._account(self.portfolio.live_inputs)[0]
+
     def _account(self, inputs: PortfolioInputs) -> tuple[Any, dict, list]:
         live = self.overview
         health, balances = inputs.health, inputs.balances

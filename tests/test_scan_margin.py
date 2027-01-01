@@ -152,6 +152,8 @@ async def test_return_decides_the_first_page_and_quota_only_sets_the_state(monke
     # A coin whose quota is empty or unverified is graded as a catch, at a narrower gap.
     assert D(by["EXPENSIVE"].rating_profit_bps) - D(by["EMPTY"].rating_profit_bps) == 15
     assert by["EMPTY"].rating_profit_bps == by["MISSING"].rating_profit_bps
+    # The sniper always has to wait for quota, so its grade is never the better one.
+    assert by["EXPENSIVE"].catch_rating == by["EMPTY"].catch_rating == by["EMPTY"].rating
     assert by["EXPENSIVE"].rating == by["CHEAP"].rating == "A"
     assert D(by["EXPENSIVE"].rating_profit_bps) > D(by["CHEAP"].rating_profit_bps)
     assert "回测" in by["EXPENSIVE"].rating_notes[0]

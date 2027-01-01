@@ -210,8 +210,11 @@ async def test_stale_account_data_is_reported_not_shown(rig):
     assert rig.live.frame()["pairs"]
     rig.now = READ + 60_000
     assert "没有更新" in rig.live.frame()["error"]
+    assert rig.live.health() is None  # nothing may be decided on it either
     rig.overview.seen["account", ""] = rig.now
     assert "error" not in rig.live.frame()
+    rig.overview.account = (health("5.01"), {})
+    assert rig.live.health().margin_ratio == D("5.01")
 
 
 @pytest.mark.asyncio
