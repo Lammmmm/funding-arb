@@ -2953,8 +2953,14 @@
     return (x < y ? -1 : x > y ? 1 : 0) * (portfolioDescending ? -1 : 1);
   }
 
-  // Whether to keep a position. A grade of C counts only once it has lasted.
-  const ratingLowHours = 12;
+  // Whether to keep a position: the grade, how long it has been C, and what the server makes
+  // of it together with the basis.
+  const ratingMaxHours = 60;  // the server follows a run of C no further back
+  const ratingAdvice = {
+    take: ["基差已赚 · 可平", "text-pos"],
+    wait: ["基差亏 · 先等", ""],
+    close: ["可平", "text-warn"],
+  };
 
   function renderPositionRating(p) {
     if (state.venue !== "okx") return "";
@@ -2963,18 +2969,21 @@
       const why = p.direction === "positive" ? "正套继续拿划不划算还没有回测过，不评级" : "数据不够，暂不评级。刚开仓的约 10 秒后显示";
       return `<td class="num pf-margin" data-label="评级" title="${why}"><div class="pf-main text-muted">--</div></td>`;
     }
-    let low = "";
+    let lasted = "";
     if (p.rating === "C") {
       const since = p.rating_low_since_ts_ms;
       const hours = since == null ? 0 : Math.floor((Date.now() - since) / 3600000);
-      const text = hours < 1 ? "刚变 C" : hours >= 24 ? "24 小时+" : `已 ${hours} 小时`;
-      low = `<div class="pf-sub ${hours >= ratingLowHours ? "text-warn" : ""}">${text}</div>`;
+      lasted = hours < 1 ? "刚变 C" : hours >= ratingMaxHours ? `${ratingMaxHours} 小时+` : `已 ${hours} 小时`;
       notes.splice(1, 0, since == null ? "按已结算的费率，上一个整点还不是 C"
-        : `按已结算的费率，${hours >= 24 ? "至少" : ""}从 ${portfolioTime(since).slice(5, 16)} 起每个整点都是 C`);
+        : `按已结算的费率，${hours >= ratingMaxHours ? "至少" : ""}从 ${portfolioTime(since).slice(5, 16)} 起每个整点都是 C`);
     }
+    const [label, tone] = ratingAdvice[p.rating_advice] || ["", ""];
+    if (p.rating_advice_note) notes.unshift(p.rating_advice_note);
+    // The basis explains itself. Only leaving because of the grade needs the hours next to it.
+    const text = p.rating_advice === "close" ? `${lasted} · ${label}` : label || lasted;
     return `<td class="num pf-margin" data-label="评级" title="${escapeHtml(notes.join("\n"))}">
       <div class="pf-main"><span class="grade grade-${escapeHtml(p.rating.toLowerCase())}">${escapeHtml(p.rating)}</span></div>
-      ${low}</td>`;
+      ${text ? `<div class="pf-sub ${tone}">${text}</div>` : ""}</td>`;
   }
 
   function renderPositionReturn(p) {

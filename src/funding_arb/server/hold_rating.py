@@ -20,7 +20,7 @@ from funding_arb.server.schemas import (
     PortfolioPairResponse, PortfolioSummaryResponse, quantize_str,
 )
 from funding_arb.strategy.hold_rating import (
-    HOUR_MS, LOW, LOW_HOURS, SETTLEMENT_HOURS, low_since, rate_holding,
+    HOUR_MS, LOW, RUN_HOURS, SETTLEMENT_HOURS, GradeRuns, exit_advice, grade_runs, rate_holding,
 )
 from funding_arb.strategy.scan_rating import ScanRating, SettledFunding, settled_funding
 
@@ -33,6 +33,8 @@ COIN_GAP_SEC = 1
 # Past these ages a figure is left out rather than shown as current.
 MAX_HISTORY_SEC = 3600
 MAX_RATING_SEC = 120
+DAY_POINTS = 25  # hourly borrow rates that make up the usual one
+RECENT_HOURS = 3  # a basis profit has to have lasted this long
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,7 +52,24 @@ class _Coin:
     fees_bps: tuple[Decimal, Decimal]
     settled: SettledFunding | None
     usual_borrow: Decimal | None
-    low_since: int | None
+    runs: GradeRuns
+    recent_premium_bps: Decimal | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Rated:
+    at: float
+    rating: ScanRating
+    coin: _Coin
+
+
+def _recent(premium: dict[int, Decimal], now: int) -> Decimal | None:
+    """The usual premium of the last full hours, None if one of them is missing."""
+    newest = max(premium, default=0)
+    hours = [newest - i * HOUR_MS for i in range(RECENT_HOURS)]
+    if now - newest >= 2 * HOUR_MS or not premium.keys() >= set(hours):
+        return None
+    return median(premium[hour] for hour in hours)
 
 
 class HoldRatings:
@@ -60,7 +79,7 @@ class HoldRatings:
         self._market: _Market | None = None
         self._coins: dict[str, _Coin] = {}
         self._next_read: dict[str, float] = {}
-        self._rated: dict[str, tuple[float, ScanRating, int | None]] = {}
+        self._rated: dict[str, _Rated] = {}
 
     async def run(self, view: Callable[[], PortfolioSummaryResponse | None]) -> None:
         while True:
@@ -71,14 +90,26 @@ class HoldRatings:
             await asyncio.sleep(RATE_SEC)
 
     def fill(self, pair: PortfolioPairResponse) -> None:
-        """Put the last grade on a row of the table. Never waits."""
-        rated_at, rating, since = self._rated.get(pair.perp_symbol, (0.0, None, None))
-        if rating is None or pair.direction != "negative" or time.monotonic() - rated_at > MAX_RATING_SEC:
+        """Put the last grade on a row of the table, and what to do about it. Never waits."""
+        rated = self._rated.get(pair.perp_symbol)
+        if rated is None or pair.direction != "negative" or time.monotonic() - rated.at > MAX_RATING_SEC:
             return
+        rating, coin = rated.rating, rated.coin
         pair.rating = rating.grade
         pair.rating_profit_bps = quantize_str(rating.profit_bps, 1)
         pair.rating_notes = list(rating.notes)
-        pair.rating_low_since_ts_ms = since if rating.grade == LOW else None
+        pair.rating_low_since_ts_ms = coin.runs.low if rating.grade == LOW else None
+        gain = recent_gain = None
+        if (pair.basis_pnl_scope in ("full", "partial") and pair.entry_premium_bps is not None
+                and pair.premium_bps is not None):
+            # Perp over spot: a reverse position sold the spot and wants it to get cheaper.
+            entry = Decimal(pair.entry_premium_bps)
+            gain = Decimal(pair.premium_bps) - entry
+            recent_gain = None if coin.recent_premium_bps is None else coin.recent_premium_bps - entry
+        advice = exit_advice(rating.grade, coin.runs, self._clock(),
+                             gain_bps=gain, recent_gain_bps=recent_gain)
+        pair.rating_advice = advice.action if advice else None
+        pair.rating_advice_note = advice.note if advice else ""
 
     async def refresh(self, summary: PortfolioSummaryResponse | None) -> None:
         if summary is None:
@@ -128,18 +159,20 @@ class HoldRatings:
         settlements = await market.get_funding_rate_history(
             pair.perp_symbol, since_ts_ms=now - SETTLEMENT_HOURS * HOUR_MS,
             limit_per_page=100, max_pages=2)
-        borrow = dict(await market.get_borrow_rate_points(pair.base_ccy))
+        borrow = dict(await market.get_borrow_rate_points(
+            pair.base_ccy, hours=RUN_HOURS + 3))
         # A candle is named after the hour it starts in, and its close is the price an hour later.
         spot, perp = [
             {bar.ts_ms + HOUR_MS: bar.close for bar in await market.get_candles(
-                symbol, bar="1H", limit=LOW_HOURS + 3) if bar.confirmed and bar.close > 0}
+                symbol, bar="1H", limit=RUN_HOURS + 3) if bar.confirmed and bar.close > 0}
             for symbol in (pair.spot_symbol, pair.perp_symbol)]
         premium = {hour: (perp[hour] / spot[hour] - 1) * 10000 for hour in spot.keys() & perp.keys()}
         return _Coin(
             read_at=time.monotonic(), fees_bps=fees_bps,
             settled=settled_funding(settlements, now),
-            usual_borrow=median(borrow.values()) if borrow else None,
-            low_since=low_since(settlements, borrow, premium, fees_bps, now),
+            usual_borrow=median(borrow[hour] for hour in sorted(borrow)[-DAY_POINTS:]) if borrow else None,
+            runs=grade_runs(settlements, borrow, premium, fees_bps, now),
+            recent_premium_bps=_recent(premium, now),
         )
 
     def _rate(self, pair: PortfolioPairResponse) -> None:
@@ -155,4 +188,4 @@ class HoldRatings:
             usual_borrow_apr_pct=coin.usual_borrow,
         )
         if rating is not None:
-            self._rated[pair.perp_symbol] = now, rating, coin.low_since
+            self._rated[pair.perp_symbol] = _Rated(now, rating, coin)

@@ -845,8 +845,11 @@ class PortfolioPairResponse(MarginTierFields):
     # Is it worth keeping? Same letters as the scan page, reverse positions only.
     rating: Literal["C", "B", "A", "S", "SS", "SSS"] | None = None
     rating_profit_bps: str | None = None  # the estimate behind the grade, for sorting
-    rating_low_since_ts_ms: int | None = None  # grade C at every full hour since, 24 h at most
+    rating_low_since_ts_ms: int | None = None  # grade C at every full hour since, 60 h at most
     rating_notes: list[str] = Field(default_factory=list)
+    # Grade and basis together: leave with the basis profit, wait for the basis, or leave.
+    rating_advice: Literal["take", "wait", "close"] | None = None
+    rating_advice_note: str = ""
     maintenance_pct: str | None = None
     loan_mm_pct: str | None = None
     swap_mm_pct: str | None = None

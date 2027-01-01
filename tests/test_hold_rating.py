@@ -10,7 +10,7 @@ from funding_arb.core.types import AccountFeeRates, CandleBar, FundingHistoryPoi
 from funding_arb.server import hold_rating
 from funding_arb.server.hold_rating import HoldRatings
 from funding_arb.strategy.hold_rating import (
-    HOUR_MS, STAYED_BETTER, low_since, rate_holding,
+    HOUR_MS, RUN_HOURS, STAYED_BETTER, GradeRuns, exit_advice, grade_runs, rate_holding,
 )
 from funding_arb.strategy.scan_rating import GRADES, SettledFunding, settled_funding
 
@@ -26,7 +26,7 @@ def settled_every(hours, rates, newest=NOON):
                                 newest - i * hours * HOUR_MS) for i, r in enumerate(rates)]
 
 
-def hourly(value, count=25, newest=NOON):
+def hourly(value, count=RUN_HOURS + 3, newest=NOON):
     return {newest - i * HOUR_MS: D(value) for i in range(count)}
 
 
@@ -34,6 +34,10 @@ def grade(funding="200", borrow="50", premium="-20", day="-200", usual="50", vol
     settled = SettledFunding(D(day), 0) if day is not None else None
     return rate_holding(D(funding), D(borrow), D(premium), settled, FEES, volume_usdt=volume,
                         usual_borrow_apr_pct=None if usual is None else D(usual))
+
+
+def low_since(*args):
+    return grade_runs(*args).low
 
 
 def test_every_grade_says_how_often_staying_was_better():
@@ -57,13 +61,15 @@ def test_limits_of_the_scan_still_apply():
     assert grade(volume=D("1000000")).grade == "B"
     assert grade(usual=None) is None  # cannot tell whether the loan is unusually cheap
     low = grade(funding="40", borrow="50")
-    assert low.grade == "C" and "12 小时" in low.notes[1]
+    assert low.grade == "C" and "4 小时内就恢复" in low.notes[1] and "C 连续 12 小时" in low.notes[2]
+    assert any("C 连续 12 小时" in n for n in grade(usual="200").notes)
+    assert not any("什么时候平" in n for n in grade().notes)
 
 
 def test_low_counts_back_over_full_hours_until_a_better_one():
     points = settled_every(4, ["0.01"] * 30)  # about 22% a year, borrow costs 60%
     borrow, premium = hourly("60"), hourly("-5")
-    assert low_since(points, borrow, premium, FEES, NOW) == NOON - 24 * HOUR_MS
+    assert low_since(points, borrow, premium, FEES, NOW) == NOON - RUN_HOURS * HOUR_MS
     borrow[NOON - 7 * HOUR_MS] = D("1")
     assert low_since(points, borrow, premium, FEES, NOW) == NOON - 6 * HOUR_MS
     # Paid well until the settlement 4 hours before the last one.
@@ -81,7 +87,7 @@ def test_low_needs_the_last_full_hour():
 def test_an_hour_that_is_not_published_yet_does_not_break_the_run():
     points, premium = settled_every(4, ["0.01"] * 30), hourly("-5")
     borrow = hourly("60", newest=NOON - HOUR_MS)
-    assert low_since(points, borrow, premium, FEES, NOW) == NOON - 24 * HOUR_MS
+    assert low_since(points, borrow, premium, FEES, NOW) == NOON - (RUN_HOURS + 1) * HOUR_MS
     # Two missing hours are a hole in the record, not a late one.
     borrow = hourly("60", newest=NOON - 2 * HOUR_MS)
     assert low_since(points, borrow, premium, FEES, NOW) is None
@@ -94,6 +100,84 @@ def test_later_settlements_do_not_leak_into_earlier_hours():
     points = settled_every(4, ["0.01", "0.4", "0.4"] + ["0.4"] * 25)
     premium = hourly("-20")
     assert low_since(points, hourly("60"), premium, FEES, NOW) == NOON
+
+
+def test_a_run_of_b_goes_on_where_the_run_of_c_ends():
+    points = settled_every(4, ["0.01"] * 40)
+    borrow, premium = hourly("60"), hourly("-5")
+    for i in range(3, 9):
+        borrow[NOON - i * HOUR_MS] = D("1")  # leaves about -7 U: a B
+    assert grade_runs(points, borrow, premium, FEES, NOW) == GradeRuns(
+        NOON - 2 * HOUR_MS, NOON - RUN_HOURS * HOUR_MS)
+    for i in range(3):
+        borrow[NOON - i * HOUR_MS] = D("1")
+    assert grade_runs(points, borrow, premium, FEES, NOW) == GradeRuns(
+        None, NOON - RUN_HOURS * HOUR_MS)
+    # Paid well until the settlement eight hours ago: the run reaches back to the next one.
+    points = settled_every(4, ["0.01"] * 2 + ["0.3"] * 38)
+    runs = grade_runs(points, borrow, premium, FEES, NOW)
+    assert runs == GradeRuns(None, NOON - 4 * HOUR_MS)
+
+
+# --- grade and basis together ----------------------------------------------------------
+
+
+def advice(grade="C", low=None, dull=None, gain="0", recent=...):
+    runs = GradeRuns(*[None if h is None else NOON - h * HOUR_MS for h in (low, dull or low)])
+    gain = None if gain is None else D(gain)
+    return exit_advice(grade, runs, NOW, gain_bps=gain,
+                       recent_gain_bps=gain if recent is ... else recent and D(recent))
+
+
+def action(**kw):
+    said = advice(**kw)
+    return said and said.action
+
+
+def test_c_alone_still_takes_twelve_hours():
+    assert action(low=11) is None and action(low=12) == "close"
+    assert action() is None  # C by the forecast only
+    said = advice(low=14, gain="-12")
+    assert said.note == "可以平：C 已连续 14 小时，基差比开仓时亏 0.12%"
+    assert "60 小时以上" in advice(low=60).note
+
+
+def test_a_basis_loss_holds_a_close_off_for_two_days_at_most():
+    assert action(low=12, gain="-19.9") == "close"
+    said = advice(low=12, gain="-20")
+    assert said.action == "wait" and "亏 0.20%" in said.note and "60 小时" in said.note
+    assert action(low=59, gain="-300") == "wait" and action(low=60, gain="-300") == "close"
+    assert action(low=11, gain="-300") is None
+    # What closing would cost at this moment counts, not what it cost an hour ago.
+    assert action(low=20, gain="-5", recent="-40") == "close"
+
+
+def test_a_basis_profit_is_taken_early_once_the_grade_has_been_low_for_hours():
+    assert action(low=5, gain="30") is None and action(low=6, gain="30") == "take"
+    assert action(low=6, gain="29.9") is None
+    assert action(low=3, dull=11, gain="80") is None
+    said = advice(low=3, dull=12, gain="80")
+    assert said.action == "take" and "赚 0.80%" in said.note and "B、C 合计已连续 12 小时" in said.note
+    assert action(grade="B", dull=12, gain="30") == "take"
+    assert action(grade="B", dull=40, gain="0") is None
+    assert action(low=14, gain="30") == "take"  # it may leave either way: say the better reason
+
+
+@pytest.mark.parametrize("good", ["A", "S", "SS", "SSS"])
+def test_a_good_grade_is_never_left_for_a_basis_profit(good):
+    assert action(grade=good, low=40, gain="200") is None
+
+
+def test_a_profit_of_one_moment_is_not_enough():
+    assert action(low=6, gain="45", recent="10") is None
+    assert action(low=6, gain="10", recent="45") is None
+    assert action(low=6, gain="45", recent=None) is None
+
+
+def test_without_a_verified_entry_only_the_grade_counts():
+    said = advice(low=12, gain=None)
+    assert said.action == "close" and "未核实" in said.note
+    assert action(low=6, gain=None) is None
 
 
 # --- the background reader ------------------------------------------------------------
@@ -123,9 +207,9 @@ class Market:
         assert since_ts_ms <= NOW - 96 * HOUR_MS
         return [p for p in points if p.funding_ts_ms >= since_ts_ms]
 
-    async def get_borrow_rate_points(self, ccy):
+    async def get_borrow_rate_points(self, ccy, *, hours):
         self._read("borrow", ccy)
-        return list(hourly("60").items())
+        return list(hourly("60", count=hours).items())
 
     async def get_candles(self, symbol, *, bar, limit):
         self._read("candles", symbol)
@@ -135,11 +219,14 @@ class Market:
         return bars[::-1]
 
 
-def pair(coin="X", direction="negative", funding="22", borrow="60", premium="-10"):
+def pair(coin="X", direction="negative", funding="22", borrow="60", premium="-10",
+         entry="-10", scope="full"):
     return SimpleNamespace(
         base_ccy=coin, spot_symbol=f"{coin}-USDT", perp_symbol=f"{coin}-USDT-SWAP",
         direction=direction, funding_apr_pct=funding, borrow_apr_pct=borrow, premium_bps=premium,
-        rating=None, rating_profit_bps=None, rating_notes=[], rating_low_since_ts_ms=None)
+        entry_premium_bps=entry, basis_pnl_scope=scope,
+        rating=None, rating_profit_bps=None, rating_notes=[], rating_low_since_ts_ms=None,
+        rating_advice=None, rating_advice_note="")
 
 
 @pytest.fixture
@@ -174,11 +261,65 @@ async def shown(rig, *pairs):
 @pytest.mark.asyncio
 async def test_a_position_gets_its_grade_and_how_long_it_was_low(rig):
     [low] = await shown(rig, pair())
-    assert (low.rating, low.rating_low_since_ts_ms) == ("C", NOON - 24 * HOUR_MS)
+    assert (low.rating, low.rating_low_since_ts_ms) == ("C", NOON - RUN_HOURS * HOUR_MS)
     assert low.rating_profit_bps == "-25.0" and low.rating_notes
     # Once the grade is better, an old run of C must not be shown next to it.
     [better] = await shown(rig, pair(borrow="5"))
     assert better.rating == "B" and better.rating_low_since_ts_ms is None
+
+
+@pytest.mark.asyncio
+async def test_a_position_is_told_what_grade_and_basis_mean_together(rig):
+    # 60 hours of C. The last hours were at -10 bp as well.
+    async def said(**kw):
+        [p] = await shown(rig, pair(**kw))
+        return p.rating_advice
+    assert await said() == "close"
+    assert await said(entry="-40") == "take"
+    assert await said(entry="-40", premium="-20") == "close"  # most of it is gone again
+    assert await said(entry="-45", premium="-20", scope="partial") == "close"
+    assert await said(entry="-30", premium="20") == "close"  # recent hours say 20 bp only
+    assert await said(entry="-90", scope="unavailable") == "close"
+    assert await said(entry=None) == "close"
+    rig.market.rate = "0.4"
+    rig.clock.mono += 601
+    [good] = await shown(rig, pair(funding="876", entry="-90"))
+    assert good.rating not in ("B", "C") and (good.rating_advice, good.rating_advice_note) == (None, "")
+
+
+@pytest.mark.asyncio
+async def test_a_bad_basis_is_waited_for_until_c_has_lasted_sixty_hours(rig):
+    async def borrow(ccy, *, hours):
+        return [(ts, D("60") if ts > NOON - 20 * HOUR_MS else D("-300"))
+                for ts in hourly("60", count=hours)]
+    rig.market.get_borrow_rate_points = borrow
+    [p] = await shown(rig, pair(entry="15"))
+    assert p.rating_low_since_ts_ms == NOON - 19 * HOUR_MS
+    assert p.rating_advice == "wait" and "亏 0.25%" in p.rating_advice_note
+
+
+@pytest.mark.asyncio
+async def test_old_or_missing_hours_give_no_recent_basis(rig):
+    bars = rig.market.get_candles
+
+    async def with_a_hole(symbol, *, bar, limit):
+        return [b for b in await bars(symbol, bar=bar, limit=limit) if b.ts_ms != NOON - 2 * HOUR_MS]
+    rig.market.get_candles = with_a_hole
+    [p] = await shown(rig, pair(entry="-60"))
+    assert p.rating == "C" and p.rating_advice is None
+    assert hold_rating._recent({NOON - i * HOUR_MS: D(i) for i in range(2, 6)}, NOW) is None
+    assert hold_rating._recent({NOON - i * HOUR_MS: D(i) for i in range(1, 5)}, NOW) == 2
+    assert hold_rating._recent({}, NOW) is None
+
+
+@pytest.mark.asyncio
+async def test_the_usual_borrow_rate_is_still_that_of_one_day(rig):
+    async def borrow(ccy, *, hours):
+        return [(ts, D("60") if ts > NOON - 25 * HOUR_MS else D("900"))
+                for ts in hourly("60", count=hours)]
+    rig.market.get_borrow_rate_points = borrow
+    await shown(rig, pair())
+    assert rig.ratings._coins["X-USDT-SWAP"].usual_borrow == 60
 
 
 @pytest.mark.asyncio
@@ -232,7 +373,7 @@ async def test_coins_are_read_one_at_a_time_with_a_pause(rig, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_one_coin_that_cannot_be_read_does_not_hide_the_others(rig):
-    async def borrow(ccy):
+    async def borrow(ccy, *, hours):
         if ccy == "Y":
             raise TimeoutError
         return list(hourly("60").items())
