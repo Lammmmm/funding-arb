@@ -1798,12 +1798,20 @@ class OkxExchangeGateway(BaseExchangeGateway):
         return ordered
 
     async def get_borrow_rate_history(self, ccy: str, *, hours: int = 25) -> list[Decimal]:
-        """Public hourly borrow rates as annualised percent, newest first."""
-        rows = await self.http.get(
-            "/api/v5/finance/savings/lending-rate-history",
-            params={"ccy": ccy.upper(), "limit": str(hours)},
-            auth=False,
-        )
+        """Public hourly borrow rates as annualised percent, newest first.
+
+        Empty for a coin that OKX keeps no record of.
+        """
+        try:
+            rows = await self.http.get(
+                "/api/v5/finance/savings/lending-rate-history",
+                params={"ccy": ccy.upper(), "limit": str(hours)},
+                auth=False,
+            )
+        except GatewayError as exc:
+            if exc.code == "58003":  # Savings doesn't support this crypto.
+                return []
+            raise
         rates = []
         for row in rows or []:
             with suppress(InvalidOperation, TypeError):

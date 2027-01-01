@@ -99,3 +99,58 @@ async def test_a_lower_limit_allows_it_and_old_tasks_get_zero(tmp_path, monkeypa
         assert task.status == "completed" and gw.spot + gw.perp == 0
     finally:
         await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_loan_that_is_cheap_only_for_the_moment_is_not_taken(tmp_path, monkeypatch):
+    # ENJ on 2027-01-01: held back for hours at 305%, caught in the one hour at 64%.
+    monkeypatch.setattr("funding_arb.risk.usual_borrow.RENEW_SEC", 0.2)
+    engine, gw, task, _ = await priced_pipeline(tmp_path, monkeypatch)
+    usual = {"rate": D(1825)}
+
+    async def history(ccy):
+        return [D("0.04"), *[usual["rate"]] * 24]
+
+    gw.get_borrow_rate_history = history
+    try:
+        await engine.control(task.task_id, "start")
+        await until(lambda: "过去 24 小时多在 1825.0%" in task.error)
+        await asyncio.sleep(0.5)
+        assert task.status == "waiting_yield" and not gw.requests and task.attempts == 0
+        assert engine.risk.ledger.other_reserved_usd() == 0
+        assert "净年化 -949.0% 低于门槛 0%" in task.error
+        rates = task.snapshot()["rates"]
+        assert D(rates["net_apr_pct"]) > 800 and D(rates["usual_borrow_apr_pct"]) == 1825
+
+        usual["rate"] = D(100)
+        await asyncio.wait_for(task.runner, 10)
+        assert task.status == "completed" and gw.spot + gw.perp == 0
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("floor", ["0", "-1000"])
+async def test_an_unknown_past_day_holds_the_task_back_unless_the_check_is_off(tmp_path, monkeypatch, floor):
+    monkeypatch.setattr("funding_arb.risk.usual_borrow.RETRY_SEC", 0.1)
+    engine, gw, task, _ = await priced_pipeline(tmp_path, monkeypatch)
+    task.request = task.request.model_copy(update={"min_net_apr_pct": D(floor)})
+    broken = True
+
+    async def history(ccy):
+        if broken:
+            raise RuntimeError("down")
+        return [D(100)] * 25
+
+    gw.get_borrow_rate_history = history
+    try:
+        await engine.control(task.task_id, "start")
+        if floor == "0":
+            await until(lambda: "还没读到过去 24 小时的借币利率" in task.error)
+            await asyncio.sleep(0.3)
+            assert task.status == "waiting_yield" and not gw.requests
+            broken = False
+        await asyncio.wait_for(task.runner, 10)
+        assert task.status == "completed" and gw.spot + gw.perp == 0
+    finally:
+        await engine.shutdown()

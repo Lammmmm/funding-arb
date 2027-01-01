@@ -1085,3 +1085,9 @@ async def test_borrow_rate_history_is_newest_first_and_has_its_own_quota():
     bucket = classify_okx_endpoint_bucket("GET", "/api/v5/finance/savings/lending-rate-history")
     rule = OKX_RATE_LIMIT_RULES[bucket]
     assert bucket == "lending_history" and (rule.max_requests, rule.window_sec) == (5, 1)
+
+    def unsupported(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={
+            "code": "58003", "msg": "Savings doesn't support this crypto", "data": []})
+
+    assert await _make_gateway(unsupported).get_borrow_rate_history("AERO") == []

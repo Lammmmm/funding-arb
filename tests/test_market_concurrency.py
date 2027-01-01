@@ -99,6 +99,7 @@ async def test_three_risk_owners_share_budget_and_do_not_share_symbol_caps(tmp_p
             borrow_cap=D(1000000),book_cap=D(1000),exchange_cap=D(1000),free_cash=D(95000),
             minimum_usd=D(3),step_usd=D(3),swap_max_size_usd=D(1000000),order_size_cap_usd=D(1000))
         for t in tasks:risk._frames[t.task_id]=(f,D(1),D(0))
+        await asyncio.gather(*(risk.usual_borrow.ready(gw,t.ccy) for t in tasks))
         await asyncio.gather(*(risk.authorize(t,D(500),D(520),D(100),D(100)) for t in tasks))
         # Per-batch dynamic in-flight reservation: only active 500U batches are reserved (3 * 500 = 1500),
         # not the full 1800U targets.

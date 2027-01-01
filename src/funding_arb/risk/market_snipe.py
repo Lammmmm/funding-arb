@@ -40,6 +40,7 @@ from funding_arb.risk.leverage_engine import (
     plan_portfolio_leverage,
 )
 from funding_arb.risk.okx_v2 import public_snipe_limits, read_frame
+from funding_arb.risk.usual_borrow import UsualBorrow
 from funding_arb.risk.v2 import CloseActivity, Evaluator
 
 D = Decimal
@@ -60,6 +61,8 @@ BACKGROUND_RETRY_MS = 1000
 CAPACITY_USE = D("0.99")
 BLOCKED_GRACE_SEC = 10
 MIN_REDUCED_BATCH = D("100")
+# The lowest value a task accepts as its minimum net rate. It switches that check off.
+NO_YIELD_FLOOR = D("-1000")
 _CAPACITY_LABELS = {
     "tier_cap": "账户可借币额度或仓位档位",
     "mm_floor": "保证金率底线",
@@ -167,6 +170,7 @@ class MarketSnipeRisk:
         self.blocked_provider = blocked_provider
         self.close_provider = close_provider
         self.adjusting_symbols: set[str] = set()
+        self.usual_borrow = UsualBorrow()
         self.pending_targets_provider = pending_targets_provider
         self._frames = {}
         self._invalidated: set[str] = set()
@@ -444,6 +448,7 @@ class MarketSnipeRisk:
             t.entry_fee_rate = max(ZERO, next(c for c in f.coins if c.symbol == t.ccy).fee)
 
     async def prepare(self, t):
+        self.usual_borrow.get(t.gw, t.ccy)  # Read next to the first account sample.
         # A pending close or reconciliation also blocks startup leverage fitting.
         # Keep hedges running and retry from a fresh admission after it clears.
         if self.blocked_provider and self.blocked_provider(t.task_id):
@@ -486,6 +491,7 @@ class MarketSnipeRisk:
         # before capturing the books used for this batch's admission.
         t.set_phase("读取 V2 账户、借币利率和官方仓位规则")
         f, usd, _ = await self._frame(t)
+        await self.usual_borrow.ready(t.gw, t.ccy)
         if t.task_id not in self._fitted_tasks:
             if getattr(t.request, "auto_fit_leverage", True):
                 f = await self._fit_leverage(t, f, usd)
@@ -976,6 +982,31 @@ class MarketSnipeRisk:
             # The loan limit of this coin stays used up. Margin can become free again.
             raise (OwnerDenied if refused.reason == "tier_cap" else AdmissionDenied)(detail) from None
 
+    def _check_yield(self, t, funding, borrow):
+        """Wait while the loan costs too much, now or as a rule (`UsualBorrow`).
+
+        Every sample renews the rates, so the task goes on by itself.
+        """
+        floor = t.request.min_net_apr_pct
+        usual = self.usual_borrow.get(t.gw, t.ccy)
+        t.rates["usual_borrow_apr_pct"] = None if usual is None else str(usual)
+        if funding - borrow < floor:
+            raise UnfavorableYieldWait(
+                f"当前净年化 {funding - borrow:.1f}% 低于门槛 {floor:f}%"
+                f"（资金费 {funding:.1f}%，借币利息 {borrow:.1f}%），"
+                "暂不借币，恢复后自动继续"
+            )
+        if floor <= NO_YIELD_FLOOR:
+            return
+        if usual is None:
+            raise UnfavorableYieldWait("还没读到过去 24 小时的借币利率，暂不借币，读到后自动继续")
+        if funding - usual < floor:
+            raise UnfavorableYieldWait(
+                f"借币利息现在 {borrow:.1f}%，但过去 24 小时多在 {usual:.1f}%，可能很快涨回去。"
+                f"按 {usual:.1f}% 算，净年化 {funding - usual:.1f}% 低于门槛 {floor:f}%"
+                f"（资金费 {funding:.1f}%），暂不借币，恢复后自动继续"
+            )
+
     async def _admit_locked(
         self, t, f, usd, baseline_spot, batch_usdt, net_basis, spot_price, *, allow_tier_fit: bool
     ):
@@ -999,14 +1030,7 @@ class MarketSnipeRisk:
             basis_bps=str(net_basis),
             snapshot_ts_ms=f.ts_ms,
         )
-        net_apr = -target.funding_apr - target.borrow_apr
-        if net_apr < t.request.min_net_apr_pct:
-            # Every sample renews both rates, so the task goes on by itself.
-            raise UnfavorableYieldWait(
-                f"当前净年化 {net_apr:.1f}% 低于门槛 {t.request.min_net_apr_pct:f}%"
-                f"（资金费 {-target.funding_apr:.1f}%，借币利息 {target.borrow_apr:.1f}%），"
-                "暂不借币，恢复后自动继续"
-            )
+        self._check_yield(t, -target.funding_apr, target.borrow_apr)
 
         async with self._admission_lock:
             closes = self._check_close(t)

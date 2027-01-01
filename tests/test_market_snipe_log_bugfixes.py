@@ -96,6 +96,7 @@ class _DummyGateway:
         self.requests = []
         self.states = {}
         self.fills = {}
+        self.get_borrow_rate_history = AsyncMock(return_value=[])
         self.fail_spot_at = {}
 
     async def get_account_config(self, **kwargs):
@@ -541,6 +542,8 @@ async def test_estimated_daily_net_usdt_uses_plain_decimal_never_scientific(tmp_
 
     # Also verify via MarketSnipeRisk._admit_with_frame.
     f = _make_frame(now_ms())
+    t.gw = _DummyGateway()
+    await risk.usual_borrow.ready(t.gw, t.ccy)
     risk._frames[t.task_id] = (f, D("1"), D("0"), now_ms(), 0)
     await risk._admit_with_frame(
         t, f, D("1"), D("0"), D("500"), D("0"), D("100"), allow_tier_fit=False

@@ -57,6 +57,9 @@ class FakeGateway:
         self.partial_spot = False
         self.price = D("100")
 
+    async def get_borrow_rate_history(self, ccy):
+        return []  # No record: the current rate alone decides.
+
     async def get_account_config(self, **kwargs):
         return SimpleNamespace(acct_lv="3", pos_mode="net_mode", auto_loan=True)
 
@@ -629,6 +632,7 @@ async def test_dynamic_admission_reuses_v2_without_mutating_500_cap(tmp_path, mo
         order_size_cap_usd=D(1000000),
     )
     risk._frames[t.task_id] = (f, D(1), D(0))
+    await risk.usual_borrow.ready(gw, t.ccy)  # `prepare` does this for a running task.
     approved = await risk.authorize(t, D(1000), D(1100), D(100), D(100))
     assert cfg.single_exec_max_usdt == 500
     assert await reservations.reserved_for_task(t.task_id) == 1000
@@ -1563,6 +1567,7 @@ async def test_two_coin_market_reservations_share_margin_not_symbol_order_caps(t
     try:
         for t in [first, second]:
             risk._frames[t.task_id] = (f, D(1), D(0))
+            await risk.usual_borrow.ready(gw, t.ccy)
             await risk.authorize(t, D(500), D(520), D(100), D(100))
         # Per-batch dynamic in-flight reservations hold only the active batch (500 + 500 = 1000),
         # while coin exclusivity prevents duplicate tasks on the same coin.

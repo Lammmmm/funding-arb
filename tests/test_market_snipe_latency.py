@@ -496,6 +496,7 @@ async def test_multi_coin_51008_retries_preserve_hot_frames_no_rest_storm(tmp_pa
                 gross_taker_filled_base=D('0'),
             )
             self.gw = SimpleNamespace(
+                get_borrow_rate_history=AsyncMock(return_value=[]),
                 get_funding_snapshot=AsyncMock(
                     return_value=SimpleNamespace(funding_rate=D('-0.001'), interval_hours=D('2'))
                 )
@@ -684,6 +685,7 @@ async def test_release_unfilled_and_settled_inflight_resets_ui_reserved_usdt(tmp
             gross_taker_filled_base=D('0'),
         ),
         gw=SimpleNamespace(
+            get_borrow_rate_history=AsyncMock(return_value=[]),
             get_funding_snapshot=AsyncMock(
                 return_value=SimpleNamespace(funding_rate=D('-0.001'), interval_hours=D('2'))
             )
