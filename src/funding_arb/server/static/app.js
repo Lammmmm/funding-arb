@@ -6921,6 +6921,7 @@
             ${metric("现货已成交 / 永续已对冲 (币)", `${t.spot_filled_base} / ${t.perp_filled_base}`)}
             ${metric(t.unhedged_limit_enabled === false ? "未对冲敞口 (币 / USDT，独立上限已禁用)" : "未对冲敞口 (币 / USDT)", `${t.unhedged_base} / ${t.unhedged_usdt}`)}
             ${metric("在途永续 (币)", t.in_flight_hedge_base)}
+            ${t.levelled_base && t.levelled_base !== "0" ? metric("手动拉平，已计入对冲 (币)", t.levelled_base) : ""}
             ${t.reconciled_interest_base && t.reconciled_interest_base !== "0" ? metric("收尾已核实的入账借币利息 (币)", t.reconciled_interest_base) : ""}
             ${rates.account_check_mode === "inflight_batch" ? metric("本批在途预占 (USDT，双腿终结即释放)", rates.inflight_reserved_usdt) : (rates.account_check_mode === "startup_only" ? metric("启动预占额度 (USDT)", rates.startup_reserved_usdt) : "")}
             ${metric("抢币次数 / 成功数 / 成功率", `${t.attempts} / ${t.successes} / ${t.success_rate_pct}%`)}

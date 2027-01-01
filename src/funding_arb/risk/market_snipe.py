@@ -13,7 +13,7 @@ from typing import Any
 
 from loguru import logger
 
-from funding_arb.core.enums import ArbDirection, InstrumentType
+from funding_arb.core.enums import ArbDirection, InstrumentType, LegType
 from funding_arb.core.exceptions import (
     AccountFrameInvalidated,
     AccountSamplePending,
@@ -21,6 +21,7 @@ from funding_arb.core.exceptions import (
     FundingRefreshPending,
     NeedsOwner,
     NetworkTransientError,
+    PositionsUnclear,
     RateLimitError,
     ReconciliationPendingError,
     StaleMarketDataError,
@@ -1433,12 +1434,100 @@ class MarketSnipeRisk:
         )
         return report
 
-    async def check_positions(self, t):
-        """The account must hold exactly what this task's own fills explain."""
-        actual_spot, actual_perp = await asyncio.gather(
+    @staticmethod
+    async def _held(t):
+        return await asyncio.gather(
             t.gw.get_net_position_base(t.spot_symbol, InstrumentType.MARGIN),
             t.gw.get_net_position_base(t.perp_symbol, InstrumentType.PERP),
         )
+
+    async def count_outside_hedge(self, t) -> bool:
+        """Whether somebody else has levelled the hedge this task lacks. Then count it as its own.
+
+        They can have bought the perpetuals or bought the coins back, by hand on the page or at
+        the exchange. Buying the missing hedge as well would double it. False: nobody has, so it
+        is really missing. Raises `PositionsUnclear` if the account fits neither, for example
+        when only a part was levelled.
+        """
+        version = t.activity_version
+        held_spot, held_perp = await self._held(t)
+        read_at = now_ms()
+        # What changed without an order of this task.
+        spot = held_spot - t.baseline_spot - t.acc._maker_signed_base
+        perp = held_perp - t.baseline_perp - t.acc._taker_signed_base
+        missing, interest = -t.acc.confirmed_net_exposure_base, ZERO
+
+        def small(qty):
+            return self._negligible(t, qty, missing)
+
+        if not small(abs(spot)):
+            interest = await cross_interest_since(
+                t.gw, t.ccy, t.baseline_ts_ms or t.created_ts_ms, read_at)
+            if interest is None:
+                raise PositionsUnclear("借币利息账单还没读全，暂时分不清仓位变化，稍后再核对")
+        if version != t.activity_version:
+            raise StaleMarketDataError("核对持仓期间又有成交，稍后再核对")
+        if small(abs(spot + interest)) and small(abs(perp)):
+            return False
+        short = missing - spot - perp  # What is still missing after all that others did.
+        level = (small(-short) and small(short - interest)  # Interest has no hedge of its own.
+                 or small(abs(held_spot + held_perp)))
+        # Who sold perpetuals has closed the position instead of hedging it. A task that is to
+        # go on must not sell again on its own then, but one that was stopped can be settled.
+        closed = not small(-perp)
+        if not level or closed and t.keep_running:
+            raise PositionsUnclear(
+                f"实盘仓位和任务成交不一致（现货差 {_fmt_plain_decimal(spot + interest)}，"
+                f"永续差 {_fmt_plain_decimal(perp)} {t.ccy}），"
+                + ("看起来仓位已经手动平掉。请停止这个任务，停止后会自动核对" if level else
+                   f"没有补对冲，以免买重。请在「订单维护」把 {t.ccy} 拉平，拉平后会自动识别"))
+        bought = min(missing, max(ZERO, perp))
+        self._count_outside(t, missing - bought, bought)
+        # The account as it is now is the new base. Interest counts from here on.
+        t.baseline_spot = held_spot - t.acc._maker_signed_base
+        t.baseline_perp = held_perp - t.acc._taker_signed_base
+        t.baseline_ts_ms, t.reconciled_interest_base = read_at, ZERO
+        return True
+
+    def count_levelled(self, t, leg, bought: Decimal) -> bool:
+        """The page has just bought this much to level the coin. Count it as the task's hedge.
+
+        That needs no look at the account, which may show the purchase a moment later. False: it
+        was more than this task and the gap from before it explain, so the account has to tell.
+        """
+        if t.baseline_spot is None or t.baseline_perp is None:
+            return False
+        missing = max(ZERO, -t.acc.confirmed_net_exposure_base)
+        mine = min(missing, bought)
+        rest = bought - mine  # Interest, or a gap that the account already had.
+        before = t.baseline_spot + t.baseline_perp
+        unexplained = max(before, rest + min(ZERO, before))
+        if mine <= ZERO or not self._negligible(t, unexplained, missing):
+            return False
+        if leg == LegType.SPOT:
+            self._count_outside(t, mine, ZERO)
+            t.baseline_spot += rest
+        else:
+            self._count_outside(t, ZERO, mine)
+            t.baseline_perp += rest
+        return True
+
+    @staticmethod
+    def _count_outside(t, spot, perp):
+        t.acc.count_outside_hedge(spot, perp)
+        t.levelled_spot += spot
+        t.levelled_perp += perp
+        t.activity_version += 1
+
+    @staticmethod
+    def _negligible(t, qty, missing):
+        """A fee, the latest interest, or less than one order. Nobody levels by so little."""
+        return qty <= missing / 100 or base_qty_to_exchange_size(
+            qty, t.perp_meta, strict_min_check=False, ref_price=t.ref_price or None)[1] <= ZERO
+
+    async def check_positions(self, t):
+        """The account must hold exactly what this task's own fills explain."""
+        actual_spot, actual_perp = await self._held(t)
         expected_spot = t.baseline_spot + t.acc._maker_signed_base
         expected_perp = t.baseline_perp + t.acc._taker_signed_base
         tol = t.spot_meta.lot_size

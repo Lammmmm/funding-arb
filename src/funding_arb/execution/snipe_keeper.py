@@ -6,6 +6,9 @@ exchange outage, stale data, a restart of the service. The keeper first settles 
 replies were lost, by asking the exchange for their original IDs. Then it starts the task
 again through the same checks as the owner's resume button. It never sends, repeats or hedges
 an order itself, and it never undoes what the owner decided.
+
+A hedge that is missing is bought by the next start. Before that the account must show that it
+is really missing, because the owner may have levelled it by hand meanwhile.
 """
 
 import asyncio
@@ -13,7 +16,7 @@ import time
 
 from loguru import logger
 
-from funding_arb.core.enums import InstrumentType, OrderSide
+from funding_arb.core.enums import InstrumentType
 from funding_arb.core.exceptions import (
     NeedsOwner, NetworkTransientError, OrderNotFoundError, RateLimitError,
 )
@@ -134,16 +137,15 @@ class TaskKeeper:
             await self._look_up(t, o)
         if t.pending:
             if t.spot_notional:
-                await self._rule_out_lost_entries(t)
+                await self._rule_out_lost_orders(t)
             else:
                 await engine.reconcile_task(t.task_id)
         if t.pending:
             raise RuntimeError("有订单没收到交易所回复，正在核实是否成交，核实后自动继续")
-        if engine._has_executable_unhedged(t) and t.acc.confirmed_net_exposure_base < 0:
-            # The lost order was filled. Starting again buys its hedge, so make sure that
-            # nobody has bought it meanwhile.
-            await self._check_positions(t)
-        elif t.status == "reconciling":
+        await engine.find_outside_hedge(t)
+        if t.acc.confirmed_net_exposure_base < 0 and engine._has_executable_unhedged(t):
+            return  # It is really missing. Starting again buys it.
+        if t.status == "reconciling":
             await engine.reconcile_task(t.task_id)
             if t.status == "reconciling" and t._accepted_ids:
                 raise RuntimeError(t.error or "订单和仓位还没核实，核实后自动继续")
@@ -164,21 +166,23 @@ class TaskKeeper:
         if check is not None:
             await check(t)
 
-    async def _rule_out_lost_entries(self, t):
-        """Close entries the exchange never executed, for a task that has other fills.
+    async def _rule_out_lost_orders(self, t):
+        """Close orders the exchange never executed, for a task that has other fills.
 
         Two independent proofs: the exchange knows no such order, and the positions are
-        exactly those of the other fills.
+        exactly those of the other fills, or somebody has levelled them by hand.
         """
         lost = [o for o in t.pending if o.state is None]
-        if len(lost) != len(t.pending) or any(o.request.side != OrderSide.SELL for o in lost):
+        if len(lost) != len(t.pending):
             return
         proofs = await asyncio.gather(*(
-            verify_missing_entry(t.gw, t.spot_symbol, o.request.client_order_id, o.sent_ts_ms)
+            verify_missing_entry(
+                t.gw, o.request.symbol, o.request.client_order_id, o.sent_ts_ms)
             for o in lost
         ))
         if not all(proofs):
             return
+        await self.engine.find_outside_hedge(t)
         await self._check_positions(t)
         for o, proof in zip(lost, proofs, strict=True):
             if o.state is None:  # The private stream may have reported it after all.

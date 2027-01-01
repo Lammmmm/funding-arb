@@ -12,7 +12,7 @@ import heapq
 import re
 import time
 from collections import deque
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from datetime import datetime
@@ -44,18 +44,23 @@ from funding_arb.core.exceptions import (
     GatewayError,
     NeedsOwner,
     NetworkTransientError,
+    PositionsUnclear,
     RateLimitError,
     ReconciliationPendingError,
     StaleMarketDataError,
     UnfavorableYieldWait,
 )
-from funding_arb.core.precision import base_qty_to_exchange_size
+from funding_arb.core.precision import base_qty_to_exchange_size, rebalance_market_batches
 from funding_arb.core.release_window import FAST_RETRY_MS, retry_delay_ms
 from funding_arb.core.snipe_batches import INITIAL_BATCH, MIN_LOCK_USDT, BatchLimits, ladder
 from funding_arb.core.types import FillEvent, OrderBookSnapshot, OrderRequest, OrderState, PendingMarketHedge, now_ms
 from funding_arb.execution.accumulator import ExposureAccumulator
 from funding_arb.execution.limit_chase import LimitChaser, chase_tag
 from funding_arb.execution.snipe_keeper import TaskKeeper, needs_owner
+from funding_arb.gateways.okx.constants import (
+    OKX_ERR_ORDER_TOO_LARGE_CODES,
+    OKX_ERR_TRY_LATER_CODES,
+)
 from funding_arb.gateways.okx.order_evidence import verify_empty_entry
 from funding_arb.gateways.okx.http_client import priority_reads, request_timings
 from funding_arb.gateways.okx.rate_limiter import BATCH_ORDERS_PER_2_SEC
@@ -86,6 +91,16 @@ SETTLE_SEC = 5
 FIRST_SLIPPAGE_BPS = D("50")
 # Coins already sold must be bought back. A thin perpetual book is no reason to stop.
 HEDGE_SLIPPAGE_BPS = D("200")
+# What is not for sale within that, or cannot be ordered just now, is tried again after this
+# pause, which doubles up to the second number.
+HEDGE_RETRY_SEC = 0.1, 1.0
+# Hedges lift the ask themselves. Only after this time does the highest price follow it, so that
+# a thin book can fill up again.
+HEDGE_REFILL_SEC = 5
+# From then on somebody may have levelled the account by hand. Look before each new try.
+HEDGE_RECHECK_SEC = 5
+# How long levelling by hand on the page waits for a hedge whose result is not known yet.
+HANDS_ON_WAIT_SEC = 15
 # How long new parameters wait for the answer to an order that was just sent.
 EDIT_WAIT_SEC = 3
 # A limit order is protected by its own price, which is corrected within moments. It does
@@ -106,6 +121,10 @@ def _fmt_plain_decimal(val: Decimal) -> str:
 
 class InsufficientDepth(ValueError):
     pass
+
+
+class OrderLost(RuntimeError):
+    """No reply, and nobody knows yet what became of the order."""
 
 
 class MinimumSizeRemainder(ValueError):
@@ -178,6 +197,18 @@ def inventory_exhausted(exc: Exception) -> bool:
         or re.search(r"(?:借币池|借贷池|出借池).*(?:不足|无库存|耗尽)", text)
         or re.search(r"平台.*(?:可借币|借币库存|借贷额度|借币额度).*不足", text)
     )
+
+
+def _not_executed(exc: GatewayError) -> bool:
+    """The exchange refused this order, or the request never left this machine."""
+    return not exc.outcome_unknown or getattr(exc, "never_sent", False)
+
+
+def _try_again(exc: GatewayError) -> bool:
+    """Not executed for a passing reason: the connection, a rate limit, or a busy exchange."""
+    return _not_executed(exc) and (
+        isinstance(exc, (RateLimitError, NetworkTransientError))
+        or exc.code in OKX_ERR_TRY_LATER_CODES)
 
 
 def _decode(cls, raw):
@@ -342,6 +373,19 @@ class MarketTask:
         self.spot_meta: Any = None
         self.perp_meta: Any = None
         self.hedge_failed = False
+        # Why the last sale is not hedged yet although the hedger goes on trying, and since
+        # when. Until it is, nothing more is sold.
+        self.hedge_late = ""
+        self.hedge_late_since = 0.0
+        self.hedge_tries = 0
+        self.hedge_ask = None, 0.0  # The ask that the highest price is measured from, and its time.
+        self.hedge_lock = asyncio.Lock()  # One hedge at a time, see also `levelling`.
+        self.hedge_recheck = False  # Somebody has levelled the coin. Look before buying more.
+        self.hedge_cap: Decimal | None = None  # Smaller than the stated limit, once OKX refused that.
+        # Why this run must not buy the missing hedge: it may have been bought already.
+        self.hedge_doubt = ""
+        # What somebody else bought instead of this task, see `find_outside_hedge`.
+        self.levelled_spot = self.levelled_perp = ZERO
         self.sequence = 0
         self.activity_version = 0
         self.progress_alert_milestone = 0
@@ -604,6 +648,8 @@ class MarketTask:
             baseline_perp=str(self.baseline_perp) if self.baseline_perp is not None else None,
             baseline_ts_ms=self.baseline_ts_ms,
             reconciled_interest_base=str(self.reconciled_interest_base),
+            levelled_spot=str(self.levelled_spot),
+            levelled_perp=str(self.levelled_perp),
             completed_with_dust=self.completed_with_dust,
             completion_note=self.completion_note,
             limit_note=self.limit_note,
@@ -671,6 +717,7 @@ class MarketTask:
             perp_filled_base=str(self.acc.gross_taker_filled_base),
             unhedged_base=str(self.acc.confirmed_net_exposure_base),
             reconciled_interest_base=str(self.reconciled_interest_base),
+            levelled_base=_fmt_plain_decimal(self.levelled_spot + self.levelled_perp),
             unhedged_usdt=str(abs(self.acc.confirmed_net_exposure_base) * self.ref_price),
             in_flight_hedge_base=str(self.acc.in_flight_hedge_qty_base),
             max_unhedged_usdt=str(self.request.max_unhedged_usdt)
@@ -837,6 +884,9 @@ class MarketSnipeEngine:
                 setattr(task, name, D(row[name]) if row[name] is not None else None)
             task.baseline_ts_ms = row.get("baseline_ts_ms") or task.created_ts_ms
             task.reconciled_interest_base = D(row.get("reconciled_interest_base", "0"))
+            task.levelled_spot = D(row.get("levelled_spot", "0"))
+            task.levelled_perp = D(row.get("levelled_perp", "0"))
+            task.acc.count_outside_hedge(task.levelled_spot, task.levelled_perp)
             task.completed_with_dust = bool(row.get("completed_with_dust", False))
             task.completion_note = row.get("completion_note", "")
             task.limit_note = row.get("limit_note", "")
@@ -1222,6 +1272,8 @@ class MarketSnipeEngine:
             (order.reconciliation, order.unknown, order.rejected,
              order.error_code, order.error) = previous
             raise
+        if order.request.side == OrderSide.BUY:
+            t.acc.release_in_flight_hedge(order.request.client_order_id)
 
     @staticmethod
     def _after_check(t):
@@ -1235,7 +1287,7 @@ class MarketSnipeEngine:
         if any(o.limit for o in t.pending):
             t.gw = await self.gateway_provider()
             await self.chaser.cancel(t, "服务重启前留下的挂单")
-        if t.pending or t.hedge_failed or t.acc.in_flight_hedge_qty_base:
+        if t.pending or t.acc.in_flight_hedge_qty_base:
             return t.snapshot()
         if t.baseline_spot is None or t.baseline_perp is None:
             return t.snapshot()  # Without the durable baseline, ownership cannot be proved.
@@ -1248,6 +1300,10 @@ class MarketSnipeEngine:
                 t.gw.get_instrument_meta(t.spot_symbol, InstrumentType.MARGIN),
                 t.gw.get_instrument_meta(t.perp_symbol, InstrumentType.PERP),
             )
+            # A hedge that failed waits for the owner. They may have levelled it by hand.
+            await self.find_outside_hedge(t)
+            if t.hedge_failed:
+                return t.snapshot()
             await self._audit.join()
             for order in t.orders.values():
                 if not order.rejected and not order.audited:
@@ -1590,6 +1646,133 @@ class MarketSnipeEngine:
         if first and self.alert:
             asyncio.create_task(self._send_alert(t, "hedge_error", t.error))
 
+    def _delay_hedge(self, t, reason):
+        """A hedge is held up, and `_hedger` goes on trying. Sell nothing more meanwhile."""
+        if not t.hedge_late:
+            t.hedge_late_since = time.monotonic()
+            logger.warning("Market snipe {} hedge is held up: {}", t.task_id, reason)
+        missing = _fmt_plain_decimal(max(ZERO, -t.acc.confirmed_net_exposure_base))
+        t.hedge_late = f"还差 {missing} {t.ccy} 的永续对冲，正在自动重试，补上前不再借币（{reason}）"
+        if t.status != "error":
+            t.error = t.hedge_late
+        if t.control == "run":
+            t.status = "waiting_hedge"
+        self._notify(t)
+
+    def _hedge_caught_up(self, t):
+        if not t.hedge_late or t.acc.in_flight_hedge_qty_base:
+            return
+        logger.warning("Market snipe {} is hedged again after {:.1f} s and {} more tries",
+                       t.task_id, time.monotonic() - t.hedge_late_since, t.hedge_tries)
+        if t.error == t.hedge_late:
+            t.error = ""
+        t.hedge_late, t.hedge_tries = "", 0
+        self._notify(t)
+
+    def _leave_hedge(self, t, reason):
+        """End this run. The keeper finds out what is unclear, and then the task goes on."""
+        logger.warning("Market snipe {} hedge is unclear: {}", t.task_id, reason)
+        if t.control == "run":
+            t.control = "pause"
+        t.status, t.error = "error", reason
+        self._notify(t)
+
+    async def find_outside_hedge(self, t) -> bool:
+        """Before a hedge is bought late: has somebody else levelled the account meanwhile?
+
+        Then it counts as this task's hedge, and nothing is missing any more. Raises if the
+        account fits neither, because buying would be a guess.
+        """
+        count = getattr(self.risk, "count_outside_hedge", None)
+        if (count is None or t.baseline_spot is None or t.baseline_perp is None
+                or t.acc.confirmed_net_exposure_base >= ZERO
+                or not self._has_executable_unhedged(t)):
+            t.hedge_doubt, t.hedge_recheck = "", False
+            return False
+        try:
+            found = await count(t)
+        except PositionsUnclear as exc:
+            t.hedge_doubt = str(exc)
+            raise
+        t.hedge_doubt, t.hedge_recheck = "", False
+        if found:
+            await self._hedged_by_hand(t)
+        return found
+
+    async def _hedged_by_hand(self, t):
+        logger.warning(
+            "Market snipe {} was levelled by somebody else: {} coins and {} perpetuals count as "
+            "its hedge", t.task_id, t.levelled_spot, t.levelled_perp)
+        t.hedge_failed = t.hedge_failed and self._has_executable_unhedged(t)
+        await self.store.put("tasks", t.task_id, t.payload())
+        self._queue("tasks", t, t.payload())  # The queue may still hold an older snapshot.
+        t.hedge_ready.set()
+        self._notify(t)
+
+    @asynccontextmanager
+    async def levelling(self, ccy):
+        """The owner levels this coin on the page. Its borrow task buys no hedge meanwhile.
+
+        Yields a function that takes what was bought, to count it as the task's own hedge. If
+        that is not known for sure, the task looks at the account before it buys more. So
+        nothing is bought twice, and the owner is never locked out.
+        """
+        t = next((t for t in self.tasks.values() if t.ccy == ccy
+                  and t.status not in {"draft", "completed", "stopped"}), None)
+        counted = False
+
+        async def count(leg, bought):
+            nonlocal counted
+            if t is not None and self._has_executable_unhedged(t):
+                counted = self.risk.count_levelled(t, leg, bought)
+                if counted:
+                    await self._hedged_by_hand(t)
+
+        if t is None:
+            yield count
+            return
+        try:
+            await asyncio.wait_for(t.hedge_lock.acquire(), HANDS_ON_WAIT_SEC)
+        except TimeoutError:
+            raise ValueError(f"{ccy} 的抢币任务正在确认一笔对冲，请过几秒再试") from None
+        try:
+            yield count
+        finally:
+            t.hedge_recheck = (
+                self._has_executable_unhedged(t) and (t.hedge_recheck or not counted))
+            t.hedge_lock.release()
+
+    @staticmethod
+    def _runs(t):
+        return t.runner is not None and not t.runner.done()
+
+    def _hedging(self, ccy):
+        """Tasks about to buy a hedge that this coin lacks. No automatic order may do it then.
+
+        Also while the keeper looks for a lost order. But an account that fits neither the
+        fills nor a hedge waits for the owner to level it.
+        """
+        return [
+            t for t in self.tasks.values()
+            if t.ccy == ccy and not t.halted and (not t.hedge_doubt or t.pending)
+            and (self._runs(t) or self.keeper.waiting(t))
+            and (t.hedge_late or self._has_executable_unhedged(t))
+        ]
+
+    def hedges_by_itself(self, ccy) -> bool:
+        return bool(self._hedging(ccy))
+
+    def only_hedges(self, ccy) -> bool:
+        """It sells nothing more until the missing hedge is bought. So there is nothing to stop,
+        and a pause would only keep it from going on afterwards.
+        """
+        return any(t.hedge_late or not self._runs(t) for t in self._hedging(ccy))
+
+    @staticmethod
+    def _require_hedged(t):
+        if t.hedge_late:
+            raise InsufficientDepth(t.hedge_late)
+
     @staticmethod
     def _require_entry_enabled(t):
         if t.control != "run" or t.hedge_failed:
@@ -1630,11 +1813,14 @@ class MarketSnipeEngine:
         self._execution_guard(t, o, state.avg_fill_price, state.avg_fill_price)
         if role == LegRole.TAKER and state.status.is_terminal:
             t.acc.release_in_flight_hedge(o.request.client_order_id)
-            if self._initialized and (
+            # The private stream can beat the HTTP acknowledgement. Block
+            # entries synchronously on that first explicit failure event.
+            if self._initialized and state.status == OrderStatus.CANCELED:
+                if first_terminal:  # `_hedger` buys the rest.
+                    self._delay_hedge(t, "永续市价单没有全部成交")
+            elif self._initialized and (
                 state.status != OrderStatus.FILLED or state.filled_qty_base < o.request.qty_base
             ):
-                # The private stream can beat the HTTP acknowledgement. Block
-                # entries synchronously on that first explicit failure event.
                 self._fail_hedge(t, "永续市价单未完整成交，停止后续抢币")
         t.activity_version += news
         self._wake_hedger(t)
@@ -1973,39 +2159,63 @@ class MarketSnipeEngine:
             missing.add(t.perp_symbol)
         return missing
 
+    async def _hedge_book(self, t, qty):
+        """The perpetual asks, and how much of ``qty`` they sell within the allowed slippage.
+
+        The coins are sold already, so a slow or missing spot book does not matter here.
+        """
+        symbol, kind = t.perp_symbol, InstrumentType.PERP
+
+        def room(book):
+            ask, since = t.hedge_ask
+            if (ask is None or book.best_ask.price < ask
+                    or time.monotonic() - since > HEDGE_REFILL_SEC):
+                ask = book.best_ask.price
+                t.hedge_ask = ask, time.monotonic()
+            limit = ask * (1 + t.hedge_slippage_bps / D("10000"))
+            return sum((level.qty_base for level in book.asks if level.price <= limit), ZERO)
+
+        for prefer_depth in (False, True):
+            book = self._cached_book(t, symbol, kind, prefer_depth=prefer_depth)
+            if book is not None and book.asks and room(book) >= qty:
+                t.deep_books[(symbol, kind)] = book
+                return book, qty
+        # Five levels say nothing about what is for sale behind them. Ask for all of it, and
+        # do not wait for the 250 ms in which entries share one answer.
+        deep, problem = None, "允许滑点内的永续卖盘不够"
+        try:
+            deep = await t.gw.get_orderbook(symbol, kind, depth=400, whole=True)
+            if now_ms() - deep.ts_ms > 1500:
+                deep, problem = None, "读到的永续深盘口已过期"
+        except Exception as exc:
+            problem = f"读不到永续深盘口：{exc}"
+        latest = self._cached_book(t, symbol, kind)
+        if deep is not None:
+            t.deep_books[(symbol, kind)] = deep
+            if latest is None or not latest.asks or latest.ts_ms <= deep.ts_ms:
+                latest = deep
+            else:
+                # Trades change the top every few milliseconds, one's own hedges first of
+                # all. There the newest update counts, and behind it the answer still holds.
+                last = latest.asks[-1].price
+                latest = replace(latest, asks=(
+                    *latest.asks, *(level for level in deep.asks if level.price > last)))
+        if latest is None or not latest.asks:
+            raise InsufficientDepth(problem)
+        _, size = base_qty_to_exchange_size(
+            min(qty, room(latest)), t.perp_meta, strict_min_check=False,
+            ref_price=latest.best_ask.price,
+        )
+        if size <= ZERO:
+            raise InsufficientDepth(problem)
+        return latest, size
+
     async def _liquid_books(self, t, *, budget=None, hedge_qty=None):
         if hedge_qty is not None:
-            # A spot fill has already established the hedge quantity. Only the
-            # perpetual ask is needed; a slow/missing spot book cannot block it.
-            book = self._cached_book(t, t.perp_symbol, InstrumentType.PERP)
-            if book is None:
-                book = await t.gw.get_orderbook(t.perp_symbol, InstrumentType.PERP, depth=20)
-            if not 0 <= now_ms() - book.ts_ms <= 1500 or not book.best_ask:
-                raise StaleMarketDataError('永续盘口过期或缺失，停止新增抢币并处理对冲')
-            try:
-                average = self.check_depth(book.asks, hedge_qty, t.hedge_slippage_bps, True)
-            except InsufficientDepth:
-                book = self._cached_book(
-                    t, t.perp_symbol, InstrumentType.PERP, book, prefer_depth=True,
-                ) or book
-                try:
-                    average = self.check_depth(book.asks, hedge_qty, t.hedge_slippage_bps, True)
-                except InsufficientDepth:
-                    # Urgent hedges retain their own REST fallback and never
-                    # wait on the entry producer's 250ms query coalescing.
-                    book = await t.gw.get_orderbook(t.perp_symbol, InstrumentType.PERP, depth=400)
-                    book = self._cached_book(
-                        t, t.perp_symbol, InstrumentType.PERP, book, prefer_depth=True,
-                    ) or book
-                    if not 0 <= now_ms() - book.ts_ms <= 1500 or not book.best_ask:
-                        raise StaleMarketDataError('永续深度盘口过期或缺失')
-                    average = self.check_depth(book.asks, hedge_qty, t.hedge_slippage_bps, True)
-            t.deep_books[(t.perp_symbol, InstrumentType.PERP)] = book
-            return None, book, average
+            return None, *await self._hedge_book(t, hedge_qty)
+
         def validate(spot, perp):
-            if budget is not None:
-                return self._entry_depth(t, budget, spot, perp)
-            return self.check_depth(perp.asks, hedge_qty, t.hedge_slippage_bps, True)
+            return self._entry_depth(t, budget, spot, perp)
 
         spot, perp = await self._books(t)
         try:
@@ -2060,7 +2270,7 @@ class MarketSnipeEngine:
         if o.pending:
             o.unknown = o.lost = True
             self._queue("orders", t, o.payload(), o.request.client_order_id)
-            raise RuntimeError("订单结果未确认；冻结原订单 ID，禁止重复下单或对冲")
+            raise OrderLost("订单结果未确认；冻结原订单 ID，禁止重复下单或对冲")
         # Real fill IDs refine cumulative snapshots, fees and restart dedup. This
         # audit is off the entry producer's critical path.
         o.timings.setdefault('confirmed_ts_ms', now_ms())
@@ -2123,6 +2333,7 @@ class MarketSnipeEngine:
         """The last look before the network request. No REST or await here."""
         try:
             self._require_entry_enabled(t)
+            self._require_hedged(t)
             books = self._known_books(t)
             if books is None:
                 raise InsufficientDepth("发送前双腿盘口过期或缺失，未发送订单，等待新鲜行情")
@@ -2182,7 +2393,7 @@ class MarketSnipeEngine:
                 self._account_order(t, o, result)
             elif o.state is None:
                 o.error, o.error_code = str(result), result.code or ""
-                if not result.outcome_unknown:
+                if _not_executed(result):
                     o.unknown, o.rejected = False, True
                     refusals.append(result)
             self._queue("orders", t, o.payload(), o.request.client_order_id)
@@ -2260,6 +2471,7 @@ class MarketSnipeEngine:
                 def send_check():
                     try:
                         self._require_entry_enabled(t)
+                        self._require_hedged(t)
                         # No REST or await here: this check also runs after the
                         # HTTP limiter, immediately before the network request.
                         sb = (
@@ -2355,11 +2567,16 @@ class MarketSnipeEngine:
                     return
                 o.error = str(exc)
                 o.error_code = exc.code or ""
-                if not spot:
-                    self._fail_hedge(t, str(exc))
                 accounting = t.acc._orders.get((cid, req.inst_type, req.symbol))
                 has_fills = bool(o.state and o.state.filled_qty_base) or bool(accounting and accounting.applied_qty_base)
-                if not exc.outcome_unknown and not has_fills:
+                refused = _not_executed(exc) and not has_fills
+                if not spot and refused and not (
+                        _try_again(exc) or exc.code in OKX_ERR_ORDER_TOO_LARGE_CODES):
+                    self._fail_hedge(t, str(exc))
+                elif not spot:
+                    # Sell nothing more before it is bought again, or `_confirm` has found it.
+                    self._delay_hedge(t, str(exc))
+                if refused:
                     o.unknown, o.rejected = False, True
                     if not spot:
                         t.acc.release_in_flight_hedge(cid)
@@ -2420,34 +2637,87 @@ class MarketSnipeEngine:
             self._require_full_fill(await job)
 
     async def _hedger(self, t):
+        """Buy back every sale at once, and go on trying while that is only held up.
+
+        Only an order that the exchange refuses for good ends this, see `_fail_hedge`. If a
+        reply is lost, `_confirm` looks for the order, and after that the keeper does.
+        """
         while not asyncio.current_task().cancelling():
             await t.hedge_ready.wait()
             t.hedge_ready.clear()
-            if t.hedge_failed:
-                continue
-            need = max(ZERO, -t.acc.projected_unhedged_signed_base)
-            _, qty = base_qty_to_exchange_size(
-                need, t.perp_meta, strict_min_check=False, ref_price=t.ref_price
-            )
-            if qty <= ZERO:
-                continue
+            async with t.hedge_lock:
+                held_up = await self._buy_hedge(t)
+            if held_up and not t.hedge_failed:
+                self._delay_hedge(t, held_up)
+                first, longest = HEDGE_RETRY_SEC
+                pause = min(longest, first * 2 ** min(t.hedge_tries, 10))
+                t.hedge_tries += 1
+                await asyncio.sleep(pause)
+
+    async def _buy_hedge(self, t) -> str:
+        """One order for what is missing. Returns what kept it from buying all of that."""
+        if t.hedge_failed or t.hedge_doubt:
+            return ""
+        need = max(ZERO, -t.acc.projected_unhedged_signed_base)
+        _, qty = base_qty_to_exchange_size(
+            need, t.perp_meta, strict_min_check=False, ref_price=t.ref_price
+        )
+        if qty <= ZERO:
+            self._hedge_caught_up(t)
+            return ""
+        started, size, held_up = now_ms(), ZERO, ""
+        try:
+            late = t.hedge_late and time.monotonic() - t.hedge_late_since > HEDGE_RECHECK_SEC
+            if (late or t.hedge_recheck) and await self._levelled_meanwhile(t):
+                return ""
+            # The exchange limits the size of a market order. The rest follows at once.
+            qty = rebalance_market_batches(qty, t.perp_meta, t.ref_price)[0]
+            qty = min(qty, t.hedge_cap or qty)
+            _, book, size = await self._liquid_books(t, hedge_qty=qty)
             started = now_ms()
-            try:
-                _, book, _ = await self._liquid_books(t, hedge_qty=qty)
-                started = now_ms()
-                state = await self._submit(
-                    t, spot=False, qty=qty, reference_price=book.best_ask.price
-                )
-                t.last_hedge_ms = now_ms() - started
-                if state.status != OrderStatus.FILLED or state.filled_qty_base < qty:
-                    raise RuntimeError("永续市价单未完整成交，停止后续抢币")
-                t.hedge_ready.set()
-            except Exception as exc:
-                t.last_hedge_ms = now_ms() - started
+            state = await self._submit(
+                t, spot=False, qty=size, reference_price=book.best_ask.price
+            )
+            if state.filled_qty_base < qty:
+                held_up = "永续卖盘不够，先买了一部分"
+        except OrderLost:
+            self._leave_hedge(t, "永续对冲没有收到交易所回复，核实是否成交后自动继续")
+        except PositionsUnclear as exc:
+            t.hedge_doubt = str(exc)
+            self._leave_hedge(t, t.hedge_doubt)
+        except (InsufficientDepth, StaleMarketDataError) as exc:
+            held_up = str(exc)
+        except GatewayError as exc:
+            smaller = None
+            if exc.code in OKX_ERR_ORDER_TOO_LARGE_CODES:
+                # The limit has been lowered since it was read. Go on with half of it.
+                smaller = base_qty_to_exchange_size(
+                    size / 2, t.perp_meta, strict_min_check=False)[1] or None
+            if smaller or _try_again(exc):
+                t.hedge_cap, held_up = smaller or t.hedge_cap, str(exc)
+            else:
                 self._fail_hedge(t, str(exc))
-            finally:
-                t.active_hedge_ns = None
-            self._queue("tasks", t, t.payload())
+        except Exception as exc:
+            self._fail_hedge(t, str(exc))
+        finally:
+            t.last_hedge_ms = now_ms() - started
+            t.active_hedge_ns = None
+            t.hedge_ready.set()
+        self._queue("tasks", t, t.payload())
+        return held_up
+
+    async def _levelled_meanwhile(self, t):
+        """A late hedge may be one too many. Positions tell only once every order is settled."""
+        if any(o.lost for o in t.pending):
+            raise PositionsUnclear("有订单没收到交易所回复，核实后再补永续对冲")
+        if t.pending:
+            raise StaleMarketDataError("挂单还没撤完，撤完并核对持仓后再补")
+        try:
+            return await self.find_outside_hedge(t)
+        except PositionsUnclear:
+            raise
+        except Exception as exc:
+            raise StaleMarketDataError(f"补单前读不到账户持仓：{exc}") from exc
 
     async def _wait(self, t, milliseconds):
         deadline = time.monotonic_ns() + milliseconds * 1_000_000
@@ -2531,7 +2801,7 @@ class MarketSnipeEngine:
             raise ValueError("原订单尚未结清，未重新准入")
 
     async def _wait_depth(self, t, exc):
-        if t.control != "run" or t.hedge_failed:
+        if t.control != "run" or t.hedge_failed or t.hedge_late:  # See `_wait_for_hedge`.
             return
         had_burst_fills = (
             callable(getattr(self.risk, "has_unsettled_burst_fills", None))
@@ -2672,6 +2942,15 @@ class MarketSnipeEngine:
         if t.limit_mode:  # Split into orders later.
             return min(remaining, t.next_batch)
         return self._batch_limits(t).next_budget(remaining, t.next_batch)
+
+    async def _wait_for_hedge(self, t):
+        """Nothing more is sold until the hedge that is held up has been bought."""
+        t.status, t.error = "waiting_hedge", t.hedge_late
+        self._notify(t)
+        while t.hedge_late and t.control == "run":
+            t.changed.clear()
+            with suppress(TimeoutError):
+                await asyncio.wait_for(t.changed.wait(), 0.1)
 
     async def _wait_for_sales(self, t, reason="", seconds=1):
         """Keep the quota that rests. ``reason`` says why more cannot be locked now."""
@@ -2948,7 +3227,9 @@ class MarketSnipeEngine:
             or any(
                 not o.rejected
                 and (not o.audited or not o.state or o.state.status != OrderStatus.FILLED
-                     and not (o.limit and o.state.status.is_terminal))
+                     # Another hedge has bought what one that ended early did not.
+                     and not ((o.limit or o.request.side == OrderSide.BUY)
+                              and o.state.status.is_terminal))
                 for o in t.orders.values()
             )
         ):
@@ -2996,12 +3277,21 @@ class MarketSnipeEngine:
             t.limit_mode, t.limit_held = False, False
             t.limit_run = t.first_order = t.opening_job = None
             t.misses, t.gliding = 0, True
+            t.hedge_late, t.hedge_tries = "", 0
             if t.request.limit_follow:
                 t.next_batch = INITIAL_BATCH
             acquire = getattr(self.risk, "acquire_task", None)
             if acquire:
                 acquire(t)
             await self._prepare(t)
+            if not t.ref_price and t.acc.gross_maker_filled_base:
+                # No book was read since the restart. The own price says enough to size a hedge.
+                t.ref_price = t.spot_notional / t.acc.gross_maker_filled_base
+            # An interrupted run can have left a sale without its hedge. Buy that first, unless
+            # somebody has levelled it by hand.
+            await self.find_outside_hedge(t)
+            if t.acc.confirmed_net_exposure_base < ZERO and self._has_executable_unhedged(t):
+                self._delay_hedge(t, "上次中断时没补上")
             hedger = asyncio.create_task(self._hedger(t), name="market-hedge-" + t.task_id)
             t.hedge_ready.set()
             if t.request.limit_follow:
@@ -3009,6 +3299,9 @@ class MarketSnipeEngine:
             while t.control == "run":
                 if t.opening_job is not None and t.opening_job.done():
                     await self._finish_opening(t)
+                if t.hedge_late:
+                    await self._wait_for_hedge(t)
+                    continue
                 if t.limit_mode and not t.resting and await self._settle_sales(t):
                     continue
                 remaining = self._unlocked(t)
@@ -3117,7 +3410,7 @@ class MarketSnipeEngine:
                         else:
                             await self._wait_depth(t, exc)
                         continue
-                    if isinstance(exc, (RateLimitError, NetworkTransientError)) and not exc.outcome_unknown:
+                    if isinstance(exc, (RateLimitError, NetworkTransientError)) and _not_executed(exc):
                         # Rejected by the rate limit, or never sent at all. An
                         # ambiguous reply is outcome_unknown and still freezes.
                         if t.last_wire_ns == previous_wire:
@@ -3295,14 +3588,18 @@ class MarketSnipeEngine:
     async def _drain(self, t):
         t.hedge_ready.set()
         deadline = now_ms() + self.confirmation_timeout_ms
-        while not t.hedge_failed and now_ms() < deadline:
-            need = max(ZERO, -t.acc.confirmed_net_exposure_base)
+        # A hedge that is only held up gets all the time it needs. But a service that stops
+        # does not wait for it: the keeper goes on with it after the start.
+        while not (t.hedge_failed or t.hedge_doubt) and (
+                now_ms() < deadline or t.hedge_late and not self._closing):
+            need = max(ZERO, -t.acc.projected_unhedged_signed_base)
             _, qty = base_qty_to_exchange_size(
                 need, t.perp_meta, strict_min_check=False, ref_price=t.ref_price
             )
             # Nobody asks for a lost order here. The sooner this run ends, the sooner the
             # keeper does, and a filled one gets its hedge.
             if qty <= ZERO and all(o.lost for o in t.in_flight):
+                self._hedge_caught_up(t)
                 break
             t.changed.clear()
             with suppress(TimeoutError):

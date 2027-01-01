@@ -105,6 +105,9 @@ class ExposureAccumulator:
         self._maker_signed_base: Decimal = Decimal("0")
         self._taker_signed_base: Decimal = Decimal("0")
         self._unwind_signed_base: Decimal = Decimal("0")
+        # The part of both legs that has no order of this task, see `count_outside_hedge`.
+        self._outside_spot_base: Decimal = Decimal("0")
+        self._outside_perp_base: Decimal = Decimal("0")
         self._gross_maker_filled_base: Decimal = Decimal("0")
         self._maker_filled_notional_usdt: Decimal = Decimal("0")
         self._gross_taker_filled_base: Decimal = Decimal("0")
@@ -191,8 +194,8 @@ class ExposureAccumulator:
     def net_leg_positions(self) -> tuple[Decimal, Decimal]:
         """Signed spot and perpetual inventory from this task, including unwinds."""
         # Base-denominated fees debit the wallet even when hedge fee compensation is off.
-        spot = -self._total_fees_by_ccy.get(self.base_ccy, Decimal("0"))
-        perp = Decimal("0")
+        spot = self._outside_spot_base - self._total_fees_by_ccy.get(self.base_ccy, Decimal("0"))
+        perp = self._outside_perp_base
         for order in self._orders.values():
             qty = order.applied_qty_base
             signed = qty if order.side == OrderSide.BUY else -qty
@@ -502,6 +505,17 @@ class ExposureAccumulator:
         )
         qty_added = entry.applied_qty_base - prev_effective_qty
         return qty_added if qty_added > Decimal("0") else Decimal("0")
+
+    def count_outside_hedge(self, spot_base: Decimal, perp_base: Decimal) -> None:
+        """Count what somebody else has bought to hedge this task, so that nobody does it twice.
+
+        For borrow tasks, whose maker leg is the coins they sell. It is part of the position,
+        but not of the progress towards the target.
+        """
+        self._maker_signed_base += spot_base
+        self._taker_signed_base += perp_base
+        self._outside_spot_base += spot_base
+        self._outside_perp_base += perp_base
 
     def lock_in_flight_hedge(
         self,

@@ -1099,9 +1099,13 @@ class OkxExchangeGateway(BaseExchangeGateway):
         return dict(zip(groups, rows))
 
     async def get_orderbook(
-        self, symbol: str, inst_type: InstrumentType, depth: int = 5
+        self, symbol: str, inst_type: InstrumentType, depth: int = 5, *, whole: bool = False,
     ) -> OrderBookSnapshot:
-        """REST snapshot of top N order book levels normalized to base currency."""
+        """REST snapshot of top N order book levels normalized to base currency.
+
+        An answer that disagrees with a newer five-level update is replaced by that update.
+        With ``whole`` the caller gets every level as read, and combines the two itself.
+        """
         meta = await self.get_instrument_meta(symbol, inst_type)
         data = await self.http.get(
             "/api/v5/market/books",
@@ -1112,7 +1116,7 @@ class OkxExchangeGateway(BaseExchangeGateway):
             raise GatewayError(f"OKX /api/v5/market/books returned empty data for {symbol}")
         snap = parse_okx_orderbook(data[0], meta)
         latest = self._cache_orderbook(snap, is_ws=False)
-        if latest is snap or self._book_covers_latest(snap, latest):
+        if whole or latest is snap or self._book_covers_latest(snap, latest):
             # Keep the original timestamp: callers still enforce their own
             # freshness/depth limits on coherent supplemental REST snapshots.
             return snap

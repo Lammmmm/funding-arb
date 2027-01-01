@@ -123,8 +123,13 @@ def build_standstill_message(task: Any, kind: str) -> tuple[str, str]:
     stopped = kind == "stopped"
     reason = f"原因：{(stopped and task.stop_reason) or task.error or '见面板'}"
     if stopped:
-        return (f"⚠️ {task.ccy} 抢币已停下，不会自动继续",
-                f"{reason}\n{progress}\n处理后在面板点「核对并继续」。")
+        advice = "处理后在面板点「核对并继续」。"
+        missing = -task.acc.confirmed_net_exposure_base
+        if missing > _ZERO and missing * task.spot_notional >= (
+                MIN_CAUGHT_USDT * task.acc.gross_maker_filled_base):
+            advice += (f"\n还有 {missing.normalize():,f} {task.ccy} 没对冲。点了会先核对持仓，再自动补上；"
+                       "已经手动拉平的会认出来，不会买重。")
+        return (f"⚠️ {task.ccy} 抢币已停下，不会自动继续", f"{reason}\n{progress}\n{advice}")
     return (f"⚠️ {task.ccy} 抢币中断超过 5 分钟",
             f"{reason}\n{progress}\n系统还在自动重试，恢复后会告诉你。")
 

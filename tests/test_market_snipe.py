@@ -911,7 +911,7 @@ async def test_pause_during_last_book_await_blocks_unsent_entry(tmp_path):
         (OrderStatus.FILLED, "2"),
     ],
 )
-async def test_terminal_hedge_failure_pauses_on_ws_event_before_ack(tmp_path, status, filled):
+async def test_terminal_hedge_event_blocks_entries_before_the_ack(tmp_path, status, filled):
     from funding_arb.core.types import OrderRequest
     from funding_arb.execution.market_snipe import MarketOrder
 
@@ -945,8 +945,15 @@ async def test_terminal_hedge_failure_pauses_on_ws_event_before_ack(tmp_path, st
     )
     try:
         await gw.event_bus.publish(state)
-        assert t.hedge_failed and t.control == "pause"
         assert "永续" in t.error
+        if status == OrderStatus.CANCELED:
+            # The exchange found too little for sale. The hedger buys the rest.
+            assert t.hedge_late and not t.hedge_failed and t.status == "waiting_hedge"
+            assert t.acc.in_flight_hedge_qty_base == 0
+            with pytest.raises(ValueError, match="正在自动重试"):
+                engine._require_hedged(t)  # Part of the last check before every sale.
+        else:
+            assert t.hedge_failed and t.control == "pause"
     finally:
         await engine.shutdown()
 
@@ -1009,7 +1016,7 @@ async def test_rate_limited_entry_is_aborted_before_http_after_hedge_failure(tmp
 
 
 @pytest.mark.asyncio
-async def test_unknown_hedge_ack_pauses_entries_before_confirmation_deadline(tmp_path):
+async def test_unknown_hedge_ack_holds_entries_until_the_original_order_is_found(tmp_path):
     engine, gw, t, _ = await setup(tmp_path, "1500")
     original = gw.place_order
     uncertain = asyncio.Event()
@@ -1026,15 +1033,14 @@ async def test_unknown_hedge_ack_pauses_entries_before_confirmation_deadline(tmp
     try:
         await engine.control(t.task_id, "start")
         await asyncio.wait_for(uncertain.wait(), 1)
-        assert t.hedge_failed and t.control == "pause"
-        assert not t.runner.done()
+        assert t.hedge_late and not t.hedge_failed and t.control == "run"
         entries = sum(r.side == OrderSide.SELL for r in gw.requests)
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0.05)
         assert sum(r.side == OrderSide.SELL for r in gw.requests) == entries
-        assert t.acc.in_flight_hedge_qty_base > 0
+        assert t.status == "waiting_hedge" and t.acc.in_flight_hedge_qty_base > 0
         gw.hold_hedge.set()
         snap = await finish_task(engine, t)
-        assert snap["status"] == "reconciling" and engine.reconcile_blocked
+        assert snap["status"] == "completed" and gw.spot + gw.perp == 0
         assert len({r.client_order_id for r in gw.requests}) == len(gw.requests)
     finally:
         gw.hold_hedge.set()
@@ -2342,22 +2348,29 @@ async def test_depth_wait_obeys_manual_control_without_sending_orders(tmp_path, 
 
 
 @pytest.mark.asyncio
-async def test_hedge_depth_failure_still_pauses_entry_immediately(tmp_path):
+async def test_hedge_without_depth_is_retried_and_nothing_is_sold_meanwhile(tmp_path):
     from funding_arb.execution.market_snipe import InsufficientDepth
 
     engine, gw, t, _ = await setup(tmp_path, "1500")
-    liquid = engine._liquid_books
+    liquid, missing = engine._liquid_books, True
 
     async def books(task, *, budget=None, hedge_qty=None):
-        if hedge_qty is not None:
+        if hedge_qty is not None and missing:
             raise InsufficientDepth("hedge depth is insufficient")
         return await liquid(task, budget=budget, hedge_qty=hedge_qty)
 
     engine._liquid_books = books
     await engine.control(t.task_id, "start")
+    async with asyncio.timeout(3):
+        while t.hedge_tries < 3:
+            await asyncio.sleep(0.005)
+    assert t.status == "waiting_hedge" and "hedge depth is insufficient" in t.error
+    assert not t.hedge_failed and t.depth_wait_count == 0
+    sold = [r.side for r in gw.requests]
+    assert set(sold) == {OrderSide.SELL} and len(sold) <= 2  # The second was on its way.
+    missing = False
     snap = await finish_task(engine, t)
-    assert t.hedge_failed and snap["control"] == "pause" and t.depth_wait_count == 0
-    assert sum(r.side == OrderSide.SELL for r in gw.requests) == 1
+    assert snap["status"] == "completed" and gw.spot + gw.perp == 0
     await engine.shutdown()
 
 

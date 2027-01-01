@@ -25,6 +25,13 @@ OKX_ERR_ORDER_NOT_FOUND_GET = "51603"
 OKX_ERR_INSUFFICIENT_MARGIN_CODES = frozenset({"51008", "51009", "51119", "51120"})
 OKX_ERR_ORDER_NOT_FOUND_CODES = frozenset({"51400", "51401", "51502", "51503", "51603"})
 OKX_ERR_TRANSIENT_CODES = frozenset({"50001", "50004", "50013", "50026"})
+# Certainly not executed, and refused only for the moment: OKX is busy, or settles funding or a
+# liquidation, there were too many orders, the clock was off, or nobody sells just now.
+OKX_ERR_TRY_LATER_CODES = frozenset({
+    "50013", "50017", "50019", "50020", "50022", "50023", "50040", "50061", "50102", "50112",
+    "51030", "51140",
+})
+OKX_ERR_ORDER_TOO_LARGE_CODES = frozenset({"51201", "51202"})
 OKX_ERR_BORROW_QUOTA_CODES = frozenset({"51024", "51034", "51131", "51250", "51251"})
 OKX_ERR_RESTRICTED_CODES = frozenset(
     {

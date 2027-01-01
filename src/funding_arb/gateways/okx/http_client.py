@@ -352,10 +352,12 @@ class OkxHttpClient:
                 content=body_str.encode("utf-8") if body_str else None,
             )
         except (httpx.TimeoutException, httpx.RequestError) as exc:
-            raise NetworkTransientError(
-                f"OKX HTTP transport error: {exc}",
-                outcome_unknown=True,
-            ) from exc
+            # Timeouts carry no text of their own.
+            failure = NetworkTransientError(
+                f"OKX HTTP transport error: {str(exc) or type(exc).__name__}", outcome_unknown=True)
+            failure.never_sent = isinstance(
+                exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+            raise failure from exc
 
         if response.status_code == 429:
             if self.rate_limiter is not None:

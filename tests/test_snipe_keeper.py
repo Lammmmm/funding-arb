@@ -18,6 +18,7 @@ from funding_arb.execution.market_snipe import (
     MarketSnipeUpdate,
 )
 from funding_arb.gateways.okx.order_evidence import verify_missing_entry
+from funding_arb.risk.market_snipe import MarketSnipeRisk
 from funding_arb.storage.market_snipe import MarketSnipeStore
 from test_market_snipe import FakeGateway, FakeRisk
 
@@ -79,6 +80,9 @@ class Exchange(FakeGateway):
 
 class Risk(FakeRisk):
     refusals = ()
+    count_outside_hedge = MarketSnipeRisk.count_outside_hedge
+    _held, _count_outside, _negligible = map(staticmethod, (
+        MarketSnipeRisk._held, MarketSnipeRisk._count_outside, MarketSnipeRisk._negligible))
 
     async def authorize(self, t, budget, *args):
         await super().authorize(t, budget, *args)
@@ -193,9 +197,25 @@ async def test_no_second_hedge_when_somebody_has_already_closed_the_gap(tmp_path
     try:
         await frozen(t)
         gw.perp, gw.down = D(5), False  # Bought by hand during the outage.
+        await until(lambda: t.status == "completed")
+        assert gw.perp == D(5) and len(gw.requests) == 1
+        assert t.snapshot()["levelled_base"] == "5" and t.hedged_notional == 500
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_partly_closed_gap_waits_until_it_is_level(tmp_path):
+    engine, gw, _, t = await start(tmp_path, lose={1: "executed"})
+    try:
+        await frozen(t)
+        gw.perp, gw.down = D(2), False
         await until(lambda: "不一致" in t.error)
         await asyncio.sleep(0.2)
-        assert t.runner.done() and gw.perp == D(5) and t.snapshot()["auto_resume"]
+        assert t.runner.done() and gw.perp == D(2) and t.snapshot()["auto_resume"]
+        gw.perp = D(5)  # Now the rest was bought by hand as well.
+        await until(lambda: t.status == "completed")
+        assert gw.perp == D(5) and len(gw.requests) == 1
     finally:
         await engine.shutdown()
 

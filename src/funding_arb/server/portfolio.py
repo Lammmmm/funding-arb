@@ -940,6 +940,8 @@ class VenuePortfolioService:
         # Set by the app: squares interest drift, and reports what a running task may leave open.
         self.drift_handler: Callable[[Any, Decimal | None], Awaitable[str]] | None = None
         self.exposure_allowances: Callable[[], dict[str, Any]] = dict
+        # Whether a borrow task is about to buy the hedge this coin lacks.
+        self.hedges_by_itself: Callable[[str], bool] = lambda ccy: False
         self._gateway_factory = gateway_factory or create_gateway
         self.rate_limiter = rate_limiter
         self.state_store = state_store
@@ -3669,8 +3671,10 @@ class VenuePortfolioService:
                 key,
                 f"{ccy} 有 {size} 没对冲",
                 f"现货 {Decimal(pair.spot_base):,.4f}，永续 {Decimal(pair.perp_base):,.4f}\n"
-                + (f"没有自动处理：{note}\n" if note else "")
-                + "请到「订单维护」用加仓拉平或减仓拉平处理。",
+                + ("抢币任务正在自动补，每秒重试一次。急的话也可以在「订单维护」手动拉平，不会买重。"
+                   if self.hedges_by_itself(ccy) else
+                   (f"没有自动处理：{note}\n" if note else "")
+                   + "请到「订单维护」用加仓拉平或减仓拉平处理。"),
                 hold_sec=45 if not priced or exposure >= EXPOSURE_LARGE_USDT else 180,
             )
         for key in self.push.open_keys(f"{venue}:exposure:"):

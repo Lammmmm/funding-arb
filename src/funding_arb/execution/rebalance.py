@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from decimal import Decimal
 from uuid import uuid4
 
-from funding_arb.core.enums import OrderStatus
+from funding_arb.core.enums import InstrumentType, OrderSide, OrderStatus
 from funding_arb.core.exceptions import GatewayError
 from funding_arb.core.types import InstrumentMeta, OrderRequest, OrderState
 from funding_arb.gateways.base import BaseExchangeGateway
@@ -20,6 +20,16 @@ class RebalanceExecution:
     @property
     def filled_qty_base(self) -> Decimal:
         return sum((o.filled_qty_base for o in self.orders), Decimal("0"))
+
+    def bought_base(self, ccy: str) -> Decimal | None:
+        """How much a purchase added to the position. None: it was none, or that is not clear."""
+        if self.warning or any(
+            o.side != OrderSide.BUY or o.inst_type != InstrumentType.PERP and not o.fee_ccy
+            for o in self.orders
+        ):
+            return None
+        fees = (o.fee_paid for o in self.orders if o.fee_ccy == ccy)  # Taken from the coins.
+        return self.filled_qty_base - sum(fees, Decimal("0"))
 
     @property
     def status(self) -> str:

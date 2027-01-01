@@ -54,6 +54,7 @@ GLIDE_SEC, GLIDE_STEPS, GLIDE_PAUSE_SEC = 1.0, 10, 0.2
 NO_QUOTA = "51502"  # The reply to a lower price when the pool holds too little.
 RATES_EVERY_SEC, POLL_EVERY_SEC = 20, 3
 BOOK_GAP_SEC, BELOW_FLOOR_SEC, CANCEL_SEC = 10, 3, 10
+HEDGE_LATE_SEC = 3  # Every sale needs a hedge. Stop selling when one is held up this long.
 # The approval was sized at the lock price. A better market never moves the price further up.
 # When the minimum basis needs more than this, take the quota back and size again.
 MAX_RISE = Decimal("1.05")
@@ -190,6 +191,8 @@ class LimitChaser:
             return "任务已暂停或停止"
         if t.hedge_failed:
             return "永续对冲异常"
+        if t.hedge_late and now - t.hedge_late_since > HEDGE_LATE_SEC:
+            return "永续对冲迟迟补不上，先不再卖出"
         if t.chase_stop:
             return t.chase_stop
         if now - t.protected_at > UNPROTECTED_SEC:

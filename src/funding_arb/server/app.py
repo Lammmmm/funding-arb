@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 import json
@@ -741,6 +741,8 @@ def create_app(
         async def _managed_cap(ccy, _sup=v_supervisor, _holder=rt_holder):
             cap = await _sup.compute_managed_position_cap(ccy)
             if _holder and _holder[0].market_snipe:
+                if _holder[0].market_snipe.hedges_by_itself(ccy):
+                    raise ValueError("循环抢币正在自动补对冲，暂不允许巡检并发平仓")
                 for t in _holder[0].market_snipe.tasks.values():
                     if t.ccy == ccy:
                         if t.runner and not t.runner.done() or t.pending or t.hedge_failed:
@@ -750,7 +752,10 @@ def create_app(
 
 
         async def _stop_coin(ccy, reason, _sup=v_supervisor, _holder=rt_holder):
-            if _holder and _holder[0].market_snipe:
+            if (reason == "emergency_exposure" and _holder and _holder[0].market_snipe
+                    and _holder[0].market_snipe.only_hedges(ccy)):
+                logger.warning("Position risk patrol: {} sells nothing until its hedge is bought", ccy)
+            elif _holder and _holder[0].market_snipe:
                 logger.warning("Position risk patrol requests entry pause: {} ({})", ccy, reason)
                 await _holder[0].market_snipe.stop_entries(
                     ccy=ccy, settle=True, reason=f"持仓风控要求暂停：{reason}")
@@ -839,6 +844,7 @@ def create_app(
                 on_change=v_ws_hub.notify_change,
             )
             v_portfolio.market_snipe_store = rt_obj.market_snipe.store
+            v_portfolio.hedges_by_itself = rt_obj.market_snipe.hedges_by_itself
 
             v_pos_mgr.configure_runtime(pending_hedges_provider=rt_obj.market_snipe.patrol_hedges)
 
@@ -2630,11 +2636,16 @@ def create_app(
         if not rt.portfolio._has_credentials():
             raise HTTPException(status_code=400, detail="未配置实盘或模拟盘 API 凭据，无法拉平双腿")
 
+        # A borrow task may be about to buy the same hedge. It waits, and counts this as its own.
+        levelling = (
+            nullcontext() if payload.dry_run or rt.market_snipe is None
+            else rt.market_snipe.levelling(base_ccy)
+        )
         try:
             if not payload.dry_run and drift_cap_usdt is None:
                 await rt.supervisor._check_symbol_available((spot_u, perp_u), "")
 
-            async with rt.portfolio._gateway_lock:
+            async with levelling as count_as_hedge, rt.portfolio._gateway_lock:
                 gw = await rt.portfolio._get_gateway()
                 get_hb = getattr(gw, "get_account_health_and_balances", None)
                 get_pos = getattr(gw, "get_all_swap_positions", None)
@@ -2737,6 +2748,8 @@ def create_app(
                 execution = await execute_rebalance_market(gw, req, leg_meta)
                 rt.position_manager.expect_leg_change(base_ccy, 30)
                 ord_state = execution.orders[-1]
+                if count_as_hedge and (bought := execution.bought_base(base_ccy)):
+                    await count_as_hedge(plan.leg_type, bought)
 
                 signed_filled = execution.filled_qty_base if plan.side.value == "buy" else -execution.filled_qty_base
                 post_net_delta_base = plan.current_net_delta_base + signed_filled

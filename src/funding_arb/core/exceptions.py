@@ -38,6 +38,9 @@ class RateLimitError(GatewayError):
 class NetworkTransientError(GatewayError):
     """Timeout, connection reset, or 5xx gateway error."""
 
+    # There was no connection, so not a byte of the request left this machine.
+    never_sent = False
+
     def __init__(
         self,
         message: str,
@@ -111,6 +114,10 @@ class InsufficientFundsError(PreTradeCheckError):
 
 class RiskAdmissionError(PreTradeCheckError):
     """Margin ratio, borrow APR, or risk admission constraints rejected task entry."""
+
+
+class PositionsUnclear(ValueError):
+    """The account is neither as the own fills explain it nor level. Do not trade on a guess."""
 
 
 class NeedsOwner(Exception):

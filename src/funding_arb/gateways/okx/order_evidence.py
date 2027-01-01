@@ -112,10 +112,12 @@ async def verify_missing_entry(gateway, symbol: str, client_id: str, sent_ts_ms:
     checked = now_ms()
     if not 60_000 <= checked - sent_ts_ms <= 2 * 86400_000:
         return None
+    hedge = symbol.endswith("-SWAP")
+    inst_type = InstrumentType.PERP if hedge else InstrumentType.MARGIN
 
     async def absent():
         try:
-            await gateway.get_order(symbol, InstrumentType.MARGIN, client_order_id=client_id)
+            await gateway.get_order(symbol, inst_type, client_order_id=client_id)
         except OrderNotFoundError as exc:
             return exc.code == "51603"
         return False
@@ -132,7 +134,7 @@ async def verify_missing_entry(gateway, symbol: str, client_id: str, sent_ts_ms:
 
     if not await absent():
         return None
-    queries = [(kind, endpoint) for kind in ("SPOT", "MARGIN")
+    queries = [(kind, endpoint) for kind in (("SWAP",) if hedge else ("SPOT", "MARGIN"))
                for endpoint in ("orders-pending", "orders-history", "fills-history")]
     if any(await asyncio.gather(*(listed(*query) for query in queries))) or not await absent():
         return None
