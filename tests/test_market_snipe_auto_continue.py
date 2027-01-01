@@ -3,6 +3,7 @@
 import asyncio
 
 import pytest
+from loguru import logger
 from test_market_snipe import D, finish_task, setup
 from test_market_snipe_probe_io import sample_pipeline
 
@@ -13,6 +14,7 @@ from funding_arb.core.exceptions import (
     NetworkTransientError,
     RateLimitError,
 )
+from funding_arb.execution import market_snipe
 from funding_arb.risk.ledger import AdmissionDenied
 
 
@@ -230,4 +232,47 @@ async def test_real_problems_still_stop_new_entries(tmp_path, kind):
         assert snap["status"] in ({"paused"} if kind in {"risk", "other_reject"} else {"reconciling", "error"})
         assert len(sells(gw)) == (0 if kind == "risk" else 1)
     finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["recovers", "paused", "short"])
+async def test_a_long_gap_for_lack_of_depth_is_logged(tmp_path, monkeypatch, ending):
+    """ZRX, 2026-12-30: no request for 158 s, and nothing in the log said why."""
+    from dataclasses import replace
+
+    if ending != "short":
+        monkeypatch.setattr(market_snipe, "DEPTH_LOG_SEC", .05)
+        monkeypatch.setattr(market_snipe, "DEPTH_LOG_EVERY_SEC", .1)
+    engine, gw, t, _ = await setup(tmp_path, "500")
+    cached, thin, lines = gw.get_cached_orderbook, True, []
+    gw.get_cached_orderbook = lambda s, k, **kw: (
+        replace(cached(s, k), bids=()) if thin and k == InstrumentType.MARGIN else cached(s, k)
+    )
+    sink = logger.add(lambda m: lines.append(m.record["message"]), level="INFO")
+
+    def found(text):
+        return [line for line in lines if text in line]
+
+    try:
+        await engine.control(t.task_id, "start")
+        async with asyncio.timeout(3):
+            while t.depth_wait_count < 2 or ending != "short" and not found("still waits"):
+                await asyncio.sleep(0.005)
+        assert not found("sent no new order")  # Only once the gap is over.
+        if ending == "paused":
+            await engine.control(t.task_id, "pause")
+        else:
+            thin = False
+        snap = await finish_task(engine, t)
+        assert snap["status"] == ("paused" if ending == "paused" else "completed"), snap
+        ends = found("sent no new order")
+        if ending == "short":
+            assert not ends and not found("still waits")
+        else:
+            assert len(ends) == 1 and ends[0].endswith(t.depth_reason) and t.depth_reason
+            assert float(ends[0].split(" for ")[1].split()[0]) >= .1
+        assert t.depth_since is None
+    finally:
+        logger.remove(sink)
         await engine.shutdown()

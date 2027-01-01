@@ -7156,7 +7156,7 @@
       const fields = new FormData(editForm);
       const parameters = {
         target_notional_usdt: String(fields.get("target_notional_usdt")).trim(),
-        min_acceptable_basis_bps: String(fields.get("min_acceptable_basis_bps") ?? "-5").trim(),
+        min_acceptable_basis_bps: String(fields.get("min_acceptable_basis_bps") ?? "10").trim(),
         min_net_apr_pct: String(fields.get("min_net_apr_pct") ?? "0").trim(),
       };
       editError.hidden = true;
@@ -7198,7 +7198,7 @@
         await apiFetch("/api/v2/market-snipe/tasks", {method:"POST", body:JSON.stringify({
           task_id:marketSnipeDraftId, ccy:String(fields.get("ccy")).trim().toUpperCase(),
           target_notional_usdt:String(fields.get("target_notional_usdt")).trim(),
-          min_acceptable_basis_bps:String(fields.get("min_acceptable_basis_bps") ?? "-5").trim(),
+          min_acceptable_basis_bps:String(fields.get("min_acceptable_basis_bps") ?? "10").trim(),
           min_net_apr_pct:String(fields.get("min_net_apr_pct") ?? "0").trim(),
         })});
         marketSnipeDraftId = null;

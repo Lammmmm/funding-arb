@@ -11,7 +11,7 @@ import pytest
 from loguru import logger
 from test_market_snipe_limit_follow import D, Exchange, fast, flat, start, until  # noqa: F401
 
-from funding_arb.core.enums import OrderType
+from funding_arb.core.enums import OrderSide, OrderType
 from funding_arb.execution import limit_chase
 
 
@@ -130,8 +130,17 @@ async def test_a_pool_that_runs_short_ends_the_steps(tmp_path):
         await engine.control(t.task_id, "pause")
         await until(lambda: t.runner.done() and not t.resting and flat(gw))
         assert not t.gliding
+        place, opening = gw.place_order, []
+
+        async def watched(req, **options):
+            if req.order_type == OrderType.MARKET and req.side == OrderSide.SELL:
+                opening.append((t.gliding, t.first_order))
+            return await place(req, **options)
+
+        gw.place_order = watched  # The first order is known, and short of quota, within moments.
         await engine.control(t.task_id, "start")
-        await until(lambda: t.gliding and t.first_order is None)
+        await until(lambda: opening)
+        assert opening[0] == (True, None)
     finally:
         await engine.shutdown()
 

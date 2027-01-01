@@ -106,6 +106,9 @@ EDIT_WAIT_SEC = 3
 # A limit order is protected by its own price, which is corrected within moments. It does
 # not need a new book from the exchange, which takes 50 to 450 ms on a quiet market.
 LIMIT_BOOK_AGE_MS = 3000
+# No order goes out while the books are too thin. Longer gaps are logged once they end, and
+# this often while they last.
+DEPTH_LOG_SEC, DEPTH_LOG_EVERY_SEC = 3, 60
 _UNSENT_LOCAL_ABORT_CODES = frozenset(
     {"LOCAL_DEPTH_WAIT", "LOCAL_BASIS_WAIT", "LOCAL_RECONCILIATION_WAIT", "LOCAL_SUBMISSION_ABORT",
      "LOCAL_FRAME_INVALIDATED", "LOCAL_FUNDING_WAIT", "LOCAL_EXCHANGE_WAIT"}
@@ -143,6 +146,10 @@ class UnsupportedAccount(NeedsOwner, ValueError):
     pass
 
 
+# For new tasks. Thin gaps close on the way in: ENJ was sold 2.3 bps below its hedge on 2027-01-01.
+DEFAULT_MIN_BASIS_BPS = D("10")
+
+
 class MarketSnipeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     task_id: str | None = Field(default=None, pattern=r"^ms[a-zA-Z0-9]{6,28}$")
@@ -150,6 +157,7 @@ class MarketSnipeRequest(BaseModel):
     target_notional_usdt: Decimal = Field(gt=0, le=D("100000000"))
     retry_interval_ms: int = Field(default=1000, ge=100, le=60000)
     max_slippage_bps: Decimal = Field(default=D("20"), ge=1, le=200, multiple_of=1)
+    # Tasks stored before this field existed ran with -5. New ones get `DEFAULT_MIN_BASIS_BPS`.
     min_acceptable_basis_bps: Decimal = Field(default=D("-5"), ge=D("-500"), le=D("500"))
     # Funding received minus loan interest, before trading costs.
     min_net_apr_pct: Decimal = Field(default=ZERO, ge=D("-1000"), le=D("1000"))
@@ -166,7 +174,8 @@ class MarketSnipeUpdate(BaseModel):
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     target_notional_usdt: Decimal = Field(gt=0, le=D("100000000"))
-    min_acceptable_basis_bps: Decimal = Field(default=D("-5"), ge=D("-500"), le=D("500"))
+    min_acceptable_basis_bps: Decimal = Field(
+        default=DEFAULT_MIN_BASIS_BPS, ge=D("-500"), le=D("500"))
     min_net_apr_pct: Decimal = Field(default=ZERO, ge=D("-1000"), le=D("1000"))
 
     @model_validator(mode="before")
@@ -394,6 +403,10 @@ class MarketTask:
         self.control_version = 0
         self.depth_wait_count = 0
         self.last_depth_wait_ts_ms: int | None = None
+        # The present gap for lack of depth: its start, the end of the last wait, the last log.
+        self.depth_since: float | None = None
+        self.depth_until = self.depth_logged = 0.0
+        self.depth_reason = ""
         self.basis_wait_count = 0
         self.last_basis_wait_ts_ms: int | None = None
         self.next_retry_ts_ms: int | None = None
@@ -2835,6 +2848,9 @@ class MarketSnipeEngine:
         t.status, t.error = "waiting_depth", str(exc)
         t.depth_wait_count += 1
         t.last_depth_wait_ts_ms = now_ms()
+        if t.depth_since is None:
+            t.depth_since = t.depth_logged = time.monotonic()
+        t.depth_reason = str(exc)
         # WS depth recovery wakes this wait immediately; a bounded fallback
         # serves quiet feeds without REST storms or inventory's fixed delay.
         delay_ms = min(250, t.request.retry_interval_ms)
@@ -2846,6 +2862,23 @@ class MarketSnipeEngine:
             await self._wait(t, delay_ms)
         finally:
             t.next_retry_ts_ms = None
+            t.depth_until = time.monotonic()
+
+    @staticmethod
+    def _log_depth_wait(t, over=False):
+        """Say how long thin or stale books kept the task from sending. Short gaps are normal."""
+        if t.depth_since is None:
+            return
+        waited = t.depth_until - t.depth_since
+        if over or t.status != "waiting_depth":
+            t.depth_since = None
+            if waited >= DEPTH_LOG_SEC:
+                logger.info("Market snipe {} sent no new order for {:.1f} s for lack of depth: {}",
+                            t.task_id, waited, t.depth_reason)
+        elif t.depth_until - t.depth_logged >= DEPTH_LOG_EVERY_SEC:
+            t.depth_logged = t.depth_until
+            logger.info("Market snipe {} still waits for depth after {:.0f} s: {}",
+                        t.task_id, waited, t.depth_reason)
 
     async def _wait_basis(self, t, exc):
         if t.control != "run" or t.hedge_failed:
@@ -3297,6 +3330,7 @@ class MarketSnipeEngine:
             if t.request.limit_follow:
                 chaser = asyncio.create_task(self.chaser.run(t), name="market-chase-" + t.task_id)
             while t.control == "run":
+                self._log_depth_wait(t)
                 if t.opening_job is not None and t.opening_job.done():
                     await self._finish_opening(t)
                 if t.hedge_late:
@@ -3528,6 +3562,7 @@ class MarketSnipeEngine:
             for job in jobs:
                 job.cancel()
             await asyncio.gather(*jobs, return_exceptions=True)
+            self._log_depth_wait(t, over=True)
             self.chaser.report(t)
             await self._audit.join()
             reason = t.error  # The settlement below can fail as a consequence of it.

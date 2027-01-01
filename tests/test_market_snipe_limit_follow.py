@@ -731,6 +731,15 @@ async def test_a_costly_hedge_does_not_give_back_the_quota(tmp_path, bought_at):
 async def test_a_task_with_market_orders_only_stops_for_the_average(tmp_path, side, steps, stops):
     gw = ThinBook()
     gw.steps[side] = steps
+    place = gw.place_order
+
+    async def in_turn(req, **options):
+        # A late hedge would let the whole target be sold before its price is known.
+        if req.side == OrderSide.SELL:
+            await until(lambda: flat(gw))
+        return await place(req, **options)
+
+    gw.place_order = in_turn
     engine, t = await start(tmp_path, gw, limit_follow=False)
     try:
         await asyncio.wait_for(t.runner, 8)

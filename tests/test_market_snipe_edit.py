@@ -1,7 +1,9 @@
 """New parameters take effect at once. They never send, cancel, settle or resume anything."""
 
 import asyncio
+import re
 from decimal import Decimal as D
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import httpx
@@ -10,6 +12,7 @@ import pytest
 from funding_arb.config.loader import ExchangeCredentials
 from funding_arb.core.enums import Environment
 from funding_arb.core.exceptions import GatewayError
+from funding_arb.execution import market_snipe
 from funding_arb.execution.market_snipe import MarketSnipeEngine, MarketSnipeUpdate
 from funding_arb.server.app import create_app
 from test_market_snipe import finish_task, setup
@@ -258,6 +261,7 @@ async def test_edit_api_auth_validation_not_found_and_whitelisted_fields(tmp_pat
                 task_id="mstestedit123", ccy="SOL", target_notional_usdt="1000",
             ))
             assert created.status_code == 201
+            assert created.json()["min_acceptable_basis_bps"] == "10"
             for override in [dict(target_notional_usdt="NaN"), dict(target_notional_usdt="0"),
                              dict(target_notional_usdt="Infinity"), dict(target_notional_usdt="100000001"),
                              dict(min_acceptable_basis_bps="-501"), dict(min_net_apr_pct="NaN"),
@@ -283,3 +287,10 @@ async def test_edit_api_auth_validation_not_found_and_whitelisted_fields(tmp_pat
                 ccy="BTC", target_notional_usdt="1000", auto_fit_leverage=False))).status_code == 422
     finally:
         await engine.shutdown()
+
+
+def test_the_page_offers_the_default_of_the_api():
+    page = (Path(market_snipe.__file__).parents[1] / "server/static/index.html").read_text("utf-8")
+    fields = re.findall(r'<input name="min_acceptable_basis_bps"[^>]*>', page)
+    assert len(fields) == 2  # Create and edit.
+    assert all(f'value="{market_snipe.DEFAULT_MIN_BASIS_BPS}"' in field for field in fields)
