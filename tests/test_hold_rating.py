@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from funding_arb.core.types import CandleBar, FundingHistoryPoint
+from funding_arb.core.types import AccountFeeRates, CandleBar, FundingHistoryPoint
 from funding_arb.server import hold_rating
 from funding_arb.server.hold_rating import HoldRatings
 from funding_arb.strategy.hold_rating import (
@@ -113,6 +113,10 @@ class Market:
         self._read("volume")
         return {"X-USDT-SWAP": THICK, "Y-USDT-SWAP": THICK}
 
+    async def get_instrument_meta(self, symbol, inst_type):  # cached by the gateway
+        assert symbol.endswith("-SWAP") == (inst_type.value == "perp")
+        return SimpleNamespace(fee_group_id="9" if symbol.startswith("Y") else "1")
+
     async def get_funding_rate_history(self, symbol, *, since_ts_ms, limit_per_page, max_pages):
         self._read("funding", symbol)
         points = settled_every(4, [self.rate] * 40)
@@ -150,7 +154,9 @@ def rig(monkeypatch):
 
     async def fees(*, use_account_fees):
         assert use_account_fees
-        return SimpleNamespace(spot_taker_bps=FEES[0], swap_taker_bps=FEES[1])
+        return AccountFeeRates(D(2), D(4), D(1), D(3), source="account",
+                               spot_group_taker_bps=(("1", FEES[0]),),
+                               swap_group_taker_bps=(("1", FEES[1]),))
 
     ratings = HoldRatings(
         SimpleNamespace(_get_market_gateway=gateway, _get_effective_fee_rates=fees),
@@ -173,6 +179,14 @@ async def test_a_position_gets_its_grade_and_how_long_it_was_low(rig):
     # Once the grade is better, an old run of C must not be shown next to it.
     [better] = await shown(rig, pair(borrow="5"))
     assert better.rating == "B" and better.rating_low_since_ts_ms is None
+
+
+@pytest.mark.asyncio
+async def test_fees_are_those_of_the_coin_like_on_the_scan_page(rig):
+    # The account's general fees are lower: 2 * (4 + 3) + 5 = 19 instead of 26.
+    x, y = await shown(rig, pair("X"), pair("Y"))
+    assert any(note.endswith("：-26 U") for note in x.rating_notes)
+    assert any(note.endswith("：-19 U") for note in y.rating_notes)
 
 
 @pytest.mark.asyncio

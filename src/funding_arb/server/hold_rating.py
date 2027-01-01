@@ -14,7 +14,8 @@ from typing import Any
 
 from loguru import logger
 
-from funding_arb.core.types import now_ms
+from funding_arb.core.enums import InstrumentType
+from funding_arb.core.types import AccountFeeRates, now_ms
 from funding_arb.server.schemas import (
     PortfolioPairResponse, PortfolioSummaryResponse, quantize_str,
 )
@@ -40,12 +41,13 @@ class _Market:
 
     read_at: float
     volumes: dict[str, Decimal]
-    fees_bps: tuple[Decimal, Decimal]
+    fees: AccountFeeRates
 
 
 @dataclass(frozen=True, slots=True)
 class _Coin:
     read_at: float
+    fees_bps: tuple[Decimal, Decimal]
     settled: SettledFunding | None
     usual_borrow: Decimal | None
     low_since: int | None
@@ -105,18 +107,23 @@ class HoldRatings:
                 market = await self.portfolio._get_market_gateway()
                 volumes = await market.get_swap_tickers_volume_usdt()
                 fees = await self.portfolio._get_effective_fee_rates(use_account_fees=True)
-                self._market = _Market(
-                    time.monotonic(), volumes, (fees.spot_taker_bps, fees.swap_taker_bps))
+                self._market = _Market(time.monotonic(), volumes, fees)
                 self._next_read["market"] = time.monotonic() + RENEW_SEC
             if self._market is not None and self._due(pair.perp_symbol):
                 await asyncio.sleep(COIN_GAP_SEC)
-                self._coins[pair.perp_symbol] = await self._read(pair, self._market.fees_bps)
+                self._coins[pair.perp_symbol] = await self._read(pair, self._market.fees)
                 self._next_read[pair.perp_symbol] = time.monotonic() + RENEW_SEC
         except Exception as exc:
             logger.warning("{} 的评级数据读取失败，沿用上次：{!r}", pair.base_ccy, exc)
 
-    async def _read(self, pair: PortfolioPairResponse, fees_bps: tuple[Decimal, Decimal]) -> _Coin:
+    async def _read(self, pair: PortfolioPairResponse, fees: AccountFeeRates) -> _Coin:
         market = await self.portfolio._get_market_gateway()
+        # Fees differ by group of coins. The scan page charges these too.
+        spot_meta = await market.get_instrument_meta(pair.spot_symbol, InstrumentType.SPOT)
+        swap_meta = await market.get_instrument_meta(pair.perp_symbol, InstrumentType.PERP)
+        fees_bps = (
+            dict(fees.spot_group_taker_bps).get(spot_meta.fee_group_id, fees.spot_taker_bps),
+            dict(fees.swap_group_taker_bps).get(swap_meta.fee_group_id, fees.swap_taker_bps))
         now = self._clock()
         settlements = await market.get_funding_rate_history(
             pair.perp_symbol, since_ts_ms=now - SETTLEMENT_HOURS * HOUR_MS,
@@ -129,7 +136,8 @@ class HoldRatings:
             for symbol in (pair.spot_symbol, pair.perp_symbol)]
         premium = {hour: (perp[hour] / spot[hour] - 1) * 10000 for hour in spot.keys() & perp.keys()}
         return _Coin(
-            read_at=time.monotonic(), settled=settled_funding(settlements, now),
+            read_at=time.monotonic(), fees_bps=fees_bps,
+            settled=settled_funding(settlements, now),
             usual_borrow=median(borrow.values()) if borrow else None,
             low_since=low_since(settlements, borrow, premium, fees_bps, now),
         )
@@ -143,7 +151,7 @@ class HoldRatings:
             return
         rating = rate_holding(
             Decimal(pair.funding_apr_pct), Decimal(pair.borrow_apr_pct), Decimal(pair.premium_bps),
-            coin.settled, market.fees_bps, volume_usdt=market.volumes[pair.perp_symbol],
+            coin.settled, coin.fees_bps, volume_usdt=market.volumes[pair.perp_symbol],
             usual_borrow_apr_pct=coin.usual_borrow,
         )
         if rating is not None:
