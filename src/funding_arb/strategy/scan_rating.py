@@ -12,13 +12,20 @@ by the 0.35% exit rule within 14 days:
 * A reverse trade whose latest rate does not cover its borrow cost starts out losing.
 * When quota has to be caught, the gap has narrowed by the time the order fills.
 
-The rule was fixed on 116 coins. On 44 others, downloaded afterwards, the share of winning
-entries still rose with every grade: 7, 29, 58, 61, 71 and 92%. Regressions on a dozen
-features ranked unseen coins no better.
+Two signs made the estimate useless, and such entries get no more than B:
+
+* The borrow rate has just dropped well below its past day. That looks cheap, but funding
+  usually leaves with it, and at times borrow is back within the hour. On 2027-01-01 ENJ
+  was graded S at 64% borrow after a day at 305%, and stood at 257% in the next hour.
+* The perpetual trades too little.
+
+The estimate was fixed on 116 coins and the two limits on all of them. On 44 coins that
+played no part in the estimate, entries the limits hold back won 9% (drop) and 0% (thin).
 
 Public data cannot show that quota tends to be released when a rate is already fading. Of
-22 catches on the live account up to 2027-01-01, 1 of 4 graded C made money, 8 of 11 graded
-A or S did, but only 2 of 7 graded SS or SSS.
+the live account's catches up to 2027-01-01 that these rules put above B, 4 of 15 made
+money by their real closes, against about 70% in the study. Results did not rise with the
+grade either, so a catch gets no more than A.
 """
 
 from dataclasses import dataclass
@@ -40,12 +47,19 @@ UNCOVERED_PROFIT_BPS = Decimal("-25")
 # Wider quotes are broken or halted markets. The study left them out.
 MAX_GAP_BPS = Decimal("200")
 # Lowest estimate for each grade, and the percentage of past entries that made money after
-# costs: with quota at hand, and when filled 25 bps worse as catches are.
+# costs with quota at hand.
 GRADES = (
-    ("SSS", Decimal("300"), 91, 90), ("SS", Decimal("130"), 73, 69), ("S", Decimal("40"), 64, 54),
-    ("A", ZERO, 43, 50), ("B", Decimal("-20"), 18, 22), ("C", Decimal("-Infinity"), 5, 4),
+    ("SSS", Decimal("300"), 91), ("SS", Decimal("130"), 74), ("S", Decimal("40"), 73),
+    ("A", ZERO, 55), ("B", Decimal("-20"), 19), ("C", Decimal("-Infinity"), 5),
 )
-LIVE_CATCHES_NOTE = "注意：实盘至 2027-01-01 抢到的 7 笔 SS/SSS 只有 2 笔赚，额度放出时费率往往已在回落"
+FLOOR = {name: floor for name, floor, _ in GRADES}
+# The same when filled 25 bps worse, as catches are. A stands for everything above B.
+CATCH_WON = {"A": 71, "B": 24, "C": 4}
+CATCH_TOP_GRADE = "A"
+LIVE_CATCHES = "实盘到 2027-01-01 抢到的 15 笔只有 4 笔赚"
+# Latest borrow rate against the median of the past day.
+BORROW_DROP = Decimal("0.6")
+THIN_VOLUME_USDT = Decimal("3000000")
 # Positive trades: 18% of entries paid and no group of them did so reliably.
 POSITIVE_TOP_GRADE = "B"
 
@@ -84,8 +98,13 @@ def settled_funding(points: list[FundingHistoryPoint], now: int) -> SettledFundi
 def rate_entry(
     expected: ExpectedReturn | None, settled: SettledFunding | None, *, reverse: bool,
     latest_net_apr_pct: Decimal, premium_bps: Decimal | None, quota_ready: bool,
+    volume_usdt: Decimal, borrow_apr_pct: Decimal = ZERO,
+    usual_borrow_apr_pct: Decimal | None = None,
 ) -> ScanRating | None:
-    """None when a figure the grade rests on is missing. ``premium_bps`` is perp over spot."""
+    """None when a figure the grade rests on is missing. ``premium_bps`` is perp over spot.
+
+    ``usual_borrow_apr_pct`` is the median borrow rate of the past day.
+    """
     if expected is None or premium_bps is None or not premium_bps.is_finite():
         return None
     # The scan skips the 24h record where it cannot matter: these are the lowest grade anyway.
@@ -115,13 +134,29 @@ def rate_entry(
     if latest_net_apr_pct <= ZERO:
         profit = min(profit, UNCOVERED_PROFIT_BPS)
         notes.append("最近一期费率已不够付借币")
+    if reverse and profit >= FLOOR["A"]:
+        if volume_usdt < THIN_VOLUME_USDT:
+            profit = FLOOR["B"]
+            notes.append(f"合约一天只成交 {volume_usdt / 10000:.0f} 万 U，太少：历史上这种只有约三成能赚。最高评到 B，按 -20 U 算")
+        elif usual_borrow_apr_pct is None:
+            return None  # the low rate may be an hour old
+        elif borrow_apr_pct < usual_borrow_apr_pct * BORROW_DROP:
+            profit = FLOOR["B"]
+            notes.append(f"借币利率刚从平时的 {usual_borrow_apr_pct:.0f}% 跌到 {borrow_apr_pct:.0f}%："
+                         "历史上这种只有约四分之一能赚，资金费多半跟着退，借币也可能马上涨回去。最高评到 B，按 -20 U 算")
     names = [g[0] for g in GRADES]
     place = next(i for i, g in enumerate(GRADES) if profit >= g[1])
-    if reverse:
-        grade, _, ready_won, catch_won = GRADES[place]
-        head = f"{grade} 级：按公开行情回测，同类反套约 {catch_won if catch else ready_won}% 扣完成本后赚钱"
-        if catch and grade in ("SS", "SSS"):
-            notes.append(LIVE_CATCHES_NOTE)
+    if catch:
+        if place < names.index(CATCH_TOP_GRADE):
+            place, profit = names.index(CATCH_TOP_GRADE), FLOOR["S"]
+            notes.append(f"靠抢的估算最多按 {profit:+.0f} U 算")
+        grade = names[place]
+        head = f"{grade} 级：额度要抢。按公开行情回测，同类约 {CATCH_WON[grade]}% 扣完成本后赚钱"
+        if grade == CATCH_TOP_GRADE:
+            head += f"，但{LIVE_CATCHES}，所以靠抢的最高评到 {CATCH_TOP_GRADE}"
+    elif reverse:
+        grade, _, won = GRADES[place]
+        head = f"{grade} 级：按公开行情回测，同类反套约 {won}% 扣完成本后赚钱"
     else:
         grade = names[max(place, names.index(POSITIVE_TOP_GRADE))]
         head = f"{grade} 级：按公开行情回测，正套只有约 18% 扣完成本后赚钱，最高评到 {POSITIVE_TOP_GRADE}"

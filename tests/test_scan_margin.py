@@ -97,6 +97,12 @@ async def test_return_decides_the_first_page_and_quota_only_sets_the_state(monke
         return [FundingHistoryPoint(symbol, settled[symbol], settled[symbol], since_ts_ms + n) for n in (1, 2, 3)]
 
     gateway.get_funding_rate_history = AsyncMock(side_effect=history)
+    usual_borrow = dict.fromkeys(symbols, D("0.9"))
+
+    async def borrow_history(ccy):
+        return [usual_borrow[ccy]] * 25
+
+    gateway.get_borrow_rate_history = AsyncMock(side_effect=borrow_history)
 
     async def get(path, params, auth):
         assert not auth
@@ -141,6 +147,7 @@ async def test_return_decides_the_first_page_and_quota_only_sets_the_state(monke
         assert abs(funding - borrow - net) <= D(".2")
         assert D(r.breakeven_days) > 0 and r.round_trip_cost_bps == "5.0" and r.rate_note is None
     assert gateway.get_funding_rate_history.await_count == 4  # cached across both scans
+    assert gateway.get_borrow_rate_history.await_count == 4
     assert rows[0].premium_pct == "0.0000"
     # A coin whose quota is empty or unverified is graded as a catch, at a narrower gap.
     assert D(by["EXPENSIVE"].rating_profit_bps) - D(by["EMPTY"].rating_profit_bps) == 15
@@ -210,6 +217,22 @@ async def test_return_decides_the_first_page_and_quota_only_sets_the_state(monke
     assert by["CHEAP"].rate_note == "latest_only" and by["CHEAP"].day_funding_apr_pct is None
     assert by["CHEAP"].rating is None and "还不够付借币" in by["EXPENSIVE"].rating_notes[-1]
 
+    # A borrow rate far below its past day caps the grade. Failing to read that record
+    # leaves the coin ungraded instead of trusting a rate that may be an hour old.
+    gateway.get_all_borrow_rates.return_value = {
+        s: BorrowRateSnapshot(VenueId.OKX, s, D("0.000001"), D(50000)) for s in symbols}
+    settled.update({s+"-USDT-SWAP": D("-.0005") for s in symbols})
+    usual_borrow["EXPENSIVE"] = D(3)
+    del usual_borrow["EMPTY"]
+    service._scan_margin = OkxScanMargin()
+    rows = await service.scan_opportunities(top=4, margin_context=context, borrow_filter="supported")
+    by = {r.base_ccy: r for r in rows}
+    assert by["EXPENSIVE"].rating == "B" and "3% 跌到 1%" in by["EXPENSIVE"].rating_notes[-1]
+    assert by["EMPTY"].rating is None and by["CHEAP"].rating == "A"
+    usual_borrow["EMPTY"] = D("0.9")
+    rows = await service.scan_opportunities(top=4, margin_context=context, borrow_filter="supported")
+    assert {r.base_ccy: r.rating for r in rows}["EMPTY"] == "A"  # a failed read is tried again
+
 
 def market(rates, volume, *, since_newest_ms=0):
     """A gateway quoting each coin's latest rate and three equal 8-hour settlements."""
@@ -232,6 +255,7 @@ def market(rates, volume, *, since_newest_ms=0):
 
     gw.get_tickers, gw.get_all_funding_snapshots = tickers, snapshots
     gw.get_funding_rate_history = AsyncMock(side_effect=history)
+    gw.get_borrow_rate_history = AsyncMock(return_value=[D("0.876")] * 25)
     gw.get_all_borrow_rates = AsyncMock(return_value={
         s: BorrowRateSnapshot(VenueId.OKX, s, D("0.000001"), D(50000)) for s in names})
     gw.get_max_loan_detailed = AsyncMock(return_value=({s+"-USDT": D(50000) for s in names}, {}))
@@ -291,6 +315,7 @@ async def test_positive_trades_use_the_past_day_and_resting_rates_go_last():
     assert by["REAL"].rating == "B" and by["JUMP"].rating == by["REST"].rating == by["WEAK"].rating == "C"
     read = {c.args[0] for c in gw.get_funding_rate_history.await_args_list}
     assert read == {"REAL-USDT-SWAP", "JUMP-USDT-SWAP"}  # resting rates are not worth a request
+    gw.get_borrow_rate_history.assert_not_awaited()  # positive trades borrow nothing
 
 
 @pytest.mark.asyncio

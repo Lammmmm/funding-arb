@@ -43,6 +43,10 @@ from funding_arb.gateways.okx.mapper import (
     build_okx_order_payload,
     sanitize_okx_tag,
 )
+from funding_arb.gateways.okx.rate_limiter import (
+    OKX_RATE_LIMIT_RULES,
+    classify_okx_endpoint_bucket,
+)
 
 
 def _spot_instrument_raw() -> dict[str, Any]:
@@ -1065,3 +1069,19 @@ def test_one_contract_without_a_funding_rate_does_not_hide_the_others(blank: dic
         await gw.close()
 
     asyncio.run(_run())
+
+
+@pytest.mark.asyncio
+async def test_borrow_rate_history_is_newest_first_and_has_its_own_quota():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v5/finance/savings/lending-rate-history"
+        assert dict(request.url.params) == {"ccy": "ENJ", "limit": "25"}
+        rows = [{"ccy": "ENJ", "rate": r, "ts": "1"} for r in ("2.568", "0.64", "", "1.905")]
+        return httpx.Response(200, json={"code": "0", "msg": "", "data": rows})
+
+    gateway = _make_gateway(handler)
+    assert await gateway.get_borrow_rate_history("enj") == [Decimal(r) for r in ("256.8", "64", "190.5")]
+    # A rejection here must not hold up prices, funding or orders.
+    bucket = classify_okx_endpoint_bucket("GET", "/api/v5/finance/savings/lending-rate-history")
+    rule = OKX_RATE_LIMIT_RULES[bucket]
+    assert bucket == "lending_history" and (rule.max_requests, rule.window_sec) == (5, 1)

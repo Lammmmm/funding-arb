@@ -9,6 +9,7 @@ import asyncio
 import time
 from dataclasses import dataclass, replace
 from decimal import Decimal
+from statistics import median
 
 from loguru import logger
 
@@ -89,19 +90,29 @@ def _expected(item, rates, spot=None, swap=None, settled=None):
     )
 
 
+def _promising(items):
+    """Coins whose latest rate looks worth it. The others get the lowest grade anyway."""
+    for item in items:
+        latest = _expected(item, DEFAULT_OKX_FEE_RATES)
+        if latest and latest.net_bps > 0 and latest.rate_note != "default":
+            yield item
+
+
 def _premium_bps(premium):
     if not premium or not premium.spot_price or not premium.perp_price:
         return None
     return (premium.perp_price / premium.spot_price - 1) * 10000
 
 
-def _rating(item, expected, settled):
+def _rating(item, expected, settled, usual_borrow):
     premium, quota = item.premium, item.borrow_available_base
     price = premium.spot_price if premium else None
     return rate_entry(
         expected, settled, reverse=item.score.recommended_direction == ArbDirection.NEGATIVE,
         latest_net_apr_pct=item.score.net_apr_pct, premium_bps=_premium_bps(premium),
         quota_ready=bool(price and quota is not None and quota * price >= MIN_READY_BORROW_USDT),
+        volume_usdt=item.volume_24h_usdt, borrow_apr_pct=item.score.borrow_cost_apr_pct,
+        usual_borrow_apr_pct=usual_borrow,
     )
 
 
@@ -149,6 +160,7 @@ class OkxScanMargin:
     def __init__(self):
         self.rules = {}
         self.day_funding = {}
+        self.usual_borrow = {}
         self.held = frozenset()
         self.lock = asyncio.Lock()
 
@@ -234,19 +246,35 @@ class OkxScanMargin:
             except Exception as exc:
                 logger.warning("扫描 24 小时资金费读取失败 {}: {}", symbol, type(exc).__name__)
 
-        wanted = []
-        for item in items:
-            if item.symbol not in self.day_funding:
-                latest = _expected(item, DEFAULT_OKX_FEE_RATES)
-                if latest and latest.net_bps > 0 and latest.rate_note != "default":
-                    wanted.append(item.symbol)
+        wanted = [i.symbol for i in _promising(items) if i.symbol not in self.day_funding]
         await asyncio.gather(*(load(s) for s in wanted))
         return {k: v[1] for k, v in self.day_funding.items()}
+
+    async def _usual_borrow(self, market, items):
+        """Median borrow rate of the past day by coin, to tell a low rate from a brief dip."""
+        now = time.monotonic()
+        self.usual_borrow = {k: v for k, v in self.usual_borrow.items() if now - v[0] < 600}
+        sem = asyncio.Semaphore(3)
+
+        async def load(ccy):
+            try:
+                async with sem:
+                    rates = await _read(market.get_borrow_rate_history, ccy)
+                if rates:
+                    self.usual_borrow[ccy] = (now, median(rates))
+            except Exception as exc:
+                logger.warning("扫描 24 小时借币利率读取失败 {}: {}", ccy, type(exc).__name__)
+
+        wanted = {i.base_ccy for i in _promising(items)
+                  if i.score.recommended_direction == ArbDirection.NEGATIVE}
+        await asyncio.gather(*(load(c) for c in sorted(wanted - self.usual_borrow.keys())))
+        return {k: v[1] for k, v in self.usual_borrow.items()}
 
     async def rank(self, items, market, account, context, limits=PlanLimits()):
         if not items:
             return []
-        day = await self._day_funding(market, items)
+        day, usual = await asyncio.gather(
+            self._day_funding(market, items), self._usual_borrow(market, items))
         try:
             rules = await self._rules(market, items)
             # Sample after the potentially slow cold tier load, never cache account sizes.
@@ -271,7 +299,8 @@ class OkxScanMargin:
                 settled = day.get(item.symbol)
                 expected = _expected(item, DEFAULT_OKX_FEE_RATES, settled=settled)
                 rows.append(ScanRow(item, ScanEstimate(note="账户或档位未核实，手续费按普通用户费率估算"),
-                                    expected, "unknown", rating=_rating(item, expected, settled)))
+                                    expected, "unknown",
+                                    rating=_rating(item, expected, settled, usual.get(item.base_ccy))))
             return sorted(rows, key=lambda row: row.sort_key)
 
         def estimate(item):
@@ -361,7 +390,7 @@ class OkxScanMargin:
                 premium_bps=_premium_bps(item.premium),
             ) if expected else None
             rows.append(ScanRow(item, result, expected, state, room, tier, unit, held, outlook,
-                                rating=_rating(item, expected, settled)))
+                                rating=_rating(item, expected, settled, usual.get(item.base_ccy))))
             if state == "open" and expected:
                 candidates.append(Candidate(
                     *inputs, profit=outlook.profit_bps / 10000,

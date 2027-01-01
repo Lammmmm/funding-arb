@@ -1797,6 +1797,19 @@ class OkxExchangeGateway(BaseExchangeGateway):
             ordered = [pt for pt in ordered if pt.funding_ts_ms >= since_ts_ms]
         return ordered
 
+    async def get_borrow_rate_history(self, ccy: str, *, hours: int = 25) -> list[Decimal]:
+        """Public hourly borrow rates as annualised percent, newest first."""
+        rows = await self.http.get(
+            "/api/v5/finance/savings/lending-rate-history",
+            params={"ccy": ccy.upper(), "limit": str(hours)},
+            auth=False,
+        )
+        rates = []
+        for row in rows or []:
+            with suppress(InvalidOperation, TypeError):
+                rates.append(Decimal(str(row.get("rate"))) * 100)
+        return rates
+
     async def get_account_trade_fee_rates(self) -> AccountFeeRates:
         """Query authenticated SPOT and USDT-SWAP trading fee tiers from OKX."""
         spot_data, swap_data = await asyncio.gather(

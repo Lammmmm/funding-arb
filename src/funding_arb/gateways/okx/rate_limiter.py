@@ -62,6 +62,9 @@ OKX_RATE_LIMIT_RULES: dict[str, RateLimitRule] = {
     # 2/2s per IP, far below the other public endpoints. Sharing their bucket got it
     # rejected, and the back-off then stopped prices, funding and the clock.
     "loan_quota": RateLimitRule(max_requests=1, window_sec=1.2, is_write=False),
+    # 6/s per IP, so a burst of 8 as elsewhere is refused. Only the scan reads it, and a
+    # rejection must not back off prices.
+    "lending_history": RateLimitRule(max_requests=5, window_sec=1.0, is_write=False),
     # 10/2s per IP. Every signed request, orders included, depends on this clock.
     "server_time": RateLimitRule(max_requests=8, window_sec=2.0, is_write=False),
     # OKX documents separate quotas for order details and recent fills (60/2s).
@@ -145,6 +148,7 @@ def classify_okx_endpoint_bucket(method: str, path: str) -> str:
             "/api/v5/market/index-tickers": "index_read",
             "/api/v5/public/interest-rate-loan-quota": "loan_quota",
             "/api/v5/public/time": "server_time",
+            "/api/v5/finance/savings/lending-rate-history": "lending_history",
         }
         if clean_path in dedicated:
             return dedicated[clean_path]
