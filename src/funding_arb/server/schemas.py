@@ -731,7 +731,8 @@ class ScanOpportunityResponse(MarginTierFields):
     rating_profit_bps: str | None = None
     rating_notes: list[str] = Field(default_factory=list)
     catch_rating: str | None = None  # for the coin sniper, which has to wait for quota
-    pinned: bool = False  # grade A or better, listed ahead of the daily return
+    pinned: bool = False  # grade A or better, or lost it just now: ahead of the daily return
+    pinned_from: str | None = None  # the grade it has just lost
     rank: int
     perp_symbol: str
     spot_symbol: str

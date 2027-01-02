@@ -41,6 +41,9 @@ MIN_READY_BORROW_USDT = D(100)
 INTEREST_BUFFER_DAYS = 7
 # Best first. The page keeps these on top, whatever they net per day.
 PINNED_GRADES = tuple(name for name, *_ in GRADES if name not in REFUSED_GRADES)
+# A coin at the edge of A changes its grade within seconds. Without this it would jump
+# between the top and the bottom of the list from one refresh to the next.
+PIN_KEEP_SEC = 600
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,10 +71,15 @@ class ScanRow:
     plan_note: str = ""  # why the plan adds nothing here
     rating: ScanRating | None = None
     catch: ScanRating | None = None  # the same for the sniper, which has to wait for quota
+    was: str | None = None  # grade above B it lost less than PIN_KEEP_SEC ago
+
+    @property
+    def graded_top(self):
+        return self.rating is not None and self.rating.grade in PINNED_GRADES
 
     @property
     def pinned(self):
-        return self.rating is not None and self.rating.grade in PINNED_GRADES
+        return self.graded_top or self.was is not None
 
     @property
     def sort_key(self):
@@ -84,9 +92,12 @@ class ScanRow:
 
 
 def pin_top_grades(rows):
-    """Put grade A or better first, the best grade on top. Within a grade nothing moves."""
-    return sorted(rows, key=lambda row: PINNED_GRADES.index(row.rating.grade) if row.pinned
-                  else len(PINNED_GRADES))
+    """Grade A or better first, the best on top, then what has just dropped out of it.
+
+    Within each group nothing moves.
+    """
+    return sorted(rows, key=lambda row: PINNED_GRADES.index(row.rating.grade) if row.graded_top
+                  else len(PINNED_GRADES) + (row.was is None))
 
 
 def _expected(item, rates, spot=None, swap=None, settled=None):
@@ -179,6 +190,7 @@ class OkxScanMargin:
         self.day_funding = {}
         self.usual_borrow = {}
         self.held = frozenset()
+        self.top_seen = {}  # (symbol, direction) -> when last graded above B, and the grade
         self.lock = asyncio.Lock()
 
     async def held_symbols(self, account):
@@ -189,6 +201,20 @@ class OkxScanMargin:
         except Exception as exc:
             logger.warning("扫描持仓币种读取失败: {}", type(exc).__name__)
         return self.held
+
+    def _ordered(self, rows):
+        """Order by return, and note which rows were graded above B a moment ago."""
+        now = time.monotonic()
+        self.top_seen = {k: v for k, v in self.top_seen.items() if now - v[0] < PIN_KEEP_SEC}
+        result = []
+        for row in rows:
+            key = row.item.symbol, row.item.score.recommended_direction
+            if row.graded_top:
+                self.top_seen[key] = now, row.rating.grade
+            elif key in self.top_seen:
+                row = replace(row, was=self.top_seen[key][1])
+            result.append(row)
+        return sorted(result, key=lambda row: row.sort_key)
 
     async def _rules(self, market, items):
         async def get(path, **params):
@@ -318,7 +344,7 @@ class OkxScanMargin:
                 rows.append(ScanRow(item, ScanEstimate(note="账户或档位未核实，手续费按普通用户费率估算"),
                                     expected, "unknown",
                                     **_ratings(item, expected, settled, usual.get(item.base_ccy))))
-            return sorted(rows, key=lambda row: row.sort_key)
+            return self._ordered(rows)
 
         def estimate(item):
             """Return the size estimate, row state, remaining room, tier status and coin."""
@@ -424,4 +450,4 @@ class OkxScanMargin:
             rows = [replace(row, addition=plan.get(row.item.base_ccy),
                             plan_note="" if row.item.base_ccy in plan else
                             _plan_note(row, health, policy, limits, plan)) for row in rows]
-        return sorted(rows, key=lambda row: row.sort_key)
+        return self._ordered(rows)

@@ -10,6 +10,7 @@ from funding_arb.core.enums import InstrumentType, VenueId
 from funding_arb.core.types import AccountFeeRates, AccountHealth, FundingHistoryPoint, BorrowRateSnapshot, FundingSnapshot, now_ms
 from funding_arb.risk.scan_margin import estimate_addition
 from funding_arb.risk.v2 import Coin, RiskPolicy, Tier
+from funding_arb.server import scan_margin
 from funding_arb.server.portfolio import VenuePortfolioService
 from funding_arb.server.scan_margin import OkxScanMargin, PlanLimits
 
@@ -316,6 +317,35 @@ async def test_coins_graded_above_b_go_first_on_the_page_and_ignore_the_row_limi
     assert order == [(1, "FAST"), (2, "MID"), (3, "SLOW"), (4, "WIDE"), (5, "WIDER")]
     assert not any(r.pinned for r in by.values())
     assert (await scan(top=1))[0] == [(1, "FAST")]
+
+
+@pytest.mark.asyncio
+async def test_a_coin_that_drops_out_of_grade_a_stays_on_top_for_ten_minutes(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(scan_margin, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    rates, perp = {"FAST": "-.0007", "MID": "-.0005", "EDGE": "-.0001", "WIDE": "-.0001"}, {"EDGE": ".985"}
+    _, scan = market(rates, dict.fromkeys(rates, 5000000), perp=perp)
+
+    async def page(at):
+        clock[0] = 1000.0 + at
+        order, by = await scan(top=2, pin_grades=True)
+        return [s for _, s in order], {s: (r.rating, r.pinned_from) for s, r in by.items() if r.pinned}
+
+    # The sniper's own scan notes the grade as well, but its rows are never moved or marked.
+    order, by = await scan(top=2)
+    assert [s for _, s in order] == ["FAST", "MID"] and not any(r.pinned for r in by.values())
+    perp.clear()
+    assert await page(30) == (["EDGE", "FAST"], {"EDGE": ("C", "S")})
+    # A coin that holds the grade now goes before one that lost it, and is not marked.
+    perp["WIDE"] = ".993"
+    assert await page(60) == (["WIDE", "EDGE"], {"WIDE": ("A", None), "EDGE": ("C", "S")})
+    perp.clear()
+    # Each coin has its own ten minutes, counted from when it last held the grade.
+    assert (await page(599))[1] == {"EDGE": ("C", "S"), "WIDE": ("C", "A")}
+    assert (await page(600))[1] == {"WIDE": ("C", "A")}
+    assert await page(660) == (["FAST", "MID"], {})
+    order, by = await scan(top=2)
+    assert all(r.pinned_from is None for r in by.values())
 
 
 @pytest.mark.asyncio

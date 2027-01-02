@@ -1598,6 +1598,7 @@ class VenuePortfolioService:
         pin_grades: bool = False,
     ) -> list[ScanOpportunityResponse]:
         """``pin_grades`` lists every coin of grade A or better first, past ``top`` as well.
+        Coins that lost the grade in the past 10 minutes follow them.
 
         Off by default: the automatic sniper starts its tasks in the order of these rows.
         """
@@ -1700,6 +1701,7 @@ class VenuePortfolioService:
                     rating_notes=list(rating.notes) if rating else [],
                     catch_rating=catch.grade if catch else None,
                     pinned=pinned,
+                    pinned_from=row.was if pinned else None,
                     **tiers,
                     perp_symbol=item.symbol,
                     spot_symbol=format_spot_symbol(self.venue, item.base_ccy),
