@@ -1346,8 +1346,8 @@ def create_app(
 
                 async def _safe_plan_fees():
                     with suppress(Exception):
-                        return await rt.portfolio._get_effective_fee_rates(
-                            use_account_fees=True, symbol=perp_sym
+                        return await rt.portfolio.get_coin_fee_rates(
+                            use_account_fees=True, spot_symbol=spot_sym, perp_symbol=perp_sym
                         )
                     return None
 

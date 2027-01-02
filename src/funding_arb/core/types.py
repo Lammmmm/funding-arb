@@ -1,6 +1,6 @@
 """Core domain data models using Decimal for exact financial arithmetic."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 import time
 
@@ -620,8 +620,21 @@ class AccountFeeRates:
     swap_taker_bps: Decimal
     source: str = "okx_default_lv1"
     ts_ms: int = field(default_factory=now_ms)
+    # OKX charges by groups of coins. Most pay more for spot than the rates above, BTC included.
     spot_group_taker_bps: tuple[tuple[str, Decimal], ...] = ()
     swap_group_taker_bps: tuple[tuple[str, Decimal], ...] = ()
+    spot_group_maker_bps: tuple[tuple[str, Decimal], ...] = ()
+    swap_group_maker_bps: tuple[tuple[str, Decimal], ...] = ()
+
+    def for_groups(self, spot: str, swap: str) -> "AccountFeeRates":
+        """What a coin of these two fee groups pays. An unknown group keeps the rates above."""
+        return replace(
+            self,
+            spot_maker_bps=dict(self.spot_group_maker_bps).get(spot, self.spot_maker_bps),
+            spot_taker_bps=dict(self.spot_group_taker_bps).get(spot, self.spot_taker_bps),
+            swap_maker_bps=dict(self.swap_group_maker_bps).get(swap, self.swap_maker_bps),
+            swap_taker_bps=dict(self.swap_group_taker_bps).get(swap, self.swap_taker_bps),
+        )
 
 
 @dataclass(frozen=True, slots=True)

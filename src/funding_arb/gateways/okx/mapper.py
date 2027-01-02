@@ -1003,12 +1003,12 @@ def parse_okx_trade_fee_rates(
     swap_maker, p1 = _negate_okx_fee_to_bps(swap_maker_raw, Decimal("2"))
     swap_taker, p2 = _negate_okx_fee_to_bps(swap_taker_raw, Decimal("5"))
 
-    def taker_groups(row):
+    def groups_of(row, side):
         groups = []
         for entry in (row or {}).get("feeGroup") or ():
             if not isinstance(entry, dict) or not entry.get("groupId"):
                 continue
-            bps, valid = _negate_okx_fee_to_bps(entry.get("taker"), Decimal(0))
+            bps, valid = _negate_okx_fee_to_bps(entry.get(side), Decimal(0))
             if valid and bps.is_finite():
                 groups.append((str(entry["groupId"]), bps))
         return tuple(groups)
@@ -1019,7 +1019,9 @@ def parse_okx_trade_fee_rates(
         spot_taker_bps=spot_taker,
         swap_maker_bps=swap_maker,
         swap_taker_bps=swap_taker,
-        spot_group_taker_bps=taker_groups(spot_raw),
-        swap_group_taker_bps=taker_groups(swap_raw),
+        spot_group_taker_bps=groups_of(spot_raw, "taker"),
+        swap_group_taker_bps=groups_of(swap_raw, "taker"),
+        spot_group_maker_bps=groups_of(spot_raw, "maker"),
+        swap_group_maker_bps=groups_of(swap_raw, "maker"),
         source=source,
     )

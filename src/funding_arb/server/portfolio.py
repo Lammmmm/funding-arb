@@ -1885,6 +1885,25 @@ class VenuePortfolioService:
         self._account_fee_cache = (time.monotonic(), rates)
         return rates
 
+    async def get_coin_fee_rates(
+        self, *, use_account_fees: bool, spot_symbol: str, perp_symbol: str
+    ) -> AccountFeeRates:
+        """What the account pays for this coin, by its fee groups."""
+        rates = await self._get_effective_fee_rates(
+            use_account_fees=use_account_fees, symbol=perp_symbol
+        )
+        if not (rates.spot_group_taker_bps or rates.swap_group_taker_bps):
+            return rates
+        market = await self._get_market_gateway()
+
+        async def group(symbol: str, inst_type: InstrumentType) -> str:
+            with suppress(Exception):
+                return (await market.get_instrument_meta(symbol, inst_type)).fee_group_id
+            return ""
+
+        return rates.for_groups(*await asyncio.gather(
+            group(spot_symbol, InstrumentType.SPOT), group(perp_symbol, InstrumentType.PERP)))
+
     async def get_opportunity_detail(
         self,
         *,
@@ -1959,8 +1978,8 @@ class VenuePortfolioService:
                 _safe_borrow_rates(),
                 _safe_spot_book(),
                 _safe_perp_book(),
-                self._get_effective_fee_rates(
-                    use_account_fees=need_account_fees, symbol=perp_sym
+                self.get_coin_fee_rates(
+                    use_account_fees=need_account_fees, spot_symbol=spot_sym, perp_symbol=perp_sym
                 ),
             )
         )
@@ -2394,7 +2413,9 @@ class VenuePortfolioService:
             _safe_hist(),
             _safe_funding(),
             _safe_borrow(),
-            self._get_effective_fee_rates(use_account_fees=True, symbol=perp_sym),
+            self.get_coin_fee_rates(
+                use_account_fees=True, spot_symbol=spot_sym, perp_symbol=perp_sym
+            ),
         )
         if spot_book is None and spot_inst_type == InstrumentType.MARGIN:
             spot_book = await _safe_book(spot_sym, InstrumentType.SPOT)
