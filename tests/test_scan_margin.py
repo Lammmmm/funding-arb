@@ -13,6 +13,7 @@ from funding_arb.risk.v2 import Coin, RiskPolicy, Tier
 from funding_arb.server import scan_margin
 from funding_arb.server.portfolio import VenuePortfolioService
 from funding_arb.server.scan_margin import OkxScanMargin, PlanLimits
+from funding_arb.strategy.scan_rating import PUBLISH_SEC
 
 HEALTH = AccountHealth(VenueId.OKX, D(1000), D(900), D(100), D(10),
                        adjusted_equity_usd=D(1000), initial_margin_usd=D(100))
@@ -346,6 +347,45 @@ async def test_a_coin_that_drops_out_of_grade_a_stays_on_top_for_ten_minutes(mon
     assert await page(660) == (["FAST", "MID"], {})
     order, by = await scan(top=2)
     assert all(r.pinned_from is None for r in by.values())
+
+
+@pytest.mark.asyncio
+async def test_the_page_gets_the_gap_at_which_a_spike_loses_its_a():
+    rates = {"SPIKE": "-.002", "STEADY": "-.002"}
+    gw, scan = market(rates, dict.fromkeys(rates, 5000000), perp={"SPIKE": ".995", "STEADY": ".995"})
+    steady = gw.get_funding_rate_history.side_effect
+
+    async def history(symbol, **kwargs):
+        points = await steady(symbol, **kwargs)
+        return [replace(p, realized_rate=D(".001")) for p in points] if symbol.startswith("SPIKE") else points
+
+    gw.get_funding_rate_history.side_effect = history
+    _, by = await scan(pin_grades=True)
+    turns = {s: (r.rating, r.rating_turns_to, r.rating_turns_at_bps) for s, r in by.items()}
+    assert turns == {"SPIKE": ("A", "C", "40.0"), "STEADY": ("S", None, None)}
+
+
+@pytest.mark.asyncio
+async def test_a_settlement_changes_the_grade_as_soon_as_it_is_out(monkeypatch):
+    clock, begin = [0.0], now_ms()
+    monkeypatch.setattr(scan_margin, "time", SimpleNamespace(monotonic=lambda: 1000 + clock[0]))
+    monkeypatch.setattr(scan_margin, "now_ms", lambda: begin + int(clock[0] * 1000))
+    gw, scan = market({"X": "-.002"}, {"X": 5000000})
+    due = begin + 60_000
+    points = [FundingHistoryPoint("X-USDT-SWAP", r, r, due - n * 4 * 3600 * 1000)
+              for n, r in enumerate([D("-.03"), *[D(".0001")] * 20])]
+    shown = points[1:]
+    gw.get_funding_rate_history = AsyncMock(side_effect=lambda symbol, **_: shown)
+
+    async def at(sec):
+        clock[0] = sec
+        return (await scan())[1]["X"].rating, gw.get_funding_rate_history.await_count
+
+    out = 60 + PUBLISH_SEC
+    assert [await at(sec) for sec in (0, out - 1, out, out + 1)] == [("C", 1), ("C", 1), ("C", 2), ("C", 2)]
+    shown = points  # published a little late
+    assert await at(out + PUBLISH_SEC) == ("A", 3)
+    assert await at(out + PUBLISH_SEC + 599) == ("A", 3)
 
 
 @pytest.mark.asyncio

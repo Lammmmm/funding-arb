@@ -5,7 +5,9 @@ import pytest
 
 from funding_arb.core.types import FundingHistoryPoint
 from funding_arb.strategy.scan_ranking import expected_return
-from funding_arb.strategy.scan_rating import GRADES, SettledFunding, rate_entry, settled_funding
+from funding_arb.strategy.scan_rating import (
+    GRADES, PUBLISH_SEC, SettledFunding, rate_entry, settled_funding,
+)
 
 HOUR = 3600 * 1000
 NOW = 1_800_000_000_000
@@ -47,6 +49,46 @@ def test_a_fresh_spike_counts_only_with_a_wide_gap():
     assert grade(400, 20, 100, 60).grade == "A"
     assert grade(400, 20, 100, 30).grade == "C"
     assert grade(150, 20, 100, 60).grade == "C"  # 50 points over borrow is not a spike
+
+
+def test_a_spike_says_at_which_gap_its_grade_turns():
+    # AVNT, 2027-01-02: 79 bp and an A at 12:02, 51 bp and a C one minute later.
+    avnt = dict(latest="434.9", day="-1.1", borrow=68, usual="1.6", ready=False)
+    top, low = (grade(**avnt, gap=g) for g in (79, 51))
+    assert (top.grade, top.turns_to, top.turns_at_bps) == ("A", "C", 65)
+    assert (low.grade, low.turns_to, low.turns_at_bps) == ("C", "A", 65)
+    assert top.notes[-1] == "差价低于 65 bp（扣收窄前）就变 C"
+    assert low.notes[-1] == "差价到 65 bp（扣收窄前）就按 A 级算"
+    at_hand = grade(**{**avnt, "ready": True}, gap=79)  # nothing is lost to catching it
+    assert at_hand.turns_at_bps == 40 and at_hand.notes[-1] == "差价低于 40 bp 就变 C"
+
+
+@pytest.mark.parametrize("ready", [True, False])
+@pytest.mark.parametrize("day,hours", [(-5, 24), (80, 24), (99, 24), (99, 72)])
+def test_the_grade_turns_exactly_where_it_says(day, hours, ready):
+    spike = dict(latest=400, day=day, borrow=100, hours=hours, ready=ready)
+    sides = set()
+    for gap in range(0, 260, 5):
+        now = grade(**spike, gap=gap)
+        if now.turns_to is None:
+            continue
+        below, above = (grade(**spike, gap=now.turns_at_bps + d).grade for d in (D("-.01"), D(".01")))
+        top = gap >= now.turns_at_bps
+        assert above == "A" and below in "BC" and (now.grade == "A") == top
+        assert now.turns_to == (below if top else above)
+        sides.add(top)
+    # After three steady days just short of the loan, its own estimate is an A below the line.
+    assert sides == ({False} if hours == 72 else {False, True})
+
+
+def test_only_a_grade_that_the_gap_alone_decides_has_a_turning_point():
+    spike = dict(latest=400, day=20, borrow=100, gap=60)
+    assert grade(**spike).turns_to == "C"
+    for other in (dict(day=400), dict(latest=150), dict(latest=90), dict(gap=190),  # an A without the rule
+                  dict(volume=2_999_999), dict(usual=300), dict(usual=300, gap=30), dict(usual=None, gap=30)):
+        rated = grade(**{**spike, **other})
+        assert rated.turns_to is None and rated.turns_at_bps is None, other
+    assert grade(400, 20, 0, 60, reverse=False).turns_to is None
 
 
 def test_quota_that_must_be_caught_fills_at_a_narrower_gap():
@@ -131,4 +173,16 @@ def test_settled_funding_sums_one_day_and_dates_the_last_change_of_sign():
     hourly = settled_funding([point(h, ".0001") for h in range(81)], NOW)
     assert hourly.day_apr_pct == D("87.6") and hourly.same_sign_ms == 80 * HOUR
     assert settled_funding([], NOW) is None
+
+
+def test_settled_funding_is_kept_until_the_next_settlement_is_out():
+    points = [FundingHistoryPoint("X-USDT-SWAP", D(1), D(1), NOW - h * HOUR) for h in (4, 8, 12)]
+    settled = settled_funding(points, NOW)
+    assert settled.next_ts_ms == NOW
+    kept = [settled.good_for_sec(NOW + sec * 1000) for sec in (-7200, -60, 0)]
+    assert kept == [600, 60 + PUBLISH_SEC, PUBLISH_SEC]
+    # Not published yet: ask again soon, but not for ever. The interval may have become longer.
+    assert settled.good_for_sec(NOW + 300_000) == PUBLISH_SEC
+    assert settled.good_for_sec(NOW + HOUR) == 600
+    assert settled_funding(points[:1], NOW).good_for_sec(NOW) == 600  # a new listing
     assert settled_funding([point(1, "0"), point(9, "-.001")], NOW).same_sign_ms == 0

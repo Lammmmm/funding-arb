@@ -273,7 +273,7 @@ class OkxScanMargin:
         coin's place but never raise it. A failed read is left out, not guessed.
         """
         now = time.monotonic()
-        self.day_funding = {k: v for k, v in self.day_funding.items() if now - v[0] < 600}
+        self.day_funding = {k: v for k, v in self.day_funding.items() if now < v[0]}
         # Three days, plus one 8-hour period that may be published late. Hourly contracts
         # settle 81 times in that window, which still fits one page.
         since = now_ms() - (72 + 9) * 3600 * 1000
@@ -285,7 +285,8 @@ class OkxScanMargin:
                     points = await _read(market.get_funding_rate_history, symbol,
                                          since_ts_ms=since, limit_per_page=100, max_pages=1)
                 if points:
-                    self.day_funding[symbol] = (now, settled_funding(points, now_ms()))
+                    settled = settled_funding(points, now_ms())
+                    self.day_funding[symbol] = (now + settled.good_for_sec(now_ms()), settled)
             except Exception as exc:
                 logger.warning("扫描 24 小时资金费读取失败 {}: {}", symbol, type(exc).__name__)
 

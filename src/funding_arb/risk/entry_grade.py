@@ -50,6 +50,10 @@ class PastMarket(BackgroundRecord):
             raise ValueError("no ticker")
         return PastTrading(settled_funding(points, now), ticker.volume_24h_usdt)
 
+    def good_for_sec(self, value: PastTrading) -> float:
+        most = super().good_for_sec(value)
+        return min(most, value.settled.good_for_sec(now_ms())) if value.settled else most
+
 
 def grade_catch(
     funding_apr_pct: Decimal, borrow_apr_pct: Decimal, premium_bps: Decimal, past: PastTrading,

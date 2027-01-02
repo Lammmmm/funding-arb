@@ -4228,6 +4228,17 @@
     </td>`;
   }
 
+  // A coin whose funding has only just spiked is graded A for its gap alone. Just below the
+  // line it is often a C, so say how far away the line is.
+  function renderRatingTurn(row) {
+    if (row.rating_turns_to == null || row.premium_bps == null) return "";
+    // The gap is minus the premium.
+    const bps = Math.max(1, Math.ceil(Math.abs(Number(row.rating_turns_at_bps) + Number(row.premium_bps))));
+    const [cls, move] = row.rating_turns_to === "A" ? ["scan-label", "差价再扩"]
+      : ["scan-secondary text-warn", "靠差价，再缩"];
+    return `<div class="scan-line scan-turn ${cls}">${move} ${bps} bp 变 ${escapeHtml(row.rating_turns_to)}</div>`;
+  }
+
   // How good an entry looks now, from what comparable coins went on to earn.
   function renderScanRating(row) {
     const notes = (row.rating_notes || []).join("\n");
@@ -4238,6 +4249,7 @@
     return `<td data-label="评级" class="num scan-rating" title="${escapeHtml(notes)}">
       <div class="scan-line"><span class="grade grade-${escapeHtml(row.rating.toLowerCase())}">${escapeHtml(row.rating)}</span></div>
       <div class="scan-line scan-secondary ${expected > 0 ? "text-pos" : "text-neg"}">${expected > 0 ? "+" : ""}${expected} U</div>
+      ${renderRatingTurn(row)}
     </td>`;
   }
 

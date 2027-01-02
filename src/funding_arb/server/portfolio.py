@@ -1699,6 +1699,8 @@ class VenuePortfolioService:
                     rating=rating.grade if rating else None,
                     rating_profit_bps=quantize_str(rating.profit_bps, 1) if rating else None,
                     rating_notes=list(rating.notes) if rating else [],
+                    rating_turns_to=rating.turns_to if rating else None,
+                    rating_turns_at_bps=quantize_str(rating.turns_at_bps, 1) if rating else None,
                     catch_rating=catch.grade if catch else None,
                     pinned=pinned,
                     pinned_from=row.was if pinned else None,

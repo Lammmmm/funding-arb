@@ -37,6 +37,10 @@ class BackgroundRecord:
     async def fetch(self, gateway, key: str) -> Any:
         raise NotImplementedError
 
+    def good_for_sec(self, value: Any) -> float:
+        """How long until it is read again."""
+        return RENEW_SEC
+
     def get(self, gateway, key: str) -> Any:
         """None: not read yet. Never waits: a read that is due runs in the background."""
         now = time.monotonic()
@@ -63,7 +67,7 @@ class BackgroundRecord:
             return
         now = time.monotonic()
         self._known[key] = now, value
-        self._next_read[key] = now + RENEW_SEC
+        self._next_read[key] = now + self.good_for_sec(value)
 
 
 class UsualBorrow(BackgroundRecord):

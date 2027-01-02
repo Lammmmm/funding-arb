@@ -2091,6 +2091,7 @@ a:focus-visible, button:focus-visible, summary:focus-visible, [tabindex="-1"]:fo
 #scan-table th:first-child, #scan-table .scan-instrument,
 #scan-table th:last-child, #scan-table .scan-actions { width: 1%; }
 #scan-table .scan-line { line-height: 16px; white-space: nowrap; }
+#scan-table .scan-turn { white-space: normal; } /* the one line that gives way on a small laptop */
 #scan-table .scan-secondary { font-size: 12px; }
 #scan-table .scan-label, #scan-table .scan-rank { color: var(--text-muted); font-size: 11px; font-weight: 400; }
 #scan-table .scan-rank { display: inline-block; min-width: 18px; }

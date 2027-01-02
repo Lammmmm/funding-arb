@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from funding_arb.core.types import FundingHistoryPoint
-from funding_arb.strategy.scan_ranking import ExpectedReturn, ZERO, trade_outlook
+from funding_arb.strategy.scan_ranking import BASIS_GAIN_SHARE, ExpectedReturn, ZERO, trade_outlook
 
 DAY_MS = 24 * 3600 * 1000
 STEADY_MS = 3 * DAY_MS
@@ -62,6 +62,10 @@ BORROW_DROP = Decimal("0.6")
 THIN_VOLUME_USDT = Decimal("3000000")
 # Positive trades: 18% of entries paid and no group of them did so reliably.
 POSITIVE_TOP_GRADE = "B"
+# Settled funding is read again this often, and this long after each settlement. OKX may
+# still not show it by then, so the second wait repeats, for as long as the first.
+RENEW_SEC = 600
+PUBLISH_SEC = 20
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +74,16 @@ class SettledFunding:
 
     day_apr_pct: Decimal
     same_sign_ms: int  # age of the oldest settlement since the sign last changed
+    next_ts_ms: int | None = None  # the next settlement, if the interval stays the same
+
+    def good_for_sec(self, now: int) -> float:
+        """How long to use this before reading again. A settlement can move the grade a lot."""
+        if self.next_ts_ms is None:
+            return RENEW_SEC
+        wait = (self.next_ts_ms - now) / 1000 + PUBLISH_SEC
+        if wait <= 0:  # not published yet, or the interval has become longer
+            wait = PUBLISH_SEC if wait > -RENEW_SEC else RENEW_SEC
+        return min(wait, RENEW_SEC)
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +91,14 @@ class ScanRating:
     grade: str
     profit_bps: Decimal
     notes: tuple[str, ...]
+    # A spike is graded A for its gap alone. Just below the line it has only its own estimate
+    # left, often a C. The other grade, and the gap (before any deduction) where it turns.
+    turns_to: str | None = None
+    turns_at_bps: Decimal | None = None
+
+
+def _grade(profit: Decimal) -> str:
+    return next(name for name, floor, _ in GRADES if profit >= floor)
 
 
 def settled_funding(points: list[FundingHistoryPoint], now: int) -> SettledFunding | None:
@@ -92,7 +114,8 @@ def settled_funding(points: list[FundingHistoryPoint], now: int) -> SettledFundi
         if point.realized_rate * sign <= ZERO:
             break
         since = point.funding_ts_ms
-    return SettledFunding(day * 365 * 100, now - since)
+    times = [p.funding_ts_ms for p in newest_first[:2]]
+    return SettledFunding(day * 365 * 100, now - since, 2 * times[0] - times[1] if times[1:] else None)
 
 
 def rate_entry(
@@ -125,22 +148,35 @@ def rate_entry(
             and settled.same_sign_ms >= STEADY_MS):
         profit += STEADY_BONUS_BPS
         notes.append(f"资金费已连续 3 天以上同方向：{STEADY_BONUS_BPS:+.0f} U")
+    # Either of these holds the grade down to B. None: the low rate may be an hour old.
+    thin = volume_usdt < THIN_VOLUME_USDT
+    dropped = (None if usual_borrow_apr_pct is None
+               else borrow_apr_pct < usual_borrow_apr_pct * BORROW_DROP)
+    turns_to = turns_at = None
     if reverse and expected.net_bps < ZERO < latest_net_apr_pct:
-        if latest_net_apr_pct >= SPIKE_NET_APR_PCT and gap >= SPIKE_GAP_BPS:
+        own, spike = profit, latest_net_apr_pct >= SPIKE_NET_APR_PCT
+        if spike and gap >= SPIKE_GAP_BPS:
             profit = max(profit, SPIKE_PROFIT_BPS)
             notes.append("费率刚爆发且差价大：历史上约一半能赚，按 A 级算")
         else:
             notes.append("费率刚升上来，过去 24 小时还不够付借币")
+        if spike and own < FLOOR["A"] and not thin and dropped is False:
+            # Below the line its own estimate may reach an A first.
+            line = min(SPIKE_GAP_BPS, gap - own / BASIS_GAIN_SHARE)
+            turns_to = "A" if gap < line else _grade(own - (gap - line) * BASIS_GAIN_SHARE)
+            turns_at = line + CATCH_GAP_LOSS_BPS if catch else line
+            at = f"{turns_at:.0f} bp{'（扣收窄前）' if catch else ' '}"
+            notes.append(f"差价到 {at}就按 A 级算" if gap < line else f"差价低于 {at}就变 {turns_to}")
     if latest_net_apr_pct <= ZERO:
         profit = min(profit, UNCOVERED_PROFIT_BPS)
         notes.append("最近一期费率已不够付借币")
     if reverse and profit >= FLOOR["A"]:
-        if volume_usdt < THIN_VOLUME_USDT:
+        if thin:
             profit = FLOOR["B"]
             notes.append(f"合约一天只成交 {volume_usdt / 10000:.0f} 万 U，太少：历史上这种只有约三成能赚。最高评到 B，按 -20 U 算")
-        elif usual_borrow_apr_pct is None:
-            return None  # the low rate may be an hour old
-        elif borrow_apr_pct < usual_borrow_apr_pct * BORROW_DROP:
+        elif dropped is None:
+            return None
+        elif dropped:
             profit = FLOOR["B"]
             notes.append(f"借币利率刚从平时的 {usual_borrow_apr_pct:.0f}% 跌到 {borrow_apr_pct:.0f}%："
                          "历史上这种只有约四分之一能赚，资金费多半跟着退，借币也可能马上涨回去。最高评到 B，按 -20 U 算")
@@ -160,4 +196,4 @@ def rate_entry(
     else:
         grade = names[max(place, names.index(POSITIVE_TOP_GRADE))]
         head = f"{grade} 级：按公开行情回测，正套只有约 18% 扣完成本后赚钱，最高评到 {POSITIVE_TOP_GRADE}"
-    return ScanRating(grade, profit, (head, "以下按每 1 万 U 做完一笔估算", *notes))
+    return ScanRating(grade, profit, (head, "以下按每 1 万 U 做完一笔估算", *notes), turns_to, turns_at)

@@ -730,6 +730,9 @@ class ScanOpportunityResponse(MarginTierFields):
     rating: Literal["C", "B", "A", "S", "SS", "SSS"] | None = None
     rating_profit_bps: str | None = None
     rating_notes: list[str] = Field(default_factory=list)
+    # Only where the gap alone decides about an A: the other grade, and the gap where it turns.
+    rating_turns_to: str | None = None
+    rating_turns_at_bps: str | None = None
     catch_rating: str | None = None  # for the coin sniper, which has to wait for quota
     pinned: bool = False  # grade A or better, or lost it just now: ahead of the daily return
     pinned_from: str | None = None  # the grade it has just lost

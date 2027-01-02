@@ -12,14 +12,15 @@ from test_market_snipe_limit_follow import (  # noqa: F401
 from test_market_snipe_yield_gate import priced_pipeline, until
 
 from funding_arb.core.exceptions import LowGradeWait
-from funding_arb.core.types import OrderBookSnapshot, PriceLevel, now_ms
+from funding_arb.core.types import FundingHistoryPoint, OrderBookSnapshot, PriceLevel, now_ms
 from funding_arb.core.enums import VenueId
 from funding_arb.execution import market_snipe
 from funding_arb.execution.market_snipe import (
     MarketSnipeCreate, MarketSnipeEngine, MarketSnipeRequest, MarketSnipeStore, MarketSnipeUpdate,
 )
+from funding_arb.risk import entry_grade, usual_borrow
 from funding_arb.risk.entry_grade import REFUSED_GRADES, PastMarket, PastTrading, grade_catch
-from funding_arb.strategy.scan_rating import SettledFunding
+from funding_arb.strategy.scan_rating import PUBLISH_SEC, SettledFunding
 
 DAY = 24 * 3_600_000
 FEES = D(5), D(5)
@@ -245,3 +246,24 @@ async def test_the_past_is_read_in_the_background_with_one_page_of_history():
     assert known.volume_usdt == 100_000_000 and known.settled.same_sign_ms >= 3 * DAY
     assert known.settled.day_apr_pct == D("-0.9") * 365
     assert [a[:2] for a in asked] == [("SOL-USDT-SWAP", 1)] and 80 < asked[0][2] / 3_600_000 < 82
+
+
+@pytest.mark.asyncio
+async def test_the_past_is_read_again_once_the_next_settlement_is_out(monkeypatch):
+    clock, begin, reads = {"t": 0.0}, now_ms(), []
+    monkeypatch.setattr(usual_borrow, "time", SimpleNamespace(monotonic=lambda: 1000 + clock["t"]))
+    monkeypatch.setattr(entry_grade, "now_ms", lambda: begin + int(clock["t"] * 1000))
+
+    async def history(symbol, **_):
+        reads.append(clock["t"])
+        newest = begin + 60_000 - (4 * 3_600_000 if clock["t"] < 60 else 0)
+        return [FundingHistoryPoint(symbol, D(1), D(1), newest - n * 4 * 3_600_000) for n in range(9)]
+
+    past, gw = PastMarket(), SimpleNamespace(get_funding_rate_history=history, get_ticker=busy_ticker)
+    out = 60 + PUBLISH_SEC
+    for at in (0, out - 1, out, out + 599, out + 600):
+        clock["t"] = at
+        past.get(gw, "SOL-USDT-SWAP")
+        await asyncio.gather(*past._jobs.values())
+        await asyncio.sleep(0)
+    assert reads == [0, out, out + 600]
