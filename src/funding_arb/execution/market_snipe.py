@@ -445,7 +445,10 @@ class MarketTask:
         self.hedge_ready_ns: int | None = None
         self.active_hedge_ns: int | None = None
         # REST balance and position reads can land on different fills of a burst.
-        self.patrol_history: deque[tuple[int, Decimal, Decimal]] = deque(maxlen=128)
+        # More than the 2 s that count: TURBO had 149 fills in 1.6 s on 2027-01-02.
+        self.patrol_history: deque[tuple[int, Decimal, Decimal]] = deque(maxlen=512)
+        # Both legs of the account without this task's fills, from its last sample at rest.
+        self.account_rest: tuple[Decimal, Decimal] | None = None
         self.wire_history: deque = deque()
         self.timings: dict[str, int | str] = {}
         self.request_timings: dict[str, int] = {}
@@ -838,9 +841,12 @@ class MarketSnipeEngine:
         now = time.monotonic_ns()
         window = min(2000, self.confirmation_timeout_ms) * 1_000_000
         for t in self.tasks.values():
-            if (not t.runner or t.runner.done() or t.control != "run" or t.hedge_failed
-                    or t.baseline_spot is None or t.baseline_perp is None
-                    or t.spot_notional <= ZERO):
+            # A run that has just ended may still be seen in the middle of its last sale.
+            runs = self._runs(t) and t.control == "run"
+            if not runs and not (t.patrol_history and t.patrol_history[-1][0] + window > now):
+                continue
+            if (t.hedge_failed or t.baseline_spot is None or t.baseline_perp is None
+                    or t.spot_notional <= ZERO or not runs and self._has_executable_unhedged(t)):
                 continue
             # Keep the original trigger across the handoff to the HTTP/WS confirmation.
             # A later batch cannot extend the window of an earlier unfilled hedge.
@@ -854,22 +860,20 @@ class MarketSnipeEngine:
             deadline = started + window if active else t.patrol_history[-1][0] + window
             if now >= deadline:
                 continue
-            spot = t.baseline_spot - t.reconciled_interest_base
+            # The start of the task is hours ago, and every hour costs interest. On 2027-01-02
+            # TURBO lacked 2.4 USDT of it here, and the patrol stopped the catch.
+            spot, perp = t.account_rest or (
+                t.baseline_spot - t.reconciled_interest_base, t.baseline_perp)
             result[t.ccy] = PendingMarketHedge(
-                t.task_id, spot + t.acc._maker_signed_base,
-                t.baseline_perp + t.acc._taker_signed_base,
-                spot + t.baseline_perp, deadline, history, active,
+                t.task_id, spot + t.acc._maker_signed_base, perp + t.acc._taker_signed_base,
+                spot + perp, deadline, tuple((spot + s, perp + p) for s, p in history), active,
             )
         return result
 
     def _remember_leg_change(self, t, previous):
         if (self._initialized and t.baseline_spot is not None and t.baseline_perp is not None
                 and previous != (t.acc._maker_signed_base, t.acc._taker_signed_base)):
-            t.patrol_history.append((
-                time.monotonic_ns(),
-                t.baseline_spot - t.reconciled_interest_base + previous[0],
-                t.baseline_perp + previous[1],
-            ))
+            t.patrol_history.append((time.monotonic_ns(), *previous))
 
     @property
     def reconcile_blocked(self):

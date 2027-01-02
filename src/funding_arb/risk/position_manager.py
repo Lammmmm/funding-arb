@@ -39,6 +39,8 @@ _ZERO = Decimal("0")
 _PCT = Decimal("100")
 _DUST_BASE = Decimal("0.0001")
 _ABNORMAL_DELTA_USDT = Decimal("50")
+# One hour of interest, which may be charged between a task's last account sample and its sale.
+_INTEREST_USDT = Decimal("5")
 
 
 @dataclass(frozen=True, slots=True)
@@ -598,8 +600,8 @@ class PositionRiskManager:
             and abs(hedge.baseline_delta * rep.mark_price) <= _ABNORMAL_DELTA_USDT
             # The two REST endpoints are independent. Both legs must have
             # actually existed in this task's short, fill-backed history.
-            and (rep.spot_net_base == hedge.spot_base
-                 or any(rep.spot_net_base == s for s, _ in hedge.previous_legs))
+            and any(abs(rep.spot_net_base - s) * rep.mark_price <= _INTEREST_USDT
+                    for s in (hedge.spot_base, *(s for s, _ in hedge.previous_legs)))
             and (rep.perp_base == hedge.perp_base
                  or any(rep.perp_base == p for _, p in hedge.previous_legs))
             and rep.base_ccy not in self._unresolved_blocks
@@ -652,20 +654,23 @@ class PositionRiskManager:
                     managed_ccys=set(candidates), **inputs,
                 )
                 signals = [r for r in fresh if r.exit_signal]
-                if (not signals or time.monotonic_ns() >= deadline
-                        or {r.base_ccy for r in fresh} != set(candidates)):
+                if not signals or {r.base_ccy for r in fresh} != set(candidates):
                     break
                 latest = self._pending_hedges()
                 progressed = {}
                 for report in signals:
                     ccy = report.base_ccy
                     prev, current = observed[ccy], latest.get(ccy)
-                    if (current is None or current.task_id != prev.task_id
-                            or current.spot_base >= prev.spot_base
-                            or not self._matches_market_hedge(report, current)):
-                        break
-                    progressed[ccy] = current
-                if len(progressed) != len(signals):
+                    if (current is not None and current.task_id == prev.task_id
+                            and current.spot_base < prev.spot_base
+                            and self._matches_market_hedge(report, current)):
+                        progressed[ccy] = current
+                if len(progressed) != len(signals) or time.monotonic_ns() >= deadline:
+                    # Limit orders can go on selling for longer than this. What is open now is a
+                    # newer sale, whose hedge has its own deadline: when that has passed the task
+                    # gives no evidence, and the next patrol raises the alarm.
+                    fresh = [replace(r, exit_signal=None, exit_reason="")
+                             if r.base_ccy in progressed else r for r in fresh]
                     break
                 observed.update(progressed)
             return {r.base_ccy: r for r in fresh
@@ -795,7 +800,9 @@ class PositionRiskManager:
                             # Keep newly observed forced-repayment alerts through verification.
                             risk_state = latest_risk
                     if ccy in checked and checked[ccy].exit_signal is None:
-                        logger.info("Market hedge patrol verified settled legs: {}", ccy)
+                        logger.info(
+                            "Market hedge patrol: {} only hedges its own sales, {:.0f} USDT open",
+                            ccy, checked[ccy].net_delta_usdt)
                     rep = checked.get(ccy, rep)
                 action_taken = self._action_taken_by_ccy.get(ccy, "")
 
@@ -806,6 +813,13 @@ class PositionRiskManager:
                     continue
 
                 # 1. Immediately halt new opening for this coin
+                if ccy not in self._unresolved_blocks:  # Once, not at every patrol.
+                    hedge = self._hedge_snapshot().get(ccy)
+                    logger.warning(
+                        "Position risk patrol alarm: {} {} {} (coins {}, perpetuals {}; task {})",
+                        ccy, rep.exit_signal, rep.exit_reason, rep.spot_net_base, rep.perp_base,
+                        hedge and f"has {hedge.spot_base} and {hedge.perp_base} now, "
+                        f"{hedge.baseline_delta} before, {len(hedge.previous_legs)} changes in 2 s")
                 if self._stop_open_tasks_fn is not None:
                     with suppress(Exception):
                         await self._stop_open_tasks_fn(ccy, rep.exit_signal)

@@ -940,10 +940,22 @@ class MarketSnipeRisk:
         if f.loan_quota is not None and not _resting(t):  # Resting orders hold a part of it.
             price = next(c.px for c in f.coins if c.symbol == t.ccy) / usd
             t.loan_limit = LoanLimit(f.loan_quota, f.loan_used, price, _filled(t)[0])
+        if hasattr(t, "patrol_history"):
+            self._remember_rest(t, entry)
         t.rates.update(
             funding_rate_pct=str(funding.funding_rate * 100),
             funding_interval_hours=str(funding.interval_hours),
         )
+
+    def _remember_rest(self, t, entry):
+        """Keep both legs without this task's own fills for the patrol, see `patrol_hedges`."""
+        coin = next((c for c in getattr(entry[0], "coins", ()) if c.symbol == t.ccy), None)
+        last = t.patrol_history[-1][0] if t.patrol_history else 0
+        read_ns = time.monotonic_ns() - (now_ms() - entry[3]) * 1_000_000  # It may have waited.
+        # Not from a reading right after a sale, which may still be missing in it.
+        if coin is not None and read_ns - last > 5_000_000_000:
+            t.account_rest = (
+                coin.spot - t.acc._maker_signed_base, coin.perp - t.acc._taker_signed_base)
 
     async def release_unfilled_inflight(self, t) -> None:
         """Roll back an unfilled batch reservation without invalidating warm account frames."""
