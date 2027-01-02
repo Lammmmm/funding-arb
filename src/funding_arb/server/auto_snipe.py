@@ -62,6 +62,7 @@ class State:
     enabled: bool = False
     tasks: dict[str, str] = field(default_factory=dict)  # coin: the task started here
     left_alone: list[str] = field(default_factory=list)  # until the switch is turned on again
+    below: dict[str, int] = field(default_factory=dict)  # coin: last pass, while it fails
     stopping: list[str] = field(default_factory=list)  # tasks still to be stopped ...
     reason: str = ""  # ... and why
     note: str = ""  # why it switched itself off
@@ -176,7 +177,7 @@ class AutoSniper:
         state = self._state
         state.enabled, state.note, state.reason = False, note, reason
         state.stopping = list(dict.fromkeys([*state.stopping, *stop]))
-        state.tasks, state.left_alone, self._skipped = {}, [], []
+        state.tasks, state.left_alone, state.below, self._skipped = {}, [], {}, []
         await self._save()
         logger.info("自动循环抢币已关闭：{}", note or reason)
         await self._stop_listed()
@@ -294,7 +295,6 @@ class AutoSniper:
         state, now = self._state, self._clock()
         for coin, task_id in list(state.tasks.items()):
             task = self._engine().tasks.get(task_id)
-            last = self._passed.setdefault(coin, now)
             if task is None or task.status == "completed":
                 del state.tasks[coin]
             elif task.control == "stop":
@@ -302,15 +302,21 @@ class AutoSniper:
                 state.left_alone.append(coin)
             elif coin in passed or not task.keep_running:
                 self._passed[coin] = now
+                if state.below.pop(coin, None) is not None:
+                    await self._save()
                 continue
-            elif now - last < IDLE_MS or task.pending:
-                continue
-            elif await self._stop(task, "评级连续 1 小时不到 A，先停掉，回到 A 会重新开始"):
+            else:
+                if coin not in state.below:
+                    # Saved, so that the hour does not start again with every restart.
+                    state.below[coin] = self._passed.get(coin, now)
+                    await self._save()
+                if now - state.below[coin] < IDLE_MS or task.pending or not await self._stop(
+                        task, "评级连续 1 小时不到 A，先停掉，回到 A 会重新开始"):
+                    continue
                 logger.info("{} 评级连续 1 小时不到 A，停掉它的抢币任务", coin)
                 del state.tasks[coin]
-            else:
-                continue
             self._passed.pop(coin, None)
+            state.below.pop(coin, None)
             await self._save()
 
     def _target(self, row: ScanOpportunityResponse, closed: dict[str, int]) -> Decimal:

@@ -3030,8 +3030,14 @@ class MarketSnipeEngine:
             await self._wait(t, 500)
 
     def _retry_delay_ms(self, t):
-        # A completed task keeps control == "run"; only a live runner sends entries.
-        running = sum(bool(o.runner and not o.runner.done()) for o in self.tasks.values())
+        # A completed task keeps control == "run"; only a live runner sends entries. One that
+        # waits for its grade sends none either, unless it still has quota to sell. It does not
+        # slow down the others, and checks no more often than if it counted.
+        running = sum(
+            bool(o.runner and not o.runner.done())
+            and (t.status == "waiting_grade" or o.status != "waiting_grade" or bool(o.resting))
+            for o in self.tasks.values()
+        )
         return retry_delay_ms(t.request.retry_interval_ms, now_ms(), running)
 
     def _batch_limits(self, t):

@@ -424,6 +424,25 @@ async def test_a_task_whose_coin_has_not_passed_for_an_hour_makes_room(rig):
 # --- restarts, errors, the page ---------------------------------------------------------
 
 
+async def test_the_hour_without_a_pass_goes_on_after_a_restart(rig):
+    await rig.on(row("SOL"), row("ENJ"))
+    await rig.rescan(row("SOL", "C"), row("ENJ", "C"), after=30 * 60_000)
+    rig.sniper = rig.new()
+    await rig.rescan(row("SOL", "C"), row("ENJ"), after=20 * 60_000)  # ENJ passes again
+    rig.sniper = rig.new()
+    await rig.rescan(row("SOL", "C"), row("ENJ", "C"), after=9 * 60_000)
+    assert set(rig.running()) == {"SOL", "ENJ"}  # 59 minutes
+    await until(lambda: not rig.task("SOL").pending)  # an order under way is waited for
+    await rig.rescan(row("SOL", "C"), row("ENJ", "C"))
+    assert set(rig.running()) == {"ENJ"} and "1 小时不到 A" in rig.task("SOL").stop_reason
+    # A task started later gets a whole hour again.
+    await until(lambda: rig.task("SOL").status == "stopped")
+    await rig.rescan(row("SOL"), row("ENJ"), after=2 * 60_000)
+    rig.sniper = rig.new()
+    await rig.rescan(row("SOL", "C"), row("ENJ", "C"), after=IDLE_MS - 60_000)
+    assert set(rig.running()) == {"SOL", "ENJ"}
+
+
 async def test_the_switch_and_its_tasks_survive_a_restart(rig):
     await rig.on(row("SOL"))
     await rig.engine.control(rig.task("SOL").task_id, "stop")

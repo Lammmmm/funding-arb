@@ -293,6 +293,35 @@ async def test_probes_speed_up_inside_the_window_only(tmp_path, monkeypatch):
         await engine.shutdown()
 
 
+@pytest.mark.parametrize(("status", "others", "resting", "expected"), [
+    ("waiting_inventory", "waiting_grade", [], 200),  # the others send nothing
+    ("waiting_inventory", "waiting_grade", ["order"], 800),  # but for what they still sell
+    ("waiting_inventory", "waiting_basis", [], 800),  # may send at any moment
+    ("waiting_grade", "waiting_grade", [], 800),  # no more checks than before
+    ("waiting_grade", "waiting_inventory", [], 800),
+])
+@pytest.mark.asyncio
+async def test_tasks_waiting_for_their_grade_do_not_slow_down_the_others(
+        tmp_path, monkeypatch, status, others, resting, expected):
+    engine, _, t, _ = await setup(tmp_path, "500")
+    monkeypatch.setattr(
+        "funding_arb.execution.market_snipe.retry_delay_ms",
+        lambda base, ts, running: release_window.retry_delay_ms(base, at(58), running),
+    )
+    t.request = t.request.model_copy(update={"retry_interval_ms": 1000})
+    t.status, t.runner = status, asyncio.get_running_loop().create_future()
+    listed = {f"ms{n}": SimpleNamespace(status=others, resting=resting, runner=t.runner) for n in range(7)}
+    try:
+        assert engine._retry_delay_ms(t) == 200
+        engine.tasks.update(listed)
+        assert engine._retry_delay_ms(t) == expected
+    finally:
+        for key in listed:
+            engine.tasks.pop(key, None)
+        t.runner = None
+        await engine.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_sample_is_renewed_for_a_peak_only_while_idle(tmp_path, monkeypatch):
     engine, gw, task, state = await sample_pipeline(tmp_path, monkeypatch, target="1500", thin=False)
