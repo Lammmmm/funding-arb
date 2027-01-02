@@ -61,6 +61,9 @@ def test_a_spike_says_at_which_gap_its_grade_turns():
     assert low.notes[-1] == "差价到 65 bp（扣收窄前）就按 A 级算"
     at_hand = grade(**{**avnt, "ready": True}, gap=79)  # nothing is lost to catching it
     assert at_hand.turns_at_bps == 40 and at_hand.notes[-1] == "差价低于 40 bp 就变 C"
+    # 12:53: so wide that even its own estimate was positive. It still ended at the same gap.
+    wide = grade("434.9", 66, 68, "119.2", usual="1.6", ready=False)
+    assert wide.profit_bps > 20 and (wide.grade, wide.turns_to, wide.turns_at_bps) == ("A", "B", 65)
 
 
 @pytest.mark.parametrize("ready", [True, False])
@@ -70,7 +73,9 @@ def test_the_grade_turns_exactly_where_it_says(day, hours, ready):
     sides = set()
     for gap in range(0, 260, 5):
         now = grade(**spike, gap=gap)
-        if now.turns_to is None:
+        if now.turns_to is None:  # better than A, or still an A below the line
+            under = grade(**spike, gap=D("39.9") if ready else D("64.9")).grade
+            assert now.grade in ("S", "SS", "SSS") or now.grade == under == "A"
             continue
         below, above = (grade(**spike, gap=now.turns_at_bps + d).grade for d in (D("-.01"), D(".01")))
         top = gap >= now.turns_at_bps
@@ -81,10 +86,11 @@ def test_the_grade_turns_exactly_where_it_says(day, hours, ready):
     assert sides == ({False} if hours == 72 else {False, True})
 
 
-def test_only_a_grade_that_the_gap_alone_decides_has_a_turning_point():
+def test_only_a_grade_that_the_gap_decides_has_a_turning_point():
     spike = dict(latest=400, day=20, borrow=100, gap=60)
     assert grade(**spike).turns_to == "C"
-    for other in (dict(day=400), dict(latest=150), dict(latest=90), dict(gap=190),  # an A without the rule
+    for other in (dict(day=400), dict(latest=150), dict(latest=90),  # the spike rule is not used
+                  dict(day=99, gap=150),  # an S
                   dict(volume=2_999_999), dict(usual=300), dict(usual=300, gap=30), dict(usual=None, gap=30)):
         rated = grade(**{**spike, **other})
         assert rated.turns_to is None and rated.turns_at_bps is None, other

@@ -62,8 +62,9 @@ BORROW_DROP = Decimal("0.6")
 THIN_VOLUME_USDT = Decimal("3000000")
 # Positive trades: 18% of entries paid and no group of them did so reliably.
 POSITIVE_TOP_GRADE = "B"
-# Settled funding is read again this often, and this long after each settlement. OKX may
-# still not show it by then, so the second wait repeats, for as long as the first.
+# Settled funding is read again this often, and this long after each settlement. OKX showed
+# one after 6 s (hourly contract, 2027-01-02 13:00). It may take longer when many settle at
+# once, so the second wait repeats, for as long as the first.
 RENEW_SEC = 600
 PUBLISH_SEC = 20
 
@@ -99,6 +100,20 @@ class ScanRating:
 
 def _grade(profit: Decimal) -> str:
     return next(name for name, floor, _ in GRADES if profit >= floor)
+
+
+def _turning_point(own: Decimal, gap: Decimal, catch: bool) -> tuple[str, Decimal] | None:
+    """The grade on the other side of the gap where a spike becomes or stops being an A.
+
+    None where the spike rule does not decide: the grade is better than A, or the estimate
+    alone (``own``) still makes an A below the line.
+    """
+    break_even = gap - own / BASIS_GAIN_SHARE
+    if gap < min(SPIKE_GAP_BPS, break_even):
+        return "A", min(SPIKE_GAP_BPS, break_even)
+    if break_even <= SPIKE_GAP_BPS or (own >= FLOOR["S"] and not catch):
+        return None
+    return _grade(own - (gap - SPIKE_GAP_BPS) * BASIS_GAIN_SHARE), SPIKE_GAP_BPS
 
 
 def settled_funding(points: list[FundingHistoryPoint], now: int) -> SettledFunding | None:
@@ -160,13 +175,13 @@ def rate_entry(
             notes.append("费率刚爆发且差价大：历史上约一半能赚，按 A 级算")
         else:
             notes.append("费率刚升上来，过去 24 小时还不够付借币")
-        if spike and own < FLOOR["A"] and not thin and dropped is False:
-            # Below the line its own estimate may reach an A first.
-            line = min(SPIKE_GAP_BPS, gap - own / BASIS_GAIN_SHARE)
-            turns_to = "A" if gap < line else _grade(own - (gap - line) * BASIS_GAIN_SHARE)
-            turns_at = line + CATCH_GAP_LOSS_BPS if catch else line
+        turn = _turning_point(own, gap, catch) if spike and not thin and dropped is False else None
+        if turn:
+            turns_to, turns_at = turn
+            if catch:
+                turns_at += CATCH_GAP_LOSS_BPS
             at = f"{turns_at:.0f} bp{'（扣收窄前）' if catch else ' '}"
-            notes.append(f"差价到 {at}就按 A 级算" if gap < line else f"差价低于 {at}就变 {turns_to}")
+            notes.append(f"差价到 {at}就按 A 级算" if turns_to == "A" else f"差价低于 {at}就变 {turns_to}")
     if latest_net_apr_pct <= ZERO:
         profit = min(profit, UNCOVERED_PROFIT_BPS)
         notes.append("最近一期费率已不够付借币")
