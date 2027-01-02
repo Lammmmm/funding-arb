@@ -449,11 +449,14 @@ OKX 对每个币有一个账户借币上限（`loanQuota`，按币数算，随 V
 
 - 每次账户采样时，`_store_sample` 把 `loanQuota`、`usedLmt`、价格和当时已卖出的币数记到任务的 `loan_limit`。手里有挂单时不记，因为挂单已经占了一部分上限。
 - `_fit_target` 在每次预检（`prepare`）之后、下单之前运行。能抢到的 = 已抢到的 + 剩余上限的 99%（`LOAN_USE`，给价格变动留一点）。比想要的少，就把 `target_notional_usdt` 改成这个数；原来的目标存在 `wanted_usdt`，说明存在 `loan_note`。
+- 已抢到的金额用 `progress_notional`：限价单按锁单价算，和目标的算法一致。第一版用了实际成交额 `spot_notional`，卖价低于锁单价时进度就超出目标，任务按 `TargetExceeded` 暂停（AVNT，16:25）。
+- 结束时由 `_take_caught_as_target` 把目标对齐到最后的进度，只对被改过目标的任务有效；超过 `wanted_usdt` 仍然报错。
 - 剩余上限不到 100 U（`LEAST_LOAN_USDT`）就算借满：目标改成已抢到的金额，任务正常完成。一点都没抢到时抛出 `LoanLimitReached`，状态是暂停，要用户处理。
 - 采样之后又有成交、有在途订单或对冲时不改目标，等下一次采样。变化不到 1% 也不改。
 - 上限变大或别处还了币，目标会调回去，最多到 `wanted_usdt`。用户改目标后，按新目标重新判断。
 - 只看 `loanQuota − usedLmt`。`surplusLmt` 还可能受平台剩余额度影响，那是暂时的，仍由准入检查处理。
-- `_fit_leverage` 的金额也限制在剩余上限的 99% 以内。
+- `_fit_leverage` 的金额也限制在剩余上限的 99% 以内。已经借满时不改杠杆：剩下几 U 会让它把杠杆调得很高。
+- 自动循环抢币创建任务时，目标取单币上限和剩余上限 99%（`loan_room_usdt`）中较小的。不到 500 U，或加上持仓不到 1,000 U，就不开任务。
 - 筛选页：额度要抢的币，可加金额按剩余上限算。剩余不到 100 U 的是 `blocked`，自动循环不会开任务。
 - 新字段 `wanted_usdt`、`loan_note` 在任务的保存内容里，不在 `request` 里，旧版本会忽略，可以直接回退。
 - 测试在 `tests/test_market_snipe_loan_limit.py`，用真实的风控检查和模拟账户。

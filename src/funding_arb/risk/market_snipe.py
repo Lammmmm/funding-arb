@@ -31,7 +31,7 @@ from funding_arb.core.exceptions import (
 )
 from funding_arb.core.precision import base_qty_to_exchange_size, truncate_to_step
 from funding_arb.core.release_window import sample_before_peak
-from funding_arb.core.snipe_batches import BatchLimits, LoanLimit
+from funding_arb.core.snipe_batches import LEAST_LOAN_USDT, BatchLimits, LoanLimit
 from funding_arb.core.types import now_ms
 from funding_arb.gateways.okx.http_client import request_timings
 from funding_arb.gateways.okx.interest import cross_interest_since
@@ -537,7 +537,10 @@ class MarketSnipeRisk:
         # caught, so fit what they still hold.
         most = min(c.perp_tiers[-1].end - abs(c.perp), c.margin_tiers[-1].end - c.debt)
         if frame.loan_quota is not None:
-            most = min(most, frame.loan_quota - frame.loan_used)
+            lent = frame.loan_quota - frame.loan_used
+            if lent * c.px / usd * CAPACITY_USE < min(LEAST_LOAN_USDT, amount_usdt):
+                return frame  # The limit is reached. Nothing will be sent, so change nothing.
+            most = min(most, lent)
         amount_usdt = min(amount_usdt, most * c.px / usd * CAPACITY_USE)
         if amount_usdt <= ZERO or ref_px <= ZERO:
             return frame

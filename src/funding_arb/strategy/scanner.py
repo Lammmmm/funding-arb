@@ -95,6 +95,14 @@ class MarketOpportunity:
     borrow_availability_status: str = "unknown"
     collateral_tiers: tuple[tuple[Decimal, Decimal], ...] = ()
 
+    @property
+    def loan_room_usdt(self) -> Decimal | None:
+        """What OKX still lends this account of the coin at most, whatever its pool holds."""
+        price = self.premium.spot_price if self.premium else None
+        if not price or self.account_loan_quota is None or self.account_used_limit is None:
+            return None
+        return max(Decimal("0"), self.account_loan_quota - self.account_used_limit) * price
+
 
 async def _filter_scan_borrow(
     items: list[MarketOpportunity], *, reference_prices: dict[str, Decimal], auth_gateway,

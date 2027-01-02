@@ -27,9 +27,11 @@ HOUR = 3_600_000
 DAY = 24 * HOUR
 
 
-def row(coin, catch="A", rating=None, direction="negative", state="snipe", note="", room="8000"):
+def row(coin, catch="A", rating=None, direction="negative", state="snipe", note="", room="8000",
+        lent=None):
     return SimpleNamespace(base_ccy=coin, catch_rating=catch, rating=rating or catch,
-                           direction=direction, rank_state=state, margin_note=note, room_usdt=room)
+                           direction=direction, rank_state=state, margin_note=note, room_usdt=room,
+                           loan_room_usdt=lent)
 
 
 def pair(coin, usdt, direction="negative"):
@@ -185,6 +187,27 @@ async def test_a_coin_without_room_above_the_floor_is_left_out(rig, held, room, 
     assert bool(rig.engine.tasks) is (why is None)
     if why:
         assert await rig.why("ENJ") == why
+
+
+@pytest.mark.parametrize("held, lent, state, target", [
+    (0, "20000", "snipe", 5000),
+    (0, "1400.9", "snipe", 1386),  # 99% of it
+    (0, "1400.9", "open", 1386),
+    (1384, "1400", "snipe", 1386),
+    (4000, "1400", "snipe", 1000),  # the cap of 5,000 U still counts
+    (600, "510", "snipe", 504),
+    (0, "900", "snipe", None),  # a position under 1,000 U is not worth having
+    (0, "900", "open", None),
+    (3000, "400", "snipe", None),
+])
+async def test_the_target_is_what_okx_lends_when_that_is_less_than_the_cap(
+    rig, held, lent, state, target
+):
+    rig.pairs = [pair("ENJ", str(held))] if held else []
+    await rig.on(row("ENJ", state=state, lent=lent, room=lent))
+    assert rig.running() == ({"ENJ": target} if target else {})
+    if target is None:
+        assert await rig.why("ENJ") == f"OKX 按这个账户的借币上限只再借约 {lent} U，太少，不抢"
 
 
 async def test_a_coin_that_passes_only_because_quota_is_there_is_named_but_not_started(rig):

@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import pytest
 from test_market_snipe import D
 from test_market_snipe_batch_pace import budgets, pool_empty
+from test_market_snipe_limit_follow import flat
+from test_market_snipe_limit_risk import real_risk
 from test_market_snipe_margin_room import fit_leverage, run_until
 from test_market_snipe_probe_io import sample_pipeline
 
@@ -22,20 +24,25 @@ async def rig(tmp_path, monkeypatch, quota, *, used="0", target="5000"):
     for name, value in (("IDLE_REFRESH_MS", 500), ("FRAME_PRE_SEND_HEADROOM_MS", 200),
                         ("BACKGROUND_REFRESH_MS", 300)):
         monkeypatch.setattr(MODULE + name, value)
-    state["loan"], get = dict(quota=D(quota), used=D(used)), gw.http.get
+    state["loan"] = dict(quota=D(quota), used=D(used))
+    limit_loans(gw, state["loan"])
+    return engine, gw, task, state
+
+
+def limit_loans(gw, loan):
+    get = gw.http.get
 
     async def limited(path, params=None, **kwargs):
         rows = await get(path, params=params, **kwargs)
         if path.endswith("account/interest-limits"):
             # What was caught shows in the next sample, as it does at the exchange.
-            lent = state["loan"]["used"] - gw.spot
+            lent = loan["used"] - gw.spot
             for record in rows[0]["records"]:
-                record.update(loanQuota=str(state["loan"]["quota"]), usedLmt=str(lent),
-                              surplusLmt=str(max(D(0), state["loan"]["quota"] - lent)))
+                record.update(loanQuota=str(loan["quota"]), usedLmt=str(lent),
+                              surplusLmt=str(max(D(0), loan["quota"] - lent)))
         return rows
 
     gw.http.get = limited
-    return engine, gw, task, state
 
 
 @pytest.mark.asyncio
@@ -185,5 +192,76 @@ async def test_a_task_paused_at_the_limit_by_the_old_version_completes_when_resu
         assert task.status == "completed" and not task.error, (task.status, task.error)
         assert len(gw.requests) == sent and task.loan_note.endswith("已借满")
         assert task.request.target_notional_usdt == task.spot_notional
+    finally:
+        await engine.shutdown()
+
+
+async def caught_with_limit_orders(tmp_path, monkeypatch, sold_at):
+    """As AVNT on 2027-01-02: limit orders lock the last of the limit, and sell at another price."""
+    engine, gw, task = await real_risk(tmp_path, monkeypatch, target="5000")
+    limit_loans(gw, dict(quota=D("20"), used=D(0)))
+    await engine.control(task.task_id, "start")
+    async with asyncio.timeout(10):
+        while not task.runner.done():
+            for state in list(gw.live.values()):  # The orders come one after another.
+                await gw.fill(state, state.remaining_qty_base, D(sold_at))
+            await asyncio.sleep(0.02)
+    return engine, gw, task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sold_at", ["97", "100", "103"])
+async def test_it_completes_whatever_the_limit_orders_sold_for(tmp_path, monkeypatch, sold_at):
+    """The target counts them at their lock price. What they sold for can be less, or more."""
+    engine, gw, task = await caught_with_limit_orders(tmp_path, monkeypatch, sold_at)
+    try:
+        assert task.status == "completed" and not task.error, (task.status, task.error)
+        assert flat(gw) and 1900 * D(sold_at) / 100 <= task.spot_notional
+        assert abs(task.request.target_notional_usdt - task.progress_notional) < D("0.0001")
+        assert task.wanted_usdt == 5000 and engine.risk.ledger.other_reserved_usd() == 0
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sold_at", ["97", "103"])
+async def test_what_the_first_version_left_paused_completes_without_touching_anything(
+    tmp_path, monkeypatch, sold_at
+):
+    """It took the sales as the target, found more progress than that, and paused the task."""
+    engine, gw, task = await caught_with_limit_orders(tmp_path, monkeypatch, sold_at)
+    levers = []
+
+    async def set_cross_leverage(*, leg, leverage, **_):
+        levers.append((leg, leverage))
+        return leverage
+
+    gw.set_cross_leverage = set_cross_leverage
+    try:
+        sent = len(gw.requests)
+        for target, wanted in ((task.spot_notional, D(5000)), (D(5000), None)):
+            task.request = task.request.model_copy(update={
+                "target_notional_usdt": target, "auto_fit_leverage": True})
+            task.wanted_usdt = wanted
+            task.status, task.control, task.keep_running = "paused", "pause", False
+            engine.risk._fitted_tasks.discard(task.task_id)
+            await engine.control(task.task_id, "resume")
+            await asyncio.wait_for(task.runner, 10)
+            assert task.status == "completed" and not task.error, (task.status, task.error)
+            assert len(gw.requests) == sent and not levers and flat(gw)
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_more_than_the_owner_wanted_is_still_an_error(tmp_path, monkeypatch):
+    engine, gw, task = await caught_with_limit_orders(tmp_path, monkeypatch, "97")
+    try:
+        task.wanted_usdt = D(1500)
+        task.request = task.request.model_copy(update={"target_notional_usdt": D(1500)})
+        task.status, task.control, task.keep_running = "paused", "pause", False
+        await engine.control(task.task_id, "resume")
+        await asyncio.wait_for(task.runner, 10)
+        assert task.status == "paused" and "超出目标" in task.error
     finally:
         await engine.shutdown()

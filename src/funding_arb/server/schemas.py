@@ -705,6 +705,7 @@ class ScanOpportunityResponse(MarginTierFields):
     # one-off round-trip cost, which is reported through breakeven_days.
     rank_state: Literal["open", "snipe", "busy", "unknown", "blocked"] | None = None
     room_usdt: str | None = None
+    loan_room_usdt: str | None = None  # what OKX still lends this account, whatever its pool holds
     daily_net_bps: str | None = None
     daily_funding_bps: str | None = None
     daily_borrow_bps: str | None = None

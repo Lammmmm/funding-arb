@@ -55,7 +55,7 @@ from funding_arb.core.exceptions import (
 from funding_arb.core.precision import base_qty_to_exchange_size, rebalance_market_batches
 from funding_arb.core.release_window import FAST_RETRY_MS, retry_delay_ms
 from funding_arb.core.snipe_batches import (
-    INITIAL_BATCH, MIN_LOCK_USDT, BatchLimits, LoanLimit, ladder,
+    INITIAL_BATCH, LEAST_LOAN_USDT, LOAN_USE, MIN_LOCK_USDT, BatchLimits, LoanLimit, ladder,
 )
 from funding_arb.core.types import FillEvent, OrderBookSnapshot, OrderRequest, OrderState, PendingMarketHedge, now_ms
 from funding_arb.execution.accumulator import ExposureAccumulator
@@ -119,9 +119,6 @@ LIMIT_BOOK_AGE_MS = 3000
 # No order goes out while the books are too thin. Longer gaps are logged once they end, and
 # this often while they last.
 DEPTH_LOG_SEC, DEPTH_LOG_EVERY_SEC = 3, 60
-# The target never exceeds what OKX lends this account of the coin. A little is left for the
-# price, and less than this much is not worth another catch: the limit counts as reached.
-LOAN_USE, LEAST_LOAN_USDT = D("0.99"), D("100")
 _UNSENT_LOCAL_ABORT_CODES = frozenset(
     {"LOCAL_DEPTH_WAIT", "LOCAL_BASIS_WAIT", "LOCAL_RECONCILIATION_WAIT", "LOCAL_SUBMISSION_ABORT",
      "LOCAL_FRAME_INVALIDATED", "LOCAL_FUNDING_WAIT", "LOCAL_EXCHANGE_WAIT"}
@@ -1371,6 +1368,7 @@ class MarketSnipeEngine:
             t._ensure_order_indexes()
             t.successes = len(t._successful_ids)
             await self._books(t)
+            self._take_caught_as_target(t)
             if t.progress_notional > t.request.target_notional_usdt + self._quote_rounding_tolerance(t):
                 raise ValueError("成交本金超出交易粒度允许的尾差，需核对")
             completed = await self._dust_remainder(t)
@@ -3038,7 +3036,9 @@ class MarketSnipeEngine:
         old = t.request.target_notional_usdt
         wanted, room = t.wanted_usdt or old, limit.free_usdt * LOAN_USE
         full = room < LEAST_LOAN_USDT
-        if t.spot_notional + room >= wanted:
+        # As the target counts it: limit orders at their lock price, whatever they sold for.
+        caught = t.progress_notional
+        if caught + room >= wanted:
             if t.wanted_usdt is None:
                 return False
             t.wanted_usdt, t.loan_note, t.loan_full = None, "", False
@@ -3048,7 +3048,7 @@ class MarketSnipeEngine:
         if full and t.spot_notional <= ZERO:
             raise LoanLimitReached(
                 f"{most}，已经借了 {limit.used:,.0f}，不能再抢。平掉一部分后可以继续")
-        new = t.spot_notional if full else (t.spot_notional + room).to_integral_value(ROUND_DOWN)
+        new = caught if full else (caught + room).to_integral_value(ROUND_DOWN)
         t.loan_full = full
         if new == old or not full and t.loan_note and abs(new - old) < old / 100:
             return False
@@ -3057,7 +3057,17 @@ class MarketSnipeEngine:
         self._aim(t, new)
         return True
 
+    def _take_caught_as_target(self, t):
+        """End a task whose target was cut to the loan limit at whatever the catch came to."""
+        caught = t.progress_notional
+        if t.wanted_usdt is not None and caught <= t.wanted_usdt and (
+                t.loan_full or caught > t.request.target_notional_usdt):
+            self._aim(t, caught)
+
     def _aim(self, t, target):
+        target = D(_fmt_plain_decimal(target))
+        if target == t.request.target_notional_usdt:
+            return
         logger.info("Market snipe {} target {} -> {}: {}", t.task_id,
                     t.request.target_notional_usdt, target, t.loan_note or "within the loan limit")
         t.request = t.request.model_copy(update={"target_notional_usdt": target})
@@ -3642,9 +3652,8 @@ class MarketSnipeEngine:
             await self._drain(t)
             # Native fills can replace an earlier average-price watermark while
             # draining. Recheck the real amount before choosing a final status.
-            if t.loan_full and t.request.target_notional_usdt == aim != t.spot_notional:
-                aim = t.spot_notional  # The loan limit is reached, whatever this came to.
-                self._aim(t, aim)
+            self._take_caught_as_target(t)
+            aim = t.request.target_notional_usdt
             if t.progress_notional > t.request.target_notional_usdt + self._quote_rounding_tolerance(t):
                 raise TargetExceeded("实际成交名义本金超出目标，停止新增订单并保留成交证据")
             if t.control == "stop":

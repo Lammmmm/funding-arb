@@ -202,6 +202,7 @@ async def test_return_decides_the_first_page_and_quota_only_sets_the_state(monke
         rows = await service.scan_opportunities(top=4, margin_context=context, borrow_filter="supported")
         by = {r.base_ccy: r for r in rows}
         assert (by["EMPTY"].rank_state, by["EMPTY"].room_usdt) == (state, room)
+        assert D(by["EMPTY"].loan_room_usdt) == D(by["CHEAP"].loan_room_usdt) == 5000 - D(used)
     assert by["EMPTY"].margin_note == "OKX 最多借给这个账户 5,000 EMPTY，已经借满"
     assert by["CHEAP"].rank_state == "open"
 

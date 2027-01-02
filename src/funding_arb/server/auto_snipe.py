@@ -24,6 +24,7 @@ from loguru import logger
 
 from funding_arb.core.enums import ArbDirection
 from funding_arb.core.release_window import HOUR_MS, WINDOW_END_MS, WINDOW_START_MS
+from funding_arb.core.snipe_batches import LOAN_USE
 from funding_arb.core.types import now_ms
 from funding_arb.execution.market_snipe import MAX_CONCURRENT_MARKET_TASKS, MarketSnipeCreate
 from funding_arb.risk.entry_grade import REFUSED_GRADES
@@ -353,6 +354,12 @@ class AutoSniper:
         target = (CAP_USDT - held).to_integral_value(ROUND_DOWN)
         if target < MIN_TARGET_USDT:
             raise _Skip(f"已有 {held:,.0f} U，单币上限 {CAP_USDT:,.0f} U")
+        # Of some coins OKX lends this account less than the cap. Then that is the target.
+        if row.loan_room_usdt is not None:
+            lent = Decimal(row.loan_room_usdt)
+            target = min(target, (lent * LOAN_USE).to_integral_value(ROUND_DOWN))
+            if target < MIN_TARGET_USDT or held + target < MIN_ENTRY_USDT:
+                raise _Skip(f"OKX 按这个账户的借币上限只再借约 {lent:,.0f} U，太少，不抢")
         # Without free quota the room is what margin and tiers carry. The task would only wait.
         room, least = Decimal(row.room_usdt or 0), min(MIN_ENTRY_USDT, target)
         if row.rank_state == "snipe" and room < least:

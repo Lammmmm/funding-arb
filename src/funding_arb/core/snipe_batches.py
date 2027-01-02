@@ -30,6 +30,11 @@ def ladder(total: Decimal, smallest: Decimal, cap: Decimal | None = None) -> lis
     return sizes
 
 
+# Of what OKX still lends the account of a coin, a little is left for a change of the price.
+# Less than the second number is not worth another catch: the limit counts as reached.
+LOAN_USE, LEAST_LOAN_USDT = Decimal("0.99"), Decimal("100")
+
+
 @dataclass(frozen=True, slots=True)
 class LoanLimit:
     """How many coins OKX lends this account at most, whatever its pool holds."""

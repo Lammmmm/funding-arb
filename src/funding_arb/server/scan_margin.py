@@ -408,12 +408,15 @@ class OkxScanMargin:
             if reverse and limit * item.premium.spot_price < MIN_READY_BORROW_USDT:
                 # Size the release that sniping waits for, as if the pool were not the limit.
                 # What OKX lends this account at most stays one.
-                lent = item.account_loan_quota, item.account_used_limit
-                free = None if None in lent else max(ZERO, lent[0] - lent[1])
-                if free is not None and free * item.premium.spot_price < MIN_READY_BORROW_USDT:
-                    return (replace(result, note=f"OKX 最多借给这个账户 {lent[0].normalize():,f} {base}，已经借满"),
+                lent = item.loan_room_usdt
+                if lent is not None and lent < MIN_READY_BORROW_USDT:
+                    most = f"{item.account_loan_quota.normalize():,f} {base}"
+                    return (replace(result, note=f"OKX 最多借给这个账户 {most}，已经借满"),
                             "blocked", ZERO, tier, candidate)
-                room = addition(tiers[-1].end if free is None else min(free, tiers[-1].end)).amount
+                coins = tiers[-1].end
+                if lent is not None:
+                    coins = min(coins, lent / item.premium.spot_price)
+                room = addition(coins).amount
                 if room:
                     return result, "snipe", room, tier, candidate
                 return (replace(result, note="保证金或档位不足，额度放出也开不了一笔"), "blocked", room,

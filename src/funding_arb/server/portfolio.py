@@ -1679,6 +1679,7 @@ class VenuePortfolioService:
                     margin_note=estimate.note if estimate else "",
                     rank_state=row.state if row else None,
                     room_usdt=quantize_str(row.room) if row else None,
+                    loan_room_usdt=quantize_str(item.loan_room_usdt),
                     daily_net_bps=quantize_str(expected.net_bps, 1) if expected else None,
                     daily_funding_bps=quantize_str(expected.funding_bps, 1) if expected else None,
                     daily_borrow_bps=quantize_str(expected.borrow_bps, 1) if expected else None,

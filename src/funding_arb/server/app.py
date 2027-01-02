@@ -58,9 +58,8 @@ from funding_arb.execution.rebalance import execute_rebalance_market
 from funding_arb.execution.hedge_metrics import HedgeLatencyTracker, SnipeLatencyTracker
 from funding_arb.execution.snipe_engine import BorrowSnipeEngine
 from funding_arb.execution.spot_borrow import SpotBorrowQueue
-from funding_arb.execution.market_snipe import (
-    LEAST_LOAN_USDT, MarketSnipeCreate, MarketSnipeEngine, MarketSnipeUpdate,
-)
+from funding_arb.core.snipe_batches import LEAST_LOAN_USDT, LOAN_USE
+from funding_arb.execution.market_snipe import MarketSnipeCreate, MarketSnipeEngine, MarketSnipeUpdate
 from funding_arb.gateways.base import BaseExchangeGateway
 from funding_arb.gateways.okx.gateway import OkxExchangeGateway
 from funding_arb.gateways.okx.rate_limiter import OkxRateLimiter
@@ -1385,7 +1384,7 @@ def create_app(
                         preview_fields["loan_limit_note"] = (
                             f"OKX 最多借给这个账户 {lent[0].normalize():,f} {ccy}，已借 {lent[1]:,.0f}，"
                             f"还能借约 {free:,.0f} U。"
-                            + ("启动时目标会自动改成能借到的数。" if free >= LEAST_LOAN_USDT
+                            + ("启动时目标会自动改成能借到的数。" if free * LOAN_USE >= LEAST_LOAN_USDT
                                else "不到 100 U 算借满，启动后不会下单。"))
             return TypeAdapter(dict).dump_python(
                 dict(ccy=ccy, ts_ms=ts, target_usdt=target_notional_usdt, **plan, **preview_fields),
