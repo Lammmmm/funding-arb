@@ -31,6 +31,20 @@ def ladder(total: Decimal, smallest: Decimal, cap: Decimal | None = None) -> lis
 
 
 @dataclass(frozen=True, slots=True)
+class LoanLimit:
+    """How many coins OKX lends this account at most, whatever its pool holds."""
+
+    quota: Decimal
+    used: Decimal
+    price: Decimal  # USDT per coin
+    sold: Decimal  # coins the task had sold by then
+
+    @property
+    def free_usdt(self) -> Decimal:
+        return max(ZERO, self.quota - self.used) * self.price
+
+
+@dataclass(frozen=True, slots=True)
 class BatchLimits:
     cap: Decimal | None = None
     step: Decimal = ZERO

@@ -675,6 +675,8 @@ async def scan_funding_opportunities(
         rate = borrow_rates.get(item.base_ccy)
         return replace(
             item, premium=stats,
+            account_loan_quota=rate.loan_quota if rate else None,
+            account_used_limit=rate.used_limit if rate else None,
             borrow_rate_confirmed=(item.score.recommended_direction == ArbDirection.POSITIVE
                                    or (rate is not None and rate.rate_confirmed)),
         )

@@ -442,3 +442,18 @@ UMA 原任务于北京时间 12 月 11 日 08:03:47，在末次刷新下单盘�
 - 杠杆的改动记在服务日志里：`OkxExchangeGateway` 每确认一次写一行 `OKX leverage set`，`apply_portfolio_leverage_plan` 动手前写一行 `Leverage plan for`，带每一步的保证金估计。两个任务同时想调同一条腿时，只有真正改动的那次有 `OKX leverage set`。
 - 自动循环抢币：额度要抢的币（`snipe`）放不下 1,000 U（或剩余目标）时不开任务。额度现成的币照开，因为页面上的可加金额可能只是受当前额度限制，由任务自己判断。
 - 测试在 `tests/test_market_snipe_margin_room.py`，用真实的风控检查和模拟账户。
+
+## 2027-01-02：目标不超过账户的借币上限
+
+OKX 对每个币有一个账户借币上限（`loanQuota`，按币数算，随 VIP 等级变），和借币池里有没有货无关。AVNT 的上限是 25,920 个，约 1,400 U，目标却是 5,000 U：抢满上限后任务按 `tier_cap` 异常暂停，剩下的 3,616 U 一直算在计划额度里。
+
+- 每次账户采样时，`_store_sample` 把 `loanQuota`、`usedLmt`、价格和当时已卖出的币数记到任务的 `loan_limit`。手里有挂单时不记，因为挂单已经占了一部分上限。
+- `_fit_target` 在每次预检（`prepare`）之后、下单之前运行。能抢到的 = 已抢到的 + 剩余上限的 99%（`LOAN_USE`，给价格变动留一点）。比想要的少，就把 `target_notional_usdt` 改成这个数；原来的目标存在 `wanted_usdt`，说明存在 `loan_note`。
+- 剩余上限不到 100 U（`LEAST_LOAN_USDT`）就算借满：目标改成已抢到的金额，任务正常完成。一点都没抢到时抛出 `LoanLimitReached`，状态是暂停，要用户处理。
+- 采样之后又有成交、有在途订单或对冲时不改目标，等下一次采样。变化不到 1% 也不改。
+- 上限变大或别处还了币，目标会调回去，最多到 `wanted_usdt`。用户改目标后，按新目标重新判断。
+- 只看 `loanQuota − usedLmt`。`surplusLmt` 还可能受平台剩余额度影响，那是暂时的，仍由准入检查处理。
+- `_fit_leverage` 的金额也限制在剩余上限的 99% 以内。
+- 筛选页：额度要抢的币，可加金额按剩余上限算。剩余不到 100 U 的是 `blocked`，自动循环不会开任务。
+- 新字段 `wanted_usdt`、`loan_note` 在任务的保存内容里，不在 `request` 里，旧版本会忽略，可以直接回退。
+- 测试在 `tests/test_market_snipe_loan_limit.py`，用真实的风控检查和模拟账户。

@@ -433,7 +433,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
     coins_by_sym: dict[str, Coin] = {}
     funding_deadlines: dict[str, int] = {}
     cap = borrow = depth = ZERO
-    target_surplus_usd = None
+    target_surplus_usd = loan_quota = loan_used = None
     order_size_cap = None
     spot_max_size_usd = None
     swap_max_size_usd = None
@@ -441,7 +441,7 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
     neg = (direction == ArbDirection.NEGATIVE) != closing
 
     async def read_coin(base):
-        nonlocal cap, borrow, depth, target_surplus_usd
+        nonlocal cap, borrow, depth, target_surplus_usd, loan_quota, loan_used
         nonlocal order_size_cap, spot_max_size_usd, swap_max_size_usd, step_usd, minimum_usd
         pair = f"{base}-USDT"
         swap = pair + "-SWAP"
@@ -564,9 +564,9 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
                     # pre-query. Still enforce the published account loan limit.
                     if rate.get("loanQuota") in (None, "") or rate.get("usedLmt") in (None, ""):
                         raise ValueError(f"{base}: 缺少账户借币限额，禁止抢币")
+                    loan_quota, loan_used = number(rate, "loanQuota"), number(rate, "usedLmt")
                     target_surplus_usd = min(
-                        number(rate, "surplusLmt"),
-                        max(ZERO, number(rate, "loanQuota") - number(rate, "usedLmt")),
+                        number(rate, "surplusLmt"), max(ZERO, loan_quota - loan_used),
                     ) * px
         swap_tiers = ladder(pt, meta)
         inst_perp_max_lever = swap_tiers[0].max_leverage
@@ -798,6 +798,8 @@ async def read_frame(gw, symbol, direction, slippage_bps, *, closing=False, mark
         swap_max_size_usd,
         pending_order_symbols,
         funding_valid_until_ms=funding_until,
+        loan_quota=loan_quota,
+        loan_used=loan_used,
     )
     if owned_pending and not issues and not closing and not market_snipe:
         frame = await _reuse_maker_reservation(

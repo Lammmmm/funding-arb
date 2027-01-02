@@ -266,6 +266,8 @@ def test_message_after_a_restart_has_no_rates_yet():
     _, text = build_snipe_message(task, Totals.of(task))
     assert "按当前费率" not in text
     assert "开仓差价 -5.00U（永续比现货高 1.00%" in text and text.endswith("已抢满")
+    task.loan_note = "OKX 最多借给这个账户 25,920 MOVE"
+    assert build_snipe_message(task, Totals.of(task))[1].endswith("已到 OKX 的借币上限")
 
 
 @pytest.mark.parametrize("live", [True, False])

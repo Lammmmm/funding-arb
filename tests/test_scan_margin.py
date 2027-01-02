@@ -194,6 +194,17 @@ async def test_return_decides_the_first_page_and_quota_only_sets_the_state(monke
     assert {r.rank_state for r in rows} == {"blocked"}
     gateway.get_account_config.return_value.is_restricted = False
 
+    # What OKX lends this account at most limits the release that sniping waits for.
+    for used, state, room in (("4000", "snipe", "1000.00"), ("4950", "blocked", "0.00")):
+        gateway.get_all_borrow_rates.return_value = {
+            s: BorrowRateSnapshot(VenueId.OKX, s, D("0.000001"), D(50000), loan_quota=D(5000),
+                                  used_limit=D(used)) for s in symbols}
+        rows = await service.scan_opportunities(top=4, margin_context=context, borrow_filter="supported")
+        by = {r.base_ccy: r for r in rows}
+        assert (by["EMPTY"].rank_state, by["EMPTY"].room_usdt) == (state, room)
+    assert by["EMPTY"].margin_note == "OKX 最多借给这个账户 5,000 EMPTY，已经借满"
+    assert by["CHEAP"].rank_state == "open"
+
     # A missing borrow rate must not look like free debt.
     gateway.get_all_borrow_rates.return_value = {
         s: BorrowRateSnapshot(VenueId.OKX, s, D("0.000001"), D(50000)) for s in symbols if s != "EXPENSIVE"}

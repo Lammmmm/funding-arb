@@ -233,6 +233,9 @@ class Frame:
     renewal_imr_credit_usd: Decimal = ZERO
     # Market entry cache metadata, independent of the financial projection.
     funding_valid_until_ms: int | None = field(default=None, compare=False)
+    # How many coins OKX lends this account at most, by its VIP level, and how many it has lent.
+    loan_quota: Decimal | None = None
+    loan_used: Decimal | None = None
 
 
 def with_inflight_reservations(

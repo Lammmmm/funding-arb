@@ -31,7 +31,7 @@ from funding_arb.core.exceptions import (
 )
 from funding_arb.core.precision import base_qty_to_exchange_size, truncate_to_step
 from funding_arb.core.release_window import sample_before_peak
-from funding_arb.core.snipe_batches import BatchLimits
+from funding_arb.core.snipe_batches import BatchLimits, LoanLimit
 from funding_arb.core.types import now_ms
 from funding_arb.gateways.okx.http_client import request_timings
 from funding_arb.gateways.okx.interest import cross_interest_since
@@ -533,9 +533,12 @@ class MarketSnipeRisk:
         amount_usdt = max(ZERO, t.request.target_notional_usdt - t.spot_notional)
         c = next(c for c in frame.coins if c.symbol == t.ccy)
         ref_px = max(c.px, (spot_price * usd) if spot_price and spot_price > ZERO else ZERO)
-        # Nothing beyond the last published tier can be caught, so fit what the tiers still hold.
-        in_tiers = min(c.perp_tiers[-1].end - abs(c.perp), c.margin_tiers[-1].end - c.debt)
-        amount_usdt = min(amount_usdt, in_tiers * c.px / usd * CAPACITY_USE)
+        # Nothing beyond the last published tier or the loan limit of the account can be
+        # caught, so fit what they still hold.
+        most = min(c.perp_tiers[-1].end - abs(c.perp), c.margin_tiers[-1].end - c.debt)
+        if frame.loan_quota is not None:
+            most = min(most, frame.loan_quota - frame.loan_used)
+        amount_usdt = min(amount_usdt, most * c.px / usd * CAPACITY_USE)
         if amount_usdt <= ZERO or ref_px <= ZERO:
             return frame
 
@@ -930,6 +933,10 @@ class MarketSnipeRisk:
         self._invalidated.discard(t.task_id)
         self._frames[t.task_id] = entry
         self._sampled_fills[t.task_id] = _filled(t)
+        f, usd = entry[:2]
+        if f.loan_quota is not None and not _resting(t):  # Resting orders hold a part of it.
+            price = next(c.px for c in f.coins if c.symbol == t.ccy) / usd
+            t.loan_limit = LoanLimit(f.loan_quota, f.loan_used, price, _filled(t)[0])
         t.rates.update(
             funding_rate_pct=str(funding.funding_rate * 100),
             funding_interval_hours=str(funding.interval_hours),

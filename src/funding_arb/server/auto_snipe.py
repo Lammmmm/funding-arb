@@ -356,7 +356,7 @@ class AutoSniper:
         # Without free quota the room is what margin and tiers carry. The task would only wait.
         room, least = Decimal(row.room_usdt or 0), min(MIN_ENTRY_USDT, target)
         if row.rank_state == "snipe" and room < least:
-            raise _Skip(f"按档位和 MM 500% 底线只放得下约 {room:,.0f} U，不到 {least:,.0f} U 不抢")
+            raise _Skip(f"按借币上限、档位和 MM 500% 底线只放得下约 {room:,.0f} U，不到 {least:,.0f} U 不抢")
         limit = config.max_active_open_tasks or MAX_CONCURRENT_MARKET_TASKS
         if sum(_runs(t) for t in tasks) >= limit:
             raise _Skip(f"同时最多 {limit} 个任务，已经满了")

@@ -173,8 +173,8 @@ async def test_what_is_held_counts_towards_the_cap(rig):
 
 
 @pytest.mark.parametrize("held, room, state, why", [
-    (0, "900", "snipe", "按档位和 MM 500% 底线只放得下约 900 U，不到 1,000 U 不抢"),
-    (4400, "500", "snipe", "按档位和 MM 500% 底线只放得下约 500 U，不到 600 U 不抢"),
+    (0, "900", "snipe", "按借币上限、档位和 MM 500% 底线只放得下约 900 U，不到 1,000 U 不抢"),
+    (4400, "500", "snipe", "按借币上限、档位和 MM 500% 底线只放得下约 500 U，不到 600 U 不抢"),
     (0, "1100", "snipe", None),  # the engine cuts the orders to what fits
     (4400, "700", "snipe", None),
     (0, "300", "open", None),  # here the room can be the quota that is free right now

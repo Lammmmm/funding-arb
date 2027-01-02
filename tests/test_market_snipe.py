@@ -1253,7 +1253,7 @@ async def test_collected_frame_cache_never_extends_v2_twenty_second_freshness(
     stamp = now_ms()
     old = SimpleNamespace(ts_ms=stamp - 12000, balance_ts=stamp - 12000)
     risk._frames[t.task_id] = (old, D(1), D(0), stamp)
-    read = AsyncMock(return_value=(SimpleNamespace(ts_ms=stamp, balance_ts=stamp), D(1)))
+    read = AsyncMock(return_value=(SimpleNamespace(ts_ms=stamp, balance_ts=stamp, loan_quota=None), D(1)))
     monkeypatch.setattr("funding_arb.risk.market_snipe.read_frame", read)
     gw.get_funding_snapshot = AsyncMock(
         return_value=SimpleNamespace(funding_rate=D("-.001"), interval_hours=D(2))

@@ -467,6 +467,16 @@ def test_market_snipe_plan_endpoint_includes_dual_taker_preview(tmp_path):
         assert body["est_open_fee_usdt"] == "1.50"
         assert D(body["est_net_open_start_usdt"]) > D("0")
         assert body["est_open_breakeven_hours"] == "0.00"
+        assert "loan_limit_note" not in body
+
+        # Once the account is known, the preview says what OKX lends it of this coin.
+        rt.portfolio._cached_borrow_map = {"SOL": BorrowRateSnapshot(
+            VenueId.OKX, "SOL", D("0.0001"), D("10"), loan_quota=D("25"), used_limit=D("17"))}
+        params = {"ccy": "SOL", "target_notional_usdt": "1000"}
+        body = client.get("/api/v2/market-snipe/plan", params=params).json()
+        assert "最多借给这个账户 25 SOL，已借 17，还能借约 800 U" in body["loan_limit_note"]
+        params["target_notional_usdt"] = "800"
+        assert "loan_limit_note" not in client.get("/api/v2/market-snipe/plan", params=params).json()
 
 
 @pytest.mark.asyncio

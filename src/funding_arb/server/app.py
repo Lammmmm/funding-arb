@@ -1376,6 +1376,13 @@ def create_app(
                             net_apr_pct=net_apr_pct,
                         )
                     )
+                lent = borrow_snap and (borrow_snap.loan_quota, borrow_snap.used_limit)
+                if lent and None not in lent and spot_book is not None and spot_book.best_bid:
+                    free = max(Decimal(0), lent[0] - lent[1]) * spot_book.best_bid.price
+                    if free < target_notional_usdt:
+                        preview_fields["loan_limit_note"] = (
+                            f"OKX 最多借给这个账户 {lent[0].normalize():,f} {ccy}，已借 {lent[1]:,.0f}，"
+                            f"还能借约 {free:,.0f} U。启动时目标会自动改成能借到的数。")
             return TypeAdapter(dict).dump_python(
                 dict(ccy=ccy, ts_ms=ts, target_usdt=target_notional_usdt, **plan, **preview_fields),
                 mode="json",

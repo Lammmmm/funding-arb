@@ -54,7 +54,9 @@ from funding_arb.core.exceptions import (
 )
 from funding_arb.core.precision import base_qty_to_exchange_size, rebalance_market_batches
 from funding_arb.core.release_window import FAST_RETRY_MS, retry_delay_ms
-from funding_arb.core.snipe_batches import INITIAL_BATCH, MIN_LOCK_USDT, BatchLimits, ladder
+from funding_arb.core.snipe_batches import (
+    INITIAL_BATCH, MIN_LOCK_USDT, BatchLimits, LoanLimit, ladder,
+)
 from funding_arb.core.types import FillEvent, OrderBookSnapshot, OrderRequest, OrderState, PendingMarketHedge, now_ms
 from funding_arb.execution.accumulator import ExposureAccumulator
 from funding_arb.execution.limit_chase import LimitChaser, chase_tag
@@ -117,6 +119,9 @@ LIMIT_BOOK_AGE_MS = 3000
 # No order goes out while the books are too thin. Longer gaps are logged once they end, and
 # this often while they last.
 DEPTH_LOG_SEC, DEPTH_LOG_EVERY_SEC = 3, 60
+# The target never exceeds what OKX lends this account of the coin. A little is left for the
+# price, and less than this much is not worth another catch: the limit counts as reached.
+LOAN_USE, LEAST_LOAN_USDT = D("0.99"), D("100")
 _UNSENT_LOCAL_ABORT_CODES = frozenset(
     {"LOCAL_DEPTH_WAIT", "LOCAL_BASIS_WAIT", "LOCAL_RECONCILIATION_WAIT", "LOCAL_SUBMISSION_ABORT",
      "LOCAL_FRAME_INVALIDATED", "LOCAL_FUNDING_WAIT", "LOCAL_EXCHANGE_WAIT"}
@@ -152,6 +157,10 @@ class TargetExceeded(NeedsOwner, RuntimeError):
 
 class UnsupportedAccount(NeedsOwner, ValueError):
     pass
+
+
+class LoanLimitReached(NeedsOwner, ValueError):
+    """OKX lends this account no more of the coin, before the task has caught anything."""
 
 
 # For new tasks. Of the catches graded A or better up to 2027-01-01, what was sent at a gap of
@@ -460,6 +469,11 @@ class MarketTask:
         self.resting_added = asyncio.Event()
         self.chase_wake = asyncio.Event()
         self.refit_leverage = False  # The target was raised after the leverage was matched.
+        # OKX lends less than the owner wants: what they asked for, and the note on the page.
+        self.loan_limit: LoanLimit | None = None  # From the last account sample.
+        self.wanted_usdt: Decimal | None = None
+        self.loan_note = ""
+        self.loan_full = False
         self.cancel_lock = asyncio.Lock()
         # A lower price is tried from `chase_tried` on. After sales at the present price, that
         # is above `chase_sold`, buyers get until `chase_hold` before the next one.
@@ -683,6 +697,8 @@ class MarketTask:
             completed_with_dust=self.completed_with_dust,
             completion_note=self.completion_note,
             limit_note=self.limit_note,
+            wanted_usdt=str(self.wanted_usdt) if self.wanted_usdt is not None else None,
+            loan_note=self.loan_note,
             depth_wait_count=self.depth_wait_count,
             last_depth_wait_ts_ms=self.last_depth_wait_ts_ms,
             basis_wait_count=self.basis_wait_count,
@@ -725,6 +741,7 @@ class MarketTask:
             resting_price=str(self.resting_price) if resting else None,
             resting_usdt=str(self.resting_value.quantize(D("0.01"))),
             limit_note=self.limit_note,
+            loan_note=self.loan_note,
             next_retry_ts_ms=self.next_retry_ts_ms,
             timings=self.timings.copy(),
             wire_attempts_last_minute=sum(ns >= time.monotonic_ns() - 60_000_000_000
@@ -920,6 +937,8 @@ class MarketSnipeEngine:
             task.completed_with_dust = bool(row.get("completed_with_dust", False))
             task.completion_note = row.get("completion_note", "")
             task.limit_note = row.get("limit_note", "")
+            task.wanted_usdt = D(row["wanted_usdt"]) if row.get("wanted_usdt") else None
+            task.loan_note = row.get("loan_note", "")
             task.depth_wait_count = row.get("depth_wait_count", 0)
             task.last_depth_wait_ts_ms = row.get("last_depth_wait_ts_ms")
             task.basis_wait_count = row.get("basis_wait_count", 0)
@@ -1188,16 +1207,20 @@ class MarketSnipeEngine:
     async def _apply_parameters(self, t, update):
         # Set before the first await: an order is either counted above, or approved for
         # the new parameters, see `_admit_batch`.
-        old = t.request
+        old, limited = t.request, (t.wanted_usdt, t.loan_note)
         t.request = new = MarketSnipeRequest.model_validate({
             **old.model_dump(), **update.model_dump(exclude_unset=True),
         })
+        if new.target_notional_usdt != old.target_notional_usdt:
+            # Checked against the loan limit anew, see `_fit_target`.
+            t.wanted_usdt, t.loan_note, t.loan_full = None, "", False
         try:
             await self.store.set_request(t.task_id, new.model_dump(mode="json"))
         except Exception:
             # Orders sent meanwhile must still fit into the target.
             t.request = old.model_copy(update={
                 "target_notional_usdt": max(old.target_notional_usdt, t.committed_notional)})
+            t.wanted_usdt, t.loan_note = limited
             raise
         # The queue may still hold a snapshot taken before the change.
         self._queue("tasks", t, t.payload())
@@ -3000,6 +3023,47 @@ class MarketSnipeEngine:
         """The part of the target that is neither filled nor held by a limit order."""
         return max(ZERO, t.request.target_notional_usdt - t.progress_notional)
 
+    def _fit_target(self, t) -> bool:
+        """Aim no higher than what OKX lends this account of the coin. True if the target changed.
+
+        The limit is a number of coins and depends on the VIP level. What lies beyond it can
+        never be caught, would count as planned for the leverage of every coin, and would end
+        the task with an error once all the rest is held. The target follows the price, up to
+        what the owner asked for.
+        """
+        limit = t.loan_limit
+        if (limit is None or t.pending or t.acc.in_flight_hedge_qty_base
+                or limit.sold != t.acc.gross_maker_filled_base):
+            return False
+        old = t.request.target_notional_usdt
+        wanted, room = t.wanted_usdt or old, limit.free_usdt * LOAN_USE
+        full = room < LEAST_LOAN_USDT
+        if t.spot_notional + room >= wanted:
+            if t.wanted_usdt is None:
+                return False
+            t.wanted_usdt, t.loan_note, t.loan_full = None, "", False
+            self._aim(t, wanted)
+            return True
+        most = f"OKX 最多借给这个账户 {limit.quota.normalize():,f} {t.ccy}"
+        if full and t.spot_notional <= ZERO:
+            raise LoanLimitReached(
+                f"{most}，已经借了 {limit.used:,.0f}，不能再抢。平掉一部分后可以继续")
+        new = t.spot_notional if full else (t.spot_notional + room).to_integral_value(ROUND_DOWN)
+        t.loan_full = full
+        if new == old or not full and t.loan_note and abs(new - old) < old / 100:
+            return False
+        t.wanted_usdt = wanted
+        t.loan_note = f"{most}，目标从 {wanted:,.0f} U 改为 {new:,.0f} U" + ("，已借满" if full else "")
+        self._aim(t, new)
+        return True
+
+    def _aim(self, t, target):
+        logger.info("Market snipe {} target {} -> {}: {}", t.task_id,
+                    t.request.target_notional_usdt, target, t.loan_note or "within the loan limit")
+        t.request = t.request.model_copy(update={"target_notional_usdt": target})
+        self._queue("tasks", t, t.payload())
+        self._notify(t)
+
     def _next_budget(self, t):
         remaining = self._unlocked(t)
         if t.limit_mode:  # Split into orders later.
@@ -3090,6 +3154,8 @@ class MarketSnipeEngine:
                 raise AccountSamplePending("V2 账户资料采集超时，本批尚未发送") from exc
             raise ValueError("V2 账户资料采集超时，本批尚未发送") from exc
         self._require_entry_enabled(t)
+        if self._fit_target(t):
+            return None
         # Startup, resume and periodic sampling can populate or replace the
         # frame *after* the producer chose a budget. Re-enter sizing before
         # depth, admission or intent creation, keeping the retry deadline.
@@ -3358,6 +3424,7 @@ class MarketSnipeEngine:
             t.limit_run = t.first_order = t.opening_job = None
             t.misses, t.gliding = 0, True
             t.hedge_late, t.hedge_tries = "", 0
+            t.loan_limit, t.loan_full = None, False
             if t.request.limit_follow:
                 t.next_batch = INITIAL_BATCH
             acquire = getattr(self.risk, "acquire_task", None)
@@ -3436,6 +3503,8 @@ class MarketSnipeEngine:
                             # Others judge their room by what this task no longer needs.
                             await self._judge_anew(t)
                             await self._wait_basis(t, exc)
+                            continue
+                        if self._fit_target(t):  # Refused under a sample from after the last fit.
                             continue
                         raise
                     # No room for more, or too small a rest. That is no reason to
@@ -3573,6 +3642,9 @@ class MarketSnipeEngine:
             await self._drain(t)
             # Native fills can replace an earlier average-price watermark while
             # draining. Recheck the real amount before choosing a final status.
+            if t.loan_full and t.request.target_notional_usdt == aim != t.spot_notional:
+                aim = t.spot_notional  # The loan limit is reached, whatever this came to.
+                self._aim(t, aim)
             if t.progress_notional > t.request.target_notional_usdt + self._quote_rounding_tolerance(t):
                 raise TargetExceeded("实际成交名义本金超出目标，停止新增订单并保留成交证据")
             if t.control == "stop":

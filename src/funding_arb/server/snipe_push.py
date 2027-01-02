@@ -63,7 +63,7 @@ def _price(value: Decimal) -> str:
 
 def _progress(task: Any) -> str:
     if task.status == "completed":
-        return "已抢满"
+        return "已到 OKX 的借币上限" if getattr(task, "loan_note", "") else "已抢满"
     if task.control == "run" or task.keep_running:
         return "继续抢"
     return "已停止" if task.control == "stop" else "⚠️ 已暂停，原因见面板"

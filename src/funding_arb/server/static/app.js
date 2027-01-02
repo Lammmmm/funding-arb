@@ -7006,6 +7006,7 @@
             ${metric("已配对仓位预计日净收益 (USDT)", rates.estimated_daily_net_usdt)}
           </div>
           ${t.completed_with_dust ? `<p class="text-muted">${value(t.completion_note)}</p>` : ""}
+          ${t.loan_note ? `<p class="text-muted">${value(t.loan_note)}</p>` : ""}
           ${t.limit_note ? `<p class="text-muted">${value(t.limit_note)}</p>` : ""}
           <p class="market-snipe-reason" role="status">${value(reason || (t.status === "preparing" ? `${t.preparation_stage || "正在准备账户与风控"}；本阶段耗时 ${t.stage_elapsed_ms ?? 0} ms，尚未下单` : "正常；仅双腿真实成交计入已完成金额"))}</p>
         </article>`;
@@ -7121,6 +7122,12 @@
       warning.className = "snipe-plan-warning";
       warning.textContent = `约 ${display(plan.residual_usdt)} U 低于双腿最小可执行量，未计入预计批次。`;
       out.append(warning);
+    }
+    if (plan.loan_limit_note) {
+      const limit = document.createElement("div");
+      limit.className = "snipe-plan-warning";
+      limit.textContent = plan.loan_limit_note;
+      out.append(limit);
     }
   }
 
