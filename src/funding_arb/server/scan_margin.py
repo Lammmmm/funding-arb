@@ -18,6 +18,7 @@ from funding_arb.core.exceptions import RateLimitError
 from funding_arb.core.precision import exchange_size_to_base_qty, paired_order_increment
 from funding_arb.core.types import now_ms
 from funding_arb.gateways.okx.mapper import parse_okx_instrument_meta
+from funding_arb.risk.entry_grade import REFUSED_GRADES
 from funding_arb.risk.okx_v2 import ladder
 from funding_arb.risk.scan_margin import ScanEstimate, estimate_addition
 from funding_arb.risk.tier_plan import (
@@ -29,7 +30,7 @@ from funding_arb.strategy.funding_analysis import DEFAULT_OKX_FEE_RATES
 from funding_arb.strategy.scan_ranking import (
     ExpectedReturn, TradeOutlook, expected_return, trade_outlook,
 )
-from funding_arb.strategy.scan_rating import ScanRating, rate_entry, settled_funding
+from funding_arb.strategy.scan_rating import GRADES, ScanRating, rate_entry, settled_funding
 from funding_arb.strategy.scanner import MarketOpportunity
 
 D = Decimal
@@ -38,6 +39,8 @@ CASH = (Tier(ZERO, ZERO, ZERO, D(1)),)
 MIN_READY_BORROW_USDT = D(100)
 # Interest a planned loan must absorb without moving up a tier.
 INTEREST_BUFFER_DAYS = 7
+# Best first. The page keeps these on top, whatever they net per day.
+PINNED_GRADES = tuple(name for name, *_ in GRADES if name not in REFUSED_GRADES)
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +70,10 @@ class ScanRow:
     catch: ScanRating | None = None  # the same for the sniper, which has to wait for quota
 
     @property
+    def pinned(self):
+        return self.rating is not None and self.rating.grade in PINNED_GRADES
+
+    @property
     def sort_key(self):
         group = (3 if self.expected is None else 2 if self.state == "blocked"
                  else 1 if self.expected.rate_note == "default" else 0)
@@ -74,6 +81,12 @@ class ScanRow:
         margin = sum(rates, ZERO) if None not in rates else D("Infinity")
         return (group, -(self.expected.net_bps if self.expected else ZERO), self.state != "open",
                 margin, -self.item.score.net_apr_pct, self.item.symbol)
+
+
+def pin_top_grades(rows):
+    """Put grade A or better first, the best grade on top. Within a grade nothing moves."""
+    return sorted(rows, key=lambda row: PINNED_GRADES.index(row.rating.grade) if row.pinned
+                  else len(PINNED_GRADES))
 
 
 def _expected(item, rates, spot=None, swap=None, settled=None):

@@ -236,8 +236,11 @@ async def test_return_decides_the_first_page_and_quota_only_sets_the_state(monke
     assert {r.base_ccy: r.rating for r in rows}["EMPTY"] == "A"  # a failed read is tried again
 
 
-def market(rates, volume, *, since_newest_ms=0):
-    """A gateway quoting each coin's latest rate and three equal 8-hour settlements."""
+def market(rates, volume, *, since_newest_ms=0, perp=None):
+    """A gateway quoting each coin's latest rate and three equal 8-hour settlements.
+
+    ``perp`` holds perpetual prices other than 1. Spot always costs 1.
+    """
     names = list(rates)
     gw = SimpleNamespace()
     gw.list_usdt_swap_markets = AsyncMock(return_value=[dict(instId=s+"-USDT-SWAP", ctValCcy=s) for s in names])
@@ -245,7 +248,8 @@ def market(rates, volume, *, since_newest_ms=0):
 
     async def tickers(kind):
         end = "-USDT" if kind == InstrumentType.SPOT else "-USDT-SWAP"
-        return {s+end: SimpleNamespace(volume_24h_usdt=D(volume[s]), ref_price=D(1)) for s in names}
+        prices = {} if kind == InstrumentType.SPOT else perp or {}
+        return {s+end: SimpleNamespace(volume_24h_usdt=D(volume[s]), ref_price=D(prices.get(s, 1))) for s in names}
 
     async def history(symbol, *, since_ts_ms, limit_per_page, max_pages):
         rate, newest = D(rates[symbol.split("-")[0]]), now_ms() - since_newest_ms
@@ -296,6 +300,22 @@ async def test_held_coins_survive_the_volume_floor_and_the_row_limit():
     gw.get_all_swap_positions.side_effect = RuntimeError("down")
     assert (await scan(top=1))[0] == order
     assert (await scan(top=1, direction="positive"))[0] == []
+
+
+@pytest.mark.asyncio
+async def test_coins_graded_above_b_go_first_on_the_page_and_ignore_the_row_limit():
+    rates = {"FAST": "-.0007", "MID": "-.0005", "WIDE": "-.0001", "WIDER": "-.0001", "SLOW": "-.0002"}
+    _, scan = market(rates, dict.fromkeys(rates, 5000000), perp={"WIDE": ".993", "WIDER": ".985"})
+    order, by = await scan(pin_grades=True)
+    assert {s: r.rating for s, r in by.items()} == {"WIDER": "S", "WIDE": "A", "FAST": "B", "MID": "C", "SLOW": "C"}
+    assert order == [(1, "WIDER"), (2, "WIDE"), (3, "FAST"), (4, "MID"), (5, "SLOW")]
+    assert [s for s, r in by.items() if r.pinned] == ["WIDER", "WIDE"]
+    assert (await scan(top=1, pin_grades=True))[0] == [(1, "WIDER"), (2, "WIDE")]
+    # The sniper does not ask for it: the order in which it starts tasks stays by daily return.
+    order, by = await scan()
+    assert order == [(1, "FAST"), (2, "MID"), (3, "SLOW"), (4, "WIDE"), (5, "WIDER")]
+    assert not any(r.pinned for r in by.values())
+    assert (await scan(top=1))[0] == [(1, "FAST")]
 
 
 @pytest.mark.asyncio

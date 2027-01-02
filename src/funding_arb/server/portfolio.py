@@ -78,7 +78,7 @@ from funding_arb.server.account_overview import (
 )
 from funding_arb.server.reverse_capacity import OkxReverseCapacity
 from funding_arb.server.position_margin import tier_fields
-from funding_arb.server.scan_margin import OkxScanMargin, PlanLimits
+from funding_arb.server.scan_margin import OkxScanMargin, PlanLimits, pin_top_grades
 from funding_arb.server.schemas import (
     AccountCapitalMonitorResponse,
     AccountHealthResponse,
@@ -1595,7 +1595,12 @@ class VenuePortfolioService:
         borrow_filter: str = "all",
         margin_context=None,
         plan_limits: PlanLimits = PlanLimits(),
+        pin_grades: bool = False,
     ) -> list[ScanOpportunityResponse]:
+        """``pin_grades`` lists every coin of grade A or better first, past ``top`` as well.
+
+        Off by default: the automatic sniper starts its tasks in the order of these rows.
+        """
         gw = await self._get_market_gateway()
         want_borrow_check = bool(
             only_borrowable
@@ -1634,11 +1639,15 @@ class VenuePortfolioService:
         results: list[ScanOpportunityResponse] = []
         if rank_margin:
             ranked = await self._scan_margin.rank(items, gw, auth_gw, margin_context, plan_limits)
+            if pin_grades:
+                ranked = pin_top_grades(ranked)
         else:
             ranked = [None] * len(items)
         for idx, (row, item) in enumerate(zip(ranked, items), start=1):
             # A plan is only readable with every coin it adds to on the page.
-            if idx > top and (row is None or (row.item.symbol not in held and not row.addition)):
+            pinned = pin_grades and row is not None and row.pinned
+            if idx > top and not pinned and (
+                    row is None or (row.item.symbol not in held and not row.addition)):
                 continue
             estimate = expected = step = outlook = rating = catch = None
             tiers = {}
@@ -1690,6 +1699,7 @@ class VenuePortfolioService:
                     rating_profit_bps=quantize_str(rating.profit_bps, 1) if rating else None,
                     rating_notes=list(rating.notes) if rating else [],
                     catch_rating=catch.grade if catch else None,
+                    pinned=pinned,
                     **tiers,
                     perp_symbol=item.symbol,
                     spot_symbol=format_spot_symbol(self.venue, item.base_ccy),

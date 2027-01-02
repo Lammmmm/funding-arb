@@ -2099,6 +2099,7 @@ a:focus-visible, button:focus-visible, summary:focus-visible, [tabindex="-1"]:fo
 #scan-table .btn-xs { padding: 0 5px; min-height: 16px; line-height: 16px; font-size: 11px; }
 #scan-table .btn-open-detail { padding: 3px 7px; }
 #scan-table .empty-cell { height: auto; white-space: normal; }
+#scan-table .scan-pinned td { background: rgba(56, 189, 248, 0.07); }
 .grade {
   display: inline-block;
   min-width: 32px;

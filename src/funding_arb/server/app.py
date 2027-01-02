@@ -2052,6 +2052,7 @@ def create_app(
         try:
             return await rt.portfolio.scan_opportunities(
                 margin_context=scan_context if margin_rank and rt.venue == VenueId.OKX else None,
+                pin_grades=True,
                 plan_limits=PlanLimits(plan_mm_pct / 100, plan_coin_cap or None),
                 top=top,
                 min_volume=min_vol_dec,

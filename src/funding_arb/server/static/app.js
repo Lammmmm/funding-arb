@@ -78,7 +78,7 @@
   };
 
   const SCAN_YIELD_HEADING_OKX = "每 1 万 U 每天净赚 ↓ / 净 APR";
-  const SCAN_METHOD_OKX = "按当前费率每天净赚降序：资金费取最近一期与过去 24 小时实际中较低的一个，减去借币利息。费率通常几天内回落，历史上当时就借得到的币，做一笔平均只赚到约 1.3 天的当前费率。手续费只付一次，不计入排名，见「回本」天数。「评级」看的是扣完手续费后历史上同类开仓能不能赚，所以可能和排名不一致。默认费率的正套排在最后，已持仓的币始终显示。";
+  const SCAN_METHOD_OKX = "评级 A 及以上的币固定排在最前，有多少显示多少，级别高的在上。其余按当前费率每天净赚降序：资金费取最近一期与过去 24 小时实际中较低的一个，减去借币利息。费率通常几天内回落，历史上当时就借得到的币，做一笔平均只赚到约 1.3 天的当前费率。手续费只付一次，不计入排名，见「回本」天数。「评级」看的是扣完手续费后历史上同类开仓能不能赚，所以可能和每天净赚不一致。默认费率的正套排在最后，已持仓的币始终显示。";
   const CAPITAL_STORAGE_KEY = "funding_arb_capital_params_v1";
   const CAPITAL_PRESETS = {
     conservative: {
@@ -4263,7 +4263,7 @@
         const netCls = Number(r.net_apr_pct) >= 0 ? "text-pos" : "text-neg";
         const volM = (Number(r.volume_24h_usdt) / 1e6).toFixed(2);
         return `
-            <tr
+            <tr${r.pinned ? ' class="scan-pinned"' : ""}
               data-spot="${escapeHtml(r.spot_symbol)}"
               data-perp="${escapeHtml(r.perp_symbol)}"
               data-dir="${escapeHtml(r.direction)}"

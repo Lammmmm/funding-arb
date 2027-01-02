@@ -538,6 +538,7 @@ async def test_the_app_scans_reverse_coins_and_knows_recent_closes(tmp_path, mon
     assert found == Scan(["rows"], {"SOL": 9})
     assert asked[0]["direction"] == "negative" and asked[0]["borrow_filter"] == "supported"
     assert asked[0]["min_volume"] == 3_000_000  # less is graded B at best
+    assert not asked[0].get("pin_grades")  # tasks start in the order of the daily return
     assert made[0]["engine"]() is runtime.market_snipe and made[0]["live"]() is runtime.live
     monkeypatch.setattr(
         runtime.supervisor, "running_close", lambda *pair: pair[0] == "SOL-USDT" or None)
