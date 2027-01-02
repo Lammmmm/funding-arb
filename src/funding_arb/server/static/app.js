@@ -12,6 +12,8 @@
       inFlight: false,
       queriesByVenue: {},
       errorByVenue: {},
+      endedAtByVenue: {}, // when the last scan ended, failed or not
+      dataAtByVenue: {}, // when the scan behind the rows began
     },
     advancedManual: {
       hardMax: false,
@@ -79,6 +81,9 @@
 
   const SCAN_YIELD_HEADING_OKX = "每 1 万 U 每天净赚 ↓ / 净 APR";
   const SCAN_METHOD_OKX = "评级 A 及以上的币固定排在最前，有多少显示多少，级别高的在上；掉出 A 的再留 10 分钟。其余按当前费率每天净赚降序：资金费取最近一期与过去 24 小时实际中较低的一个，减去借币利息。费率通常几天内回落，历史上当时就借得到的币，做一笔平均只赚到约 1.3 天的当前费率。手续费只付一次，不计入排名，见「回本」天数。「评级」看的是扣完手续费后历史上同类开仓能不能赚，所以可能和每天净赚不一致。默认费率的正套排在最后，已持仓的币始终显示。";
+  const SCAN_REFRESH_MS = 30000;
+  // Two refreshes and the slow scan that reads the margin tiers anew fit in here.
+  const SCAN_OLD_MS = 90000;
   const CAPITAL_STORAGE_KEY = "funding_arb_capital_params_v1";
   const CAPITAL_PRESETS = {
     conservative: {
@@ -4253,9 +4258,31 @@
     </td>`;
   }
 
+  // The automatic loop's line above keeps moving while the table stands still, so say how old
+  // the rows are.
+  function renderScanDataTime() {
+    const el = document.getElementById("scan-data-time");
+    const at = state.scanner.dataAtByVenue[state.venue];
+    if (!el || !at || el.classList.contains("hidden")) return;
+    const age = Date.now() - at;
+    const old = age >= SCAN_OLD_MS;
+    const minutes = Math.floor(age / 60000);
+    const ago = minutes < 60 ? `${minutes} 分钟` : `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分钟`;
+    const text = `表格数据时间 ${new Date(at).toLocaleTimeString("zh-CN", { hour12: false })}`
+      + (old ? `，已过去 ${ago}${state.scanner.inFlight ? "，正在刷新" : ""}` : "");
+    if (el.textContent !== text) el.textContent = text;
+    el.classList.toggle("text-warn", old);
+  }
+
+  function showScanDataTime(shown) {
+    document.getElementById("scan-data-time")?.classList.toggle("hidden", !shown);
+    renderScanDataTime();
+  }
+
   function renderScanRows(rows) {
     const tbody = document.getElementById("scan-tbody");
     renderScanPlan(rows);
+    showScanDataTime(true);
     if (state.venue === "okx") {
       const ranked = !rows?.length || rows.some(row => row.daily_net_bps != null);
       document.getElementById("scan-yield-heading").textContent = ranked ? SCAN_YIELD_HEADING_OKX : "净 APR ↓";
@@ -4375,11 +4402,15 @@
       setStatus("返回机会筛选后恢复");
       return;
     }
-    setStatus(state.scanner.errorByVenue[state.venue] ? "刷新失败，30 秒后重试" : "30 秒后刷新");
+    // Count from the last scan, not from now: whoever comes back to old rows gets new ones at once.
+    const since = Date.now() - (state.scanner.endedAtByVenue[state.venue] || 0);
+    const wait = Math.min(SCAN_REFRESH_MS, Math.max(0, SCAN_REFRESH_MS - since));
+    const when = `${Math.ceil(wait / 1000)} 秒后`;
+    setStatus(state.scanner.errorByVenue[state.venue] ? `刷新失败，${when}重试` : `${when}刷新`);
     state.scanner.refreshTimer = setTimeout(() => {
       state.scanner.refreshTimer = null;
       runScanner({ automatic: true });
-    }, 30000);
+    }, wait);
   }
 
   async function runScanner({ automatic = false } = {}) {
@@ -4426,18 +4457,21 @@
     }
     if (!query) return;
     state.scanner.inFlight = true;
+    const startedAt = Date.now();
     const button = document.getElementById("btn-scan");
     if (button) button.disabled = true;
     scheduleScannerRefresh();
     if (!automatic) {
       tbody.innerHTML = `<tr><td colspan="10" class="empty-cell">正在扫描 ${escapeHtml(venueLabel())} 全市场资金费率与借币额度，首次加载保证金档位需要更多时间…</td></tr>`;
     }
+    showScanDataTime(automatic);
     try {
       const rows = await apiFetch(withVenue(`/api/scan?${query}`, reqVenue));
       if (reqVenue !== state.venue || reqSeq !== state.venueSwitchSeq) {
         return;
       }
       state.scanCacheByVenue[reqVenue] = rows || [];
+      state.scanner.dataAtByVenue[reqVenue] = startedAt;
       state.scanner.errorByVenue[reqVenue] = false;
       renderScanRows(rows);
     } catch (err) {
@@ -4449,6 +4483,7 @@
       }
     } finally {
       state.scanner.inFlight = false;
+      state.scanner.endedAtByVenue[reqVenue] = Date.now();
       if (button) button.disabled = false;
       scheduleScannerRefresh();
     }
@@ -5978,6 +6013,7 @@
     if (Array.isArray(cachedScan) && cachedScan.length > 0) {
       renderScanRows(cachedScan);
     } else {
+      showScanDataTime(false);
       document.getElementById("scan-tbody").innerHTML =
         `<tr><td id="scan-empty-cell" colspan="10" class="empty-cell">点击「扫描机会」获取 ${escapeHtml(venueLabel())} 全市场排行</td></tr>`;
     }
@@ -7665,6 +7701,7 @@
     bootstrap();
     setTimeout(() => scheduleTaskParamRecommend({ immediate: true }), 400);
     setInterval(refreshCountdowns, 1000);
+    setInterval(renderScanDataTime, 1000);
     setInterval(loadStatus, 15000);
     setInterval(() => {
       if (document.hidden) return;

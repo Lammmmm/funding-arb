@@ -2076,6 +2076,8 @@ a:focus-visible, button:focus-visible, summary:focus-visible, [tabindex="-1"]:fo
 .scan-plan .scan-plan-step { white-space: nowrap; }
 .scan-plan .scan-label { color: var(--text-muted); font-size: 12px; }
 .scan-plan .scan-plan-total { margin-left: 12px; color: var(--text-muted); }
+#scan-data-time { margin-bottom: 4px; font-size: 12px; line-height: 18px; }
+#scan-data-time:not(.text-warn) { color: var(--text-muted); }
 #scan-public .scan-results {
   margin-top: 0;
   max-height: var(--scan-results-height, calc(100dvh - 360px));
