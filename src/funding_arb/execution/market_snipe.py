@@ -1232,16 +1232,14 @@ class MarketSnipeEngine:
                     or t.baseline_perp is None or t.acc.gross_maker_filled_base
                     or t.acc.gross_taker_filled_base or t.acc.in_flight_hedge_qty_base):
                 return t.snapshot()
-            proven = [o for o in t.orders.values()
-                      if o.reconciliation.get("kind") == "verified_empty_entry" and o.rejected]
+            proven = [o for o in t.orders.values() if o.reconciliation and o.rejected]
             rejected_only = bool(t.orders) and not t.pending and all(
                 o.rejected and not o.unknown and o.state is None
                 and o.request.side == OrderSide.SELL
                 for o in t.orders.values()
             )
             if (t.baseline_spot or t.baseline_perp) and not (
-                t.baseline_spot < ZERO < t.baseline_perp
-                and (len(t.pending) == 1 or len(proven) == 1)
+                (proven or len(t.pending) == 1 and t.baseline_spot < ZERO < t.baseline_perp)
                 and all(o.rejected or o.pending for o in t.orders.values())
             ):
                 return t.snapshot()
@@ -1252,8 +1250,8 @@ class MarketSnipeEngine:
                 order = None
             elif len(t.pending) == 1:
                 order = t.pending[0]
-            elif not t.pending and len(proven) == 1:
-                order = proven[0]  # Recover a crash after proof commit, before budget release.
+            elif not t.pending and proven:
+                order = proven[-1]  # Recover a crash after proof commit, before budget release.
             else:
                 return t.snapshot()
             if order is not None and (order.request.side != OrderSide.SELL or order.state is not None):
@@ -1374,7 +1372,10 @@ class MarketSnipeEngine:
         for t in self.tasks.values():
             if t.status == "reconciling" and (t.runner is None or t.runner.done()):
                 try:
-                    await self.reconcile_task(t.task_id)
+                    if t.pending and not self.keeper.waiting(t):
+                        await self.keeper.settle_idle(t)
+                    else:
+                        await self.reconcile_task(t.task_id)
                 except Exception as exc:
                     logger.warning("Market snipe {} read-only recovery deferred: {}", t.task_id, exc)
 

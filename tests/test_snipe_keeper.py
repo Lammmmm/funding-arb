@@ -10,14 +10,14 @@ from funding_arb.core.enums import OrderSide, VenueId
 from funding_arb.core.exceptions import (
     GatewayError, NeedsOwner, NetworkTransientError, OrderNotFoundError,
 )
-from funding_arb.core.types import AccountHealth, now_ms
+from funding_arb.core.types import AccountHealth, SpotBalanceSnapshot, now_ms
 from funding_arb.execution import snipe_keeper
 from funding_arb.execution.market_snipe import (
     MarketSnipeEngine,
     MarketSnipeRequest,
     MarketSnipeUpdate,
 )
-from funding_arb.gateways.okx.order_evidence import verify_missing_entry
+from funding_arb.gateways.okx.order_evidence import verify_empty_entry, verify_missing_entry
 from funding_arb.risk.market_snipe import MarketSnipeRisk
 from funding_arb.storage.market_snipe import MarketSnipeStore
 from test_market_snipe import FakeGateway, FakeRisk
@@ -92,6 +92,9 @@ class Risk(FakeRisk):
     async def check_positions(self, t):
         if t.gw.spot != t.acc._maker_signed_base or t.gw.perp != t.acc._taker_signed_base:
             raise ValueError("实盘仓位增量与成交账本不一致")
+
+    async def check_lost_entry(self, t, lost):
+        await self.check_positions(t)
 
 
 def new_engine(tmp_path, gw, risk):
@@ -437,3 +440,140 @@ async def test_what_proves_that_an_order_never_reached_the_exchange(age_sec, row
     gw.http.get = listed
     proof = await verify_missing_entry(gw, "SOL-USDT", "lost", now_ms() - age_sec * 1000)
     assert bool(proof) is proven
+
+
+class Account(Exchange):
+    """The coin is already held when the task starts, and its debt grows by interest."""
+
+    def __init__(self):
+        super().__init__()
+        self.interest, self.others = D(0), []
+
+    async def get_account_health_and_balances(self):
+        health, _ = await super().get_account_health_and_balances()
+        return health, {"SOL": SpotBalanceSnapshot(
+            VenueId.OKX, "SOL", self.spot, self.spot, max(D(0), -self.spot))}
+
+    async def get_interest_accrued(self, ccy, limit):
+        return [dict(ccy=ccy, ts=now_ms(), interest=str(self.interest), mgnMode="cross",
+                     type="2")] if self.interest else []
+
+    async def _list(self, path, *, params, **kwargs):
+        return [*await super()._list(path, params=params, **kwargs), *self.others]
+
+
+class AccountRisk(Risk):
+    check_positions = MarketSnipeRisk.check_positions
+    check_lost_entry = MarketSnipeRisk.check_lost_entry
+
+    async def finish(self, t):
+        await super().finish(t)
+        await self.check_positions(t)
+
+
+async def lost_on(tmp_path, spot, perp):
+    """Only the first reply of a task is lost, and the account held this much before."""
+    gw, risk = Account(), AccountRisk()
+    gw.spot, gw.perp, gw.lose = D(spot), D(perp), {1: "never arrived"}
+    engine = new_engine(tmp_path, gw, risk)
+    await engine.initialize()
+    snap = await engine.create(MarketSnipeRequest(
+        ccy="SOL", target_notional_usdt=D(500), retry_interval_ms=100))
+    t = engine.tasks[snap["task_id"]]
+    await engine.control(t.task_id, "start")
+    await frozen(t)
+    assert engine.reconcile_blocked  # No other coin gets an order meanwhile.
+    return engine, gw, t, t.pending[0]
+
+
+# TURBO, 2027-01-02: the debt as OKX reports it, before and after an hour's interest.
+TURBO = D("-9760614.024828315"), D("9758000"), D("2261.9246941137116646"), D("-9762875.949522428")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("off, proven", [(0, True), (D("0.001"), False), (-1, False)])
+async def test_a_large_debt_is_compared_as_exactly_as_the_exchange_reports_it(off, proven):
+    gw, sent = Account(), now_ms() - 120_000
+    before, gw.perp, gw.interest, gw.spot = TURBO
+    gw.spot += off
+    proof = await verify_empty_entry(
+        gw, "SOL-USDT", "lost", sent, baseline_spot=before, baseline_perp=gw.perp,
+        baseline_ts_ms=sent - 3_600_000)
+    assert bool(proof) is proven
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["interest", "leftover", "leftover debt", "other orders"])
+async def test_a_lost_reply_never_holds_up_the_other_coins_for_long(tmp_path, case):
+    """TURBO stood still for 25 minutes on 2027-01-02, and AVNT with it."""
+    held = {"interest": TURBO[:2], "leftover": ("0.05", 0), "leftover debt": ("-0.05", 0),
+            "other orders": (-100, 100)}[case]
+    engine, gw, t, lost = await lost_on(tmp_path, *held)
+    try:
+        if case == "interest":
+            gw.interest, gw.spot = TURBO[2:]
+        if case == "other orders":
+            gw.others = [{"clOrdId": "by hand"}]
+        before = gw.spot, gw.perp
+        gw.down = False
+        sent_long_ago(t)
+        await until(lambda: t.status == "completed")
+        assert lost.rejected and not engine.reconcile_blocked
+        assert (gw.spot, gw.perp) == (before[0] - 5, before[1] + 5) and len(entries(gw)) == 1
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_position_closed_by_hand_meanwhile_is_the_new_start(tmp_path):
+    engine, gw, t, lost = await lost_on(tmp_path, -100, 100)
+    try:
+        gw.spot, gw.perp, gw.down = D(-100), D(40), False  # Only one leg so far.
+        sent_long_ago(t)
+        await until(lambda: "60" in t.error)
+        assert "拉平" in t.error and lost.pending and not entries(gw)
+        gw.spot = D(-40)
+        await until(lambda: t.status == "completed")
+        assert lost.reconciliation["kind"] == "verified_missing_entry"
+        assert (gw.spot, gw.perp) == (D(-45), D(45)) and t.spot_notional == 500
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["pause", "stop"])
+@pytest.mark.parametrize("held", [TURBO[:2], ("0.05", 0), (0, 0)])
+async def test_a_lost_reply_is_settled_after_the_owner_has_stopped_the_task(tmp_path, action, held):
+    engine, gw, t, lost = await lost_on(tmp_path, *held)
+    try:
+        await engine.control(t.task_id, action)
+        await engine.reconcile_inactive()
+        assert lost.pending and engine.reconcile_blocked and "自动继续" not in t.error
+        gw.down = False
+        sent_long_ago(t)
+        await engine.reconcile_inactive()
+        assert lost.rejected and not engine.reconcile_blocked
+        assert t.status == ("stopped" if action == "stop" else "paused")
+        await asyncio.sleep(0.05)
+        assert t.runner.done() and not t.keep_running and not entries(gw)
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_restart_settles_a_lost_reply_from_before_it(tmp_path):
+    engine, gw, t, lost = await lost_on(tmp_path, *TURBO[:2])
+    sent_long_ago(t)
+    await engine.store.put("orders", t.task_id, lost.payload(), lost.request.client_order_id)
+    await engine.shutdown()
+    _, _, gw.interest, gw.spot = TURBO
+    gw.down = False
+    again = new_engine(tmp_path, gw, AccountRisk())
+    await again.initialize()
+    try:
+        t = again.tasks[t.task_id]
+        await until(lambda: t.status == "completed")
+        assert t.orders[lost.request.client_order_id].rejected and not again.reconcile_blocked
+        assert gw.spot == TURBO[3] - 5 and len(entries(gw)) == 1
+    finally:
+        await again.shutdown()

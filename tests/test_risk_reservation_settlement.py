@@ -78,6 +78,21 @@ def test_charged_interest_does_not_permanently_reserve_completed_short(tmp_path)
         case.ledger.unlock_executor()
 
 
+def test_rounded_balance_of_a_cheap_coin_does_not_keep_the_reservation(tmp_path):
+    """OKX reports 16 digits, so the error of ten million coins is ten times as large."""
+    case = setup_case(tmp_path)
+    case.store.load_task_record.return_value = replace(
+        case.rec, baseline_spot_base=D("-9482406.294828315"), baseline_perp_base=D("9479800"))
+    case.rows[0]["interest"] = "2261.9246941137116646"
+    case.balances[case.rec.spot_symbol] = D("-9762875.949522428")
+    case.balances[case.rec.perp_symbol] = D("9758000")
+    try:
+        asyncio.run(case.monitor.reconcile_terminal_owner(case.gateway, "old-zk"))
+        assert not case.ledger.has_owner("old-zk")
+    finally:
+        case.ledger.unlock_executor()
+
+
 def test_stopped_partial_task_releases_only_after_exact_position_and_interest_proof(tmp_path):
     case = setup_case(tmp_path)
     case.store.load_task_record.return_value = replace(case.rec, state=TaskState.HALTED)

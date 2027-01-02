@@ -12,7 +12,7 @@ from decimal import Decimal
 from funding_arb.core.enums import InstrumentType
 from funding_arb.core.exceptions import OrderNotFoundError
 from funding_arb.core.types import now_ms
-from funding_arb.gateways.okx.interest import cross_interest_since
+from funding_arb.gateways.okx.interest import balance_rounding, cross_interest_since
 
 
 async def verify_empty_entry(
@@ -56,8 +56,7 @@ async def verify_empty_entry(
         if existing:
             if balance is None or balance.frozen_balance_base:
                 return False
-            # OKX balance quantities are rounded at the last decimal places.
-            if any(abs(q - expected_spot) > Decimal("1e-10") for q in (
+            if any(abs(q - expected_spot) > balance_rounding(expected_spot) for q in (
                 balance.equity_base, balance.cash_balance_base, -balance.liability_base,
             )):
                 return False

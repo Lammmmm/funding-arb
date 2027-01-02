@@ -5,7 +5,7 @@ from decimal import Decimal
 from funding_arb.core.enums import ArbAction, ArbDirection, InstrumentType, OrderSide, TaskState
 from funding_arb.core.precision import base_qty_to_exchange_size, exchange_size_to_base_qty
 from funding_arb.core.types import now_ms
-from funding_arb.gateways.okx.interest import cross_interest_since
+from funding_arb.gateways.okx.interest import balance_rounding, cross_interest_since
 
 
 async def terminal_reservation_settled(gw, store, owner: str) -> bool:
@@ -49,7 +49,7 @@ async def terminal_reservation_settled(gw, store, owner: str) -> bool:
         return False
     expected = rec.baseline_spot_base + spot
     spot_meta = await gw.get_instrument_meta(rec.spot_symbol, InstrumentType.SPOT)
-    tolerance = min(exchange_size_to_base_qty(spot_meta.lot_size, spot_meta), Decimal("1e-10"))
+    tolerance = min(exchange_size_to_base_qty(spot_meta.lot_size, spot_meta), balance_rounding(expected))
     if abs(expected - balances[0]) > tolerance:
         if not negative or not orders or not rec.baseline_captured_ts_ms or balances[0] > expected:
             return False

@@ -38,10 +38,10 @@ def needs_owner(exc: BaseException | None) -> bool:
     return isinstance(exc, NeedsOwner) or exc is not None and isinstance(exc.__cause__, NeedsOwner)
 
 
-def explain(exc: BaseException) -> str:
+def explain(exc: BaseException, then="自动继续") -> str:
     """The reason as the owner reads it on the page and the phone."""
     if isinstance(exc, (NetworkTransientError, RateLimitError, TimeoutError)):
-        return "暂时连不上交易所，连上后自动继续"
+        return "暂时连不上交易所，连上后" + then
     return str(exc) or type(exc).__name__
 
 
@@ -135,13 +135,13 @@ class TaskKeeper:
             await engine.chaser.cancel(t, "任务中断，先撤回挂单")
         for o in list(t.pending):
             await self._look_up(t, o)
+        if t.pending and not t.spot_notional:
+            await engine.reconcile_task(t.task_id)
         if t.pending:
-            if t.spot_notional:
-                await self._rule_out_lost_orders(t)
-            else:
-                await engine.reconcile_task(t.task_id)
+            await self._rule_out_lost_orders(t)
         if t.pending:
-            raise RuntimeError("有订单没收到交易所回复，正在核实是否成交，核实后自动继续")
+            raise RuntimeError("有订单没收到交易所回复，正在核实是否成交，" + (
+                "核实后自动继续" if t.keep_running else "核实前其他币暂不下单"))
         await engine.find_outside_hedge(t)
         if t.acc.confirmed_net_exposure_base < 0 and engine._has_executable_unhedged(t):
             return  # It is really missing. Starting again buys it.
@@ -161,17 +161,27 @@ class TaskKeeper:
             self.engine._account_order(t, o, state)
             self.engine._queue("orders", t, o.payload(), o.request.client_order_id)
 
-    async def _check_positions(self, t):
-        check = getattr(self.engine.risk, "check_positions", None)
-        if check is not None:
-            await check(t)
+    async def settle_idle(self, t):
+        """Settle a task that the owner paused or stopped. It is not started again.
+
+        Until then its lost orders hold up the entries of every other coin.
+        """
+        try:
+            await self._settle(t)
+        except Exception as exc:
+            reason = explain(exc, "继续核实")
+            if t.error != reason:
+                logger.warning("Market snipe {} cannot be settled yet: {!r}", t.task_id, exc)
+                t.error = reason
+                self.engine._notify(t)
 
     async def _rule_out_lost_orders(self, t):
-        """Close orders the exchange never executed, for a task that has other fills.
+        """Close orders the exchange never executed.
 
         Two independent proofs: the exchange knows no such order, and the positions are
         exactly those of the other fills, or somebody has levelled them by hand.
         """
+        engine = self.engine
         lost = [o for o in t.pending if o.state is None]
         if len(lost) != len(t.pending):
             return
@@ -182,8 +192,11 @@ class TaskKeeper:
         ))
         if not all(proofs):
             return
-        await self.engine.find_outside_hedge(t)
-        await self._check_positions(t)
+        await engine.find_outside_hedge(t)
+        check = getattr(engine.risk, "check_lost_entry", None)
+        if check is not None:
+            await check(t, sum(o.request.qty_base for o in lost))
+            await engine.store.put("tasks", t.task_id, t.payload())
         for o, proof in zip(lost, proofs, strict=True):
             if o.state is None:  # The private stream may have reported it after all.
-                await self.engine.reject_unexecuted(t, o, proof)
+                await engine.reject_unexecuted(t, o, proof)

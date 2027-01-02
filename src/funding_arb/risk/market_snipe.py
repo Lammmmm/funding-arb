@@ -1675,6 +1675,37 @@ class MarketSnipeRisk:
         if abs(actual_spot - expected_spot) > tol or abs(actual_perp - expected_perp) > tol:
             raise AdmissionDenied("实盘仓位增量与成交账本不一致")
 
+    async def check_lost_entry(self, t, lost: Decimal):
+        """Does the account allow that entries of this size, unknown to the exchange, never were?
+
+        A task without fills does not need the position it began with. Somebody else may have
+        traded the coin meanwhile. An entry that was executed after all would have left the
+        account short of its hedge. If nothing is missing, the task starts from the account as
+        it is now.
+        """
+        try:
+            return await self.check_positions(t)
+        except AdmissionDenied:
+            if t.acc.gross_maker_filled_base or t.acc.gross_taker_filled_base:
+                raise
+        held_spot, held_perp = await self._held(t)
+        read_at = now_ms()
+        interest = await cross_interest_since(
+            t.gw, t.ccy, t.baseline_ts_ms or t.created_ts_ms, read_at)
+        if interest is None:
+            raise PositionsUnclear("借币利息账单还没读全，暂时分不清仓位变化，稍后再核对")
+        short = t.baseline_spot + t.baseline_perp - interest - held_spot - held_perp
+        if not self._negligible(t, short, lost):
+            raise PositionsUnclear(
+                f"有订单没收到交易所回复，期间 {t.ccy} 的仓位也变了，"
+                f"永续比现货少 {_fmt_plain_decimal(short)} {t.ccy}。"
+                f"请在「订单维护」把 {t.ccy} 拉平，拉平后会自动识别")
+        logger.info(
+            "Market snipe {} starts from the account as it is: {} coins, {} perpetuals "
+            "(before: {}, {})", t.task_id, held_spot, held_perp, t.baseline_spot, t.baseline_perp)
+        t.baseline_spot, t.baseline_perp = held_spot, held_perp
+        t.baseline_ts_ms, t.reconciled_interest_base = read_at, ZERO
+
     async def finish(self, t):
         self._invalidated.discard(t.task_id)
         self._fresh.pop(t.task_id, None)

@@ -5,6 +5,15 @@ from decimal import Decimal, InvalidOperation
 _DAY = 86_400_000
 
 
+def balance_rounding(qty: Decimal) -> Decimal:
+    """How far two reported balances of this size may differ although nothing happened.
+
+    OKX reports about 16 digits, so the error grows with the number of coins: 1e-9 for the ten
+    million of a cheap coin. This allows ten times that, far below one lot.
+    """
+    return max(Decimal("1e-10"), Decimal(1).scaleb(qty.adjusted() - 14))
+
+
 async def cross_interest_since(gw, ccy: str, since: int, until: int) -> Decimal | None:
     """Use posting time, since an hourly accrual can predate its actual debit.
 
