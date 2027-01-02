@@ -234,6 +234,25 @@ async def test_anything_that_is_not_interest_is_left_for_the_owner(pairs):
 
 
 @pytest.mark.asyncio
+async def test_a_catch_seen_before_its_hedge_only_puts_the_levelling_off():
+    """Borrow tasks go on meanwhile. One look may show a sale, and only the next one its hedge."""
+    clock = Clock(48 * HOUR)
+    unit, execute = flattener(clock)
+    hedged = bard(26, perp="104213", opened=1)
+    for pair, note in (
+        (bard(26, opened=1), "确认仓位稳定"), (bard(526, opened=1), "负债一次增加 500U"),
+        (hedged, "确认仓位稳定"), (bard(326, perp="104213", opened=1), "负债一次增加 300U"),
+        (bard(326, perp="104213", opened=1), "负债一次增加 300U"),  # Its hedge takes a while.
+        (bard(27, perp="108030", opened=1), "确认仓位稳定"),
+    ):
+        assert note in await unit.handle(pair, D(6))
+        clock.now += 15_000
+        execute.assert_not_awaited()
+    assert await unit.handle(bard(27, perp="108030", opened=1), D(6)) == ""
+    assert execute.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_busy_coin_dry_run_and_failures_never_spam_orders():
     clock = Clock(48 * HOUR)
 

@@ -8,6 +8,7 @@ batch's spot and perp legs settle.
 
 import asyncio
 import time
+from contextlib import suppress
 from decimal import ROUND_DOWN, Decimal
 from typing import Any
 
@@ -63,6 +64,10 @@ BACKGROUND_RETRY_MS = 1000
 # Quote budgets become base quantities at the fill price, not the sampled one.
 CAPACITY_USE = D("0.99")
 BLOCKED_GRACE_SEC = 10
+# The account may show the last fill a moment after the order is done.
+LOOK_AGAIN_SEC = 1
+# What a close by hand may leave behind. The patrol does not mind it either.
+TRIFLE_USDT = D("5")
 MIN_REDUCED_BATCH = D("100")
 # What must fit above the margin floor, by the tiers of this coin. Less is not opened at all.
 MIN_ENTRY_USDT = D("1000")
@@ -110,6 +115,14 @@ def _graded(t):
 
 def _filled(t):
     return t.acc.gross_maker_filled_base, t.acc.gross_taker_filled_base
+
+
+def _start_from(t, held_spot, held_perp, read_at):
+    """The account as it is now is the new base of this task. Interest counts from here on."""
+    t.baseline_spot = held_spot - t.acc._maker_signed_base
+    t.baseline_perp = held_perp - t.acc._taker_signed_base
+    t.baseline_ts_ms, t.reconciled_interest_base = read_at, ZERO
+    t.account_rest = None
 
 
 def _exposed(t):
@@ -950,9 +963,9 @@ class MarketSnipeRisk:
     def _remember_rest(self, t, entry):
         """Keep both legs without this task's own fills for the patrol, see `patrol_hedges`."""
         coin = next((c for c in getattr(entry[0], "coins", ()) if c.symbol == t.ccy), None)
-        last = t.patrol_history[-1][0] if t.patrol_history else 0
+        last = max(t.patrol_history[-1][0] if t.patrol_history else 0, getattr(t, "levelled_ns", 0))
         read_ns = time.monotonic_ns() - (now_ms() - entry[3]) * 1_000_000  # It may have waited.
-        # Not from a reading right after a sale, which may still be missing in it.
+        # Not from a reading right after a sale or a levelling, which may be missing in it.
         if coin is not None and read_ns - last > 5_000_000_000:
             t.account_rest = (
                 coin.spot - t.acc._maker_signed_base, coin.perp - t.acc._taker_signed_base)
@@ -1637,10 +1650,7 @@ class MarketSnipeRisk:
                    f"没有补对冲，以免买重。请在「订单维护」把 {t.ccy} 拉平，拉平后会自动识别"))
         bought = min(missing, max(ZERO, perp))
         self._count_outside(t, missing - bought, bought)
-        # The account as it is now is the new base. Interest counts from here on.
-        t.baseline_spot = held_spot - t.acc._maker_signed_base
-        t.baseline_perp = held_perp - t.acc._taker_signed_base
-        t.baseline_ts_ms, t.reconciled_interest_base = read_at, ZERO
+        _start_from(t, held_spot, held_perp, read_at)
         return True
 
     def count_levelled(self, t, leg, bought: Decimal) -> bool:
@@ -1679,6 +1689,44 @@ class MarketSnipeRisk:
         return qty <= missing / 100 or base_qty_to_exchange_size(
             qty, t.perp_meta, strict_min_check=False, ref_price=t.ref_price or None)[1] <= ZERO
 
+    async def check_settled(self, t):
+        """`check_positions` for a task without open orders, whose coin others may have traded.
+
+        Somebody may have levelled the interest or closed the position while the task was paused.
+        The fills then no longer explain the account, and until 2027-01-02 that held up every
+        other coin for good, at the latest after the next restart. Nothing is open if the gap
+        between the two legs is not larger than the fills and the interest explain. The task
+        then goes on from the account as it is.
+        """
+        try:
+            return await self.check_positions(t)
+        except AdmissionDenied:
+            if _exposed(t):  # `count_outside_hedge` has to tell first who bought the hedge.
+                raise
+            await asyncio.sleep(LOOK_AGAIN_SEC)
+        try:
+            return await self.check_positions(t)
+        except AdmissionDenied as exc:
+            held_spot, held_perp = await self._held(t)
+            read_at = now_ms()
+            interest = await cross_interest_since(
+                t.gw, t.ccy, t.baseline_ts_ms or t.created_ts_ms, read_at) or ZERO
+            gap = held_spot + held_perp
+            explained = (t.baseline_spot + t.baseline_perp + t.acc._maker_signed_base
+                         + t.acc._taker_signed_base - interest)
+            excess = max(min(ZERO, explained) - gap, gap - max(ZERO, explained))
+            if not (self._negligible(t, excess, ZERO) or ZERO < excess * t.ref_price <= TRIFLE_USDT):
+                raise AdmissionDenied(
+                    f"{t.ccy} 的仓位和成交记录对不上，永续比现货{'少' if gap < ZERO else '多'} "
+                    f"{_fmt_plain_decimal(abs(gap))} {t.ccy}。"
+                    f"请在「订单维护」把 {t.ccy} 拉平，拉平后会自动识别") from exc
+            logger.warning(
+                "Market snipe {} goes on from the account as it is, because nothing is open: {} "
+                "coins and {} perpetuals instead of {} and {} ({})", t.task_id, held_spot, held_perp,
+                t.baseline_spot + t.acc._maker_signed_base,
+                t.baseline_perp + t.acc._taker_signed_base, exc)
+            _start_from(t, held_spot, held_perp, read_at)
+
     async def check_positions(self, t):
         """The account must hold exactly what this task's own fills explain."""
         actual_spot, actual_perp = await self._held(t)
@@ -1705,11 +1753,10 @@ class MarketSnipeRisk:
         account short of its hedge. If nothing is missing, the task starts from the account as
         it is now.
         """
-        try:
+        if t.acc.gross_maker_filled_base or t.acc.gross_taker_filled_base:
+            return await self.check_settled(t)
+        with suppress(AdmissionDenied):
             return await self.check_positions(t)
-        except AdmissionDenied:
-            if t.acc.gross_maker_filled_base or t.acc.gross_taker_filled_base:
-                raise
         held_spot, held_perp = await self._held(t)
         read_at = now_ms()
         interest = await cross_interest_since(
@@ -1725,8 +1772,7 @@ class MarketSnipeRisk:
         logger.info(
             "Market snipe {} starts from the account as it is: {} coins, {} perpetuals "
             "(before: {}, {})", t.task_id, held_spot, held_perp, t.baseline_spot, t.baseline_perp)
-        t.baseline_spot, t.baseline_perp = held_spot, held_perp
-        t.baseline_ts_ms, t.reconciled_interest_base = read_at, ZERO
+        _start_from(t, held_spot, held_perp, read_at)
 
     async def finish(self, t):
         self._invalidated.discard(t.task_id)
@@ -1751,7 +1797,7 @@ class MarketSnipeRisk:
             raise AdmissionDenied("对冲失败，等待人工处理或继续任务")
         if any(not o.rejected and not o.audited for o in t.orders.values()):
             raise AdmissionDenied("真实成交明细尚未完整落盘")
-        await self.check_positions(t)
+        await self.check_settled(t)
         residual = abs(t.acc.confirmed_net_exposure_base)
         _, executable = base_qty_to_exchange_size(
             residual,

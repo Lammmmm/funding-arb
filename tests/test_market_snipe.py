@@ -2042,8 +2042,9 @@ async def test_resume_finishes_original_fill_audit_before_new_entry_admission(tm
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unexplained", [False, True])
+@pytest.mark.parametrize("unexplained", ["0", ".01", ".11"])
 async def test_finish_recognizes_only_exact_official_capitalized_interest(tmp_path, unexplained):
+    """One USDT more is no open position. Eleven are one order, and hold up every entry."""
     from unittest.mock import AsyncMock
 
     from funding_arb.core.types import now_ms
@@ -2055,7 +2056,7 @@ async def test_finish_recognizes_only_exact_official_capitalized_interest(tmp_pa
     await finish_task(engine, t)
     assert gw.spot == -5 and gw.perp == 5
     t.spot_meta = replace(t.spot_meta, lot_size=D(".000001"))
-    gw.spot -= D(".002") + (D(".01") if unexplained else D(0))
+    gw.spot -= D(".002") + D(unexplained)
     gw.get_interest_accrued = AsyncMock(
         return_value=[
             dict(
@@ -2084,15 +2085,18 @@ async def test_finish_recognizes_only_exact_official_capitalized_interest(tmp_pa
         reservations=res,
         risk_config_provider=lambda: None,
     )
-    if unexplained:
-        with pytest.raises(AdmissionDenied, match="实盘仓位增量"):
+    if unexplained == ".11":
+        with pytest.raises(AdmissionDenied, match="永续比现货少 0.112 SOL"):
             await risk.finish(t)
         assert not res.release.await_count and t.reconciled_interest_base == 0
+        assert (t.baseline_spot, t.baseline_perp) == (0, 0)
     else:
         await risk.finish(t)
-        assert t.reconciled_interest_base == D(".002") and res.release.await_count == 1
+        assert res.release.await_count == 1
+        booked, base = (D(".002"), 0) if unexplained == "0" else (0, D("-.012"))
+        assert t.reconciled_interest_base == booked and t.baseline_spot == base
         assert t.acc.confirmed_net_exposure_base == 0 and len(gw.requests) == 2
-        assert D(t.snapshot()["reconciled_interest_base"]) == D(".002")
+        assert D(t.snapshot()["reconciled_interest_base"]) == booked
     await engine.shutdown()
 
 

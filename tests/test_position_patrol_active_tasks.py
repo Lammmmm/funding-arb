@@ -1,5 +1,6 @@
 """Tests ensuring PositionRiskManager respects active Maker+Taker task exposure allowances."""
 
+import time
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -240,6 +241,74 @@ def test_idle_position_still_enforces_50u_threshold() -> None:
         managed_ccys={"STRK"},
     )
     assert reps[0].exit_signal == "emergency_exposure"
+
+
+@pytest.mark.parametrize("debt, px, alarm", [
+    ("16", "0.00033", False),  # NOT, 2027-01-01: half a cent of interest after a close, 74 alarms.
+    ("4.99", "1", False), ("5.01", "1", True), ("300", "0.02", True),
+    ("16", None, True),  # Nobody knows what it is worth.
+    ("0.00009", None, False),
+])
+def test_debt_without_contracts_counts_by_its_worth(debt, px, alarm) -> None:
+    reps = PositionRiskManager().evaluate_positions(
+        health=_health(),
+        balances=_bal("NOT", "-" + debt, debt),
+        swap_positions=[],
+        risk_state={"atRisk": False},
+        spot_prices={"NOT": Decimal(px)} if px else {},
+        managed_ccys={"NOT"},
+    )
+    assert reps[0].exit_signal == ("emergency_exposure" if alarm else None)
+
+
+@pytest.mark.parametrize("spot, perp, px, alarm", [
+    ("-996", "1000", "1", None), ("-994", "1000", "1", "强制还币"),
+    ("-1000", "996", "1", None), ("-1000", "994", "1", "ADL"),
+    ("-999", "1000", "100", "强制还币"), ("-1000", "999", "100", "ADL"),
+    ("-700", "1000", "0.01", None),  # 3 USDT.
+])
+def test_a_leg_that_shrinks_alone_counts_by_its_worth(spot, perp, px, alarm) -> None:
+    pm = PositionRiskManager()
+    for spot_now, perp_now in (("-1000", "1000"), (spot, perp)):
+        rep = pm.evaluate_positions(
+            health=_health(),
+            balances=_bal("STRK", spot_now, spot_now[1:]),
+            swap_positions=_perp("STRK", perp_now, px),
+            risk_state={"atRisk": False},
+            managed_ccys={"STRK"},
+        )[0]
+    assert rep.passive_reduction_detected is (alarm is not None)
+    assert alarm is None or rep.exit_signal == "emergency_exposure" and alarm in rep.exit_reason
+
+
+@pytest.mark.asyncio
+async def test_one_failed_price_makes_no_accident_of_a_trifle() -> None:
+    """A task that looks for quota of this coin may run for days, with a look every 10 seconds."""
+    stopped, px = [], SimpleNamespace(mid_price=Decimal("0.00033"))
+    pm = PositionRiskManager(risk_config=GlobalRiskConfig(auto_emergency_reduce_enabled=False))
+
+    async def stop(ccy, reason):
+        stopped.append(reason)
+
+    pm.configure_runtime(
+        gateway_provider=AsyncMock(return_value=SimpleNamespace(
+            get_account_health_and_balances=AsyncMock(
+                return_value=(_health(), _bal("NOT", "-16", "16"))),
+            get_all_swap_positions=AsyncMock(return_value=[]),
+            get_account_risk_state=AsyncMock(return_value={"atRisk": False}),
+            get_orderbook=AsyncMock(side_effect=[TimeoutError, px, TimeoutError, TimeoutError]),
+        )),
+        managed_ccys_provider=AsyncMock(return_value=["NOT"]),
+        stop_open_tasks_fn=stop,
+    )
+    await pm.run_patrol_once()
+    assert stopped == ["emergency_exposure"]  # No price was ever seen.
+    for _ in range(2):
+        await pm.run_patrol_once()
+    assert len(stopped) == 1
+    pm._seen_prices["NOT"] = px.mid_price, time.monotonic() - 601
+    await pm.run_patrol_once()
+    assert len(stopped) == 2
 
 
 def test_supervisor_active_execution_allowances_filters_unhealthy_tasks() -> None:

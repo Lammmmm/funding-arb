@@ -16,20 +16,23 @@ from funding_arb.core.precision import rebalance_market_batches
 class RebalanceExecution:
     orders: tuple[OrderState, ...]
     warning: str | None = None
+    unclear: bool = False  # Whether an order may have traded more than is known.
 
     @property
     def filled_qty_base(self) -> Decimal:
         return sum((o.filled_qty_base for o in self.orders), Decimal("0"))
 
-    def bought_base(self, ccy: str) -> Decimal | None:
-        """How much a purchase added to the position. None: it was none, or that is not clear."""
-        if self.warning or any(
-            o.side != OrderSide.BUY or o.inst_type != InstrumentType.PERP and not o.fee_ccy
+    def change_base(self, ccy: str) -> Decimal | None:
+        """By how much the position has grown, negative if it shrank. None: that is not clear."""
+        if self.unclear or any(
+            o.filled_qty_base and o.inst_type != InstrumentType.PERP and not o.fee_ccy
             for o in self.orders
         ):
             return None
-        fees = (o.fee_paid for o in self.orders if o.fee_ccy == ccy)  # Taken from the coins.
-        return self.filled_qty_base - sum(fees, Decimal("0"))
+        return sum((
+            (o.filled_qty_base if o.side == OrderSide.BUY else -o.filled_qty_base)
+            - (o.fee_paid if o.fee_ccy == ccy else 0)  # Taken from the coins.
+            for o in self.orders), Decimal("0"))
 
     @property
     def status(self) -> str:
@@ -58,7 +61,10 @@ async def execute_rebalance_market(
         except GatewayError as exc:
             if not orders:
                 raise
-            return RebalanceExecution(tuple(orders), f"后续订单 {req.client_order_id} 提交失败或状态待确认，已停止拉平，请核对持仓。{exc}")
+            return RebalanceExecution(
+                tuple(orders), f"后续订单 {req.client_order_id} 提交失败或状态待确认，已停止拉平，请核对持仓。{exc}",
+                unclear=exc.outcome_unknown,
+            )
         orders.append(order)
         try:
             async with asyncio.timeout(settlement_timeout_sec):
@@ -74,6 +80,7 @@ async def execute_rebalance_market(
         except (TimeoutError, GatewayError) as exc:
             return RebalanceExecution(
                 tuple(orders), f"订单 {req.client_order_id} 成交状态待确认，已停止后续批次，请核对持仓。{exc}",
+                unclear=True,
             )
         if order.status != OrderStatus.FILLED or order.filled_qty_base != qty:
             return RebalanceExecution(tuple(orders), "市价单未足量成交，已停止后续批次，请核对持仓")

@@ -155,6 +155,23 @@ def confirm(client, plan):
     return client.post(URL, json={"ccy": "BERA", "confirmation": plan["confirmation"]})
 
 
+def test_the_patrol_knows_of_a_cleanup_while_it_runs(dashboard):
+    """It buys coins and converts them. GRAM, 2027-01-02: that looked like a forced repayment."""
+    client, account, rt = dashboard
+    told, post = [], account.post
+    rt.position_manager.expect_leg_change = lambda ccy, sec=60: told.append((ccy, sec))
+
+    async def write(*args, **kwargs):
+        told.append("order")
+        return await post(*args, **kwargs)
+
+    rt.portfolio._get_gateway.return_value.http.post = write
+    plan = preview(client)
+    assert not told
+    assert confirm(client, plan).status_code == 200
+    assert told == [("BERA", 60), "order", "order", ("BERA", 30)]
+
+
 def test_bera_cleanup_and_separate_conversion(dashboard):
     client, account, _ = dashboard
     plan = preview(client)

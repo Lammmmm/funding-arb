@@ -16,6 +16,7 @@ from funding_arb.core.enums import Environment, InstrumentType, LegType, VenueId
 from funding_arb.core.exceptions import OrderNotFoundError, PositionsUnclear, StaleMarketDataError
 from funding_arb.core.types import InstrumentMeta, now_ms
 from funding_arb.gateways.okx.order_evidence import verify_missing_entry
+from funding_arb.risk import market_snipe as risk_module
 from funding_arb.risk.market_snipe import MarketSnipeRisk
 from funding_arb.server import app as server
 
@@ -23,7 +24,7 @@ SOLD, HEDGED, MISSING = D(150_000), D(113_000), D(37_000)
 RISK = MarketSnipeRisk.__new__(MarketSnipeRisk)  # These rules need nothing of its own.
 
 
-def task(before=(0, 0), others=(0, 0), interest=0, bills=True, keep_running=True):
+def task(before=(0, 0), others=(0, 0), interest=0, bills=True, keep_running=True, hedged=HEDGED):
     """``before``: the account when the task began. ``others``: what was not done by the task."""
     t = new_task("MINA", "6000")
     t.keep_running = keep_running
@@ -37,10 +38,10 @@ def task(before=(0, 0), others=(0, 0), interest=0, bills=True, keep_running=True
     t.baseline_spot, t.baseline_perp = map(D, before)
     t.baseline_ts_ms = now_ms() - 3_600_000
     trade(t, LegType.SPOT, SOLD * D("0.04"), "0.04", now_ms())
-    trade(t, LegType.PERP, HEDGED * D("0.04"), "0.04", now_ms())
+    trade(t, LegType.PERP, hedged * D("0.04"), "0.04", now_ms())
     held = {
         InstrumentType.MARGIN: t.baseline_spot - SOLD + others[0] - D(interest),
-        InstrumentType.PERP: t.baseline_perp + HEDGED + others[1],
+        InstrumentType.PERP: t.baseline_perp + hedged + others[1],
     }
 
     async def position(symbol, kind):
@@ -106,6 +107,58 @@ async def test_an_account_that_fits_neither_is_left_alone(state, text):
     with pytest.raises(PositionsUnclear, match=text):
         await RISK.count_outside_hedge(t)
     assert -t.acc.confirmed_net_exposure_base == MISSING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost", [None, D(37_000)])
+@pytest.mark.parametrize("state, taken", [
+    (dict(), False), (dict(interest=900), False),
+    (dict(interest=900, others=(0, 900)), True), (dict(interest=900, others=(899, 0)), True),
+    (dict(interest=900, others=(0, 500)), True),
+    (dict(others=(SOLD, -SOLD)), True), (dict(others=(70_000, -70_000)), True),
+    (dict(before=(-5000, 4000), others=(0, 1000)), True),
+    (dict(others=(SOLD + 120, -SOLD)), True),  # 5 USDT more had to be bought back than was owed.
+])
+async def test_a_level_account_is_taken_as_it_is(monkeypatch, state, taken, lost):
+    """Levelled or closed by somebody else while the task was paused. Nothing is open then."""
+    monkeypatch.setattr(risk_module, "LOOK_AGAIN_SEC", 0)
+    t = task(**state, hedged=SOLD)
+    before, t.account_rest = (t.baseline_spot, t.baseline_perp), (D(1), D(1))
+    await (RISK.check_lost_entry(t, lost) if lost else RISK.check_settled(t))
+    assert ((t.baseline_spot, t.baseline_perp) != before) is taken
+    assert (t.account_rest is None) is taken
+    await RISK.check_positions(t)  # The next comparison is exact again.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost", [None, D(37_000)])
+@pytest.mark.parametrize("state, text", [
+    (dict(others=(0, 20_000)), "永续比现货多 20000 MINA"),  # A hedge that was bought twice.
+    (dict(others=(-37_000, 0)), "永续比现货少 37000 MINA"),  # A sale that nobody knows of.
+    (dict(others=(SOLD, 0)), "永续比现货多 150000 MINA"),
+    (dict(others=(0, -SOLD), interest=900), "永续比现货少 150900 MINA"),
+    (dict(others=(-900, 0)), "永续比现货少 900 MINA"),  # Like interest, but there is no bill.
+    (dict(others=(SOLD + 130, -SOLD)), "永续比现货多 130 MINA"),
+])
+async def test_an_account_with_one_leg_more_is_refused(monkeypatch, state, text, lost):
+    monkeypatch.setattr(risk_module, "LOOK_AGAIN_SEC", 0)
+    t = task(**state, hedged=SOLD)
+    before = t.baseline_spot, t.baseline_perp
+    with pytest.raises(ValueError, match=text):
+        await (RISK.check_lost_entry(t, lost) if lost else RISK.check_settled(t))
+    assert (t.baseline_spot, t.baseline_perp) == before
+
+
+@pytest.mark.asyncio
+async def test_who_bought_a_missing_hedge_is_settled_before_the_base_is_moved():
+    """Otherwise the hedge would be a part of the base, still missing, and be bought again."""
+    t = task(others=(0, MISSING))
+    for check in (RISK.check_settled(t), RISK.check_lost_entry(t, D(1000))):
+        with pytest.raises(ValueError, match="不一致"):
+            await check
+    assert t.baseline_perp == 0 and await RISK.count_outside_hedge(t)
+    await RISK.check_settled(t)
+    assert t.acc.confirmed_net_exposure_base == 0
 
 
 @pytest.mark.asyncio

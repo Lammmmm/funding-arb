@@ -101,8 +101,11 @@ def finish(client, response):
 
 def test_bera_below_minimum_keeps_original_order_state_and_sweeps(console):
     client, account = console
+    patrol, told = client.app.state.runtimes[VenueId.OKX].position_manager, []
+    patrol.expect_leg_change = lambda ccy, sec=60: told.append((ccy, sec, len(account.writes)))
     r = client.post(CLOSE + "&auto_cleanup=true", json=dict(PAIR, target_base_qty="0.3"))
     close = finish(client, r)
+    assert told == [("BERA", 60, 0), ("BERA", 30, 3)]  # Before its first and after its last order.
     audit = close["close_verification"]
     assert audit["status"] == "flat", (audit, close["last_error"], close["state_reason"])
     assert close["state"] == "HALTED" and not close["target_reached"]

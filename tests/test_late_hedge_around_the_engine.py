@@ -178,7 +178,8 @@ def test_a_stopped_task_says_what_the_button_does_with_a_missing_hedge():
 
 
 @pytest.mark.parametrize("case", [
-    "bought", "a fee in coins", "answer unclear", "fee unknown", "sold", "busy", "only a look"])
+    "bought", "only a part", "a fee in coins", "answer unclear", "fee unknown", "sold", "busy",
+    "only a look"])
 def test_levelling_on_the_page_tells_the_task_what_was_bought(tmp_path, case):
     """Otherwise it would buy the same hedge a moment later. MINA waited for an hour, and the
     owner could not know that levelling and going on with the task would have bought it twice."""
@@ -209,16 +210,21 @@ def test_levelling_on_the_page_tells_the_task_what_was_bought(tmp_path, case):
 
         async def place_order(self, req):
             steps.append("order")
-            short = case == "answer unclear"
+            short = case == "only a part"
             return OrderState(
                 req.client_order_id, "x1", VenueId.OKX, req.symbol, req.inst_type, req.side,
                 req.order_type, None, req.qty_base, filled_qty_base=req.qty_base - 10 * short,
                 avg_fill_price=D("0.0073"), fee_paid=D(14) if coins else D("0.05"),
                 fee_ccy="" if case == "fee unknown" else "WLFI" if coins else "USDT",
-                status=OrderStatus.CANCELED if short else OrderStatus.FILLED)
+                status=OrderStatus.CANCELED if short else
+                OrderStatus.OPEN if case == "answer unclear" else OrderStatus.FILLED)
+
+        async def get_order(self, *args, **kwargs):
+            raise GatewayError("ReadTimeout")
 
     @asynccontextmanager
-    async def levelling(ccy):
+    async def levelling(ccy, *, unattended):
+        assert not unattended  # The owner may also level while the task is busy.
         if case == "busy":
             raise ValueError("请过几秒再试")
         steps.append("hold " + ccy)
@@ -244,9 +250,10 @@ def test_levelling_on_the_page_tells_the_task_what_was_bought(tmp_path, case):
             spot_symbol="WLFI-USDT", perp_symbol="WLFI-USDT-SWAP", direction="negative",
             mode="reduce" if coins or case == "sold" else "add", dry_run=case == "only a look"))
     assert reply.status_code == (400 if case == "busy" else 200), reply.text
-    told = {"bought": (LegType.PERP, D(14080)), "a fee in coins": (LegType.SPOT, D(14068))}
-    assert [s for s in steps if s != "read"] == {
-        "busy": [], "only a look": []}.get(
-            case, ["hold WLFI", "order", *([told[case]] if case in told else []), "release"])
+    told = {"bought": (LegType.PERP, D(14080)), "only a part": (LegType.PERP, D(14070)),
+            "a fee in coins": (LegType.SPOT, D(14068)), "answer unclear": (LegType.PERP, None),
+            "fee unknown": (LegType.SPOT, None), "sold": (LegType.PERP, D(-14080))}
+    assert [s for s in steps if s != "read"] == (
+        ["hold WLFI", "order", told[case], "release"] if case in told else [])
     # The account is read only once nobody else can buy. So the amount is right.
     assert case in {"busy", "only a look"} or steps.index("hold WLFI") < steps.index("read")

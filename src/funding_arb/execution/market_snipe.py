@@ -11,7 +11,7 @@ import hashlib
 import heapq
 import re
 import time
-from collections import deque
+from collections import Counter, deque
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
@@ -53,7 +53,9 @@ from funding_arb.core.exceptions import (
     UnfavorableYieldWait,
 )
 from funding_arb.core.precision import base_qty_to_exchange_size, rebalance_market_batches
-from funding_arb.core.release_window import FAST_RETRY_MS, retry_delay_ms
+from funding_arb.core.release_window import (
+    FAST_RETRY_MS, HOUR_MS, WINDOW_END_MS, WINDOW_START_MS, retry_delay_ms,
+)
 from funding_arb.core.snipe_batches import (
     INITIAL_BATCH, LEAST_LOAN_USDT, LOAN_USE, MIN_LOCK_USDT, BatchLimits, LoanLimit, ladder,
 )
@@ -68,6 +70,7 @@ from funding_arb.gateways.okx.constants import (
 from funding_arb.gateways.okx.order_evidence import verify_empty_entry
 from funding_arb.gateways.okx.http_client import priority_reads, request_timings
 from funding_arb.gateways.okx.rate_limiter import BATCH_ORDERS_PER_2_SEC
+from funding_arb.risk.ledger import AdmissionDenied
 from funding_arb.storage.market_snipe import MarketSnipeStore
 from funding_arb.strategy.entry_basis import (
     compute_locked_entry_basis as _compute_locked_entry_basis,
@@ -105,6 +108,9 @@ HEDGE_REFILL_SEC = 5
 HEDGE_RECHECK_SEC = 5
 # How long levelling by hand on the page waits for a hedge whose result is not known yet.
 HANDS_ON_WAIT_SEC = 15
+# A coin is levelled unasked only this long after the last sale or hedge of its task, because
+# the account may show one without the other, and not when quota is about to be released.
+LEVEL_QUIET_SEC, LEVEL_LEAD_MS = 10, 30_000
 # How long new parameters wait for the answer to an order that was just sent.
 EDIT_WAIT_SEC = 3
 # How often a task that waits for a better grade says so in the log.
@@ -408,6 +414,8 @@ class MarketTask:
         self.hedge_tries = 0
         self.hedge_ask = None, 0.0  # The ask that the highest price is measured from, and its time.
         self.hedge_lock = asyncio.Lock()  # One hedge at a time, see also `levelling`.
+        self.levelled_ns = 0  # When somebody last levelled the position the task began with.
+        self.check_base = False  # The owner resumes it, and may have traded the coin meanwhile.
         self.hedge_recheck = False  # Somebody has levelled the coin. Look before buying more.
         self.hedge_cap: Decimal | None = None  # Smaller than the stated limit, once OKX refused that.
         # Why this run must not buy the missing hedge: it may have been bought already.
@@ -672,6 +680,16 @@ class MarketTask:
             total_fees_by_ccy=self.acc.total_fees_by_ccy,
         )
 
+    def move_base(self, leg, change):
+        """An order of somebody else has changed this leg of the position the task began with."""
+        spot, perp = (change, ZERO) if leg == LegType.SPOT else (ZERO, change)
+        self.baseline_spot += spot
+        self.baseline_perp += perp
+        if self.account_rest is not None:
+            self.account_rest = self.account_rest[0] + spot, self.account_rest[1] + perp
+        self.activity_version += 1  # A sample that is just being read may not show it yet.
+        self.levelled_ns = time.monotonic_ns()
+
     def payload(self):
         locked = serialize_locked_entry_basis(self.compute_locked_entry_basis())
         return dict(
@@ -834,6 +852,7 @@ class MarketSnipeEngine:
         self.chaser = LimitChaser(self)
         self.keeper = TaskKeeper(self)
         self._quiet_until = 0.0  # Audit writes wait while quota is being locked.
+        self._levelling: Counter[str] = Counter()  # Coins that somebody levels right now.
 
     def patrol_hedges(self) -> dict[str, PendingMarketHedge]:
         """Expose exact leg values while a hedge is active or just settled."""
@@ -1145,7 +1164,7 @@ class MarketSnipeEngine:
         t.set_phase("连接账户并核对原订单")
         try:
             if action:
-                t.trouble_ts_ms, t.interruptions = None, 0
+                t.trouble_ts_ms, t.interruptions, t.check_base = None, 0, True
                 await self._queue_control_alert(t, action)
             else:
                 await self.store.put("tasks", t.task_id, t.payload())
@@ -1299,7 +1318,7 @@ class MarketSnipeEngine:
                 )
                 if order is not None:
                     await self.reject_unexecuted(t, order, proof)
-                await self.risk.finish(t)
+                await self._finish(t)
                 t.status = "stopped" if t.control == "stop" else "paused"
                 t.error = "已核实历史请求未产生仓位，已解除对账拦截；" + self._after_check(t)
                 await self.store.put("tasks", t.task_id, t.payload())
@@ -1376,7 +1395,7 @@ class MarketSnipeEngine:
             if t.progress_notional > t.request.target_notional_usdt + self._quote_rounding_tolerance(t):
                 raise ValueError("成交本金超出交易粒度允许的尾差，需核对")
             completed = await self._dust_remainder(t)
-            await self.risk.finish(t)
+            await self._finish(t)
             if completed:
                 self._complete_with_dust(t)
             else:
@@ -1410,6 +1429,10 @@ class MarketSnipeEngine:
             for t in sorted(self.tasks.values(), key=lambda t: t.created_ts_ms, reverse=True)
         ]
 
+    async def _finish(self, t):
+        async with t.hedge_lock:  # Not between a purchase by `levelling` and its count.
+            await self.risk.finish(t)
+
     def ensure_close_allowed(self, ccy):
         """A same-coin entry could have started while close preparation awaited I/O."""
         if any(t.ccy == ccy and (
@@ -1418,6 +1441,27 @@ class MarketSnipeEngine:
         ) for t in self.tasks.values() if t.status not in {"completed", "stopped", "draft"}):
             raise ValueError(f"{ccy} 抢币任务仍有在途操作，请等待核对完成")
         if ccy in self.risk.adjusting_symbols:
+            raise ValueError(f"{ccy} 正在核实杠杆变更，请稍后重试")
+
+    def ensure_may_level(self, ccy):
+        """Raises if the task of this coin has more to do than to wait for quota.
+
+        It used to be enough that it ran. So the interest of a coin grew for as long as its task
+        was looking for quota, until the patrol would have stopped the task for it.
+        """
+        t = self._open_task(ccy)
+        if t is None or not self._runs(t) or t.control != "run":
+            return self.ensure_close_allowed(ccy)
+        if (t.baseline_spot is None or t.resting or t.hedge_failed or t.hedge_late or t.hedge_doubt
+                or self._has_executable_unhedged(t) or t.acc.in_flight_hedge_qty_base
+                or any(o.lost for o in t.pending)):
+            raise ValueError(f"{ccy} 抢币任务还有挂单或对冲没完成")
+        if t.patrol_history and (
+                time.monotonic_ns() - t.patrol_history[-1][0] < LEVEL_QUIET_SEC * 1_000_000_000):
+            raise ValueError(f"{ccy} 刚抢到货，等仓位稳定")
+        if WINDOW_START_MS - LEVEL_LEAD_MS <= now_ms() % HOUR_MS < WINDOW_END_MS:
+            raise ValueError("快到放额度的时间，先不打断抢币")
+        if ccy in getattr(self.risk, "adjusting_symbols", ()):
             raise ValueError(f"{ccy} 正在核实杠杆变更，请稍后重试")
 
     async def stop_entries(self, *, action="pause", ccy=None, settle=False, reason=""):
@@ -1765,38 +1809,75 @@ class MarketSnipeEngine:
         t.hedge_ready.set()
         self._notify(t)
 
+    def _open_task(self, ccy):
+        """The task of this coin that is not over yet. Its last comparison is still a part of it."""
+        found = [t for t in self.tasks.values() if t.ccy == ccy and t.status != "draft" and (
+            t.status not in {"completed", "stopped"} or self._runs(t))]
+        return found[-1] if found else None
+
     @asynccontextmanager
-    async def levelling(self, ccy):
-        """The owner levels this coin on the page. Its borrow task buys no hedge meanwhile.
+    async def levelling(self, ccy, *, unattended=False):
+        """Somebody levels this coin. Its borrow task sells nothing and buys no hedge meanwhile.
 
-        Yields a function that takes what was bought, to count it as the task's own hedge. If
-        that is not known for sure, the task looks at the account before it buys more. So
-        nothing is bought twice, and the owner is never locked out.
+        Yields a function that takes the leg and by how much it has changed, or None if that is
+        not known for sure. What the task lacked counts as its own hedge. Everything else, such
+        as interest, belongs to the position it began with. If that is not clear, the task looks
+        at the account before it buys more. So nothing is bought twice, and the owner is never
+        locked out. An ``unattended`` purchase is given up as soon as the task is busy.
         """
-        t = next((t for t in self.tasks.values() if t.ccy == ccy
-                  and t.status not in {"draft", "completed", "stopped"}), None)
-        counted = False
+        t, counted = self._open_task(ccy), False
 
-        async def count(leg, bought):
+        async def count(leg, change):
             nonlocal counted
-            if t is not None and self._has_executable_unhedged(t):
-                counted = self.risk.count_levelled(t, leg, bought)
+            if t is None or not change:
+                return
+            if self._has_executable_unhedged(t):
+                counted = change > ZERO and self.risk.count_levelled(t, leg, change)
                 if counted:
                     await self._hedged_by_hand(t)
+            elif t.baseline_spot is not None and t.baseline_perp is not None and not t.pending:
+                t.move_base(leg, change)
+                logger.info(
+                    "Market snipe {} goes on from a levelled position: {:+f} {} on the {} leg, now "
+                    "{} coins and {} perpetuals before its own", t.task_id, change.normalize(), ccy,
+                    leg.value, t.baseline_spot, t.baseline_perp)
+                if discard := getattr(self.risk, "discard_sample", None):
+                    discard(t)
+                await self.store.put("tasks", t.task_id, t.payload())
+                self._queue("tasks", t, t.payload())  # It may still hold an older snapshot.
 
-        if t is None:
-            yield count
-            return
+        self._levelling[ccy] += 1
         try:
-            await asyncio.wait_for(t.hedge_lock.acquire(), HANDS_ON_WAIT_SEC)
-        except TimeoutError:
-            raise ValueError(f"{ccy} 的抢币任务正在确认一笔对冲，请过几秒再试") from None
-        try:
-            yield count
+            if t is None:
+                yield count
+                return
+            # An order that was just sent may sell. Then the task buys the hedge itself first.
+            deadline = time.monotonic() + EDIT_WAIT_SEC
+            while any(not o.lost for o in t.in_flight) and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            try:
+                await asyncio.wait_for(
+                    t.hedge_lock.acquire(), 1 if unattended else HANDS_ON_WAIT_SEC)
+            except TimeoutError:
+                raise ValueError(f"{ccy} 的抢币任务正在确认一笔对冲，请过几秒再试") from None
+            try:
+                if unattended:  # Giving up leaves no trace, so the hedge of a new sale is not late.
+                    if t.pending:
+                        raise ValueError(f"{ccy} 抢币任务有订单还没有结果")
+                    self.ensure_may_level(ccy)
+                try:
+                    yield count
+                finally:
+                    t.hedge_recheck = (
+                        self._has_executable_unhedged(t) and (t.hedge_recheck or not counted))
+            finally:
+                t.hedge_lock.release()
         finally:
-            t.hedge_recheck = (
-                self._has_executable_unhedged(t) and (t.hedge_recheck or not counted))
-            t.hedge_lock.release()
+            self._levelling[ccy] -= 1
+
+    def _require_not_levelling(self, t):
+        if self._levelling[t.ccy]:
+            raise ReconciliationPendingError(f"正在补平 {t.ccy} 的仓位差额，补完自动继续")
 
     @staticmethod
     def _runs(t):
@@ -2031,11 +2112,17 @@ class MarketSnipeEngine:
         await t.gw.subscribe_market_data(instruments)
         await t.gw.subscribe_private_streams(instruments)
         if t.baseline_spot is None:
-            t.baseline_spot, t.baseline_perp = await asyncio.gather(
-                t.gw.get_net_position_base(t.spot_symbol, InstrumentType.MARGIN),
-                t.gw.get_net_position_base(t.perp_symbol, InstrumentType.PERP),
-            )
-            t.baseline_ts_ms = now_ms()
+            # A purchase that levels the coin just now may be missing in it. One that comes
+            # later finds this task, and moves the base.
+            while self._levelling[t.ccy] and t.control == "run":
+                await asyncio.sleep(0.05)
+            async with t.hedge_lock:
+                t.baseline_spot, t.baseline_perp = await asyncio.gather(
+                    t.gw.get_net_position_base(t.spot_symbol, InstrumentType.MARGIN),
+                    t.gw.get_net_position_base(t.perp_symbol, InstrumentType.PERP),
+                )
+                t.baseline_ts_ms = now_ms()
+            t.check_base = False
         await self.chaser.cancel(t, "继续前先撤回上次留下的挂单")
         # Resume reconciles every original ID before permitting another sell.
         for o in list(t.pending):
@@ -2048,6 +2135,13 @@ class MarketSnipeEngine:
             await self._audit.join()
             if t.unaudited:
                 raise ValueError("原订单真实成交明细尚未核对完整，未发送新增订单")
+        check = getattr(self.risk, "check_settled", None)
+        if t.check_base and check is not None and not t.pending:
+            # Later the base tells whether somebody else has bought a late hedge.
+            with suppress(AdmissionDenied):  # It is compared again at the end.
+                async with t.hedge_lock:
+                    await check(t)
+        t.check_base = False
         await self.store.put("tasks", t.task_id, t.payload())
 
     @staticmethod
@@ -2391,6 +2485,7 @@ class MarketSnipeEngine:
         """The last look before the network request. No REST or await here."""
         try:
             self._require_entry_enabled(t)
+            self._require_not_levelling(t)
             self._require_hedged(t)
             books = self._known_books(t)
             if books is None:
@@ -2529,6 +2624,7 @@ class MarketSnipeEngine:
                 def send_check():
                     try:
                         self._require_entry_enabled(t)
+                        self._require_not_levelling(t)
                         self._require_hedged(t)
                         # No REST or await here: this check also runs after the
                         # HTTP limiter, immediately before the network request.
@@ -3476,6 +3572,7 @@ class MarketSnipeEngine:
                 tail_batch = budget == remaining
                 t.current_batch = budget
                 try:
+                    self._require_not_levelling(t)
                     admission = await self._admit_batch(t, budget)
                 except BatchCapacityReduced as exc:
                     # Strictly smaller each time, and it passes full admission again.
@@ -3710,7 +3807,7 @@ class MarketSnipeEngine:
                     and t.control_version == control_version
                     and await self._dust_remainder(t)
                 )
-                await self.risk.finish(t)
+                await self._finish(t)
                 if dust_ok and t.status == "paused" and t.control_version == control_version:
                     self._complete_with_dust(t)
             except Exception as exc:

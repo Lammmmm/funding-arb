@@ -35,6 +35,7 @@ class _Track:
     since_ms: int
     steady: int = 0
     foreign: str = ""
+    usual: Decimal = _ZERO  # The gap in coins before that.
 
 
 def _dec(raw: Any) -> Decimal | None:
@@ -143,6 +144,7 @@ class DriftFlattener:
             track = self._tracks[ccy] = _Track(spot, perp, now, since, steady=1)
             return track
         grown, cut = (prev.debt_side - spot) * px, (prev.perp - perp) * px
+        known, before = prev.foreign, abs(prev.debt_side + prev.perp)
         if perp != prev.perp:
             prev.steady = 1
             if cut > ROUNDING_USDT and cut + grown > ROUNDING_USDT:
@@ -158,8 +160,11 @@ class DriftFlattener:
             else:
                 prev.steady += 1
         gap = abs(spot + perp) * px
-        if gap < TRIGGER_USDT:
-            prev.foreign = ""
+        if prev.foreign and not known:
+            prev.usual = before
+        # A catch that was seen before its hedge is over once the gap is what it was before.
+        if gap < max(TRIGGER_USDT, prev.usual * px + ROUNDING_USDT):
+            prev.foreign, prev.usual = "", _ZERO
         if gap < ROUNDING_USDT:
             prev.since_ms = now
         prev.debt_side, prev.perp, prev.ts_ms = spot, perp, now

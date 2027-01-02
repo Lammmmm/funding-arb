@@ -18,6 +18,7 @@ from funding_arb.execution.market_snipe import (
     MarketSnipeUpdate,
 )
 from funding_arb.gateways.okx.order_evidence import verify_empty_entry, verify_missing_entry
+from funding_arb.risk import market_snipe as risk_module
 from funding_arb.risk.market_snipe import MarketSnipeRisk
 from funding_arb.storage.market_snipe import MarketSnipeStore
 from test_market_snipe import FakeGateway, FakeRisk
@@ -464,21 +465,22 @@ class Account(Exchange):
 
 class AccountRisk(Risk):
     check_positions = MarketSnipeRisk.check_positions
+    check_settled = MarketSnipeRisk.check_settled
     check_lost_entry = MarketSnipeRisk.check_lost_entry
 
     async def finish(self, t):
         await super().finish(t)
-        await self.check_positions(t)
+        await self.check_settled(t)
 
 
-async def lost_on(tmp_path, spot, perp):
-    """Only the first reply of a task is lost, and the account held this much before."""
+async def lost_on(tmp_path, spot, perp, reply=1, target=500):
+    """Only one reply of a task is lost, and the account held this much before."""
     gw, risk = Account(), AccountRisk()
-    gw.spot, gw.perp, gw.lose = D(spot), D(perp), {1: "never arrived"}
+    gw.spot, gw.perp, gw.lose = D(spot), D(perp), {reply: "never arrived"}
     engine = new_engine(tmp_path, gw, risk)
     await engine.initialize()
     snap = await engine.create(MarketSnipeRequest(
-        ccy="SOL", target_notional_usdt=D(500), retry_interval_ms=100))
+        ccy="SOL", target_notional_usdt=D(target), retry_interval_ms=100))
     t = engine.tasks[snap["task_id"]]
     await engine.control(t.task_id, "start")
     await frozen(t)
@@ -536,6 +538,33 @@ async def test_a_position_closed_by_hand_meanwhile_is_the_new_start(tmp_path):
         await until(lambda: t.status == "completed")
         assert lost.reconciliation["kind"] == "verified_missing_entry"
         assert (gw.spot, gw.perp) == (D(-45), D(45)) and t.spot_notional == 500
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spot, perp", [
+    ("-105.3", "105.3"), ("-105", "105"), (0, 0), ("-50", "50"),  # Levelled, or closed.
+    ("-105.3", "105"),  # Nobody did anything.
+])
+async def test_what_others_do_meanwhile_does_not_hold_up_a_task_with_fills(
+    tmp_path, monkeypatch, spot, perp
+):
+    """The owner is likely to do something, because that order holds up every other coin."""
+    monkeypatch.setattr(risk_module, "LOOK_AGAIN_SEC", 0)
+    engine, gw, t, lost = await lost_on(tmp_path, -100, 100, reply=2, target=1500)
+    try:
+        assert t.spot_notional == 500 and (gw.spot, gw.perp) == (-105, 105)
+        gw.interest, gw.down = D(".3"), False
+        gw.spot = D(-100)  # One leg of a close is always the first.
+        sent_long_ago(t)
+        await until(lambda: "永续比现货多 5 SOL" in t.error)
+        assert lost.pending and len(entries(gw)) == 1
+        gw.spot, gw.perp = D(spot), D(perp)
+        await until(lambda: t.status == "completed")
+        assert lost.reconciliation["kind"] == "verified_missing_entry"
+        assert t.spot_notional == 1500 and not engine.reconcile_blocked
+        assert (gw.spot, gw.perp) == (D(spot) - 10, D(perp) + 10)
     finally:
         await engine.shutdown()
 

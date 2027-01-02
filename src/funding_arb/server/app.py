@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager, nullcontext, suppress
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 import json
@@ -2620,6 +2620,15 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return payload.model_dump()
 
+    @contextmanager
+    def own_leg_change(rt: _VenueRuntime, ccy: str):
+        """One leg changes alone because we trade it. The patrol must not call that an accident."""
+        rt.position_manager.expect_leg_change(ccy)
+        try:
+            yield
+        finally:
+            rt.position_manager.expect_leg_change(ccy, 30)
+
     cleanup_previews: dict[str, tuple[str, float, CleanupPlan]] = {}
 
     @asynccontextmanager
@@ -2647,7 +2656,11 @@ def create_app(
                 for t in await spot_borrow_queue.tasks()
             ):
                 raise ValueError("请先结束该币种的借币任务")
-            yield
+            if not after_close:  # It only looks at first, and says so once it starts.
+                yield
+                return
+            with own_leg_change(rt, ccy):
+                yield
 
     if okx_runtime:
         okx_runtime.supervisor.configure_cleanup_guard(cleanup_guard)
@@ -2680,7 +2693,8 @@ def create_app(
                 if (not previous or previous[2].balance != bal or previous[2].min_buy != plan.min_buy
                         or abs(plan.price - previous[2].price) > previous[2].price * Decimal("0.02")):
                     raise ValueError("预览后数量或价格已变化，请重新确认")
-                after = await execute_cleanup(gw, plan)
+                with own_leg_change(rt, ccy):
+                    after = await execute_cleanup(gw, plan)
                 return dict(
                     cleared=not (after.spot or after.debt or after.perp),
                     spot=dec_to_str(after.spot), debt=dec_to_str(after.debt), perp=dec_to_str(after.perp),
@@ -2718,7 +2732,7 @@ def create_app(
         # A borrow task may be about to buy the same hedge. It waits, and counts this as its own.
         levelling = (
             nullcontext() if payload.dry_run or rt.market_snipe is None
-            else rt.market_snipe.levelling(base_ccy)
+            else rt.market_snipe.levelling(base_ccy, unattended=drift_cap_usdt is not None)
         )
         try:
             if not payload.dry_run and drift_cap_usdt is None:
@@ -2823,12 +2837,11 @@ def create_app(
                     auto_borrow_repay=plan.auto_borrow_repay,
                     tag="arbrebal",
                 )
-                rt.position_manager.expect_leg_change(base_ccy)
-                execution = await execute_rebalance_market(gw, req, leg_meta)
-                rt.position_manager.expect_leg_change(base_ccy, 30)
+                with own_leg_change(rt, base_ccy):
+                    execution = await execute_rebalance_market(gw, req, leg_meta)
                 ord_state = execution.orders[-1]
-                if count_as_hedge and (bought := execution.bought_base(base_ccy)):
-                    await count_as_hedge(plan.leg_type, bought)
+                if count_as_hedge:
+                    await count_as_hedge(plan.leg_type, execution.change_base(base_ccy))
 
                 signed_filled = execution.filled_qty_base if plan.side.value == "buy" else -execution.filled_qty_base
                 post_net_delta_base = plan.current_net_delta_base + signed_filled
@@ -2917,7 +2930,7 @@ def create_app(
                 (pair.spot_symbol, pair.perp_symbol), ""
             )
             if okx_runtime.market_snipe is not None:
-                okx_runtime.market_snipe.ensure_close_allowed(ccy)
+                okx_runtime.market_snipe.ensure_may_level(ccy)
             if ccy in await okx_runtime.snipe_engine.active_snipe_ccys():
                 raise ValueError("正在抢币")
             if spot_borrow_queue is not None:

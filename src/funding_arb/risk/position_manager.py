@@ -39,8 +39,11 @@ _ZERO = Decimal("0")
 _PCT = Decimal("100")
 _DUST_BASE = Decimal("0.0001")
 _ABNORMAL_DELTA_USDT = Decimal("50")
-# One hour of interest, which may be charged between a task's last account sample and its sale.
+# One hour of interest, which may be charged between a task's last account sample and its sale,
+# or once more after a close. Up to this value a leg may also stay or change on its own: on
+# 2027-01-01 a debt of 16 NOT, half a cent, raised 74 alarms.
 _INTEREST_USDT = Decimal("5")
+_PRICE_AGE_SEC = 600  # Good enough to tell a trifle from a position.
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +102,7 @@ class PositionRiskManager:
         self.risk_config = risk_config or GlobalRiskConfig()
         self._last_leg_snapshot: dict[str, tuple[Decimal, Decimal]] = {}
         self._own_change_until: dict[str, float] = {}
+        self._seen_prices: dict[str, tuple[Decimal, float]] = {}
         self._entry_basis_by_ccy: dict[str, tuple[Decimal, Decimal]] = {}
         self._action_taken_by_ccy: dict[str, str] = {}
         self._unresolved_blocks: dict[str, str] = {}
@@ -312,6 +316,10 @@ class PositionRiskManager:
                 else _ABNORMAL_DELTA_USDT
             )
 
+            def matters(qty: Decimal, px: Decimal = mark_px) -> bool:
+                # Without a price nobody knows, so then it does.
+                return qty > _DUST_BASE and not _ZERO < qty * px <= _INTEREST_USDT
+
             # Detect passive leg reduction (forced repay / liquidation / ADL)
             passive_reduced = False
             passive_detail = ""
@@ -326,12 +334,12 @@ class PositionRiskManager:
                     and abs(net_delta_usdt) <= delta_limit
                 )
                 if not is_expected_close_slice:
-                    if spot_drop > _DUST_BASE and abs(perp_drop) < spot_drop * Decimal("0.2"):
+                    if matters(spot_drop) and abs(perp_drop) < spot_drop * Decimal("0.2"):
                         passive_reduced = True
                         passive_detail = (
                             f"现货/借币负债被动减少 {spot_drop} {ccy}（疑似强制还币），永续未同步减仓"
                         )
-                    elif perp_drop > _DUST_BASE and abs(spot_drop) < perp_drop * Decimal("0.2"):
+                    elif matters(perp_drop) and abs(spot_drop) < perp_drop * Decimal("0.2"):
                         passive_reduced = True
                         passive_detail = (
                             f"永续仓位被动减少 {perp_drop} {ccy}（疑似 ADL/强平），现货腿未同步减仓"
@@ -413,7 +421,7 @@ class PositionRiskManager:
                 exit_sig = "forced_repay_risk"
                 exit_reason = "账户处于风险预警状态 (atRisk=true)"
             elif abs(net_delta_usdt) > delta_limit or (
-                abs(net_delta_base) > _DUST_BASE
+                matters(abs(net_delta_base))
                 and (
                     (active is None and spot_liab > _DUST_BASE and perp_base == _ZERO)
                     or mark_px <= _ZERO
@@ -754,6 +762,13 @@ class PositionRiskManager:
                         bk = await gw.get_orderbook(f"{c_u}-USDT-SWAP", InstrumentType.PERP, depth=1)
                         if bk is not None and bk.mid_price is not None and bk.mid_price > _ZERO:
                             sp_prices[c_u] = bk.mid_price
+            # One failed read would make the smallest debt a position of unknown worth.
+            now = time.monotonic()
+            self._seen_prices.update({c: (px, now) for c, px in sp_prices.items()})
+            for c_u in priced - sp_prices.keys():
+                px, seen = self._seen_prices.get(c_u, (_ZERO, now))
+                if px > _ZERO and now - seen < _PRICE_AGE_SEC:
+                    sp_prices[c_u] = px
 
             reports = self.evaluate_positions(
                 health=health,
