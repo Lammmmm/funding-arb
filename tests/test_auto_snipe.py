@@ -150,7 +150,7 @@ async def test_every_coin_that_passes_starts_at_once_with_the_default_parameters
     assert rig.running() == {"SOL": 5000, "NOT": 5000}
     request = rig.task("SOL").request
     assert request.limit_follow and request.min_acceptable_basis_bps == 20
-    assert request.min_net_apr_pct == 0
+    assert request.min_net_apr_pct == 0 and request.refuse_low_grades
     await until(lambda: rig.task("SOL").status == "waiting_inventory")
     await rig.rescan(row("SOL"), row("NOT"), row("ENJ"))  # no second task for a coin
     assert rig.running().keys() == {"SOL", "NOT", "ENJ"} and len(rig.engine.tasks) == 3

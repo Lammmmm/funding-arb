@@ -473,7 +473,7 @@ async def test_multi_coin_51008_retries_preserve_hot_frames_no_rest_storm(tmp_pa
             self.spot_symbol = f'{ccy}-USDT'
             self.perp_symbol = f'{ccy}-USDT-SWAP'
             self.request = SimpleNamespace(
-                min_net_apr_pct=D('0'),
+                min_net_apr_pct=D('0'), refuse_low_grades=False,
                 target_notional_usdt=D('2000'),
                 max_slippage_bps=D('20'),
                 auto_fit_leverage=False,
@@ -664,7 +664,7 @@ async def test_release_unfilled_and_settled_inflight_resets_ui_reserved_usdt(tmp
         spot_symbol='SOL-USDT',
         perp_symbol='SOL-USDT-SWAP',
         request=SimpleNamespace(
-            min_net_apr_pct=D('0'),
+            min_net_apr_pct=D('0'), refuse_low_grades=False,
             target_notional_usdt=D('2000'),
             max_slippage_bps=D('20'),
             auto_fit_leverage=False,

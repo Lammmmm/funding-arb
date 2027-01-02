@@ -66,8 +66,8 @@ BLOCKED_GRACE_SEC = 10
 MIN_REDUCED_BATCH = D("100")
 # What must fit above the margin floor, by the tiers of this coin. Less is not opened at all.
 MIN_ENTRY_USDT = D("1000")
-# The lowest value a task accepts as its minimum net rate. It switches off that check and the
-# grade: the owner wants the coin whatever it pays.
+# The lowest value a task accepts as its minimum net rate. It switches off that check, and the
+# grade of a task of the automatic loop: the owner wants the coin whatever it pays.
 NO_YIELD_FLOOR = D("-1000")
 _CAPACITY_LABELS = {
     "tier_cap": "账户可借币额度或仓位档位",
@@ -101,6 +101,11 @@ def _follows(t):
     `settle_sales` or `release_inflight`, because samples of other tasks may lack some.
     """
     return getattr(t, "limit_mode", False) or bool(_resting(t))
+
+
+def _graded(t):
+    """Tasks of the automatic loop. What the owner starts by hand is borrowed at any grade."""
+    return t.request.refuse_low_grades and t.request.min_net_apr_pct > NO_YIELD_FLOOR
 
 
 def _filled(t):
@@ -464,7 +469,8 @@ class MarketSnipeRisk:
     async def prepare(self, t):
         # Read next to the first account sample.
         self.usual_borrow.get(t.gw, t.ccy)
-        self.past_market.get(t.gw, t.perp_symbol)
+        if _graded(t):
+            self.past_market.get(t.gw, t.perp_symbol)
         # A pending close or reconciliation also blocks startup leverage fitting.
         # Keep hedges running and retry from a fresh admission after it clears.
         if self.blocked_provider and self.blocked_provider(t.task_id):
@@ -507,8 +513,10 @@ class MarketSnipeRisk:
         # before capturing the books used for this batch's admission.
         t.set_phase("读取 V2 账户、借币利率和官方仓位规则")
         f, usd, _ = await self._frame(t)
-        await asyncio.gather(self.usual_borrow.ready(t.gw, t.ccy),
-                             self.past_market.ready(t.gw, t.perp_symbol))
+        records = [self.usual_borrow.ready(t.gw, t.ccy)]
+        if _graded(t):
+            records.append(self.past_market.ready(t.gw, t.perp_symbol))
+        await asyncio.gather(*records)
         if t.task_id not in self._fitted_tasks:
             if getattr(t.request, "auto_fit_leverage", True):
                 f = await self._fit_leverage(t, f, usd)
@@ -1053,7 +1061,7 @@ class MarketSnipeRisk:
         Quota that limit orders already hold stays: they keep the minimum basis, and
         `LimitChaser` takes them back once the net rate is too low.
         """
-        if t.request.min_net_apr_pct <= NO_YIELD_FLOOR:
+        if not _graded(t):
             t.rates.pop("entry_grade", None)
             return
         past = self.past_market.get(t.gw, t.perp_symbol)

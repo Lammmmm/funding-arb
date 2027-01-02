@@ -2,7 +2,8 @@
 
 One switch, off by default and kept across restarts. While it is on, all reverse coins are
 graded once a minute by the sniper's own rule, and every coin that passes gets an ordinary
-loop task with the default parameters. Every check of the sniper still applies to each batch.
+loop task with the default parameters. Every check of the sniper still applies to each batch,
+and only these tasks also wait while the coin is graded B or C.
 
 At STOP_MM every loop task is stopped, also those started by hand, and the switch goes off.
 The sniper refuses a batch that would end below that line, so the ratio comes to rest a
@@ -360,7 +361,8 @@ class AutoSniper:
         try:
             async with self._reserve(coin):
                 task = await engine.create(
-                    MarketSnipeCreate(ccy=coin, target_notional_usdt=target).request())
+                    MarketSnipeCreate(ccy=coin, target_notional_usdt=target).request(
+                        refuse_low_grades=True))
                 # Saved first: after a crash it is still known whose task this is.
                 state.tasks[coin] = task["task_id"]
                 await self._save()

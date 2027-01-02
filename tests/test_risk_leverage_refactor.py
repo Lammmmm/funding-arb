@@ -701,7 +701,7 @@ async def test_five_concurrent_waiting_tasks_zero_reservation_and_exact_marginal
             self.spot_symbol = f"{ccy}-USDT"
             self.perp_symbol = f"{ccy}-USDT-SWAP"
             self.request = SimpleNamespace(
-                min_net_apr_pct=D("0"),
+                min_net_apr_pct=D("0"), refuse_low_grades=False,
                 target_notional_usdt=D(target),
                 max_slippage_bps=D("20"),
                 auto_fit_leverage=False,

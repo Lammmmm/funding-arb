@@ -176,6 +176,9 @@ class MarketSnipeRequest(BaseModel):
     auto_fit_leverage: bool = True
     # After the first market fill, take the rest of the quota with limit orders.
     limit_follow: bool = False
+    # Wait while the coin is graded B or C. Only the automatic loop asks for it: a coin the owner
+    # picked may be worth it for a reason the grade does not see, such as the gap closing.
+    refuse_low_grades: bool = False
 
 
 class MarketSnipeUpdate(BaseModel):
@@ -199,9 +202,10 @@ class MarketSnipeCreate(MarketSnipeUpdate):
     task_id: str | None = Field(default=None, pattern=r"^ms[a-zA-Z0-9]{6,28}$")
     ccy: str = Field(pattern=r"^[A-Z0-9]{1,24}$")
 
-    def request(self) -> MarketSnipeRequest:
+    def request(self, *, refuse_low_grades: bool = False) -> MarketSnipeRequest:
         """One market order to find quota, then limit orders for the rest."""
-        return MarketSnipeRequest(**self.model_dump(), limit_follow=True)
+        return MarketSnipeRequest(
+            **self.model_dump(), limit_follow=True, refuse_low_grades=refuse_low_grades)
 
 
 def inventory_exhausted(exc: Exception) -> bool:

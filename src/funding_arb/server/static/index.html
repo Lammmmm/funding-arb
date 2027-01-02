@@ -355,7 +355,7 @@
   <p>第一笔市价单最多比买一低 50 bps 成交，是否下单由“最小准入基差”决定。对冲只要永续卖一以上 200 bps 内深度足够就执行，不再因为盘口稍薄而中断。对冲失败即暂停新增抢币，未知订单须核对后解除拦截。暂停或停止会确认已受理订单并完成可执行对冲，保留已建仓位。尾差低于最小可执行量且对账通过时，保留真实尾差并标记完成。</p>
   <p>过去的额度多在每小时 58、59 分放出，因此 57:58 到 59:30 自动加快到最快每 0.2 秒一次，多个任务同时运行时按任务数放慢。其余时间约每秒一次。</p>
   <p>资金费减去借币利息后低于“最低净 APR”时先不借币，费率恢复后自动继续。默认 0，即不做亏损的单；已有任务也按 0 执行。</p>
-  <p>每批借币前按机会筛选的规则重新评级，一律按“额度要抢”算。评到 B 或 C 就先不借币，回到 A 级自动继续；已经挂单锁住的额度不撤，照常卖出。借现成的额度时，这里可能比机会筛选低，因为那边不扣抢币时的差价收窄。“最低净 APR”填 -1000 可以关掉评级。</p>
+  <p>手动创建的任务不看评级，B、C 级也照抢，只受你填的参数和风控限制。“自动循环抢币”开的任务在每批借币前按机会筛选的规则重新评级，一律按“额度要抢”算：评到 B 或 C 就先不借币，回到 A 级自动继续；已经挂单锁住的额度不撤，照常卖出。</p>
   <p>第一笔 500 U 市价单被平台受理后，就同时发出多笔限价单（每笔约 500 U，最后几笔依次减半），平台剩多少就锁多少。限价单先挂在第一笔卖出前的买一价，1 秒内分小步降到当前买一价，中途有人买就按更高的价格成交；平台额度不足时不分步，直接挂当前买一价。价格始终不低于“最小准入基差”对应的价格，每成交一点就市价对冲一点。永续上涨时自动抬价；价格跌下去后，OKX 只在平台又有额度时才允许往下改，所以会一直尝试，期间挂单在原价有效。改价不撤单，因为撤掉的额度拿不回来。净 APR 低于门槛、保证金率低于开仓底线、连续 10 秒读不到盘口、暂停或停止任务时，自动撤回没成交的部分。服务断线时，OKX 约 30 秒后自动撤单。</p>
   <p>参数随时可以修改，保存后直接生效，不暂停任务，也不撤单。累计目标不能低于已成交加上挂单已锁定的金额；调高“最低净 APR”到当前净 APR 以上，挂单会自动撤回。</p>
   <p>抢到币、任务彻底停下需要处理时推送到手机，其余在本页查看。费率和收益按最近一次账户采样估算。</p>
@@ -364,7 +364,7 @@
         <label>币种<input name="ccy" placeholder="如 ZETA" maxlength="24" required /></label>
         <label>累计目标金额（USDT）<input name="target_notional_usdt" inputmode="decimal" required /></label>
         <label title="按方向性可执行基差 (现货卖价VWAP - 永续买价VWAP)/永续买价VWAP * 10000 校验，默认 20，即现货至少比永续贵 20 bps 才下单，不到就先等。填负数表示允许现货比永续便宜这么多">最小准入基差（bps）<input name="min_acceptable_basis_bps" type="number" step="0.5" min="-500" max="500" value="20" required /></label>
-        <label title="收到的资金费年化减去借币利息年化，未扣手续费。借币利息取现在和过去 24 小时中位数里较高的，避免利率只跌一小时就去抢。低于这个数就先不借币，恢复后自动继续。填 -1000 表示不检查，B、C 级也会抢">最低净 APR（%）<input name="min_net_apr_pct" type="number" step="any" min="-1000" max="1000" value="0" required /></label>
+        <label title="收到的资金费年化减去借币利息年化，未扣手续费。借币利息取现在和过去 24 小时中位数里较高的，避免利率只跌一小时就去抢。低于这个数就先不借币，恢复后自动继续。填 -1000 表示不检查">最低净 APR（%）<input name="min_net_apr_pct" type="number" step="any" min="-1000" max="1000" value="0" required /></label>
         <div class="snipe-submit-row">
           <div id="market-snipe-basis-banner" class="entry-basis-banner hidden" aria-live="polite"></div>
           <button id="market-snipe-submit" class="btn btn-primary" type="submit">创建任务</button>
@@ -393,7 +393,7 @@
     <p class="panel-desc">保存后直接生效，不暂停任务，也不撤单。累计目标包含已成交金额，不能低于已成交加上挂单已锁定的金额。最低净 APR 高于当前净 APR 时，挂单会自动撤回。</p>
     <label>累计目标金额（USDT）<input name="target_notional_usdt" inputmode="decimal" required /></label>
     <label>最小准入基差（bps）<input name="min_acceptable_basis_bps" type="number" min="-500" max="500" step="0.5" value="20" required /></label>
-    <label title="借币利息取现在和过去 24 小时中位数里较高的，避免利率只跌一小时就去抢。填 -1000 表示不检查，B、C 级也会抢">最低净 APR（%，资金费减借币利息）<input name="min_net_apr_pct" type="number" min="-1000" max="1000" step="any" value="0" required /></label>
+    <label title="借币利息取现在和过去 24 小时中位数里较高的，避免利率只跌一小时就去抢。填 -1000 表示不检查">最低净 APR（%，资金费减借币利息）<input name="min_net_apr_pct" type="number" min="-1000" max="1000" step="any" value="0" required /></label>
     <p id="market-snipe-edit-status" role="status" class="panel-desc"></p>
     <p id="market-snipe-edit-error" role="alert" class="text-neg" hidden></p>
     <div class="row-actions"><button type="button" id="market-snipe-edit-cancel" class="btn btn-secondary">取消</button><button type="submit" class="btn btn-primary">保存参数</button></div>

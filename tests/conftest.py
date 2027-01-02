@@ -37,12 +37,6 @@ def ordinary_minute(monkeypatch):
     )
 
 
-@pytest.fixture(autouse=True)
-def any_grade(monkeypatch):
-    """Most fakes pay rates that are graded B. `test_market_snipe_grade_gate.py` tests the real rule."""
-    monkeypatch.setattr("funding_arb.risk.market_snipe.REFUSED_GRADES", frozenset())
-
-
 class InMemoryMockGateway(BaseExchangeGateway):
     """In-memory fake gateway allowing full execution & risk testing without network calls."""
 

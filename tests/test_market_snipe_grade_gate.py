@@ -1,9 +1,10 @@
-"""The sniper borrows only what the rules of the scan page grade A, and waits at B and C."""
+"""The automatic loop borrows only what the scan page grades A. Tasks by hand take any grade."""
 
 import asyncio
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 from test_market_snipe import D, busy_ticker, past_funding
 from test_market_snipe_limit_follow import (  # noqa: F401
     Exchange, FakeRisk, fast, flat, start,
@@ -14,7 +15,9 @@ from funding_arb.core.exceptions import LowGradeWait
 from funding_arb.core.types import OrderBookSnapshot, PriceLevel, now_ms
 from funding_arb.core.enums import VenueId
 from funding_arb.execution import market_snipe
-from funding_arb.execution.market_snipe import MarketSnipeEngine, MarketSnipeUpdate
+from funding_arb.execution.market_snipe import (
+    MarketSnipeCreate, MarketSnipeEngine, MarketSnipeRequest, MarketSnipeStore, MarketSnipeUpdate,
+)
 from funding_arb.risk.entry_grade import REFUSED_GRADES, PastMarket, PastTrading, grade_catch
 from funding_arb.strategy.scan_rating import SettledFunding
 
@@ -22,10 +25,17 @@ DAY = 24 * 3_600_000
 FEES = D(5), D(5)
 
 
-@pytest.fixture(autouse=True)
-def real_rule(any_grade, monkeypatch):
-    assert REFUSED_GRADES == {"B", "C"}
-    monkeypatch.setattr("funding_arb.risk.market_snipe.REFUSED_GRADES", REFUSED_GRADES)
+async def graded_pipeline(tmp_path, monkeypatch, *, volume="100000000"):
+    """A task as the automatic loop makes it, and a daily volume that decides its grade."""
+    engine, gw, task, loan = await priced_pipeline(tmp_path, monkeypatch)
+    task.request = task.request.model_copy(update={"refuse_low_grades": True})
+    traded = {"volume": D(volume)}
+
+    async def ticker(symbol, inst_type=None):
+        return SimpleNamespace(volume_24h_usdt=traded["volume"])
+
+    gw.get_ticker = ticker
+    return engine, gw, task, traded
 
 
 def graded(funding="200", borrow="60", *, premium="-40", day=None, usual=None, volume="50000000",
@@ -50,13 +60,8 @@ def test_the_rules_are_those_of_the_scan_page_for_quota_that_must_be_caught():
 @pytest.mark.asyncio
 async def test_a_coin_graded_b_is_not_borrowed_and_the_task_goes_on_at_a(tmp_path, monkeypatch):
     monkeypatch.setattr("funding_arb.risk.usual_borrow.RENEW_SEC", 0.2)
-    engine, gw, task, _ = await priced_pipeline(tmp_path, monkeypatch)
-    traded = {"volume": D(1_000_000)}
-
-    async def ticker(symbol, inst_type=None):
-        return SimpleNamespace(volume_24h_usdt=traded["volume"])
-
-    gw.get_ticker = ticker
+    assert REFUSED_GRADES == {"B", "C"}
+    engine, gw, task, traded = await graded_pipeline(tmp_path, monkeypatch, volume="1000000")
     try:
         await engine.control(task.task_id, "start")
         await until(lambda: task.status == "waiting_grade")
@@ -75,13 +80,72 @@ async def test_a_coin_graded_b_is_not_borrowed_and_the_task_goes_on_at_a(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_the_lowest_minimum_rate_also_switches_the_grade_off_while_running(tmp_path, monkeypatch):
+async def test_a_task_by_hand_is_borrowed_at_grade_b_without_reading_the_past(tmp_path, monkeypatch):
+    engine, gw, task, _ = await graded_pipeline(tmp_path, monkeypatch, volume="1")
+    made = MarketSnipeCreate(ccy="SOL", target_notional_usdt=500).request()
+    task.request = task.request.model_copy(update={"refuse_low_grades": made.refuse_low_grades})
+    task.rates["entry_grade"] = "B"  # Left from before this rule.
+
+    async def down(symbol, **kwargs):
+        raise AssertionError("not needed")
+
+    gw.get_funding_rate_history = down
+    try:
+        await engine.control(task.task_id, "start")
+        await asyncio.wait_for(task.runner, 10)
+        assert task.status == "completed", task.snapshot()
+        assert gw.spot + gw.perp == 0 and "entry_grade" not in task.snapshot()["rates"]
+        assert engine.risk.past_market.get(gw, task.perp_symbol) is None
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.parametrize(("status", "limit"), [
+    ("waiting_yield", {"min_net_apr_pct": D(1000)}),
+    ("waiting_basis", {"min_acceptable_basis_bps": D(500)}),
+])
+@pytest.mark.asyncio
+async def test_a_task_by_hand_still_keeps_its_own_minimum(tmp_path, monkeypatch, status, limit):
     engine, gw, task, _ = await priced_pipeline(tmp_path, monkeypatch)
+    task.request = task.request.model_copy(update=limit)
+    try:
+        await engine.control(task.task_id, "start")
+        await until(lambda: task.status == status)
+        await asyncio.sleep(0.3)
+        assert not gw.requests and task.status == status
+    finally:
+        await engine.shutdown()
 
-    async def ticker(symbol, inst_type=None):
-        return SimpleNamespace(volume_24h_usdt=D(1))
 
-    gw.get_ticker = ticker
+@pytest.mark.parametrize("auto", [True, False])
+@pytest.mark.asyncio
+async def test_who_started_it_survives_an_edit_and_a_restart(tmp_path, auto):
+    def new():
+        return MarketSnipeEngine(store=MarketSnipeStore(tmp_path / "m.sqlite"),
+                                 gateway_provider=None, risk=FakeRisk())
+
+    engine = new()
+    await engine.initialize()
+    made = await engine.create(MarketSnipeCreate(
+        ccy="SOL", target_notional_usdt=500).request(refuse_low_grades=auto))
+    await engine.update_parameters(made["task_id"], MarketSnipeUpdate(target_notional_usdt=D(900)))
+    await engine.shutdown()
+    engine = new()
+    await engine.initialize()
+    request = engine.tasks[made["task_id"]].request
+    assert request.target_notional_usdt == 900 and request.refuse_low_grades is auto
+    await engine.shutdown()
+
+
+def test_a_task_stored_before_counts_as_by_hand_and_the_page_cannot_choose():
+    assert not MarketSnipeRequest(ccy="SOL", target_notional_usdt=500).refuse_low_grades
+    with pytest.raises(ValidationError):
+        MarketSnipeCreate(ccy="SOL", target_notional_usdt=500, refuse_low_grades=True)
+
+
+@pytest.mark.asyncio
+async def test_the_lowest_minimum_rate_also_switches_the_grade_off_while_running(tmp_path, monkeypatch):
+    engine, gw, task, _ = await graded_pipeline(tmp_path, monkeypatch, volume="1")
     try:
         await engine.control(task.task_id, "start")
         await until(lambda: task.status == "waiting_grade")
@@ -97,7 +161,7 @@ async def test_the_lowest_minimum_rate_also_switches_the_grade_off_while_running
 @pytest.mark.asyncio
 async def test_nothing_is_borrowed_until_the_past_days_are_known(tmp_path, monkeypatch):
     monkeypatch.setattr("funding_arb.risk.usual_borrow.RETRY_SEC", 0.1)
-    engine, gw, task, _ = await priced_pipeline(tmp_path, monkeypatch)
+    engine, gw, task, _ = await graded_pipeline(tmp_path, monkeypatch)
 
     async def down(symbol, **kwargs):
         raise RuntimeError("down")
